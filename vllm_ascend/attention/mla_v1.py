@@ -230,6 +230,20 @@ class AscendMLAAttention(MLAAttention):
             dtype=dtype,
             cache_dtype_str=cache_dtype_str,
         )
+        source_name = getattr(self.impl, "loop_source_name", None)
+        if model_type in ("glm_loop", "glm_loop_text") and source_name is not None:
+            from vllm.model_executor.models.utils import extract_layer_index
+
+            from vllm_ascend.models.glm_loop.cache_config import GlmLoopWindowCacheSpec
+
+            return GlmLoopWindowCacheSpec(
+                block_size=spec.block_size,
+                num_kv_heads=spec.num_kv_heads,
+                head_size=head_size,
+                dtype=dtype,
+                sliding_window=self.impl.loop_window,
+                source_layer_index=extract_layer_index(source_name),
+            )
         return AscendMLAAttentionSpec(**values)
 
     def _get_kv_cache_format(self, spec: MLAAttentionSpec) -> tuple[int, torch.dtype, str | None, bool, bool, bool]:

@@ -113,3 +113,5 @@ import vllm_ascend.patch.platform.patch_example_connector  # noqa
 # Upstream plan: contribute physical-block accounting to vLLM and remove this
 # patch once both supported vLLM versions cover first-time and shared-block
 # admission accounting.
+
+import vllm_ascend.patch.platform.patch_glm_loop_config  # noqa

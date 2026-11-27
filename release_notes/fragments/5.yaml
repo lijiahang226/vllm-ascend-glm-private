@@ -1,0 +1,7 @@
+pr: 5
+entries:
+  - category: feature
+    text: >-
+      Added initial GLM-5.4 text and image inference support on Ascend 950DT.
+      Validation currently covers layer-compressed dummy checkpoints; trained-checkpoint accuracy remains unverified.
+      MTP is not supported.
