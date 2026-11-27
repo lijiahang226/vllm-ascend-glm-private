@@ -1,0 +1,9 @@
+pr: 3
+entries:
+  - category: feature
+    text: >-
+      Added experimental GLM-5.4 text and image inference on Ascend 950DT through native model registration.
+      Validation covers reduced-width BF16 models using --load-format dummy with TP2/EP and ACLGraph; full-size real-weight accuracy and capacity remain unverified.
+      MTP and FlashComm1 are not supported.
+    model: GLM-5.4
+    hardware: [A5]

@@ -147,3 +147,8 @@ def register_model():
         "Step5MTP",
         "vllm_ascend.models.step5.mtp:AscendStep5MTP",
     )
+
+    ModelRegistry.register_model("GlmLoopForCausalLM", "vllm_ascend.models.glm_loop.model:GlmLoopForCausalLM")
+    ModelRegistry.register_model(
+        "GlmLoopForConditionalGeneration", "vllm_ascend.models.glm_loop.multimodal:GlmLoopForConditionalGeneration"
+    )
