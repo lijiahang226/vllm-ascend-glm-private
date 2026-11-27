@@ -1574,3 +1574,13 @@
 #       Remove the verifier override once native Kimi defaults dispatch through
 #       the platform's attention/cache configuration interface.
 #
+
+# ** File: platform/patch_glm_loop_config.py **
+# Target: vLLM config registry, model config verification and MLA conversion.
+# Why: The paired vLLM does not include the supplied GLM-5.4 architecture.
+# How: Register only GLM Loop config/model names and expand its physical layers
+#      into execution slots before cache planning; other models are unchanged.
+# Related PR: Private checkpoint adaptation; no public upstream PR exists.
+# Future plan: Remove these registrations when upstream provides the same
+#              GLM Loop configuration and slot-expansion contract.
+# Performance: Configuration-time only; no additional forward dispatch hook.

@@ -1,0 +1,20 @@
+# Dummy-only run manifest. Deliberately not listed in accuracy.txt.
+# No real-weight metric was measured; populate tasks only after evaluation.
+model_name: "/workspace/codex-glm54-1127/models/glm-loop-vision"
+model_type: "vllm"
+hardware: "Ascend 950DT"
+serve:
+  load_format: dummy
+  tensor_parallel_size: 2
+  enable_expert_parallel: true
+  dtype: bfloat16
+  max_model_len: 131072
+  max_num_seqs: 16
+  max_num_batched_tokens: 256
+  gpu_memory_utilization: 0.25
+  trust_remote_code: false
+tasks: []
+num_fewshot: 0
+apply_chat_template: true
+fewshot_as_multiturn: false
+batch_size: "auto"

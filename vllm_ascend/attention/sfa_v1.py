@@ -480,7 +480,8 @@ class AscendSFABackend(AttentionBackend):
 
     @staticmethod
     def get_impl_cls() -> type["AscendSFAImpl"]:
-        if get_current_vllm_config().model_config.hf_text_config.model_type in ("glm_loop", "glm_loop_text"):
+        text_config = getattr(get_current_vllm_config().model_config, "hf_text_config", None)
+        if getattr(text_config, "model_type", None) in ("glm_loop", "glm_loop_text"):
             from vllm_ascend.models.glm_loop.attention import GlmLoopSFAImpl
 
             return GlmLoopSFAImpl
