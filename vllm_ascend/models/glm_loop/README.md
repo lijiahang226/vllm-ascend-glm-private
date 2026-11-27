@@ -41,8 +41,14 @@ block size 为 128、BF16 时，每个 MLA 页为 144 KiB，indexer 页为 32 Ki
 
 ## 验证范围
 
-dummy 由上述 config 生成，保留完整 78/106 层、64 attention heads、MLA 的 512+64 维 KV、2048 Top-K、交错 MRoPE、Window128、两个循环门及 24 层视觉塔。为降低容量，文本隐藏维度缩为 1024、Q rank 为 128、MoE 为 16 experts / intermediate 128，视觉隐藏维度为 128；移除量化声明和 MTP，生成 BF16 随机权重。共 3,528,566,578 个参数、80 个 safetensors 分片。tokenizer、chat template 和视觉预处理参数复用 GLM-5.3-Flash 配套文件。
+dummy 仅压缩层数：选择原物理层 `0,1,2,26,27,28,29,54,55`，组成 3 层 prelude、4 层 loop、2 层 coda；循环次数仍为 2，共 9 个物理层、13 个执行位置。层类型列表与量化排除项按该映射重编号。
 
-随机权重验证覆盖架构、物理权重加载和执行路径，不证明训练权重精度。真实权重、FP8 量化尚未验证；MTP、FlashComm1 序列并行、PP、PCP/DCP、DBO、EPLB、KV transfer 当前显式拒绝。
+单层字段沿用原 config：hidden 6144、Q rank 2048、64 heads、MLA KV 512+64、dense intermediate 12288、MoE intermediate 2048、256 routed experts、每 token 选择 8 experts。Top-K 2048、Window128、MRoPE 参数、两个循环门及完整 24 层视觉塔也保持原值。保留原 block-FP8 `[128,128]` 配方和 `num_nextn_predict_layers=1`，生成配对的 FP8 权重与 FP32 block scale。tokenizer、chat template 和 processor 原样复用 GLM-5.3-Flash 配套文件。
 
-2026-11-27 已在 Ascend 950DT 验证：BF16 dummy 的实际 safetensors 加载、TP8/EP、decode graph 捕获与回放、图片聊天、16 路短请求，以及单条 131000-token 输入。逐 rank 检查了参数共享、两组原生页、活跃 block ID 隔离和第一轮 KV 未被覆盖。功能请求固定生成 6 token，按预期以 `length` 结束，不作为完整答案精度验证。
+配置差异检查只允许层数及上述重编号派生项，其余文本字段和全部视觉字段必须一致。运行时允许使用主线 Ascend block-FP8 适配器加载后转换的 MXFP8 算子，不宣称与 CUDA bitwise 一致。
+
+该 dummy 已完成 TP8/EP8 混部的 eager 与 `FULL_DECODE_ONLY` 功能验证，包括图像输入和 16 并发请求；8 个 worker 均完成图捕获，日志确认实际 graph replay。131000-token 输入请求完成了 6-token 输出，按预设输出上限结束。这些是功能检查，不是完整答案精度验证。
+
+8 个 rank 的配置与 cache 检查通过：Full 组含 9 个 MLA 和 5 个 owner indexer，Window128 组含 4 个 MLA，无页字节补齐；循环参数及 cache 底层存储按设计共享，活跃 block ID 不重叠，第二轮未改写第一轮存活页。相关模型、cache 和 FP8 单元测试共 140 项通过。部分 batch/solo 输出存在 token 差异，尚未通过逐 token 一致性验证。
+
+随机权重验证覆盖架构、物理权重加载和执行路径，不证明训练权重精度。MTP 的原始配置及 dummy 参数保留，执行路径尚未适配；MTP、FlashComm1 序列并行、PP、PCP/DCP、DBO、EPLB、KV transfer 当前显式拒绝。此前缩小隐藏维度和专家数的 dummy 仅作为历史 smoke 证据。

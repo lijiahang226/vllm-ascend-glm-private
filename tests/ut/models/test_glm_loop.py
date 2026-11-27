@@ -9,6 +9,7 @@ from torch import nn
 
 from vllm_ascend.models.glm_loop.config import GlmLoopConfig, GlmLoopTextConfig, GlmLoopVisionConfig
 from vllm_ascend.models.glm_loop.layout import (
+    _expand_quantization_exclusions,
     check_glm_loop_gate_weights,
     compute_glm_loop_damp_beta,
     expand_glm_loop_config,
@@ -128,3 +129,49 @@ def test_nested_config_roundtrip_materializes_text_and_vision_configs():
     assert isinstance(restored.vision_config, GlmLoopVisionConfig)
     assert restored.get_text_config().num_hidden_layers == 78
     assert restored.get_text_config().num_attention_heads == 64
+
+
+def test_nested_checkpoint_quantization_exclusions_follow_shared_slots_and_coda():
+    config = _config()
+    config.quantization_config = {
+        "weight_block_size": [128, 128],
+        "modules_to_not_convert": [
+            "model.language_model.layers.1.mlp.gate",
+            "model.language_model.layers.3.mlp.gate",
+            "model.language_model.layers.4.eh_proj",
+            "model.language_model.loop_damp_gates.0",
+            "visual",
+        ],
+    }
+    layout = expand_glm_loop_config(config)
+    assert config.quantization_config["modules_to_not_convert"] == [
+        "language_model.model.layers.1.mlp.gate",
+        "language_model.model.layers.3.mlp.gate",
+        "language_model.model.layers.5.mlp.gate",
+        "language_model.model.loop_damp_gates.0",
+        "visual",
+    ]
+    assert config.quantization_config["weight_block_size"] == [128, 128]
+    assert expand_glm_loop_config(config) == layout
+
+
+def test_multimodal_root_exclusions_expand_without_changing_quantization_recipe():
+    config = _config()
+    layout = expand_glm_loop_config(config)
+    root = SimpleNamespace(
+        quantization_config={
+            "quant_method": "fp8",
+            "activation_scheme": "dynamic",
+            "fmt": "e4m3",
+            "weight_block_size": [128, 128],
+            "modules_to_not_convert": ["model.language_model.layers.3.self_attn.indexer.weights_proj", "lm_head"],
+        }
+    )
+    _expand_quantization_exclusions(root, layout)
+    assert root.quantization_config == {
+        "quant_method": "fp8",
+        "activation_scheme": "dynamic",
+        "fmt": "e4m3",
+        "weight_block_size": [128, 128],
+        "modules_to_not_convert": ["language_model.model.layers.5.self_attn.indexer.weights_proj", "lm_head"],
+    }

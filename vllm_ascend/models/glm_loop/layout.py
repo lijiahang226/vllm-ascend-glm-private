@@ -166,12 +166,14 @@ def _expand_quantization_exclusions(config, layout: GlmLoopLayout) -> None:
     if quant_config is None:
         return
     quant_config = deepcopy(quant_config)
-    layer_re = re.compile(r"^(model\.)?layers\.(\d+)(\..*)?$")
+    layer_re = re.compile(r"^((?:language_model\.model\.|model\.)?)layers\.(\d+)(\..*)?$")
     for key in ("ignored_layers", "modules_to_not_convert"):
         if not quant_config.get(key):
             continue
         expanded = []
         for name in quant_config[key]:
+            if name.startswith("model.language_model."):
+                name = "language_model.model." + name.removeprefix("model.language_model.")
             match = layer_re.match(name)
             if match is None:
                 expanded.append(name)
