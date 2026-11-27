@@ -1,0 +1,86 @@
+# SPDX-License-Identifier: Apache-2.0
+
+from torch import nn
+from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
+from vllm.model_executor.models.glm4_1v import Glm4vDummyInputsBuilder, Glm4vForConditionalGeneration
+from vllm.model_executor.models.interfaces import MixtureOfExperts
+from vllm.model_executor.models.utils import WeightsMapper, init_vllm_registered_model, maybe_prefix
+from vllm.multimodal import MULTIMODAL_REGISTRY
+
+from vllm_ascend.models.glm5next.multimodal import (
+    Glm5NextMultiModalProcessor,
+    Glm5NextProcessingInfo,
+    Glm5NextVisionTransformer,
+)
+
+
+class Glm54ProcessingInfo(Glm5NextProcessingInfo):
+    def get_num_frames_with_most_features(self, seq_len: int, max_videos: int) -> int:
+        if max_videos == 0:
+            return 0
+        return super().get_num_frames_with_most_features(seq_len, max_videos)
+
+
+@MULTIMODAL_REGISTRY.register_processor(
+    Glm5NextMultiModalProcessor, info=Glm54ProcessingInfo, dummy_inputs=Glm4vDummyInputsBuilder
+)
+class Glm54ForConditionalGeneration(Glm4vForConditionalGeneration, MixtureOfExperts):
+    supports_mm_device_do_normalize = False
+    hf_to_vllm_mapper = WeightsMapper(
+        orig_to_new_prefix={
+            "model.visual.": "visual.",
+            "model.language_model.": "language_model.model.",
+            "lm_head.": "language_model.lm_head.",
+            "loop_region_gate_": "language_model.loop_region_gate_",
+        }
+    )
+    packed_modules_mapping = {
+        "gate_up_proj": ["gate_proj", "up_proj"],
+        "fused_qkv_a_proj": ["q_a_proj", "kv_a_proj_with_mqa"],
+    }
+
+    def __init__(self, *, vllm_config, prefix=""):
+        nn.Module.__init__(self)
+        self.model_config = vllm_config.model_config
+        self.config = self.model_config.hf_config
+        self.multimodal_config = self.model_config.multimodal_config
+        self.use_data_parallel = self.multimodal_config.mm_encoder_tp_mode == "data"
+        self.is_multimodal_pruning_enabled = self.multimodal_config.is_multimodal_pruning_enabled()
+        with self._mark_tower_model(vllm_config, {"image", "video"}):
+            self.visual = Glm5NextVisionTransformer(
+                self.config.text_config,
+                self.config.vision_config,
+                norm_eps=self.config.vision_config.rms_norm_eps,
+                prefix=maybe_prefix(prefix, "visual"),
+                input_norm=build_mm_input_norm(self.model_config),
+                apply_swiglu_limit=False,
+            )
+        with self._mark_language_model(vllm_config):
+            self.language_model = init_vllm_registered_model(
+                vllm_config=vllm_config,
+                hf_config=self.config.text_config,
+                prefix=maybe_prefix(prefix, "language_model"),
+                architectures=["GlmLoopForCausalLM"],
+            )
+        self.make_empty_intermediate_tensors = self.language_model.make_empty_intermediate_tensors
+        self.set_moe_parameters()
+
+    def set_moe_parameters(self):
+        for attribute in (
+            "moe_mlp_layers",
+            "moe_layers",
+            "num_moe_layers",
+            "num_expert_groups",
+            "num_logical_experts",
+            "num_physical_experts",
+            "num_local_physical_experts",
+            "num_routed_experts",
+            "num_shared_experts",
+            "num_redundant_experts",
+        ):
+            setattr(self, attribute, getattr(self.language_model, attribute))
+
+    def get_encoder_cudagraph_config(self):
+        config = super().get_encoder_cudagraph_config()
+        config.buffer_keys = [key for key in config.buffer_keys if key != "pos_embeds"]
+        return config

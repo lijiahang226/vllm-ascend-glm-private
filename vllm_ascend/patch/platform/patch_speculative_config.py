@@ -7,6 +7,8 @@ from transformers import DeepseekV2Config, PretrainedConfig
 from vllm.config.speculative import SpeculativeConfig
 from vllm.transformers_utils.configs.speculators import SpeculatorsConfig
 
+from vllm_ascend.models.glm54.config import GLM54_MTP_TYPE, GLM54_TARGET_TYPES
+from vllm_ascend.models.glm54.config import draft_hf_config as glm54_draft_hf_config
 from vllm_ascend.utils import is_deepseek_v41
 
 _orig_post_init = SpeculativeConfig.__post_init__
@@ -112,6 +114,8 @@ def _normalize_legacy_qwen3_dspark_config(
         from vllm_ascend.models.minimax_m3.minimax_m3_dspark import draft_hf_override
 
         return draft_hf_override(hf_config)
+    if hf_config.model_type in GLM54_TARGET_TYPES:
+        return glm54_draft_hf_config(hf_config)
     # #63205 renames this legacy architecture before returning to our hook.
     legacy_qwen3_dspark = hf_config.model_type == "qwen3" and "DSparkDraftModel" in (hf_config.architectures or ())
     hf_config = _orig_hf_config_override(hf_config)
@@ -249,3 +253,5 @@ SpeculativeConfig.__post_init__ = _dspark_post_init
 
 if "glm5_next_mtp" not in get_args(speculative_config.MTPModelTypes):
     speculative_config.MTPModelTypes = Literal[(*get_args(speculative_config.MTPModelTypes), "glm5_next_mtp")]
+if GLM54_MTP_TYPE not in get_args(speculative_config.MTPModelTypes):
+    speculative_config.MTPModelTypes = Literal[(*get_args(speculative_config.MTPModelTypes), GLM54_MTP_TYPE)]

@@ -1,4 +1,5 @@
 from collections.abc import Callable
+from copy import copy
 from dataclasses import dataclass
 from typing import Any, ClassVar, TypeVar
 
@@ -50,8 +51,10 @@ from vllm_ascend.attention.utils import (
     get_tq_fused_slot_bytes,
     get_tq_packed_bytes,
     has_requests_to_run_as_prefill,
+    is_glm_loop_sfa,
     maybe_save_kv_layer_to_connector,
     notify_kv_cache_written,
+    sfa_uses_model_rope,
     split_decodes_and_prefills,
     trans_rope_weight,
     transdata,
@@ -623,7 +626,8 @@ class AscendSFAMetadataBuilder(MLACommonMetadataBuilder[AscendSFAMetadata]):
 
         layer = vllm_config.compilation_config.static_forward_context[layer_names[0]]
         self.nope = layer.qk_rope_head_dim == 0
-        self.use_rope = not getattr(vllm_config.model_config.hf_text_config, "mla_use_nope", False)
+        text_config = vllm_config.model_config.hf_text_config
+        self.use_rope = not (getattr(text_config, "mla_use_nope", False) or sfa_uses_model_rope(text_config))
         self.nope_states: dict[int | None, SparseMLAMetadataState] = {}
 
         self.use_pcp = vllm_config.parallel_config.prefill_context_parallel_size > 1
@@ -866,6 +870,12 @@ class AscendSFAImpl(MLAAttentionImpl):
     supports_pcp: ClassVar[bool] = True
     o_proj_full_pools: ClassVar[dict[Any, torch.Tensor]] = {}
     o_proj_weight_switch_pool_key = "sfa_pcp_o_proj"
+    force_native_preprocess: bool = False
+    position_rope: tuple[torch.Tensor, torch.Tensor] | None = None
+    on_topk_selected: Callable[[torch.Tensor], None] | None = None
+    kv_reuse_forward: (
+        Callable[[torch.Tensor, tuple[torch.Tensor, ...], AscendSFAMetadata, torch.Tensor], torch.Tensor] | None
+    ) = None
 
     def __init__(
         self,
@@ -940,6 +950,7 @@ class AscendSFAImpl(MLAAttentionImpl):
         self.layer_name = kwargs.get("layer_name")
         hf_config = self.vllm_config.model_config.hf_config
         hf_text_config = getattr(self.vllm_config.model_config, "hf_text_config", None)
+        self.force_native_preprocess = is_glm_loop_sfa(hf_text_config)
         self.is_kimi_k31 = hf_config.model_type == "kimi_k31" or getattr(type(hf_config), "is_kimi_k31", False)
         self._decode_o_proj_out = (
             self.is_kimi_k31
@@ -1176,6 +1187,8 @@ class AscendSFAImpl(MLAAttentionImpl):
 
     def _fused_preprocess_type(self) -> PreprocessType | None:
         """Return the enabled fused preprocess type, or None if it cannot run."""
+        if self.force_native_preprocess:
+            return None
         quant_method = self._get_layer_quant_method(self.fused_qkv_a_proj)
         qt = type(quant_method) if quant_method is not None else None
 
@@ -1860,7 +1873,16 @@ class AscendSFAImpl(MLAAttentionImpl):
 
     def _prepare_indexer_metadata(self, indexer_metadata, attn_metadata) -> None:
         """Allow an attention backend to supply indexer selection metadata."""
-        return
+        if self.position_rope is not None:
+            indexer_metadata.cos, indexer_metadata.sin = attn_metadata.cos, attn_metadata.sin
+
+    def _project_native_qkv(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        assert self.fused_qkv_a_proj is not None, "q lora is required for DSA."
+        assert self.q_a_layernorm is not None, "q_a_layernorm must be initialized"
+        q_c, kv = self.fused_qkv_a_proj(hidden_states)[0].split(
+            (self.q_lora_rank, self.kv_lora_rank + self.qk_rope_head_dim), dim=-1
+        )
+        return self.q_a_layernorm(q_c), kv
 
     def _get_indexcache_topk_indices(self, num_tokens: int) -> torch.Tensor:
         if self.topk_indices_buffer is None:
@@ -2214,6 +2236,14 @@ class AscendSFAImpl(MLAAttentionImpl):
         output: torch.Tensor | None = None,
     ) -> torch.Tensor:
         assert output is not None, "Output tensor must be provided."
+        if attn_metadata is not None:
+            if self.position_rope is not None:
+                attn_metadata = copy(attn_metadata)
+                cos, sin = self.position_rope
+                attn_metadata.cos = cos[: attn_metadata.num_input_tokens]
+                attn_metadata.sin = sin[: attn_metadata.num_input_tokens]
+            if self.kv_reuse_forward is not None:
+                return self.kv_reuse_forward(hidden_states, kv_cache, attn_metadata, output)
         if self._parallel_o_proj is None:
             return self._forward_impl(layer_name, hidden_states, kv_cache, attn_metadata, output)
         # A short prefill shard can look like decode locally. Preserve the
@@ -2358,14 +2388,7 @@ class AscendSFAImpl(MLAAttentionImpl):
             self._on_kv_cache_written(kv_cache, attn_metadata)
         # native
         else:
-            assert self.fused_qkv_a_proj is not None, "q lora is required for DSA."
-            qkv_lora = self.fused_qkv_a_proj(hidden_states)[0]
-            q_c, kv_no_split = qkv_lora.split(
-                [self.q_lora_rank, self.kv_lora_rank + self.qk_rope_head_dim],
-                dim=-1,
-            )
-            assert self.q_a_layernorm is not None, "q_a_layernorm must be initialized"
-            q_c = self.q_a_layernorm(q_c)
+            q_c, kv_no_split = self._project_native_qkv(hidden_states)
 
             # The prepared hidden states feed the indexer's k path (same stage
             # as the weights path input).
@@ -2449,6 +2472,8 @@ class AscendSFAImpl(MLAAttentionImpl):
         # forward cannot provide the save event or fallback load gate for them.
         with attention_transfer_window():
             if has_local_query:
+                if self.on_topk_selected is not None:
+                    self.on_topk_selected(topk_indices)
                 attn_output = self._execute_sparse_flash_attention_process(
                     ql_nope,
                     q_pe,

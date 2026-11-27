@@ -1,0 +1,237 @@
+# SPDX-License-Identifier: Apache-2.0
+
+from types import SimpleNamespace
+
+import pytest
+import torch
+from torch import nn
+from vllm.config import CUDAGraphMode
+
+from vllm_ascend.attention.sfa_v1 import AscendSFAImpl
+from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
+from vllm_ascend.models.glm54.cache_config import Glm54WindowCacheSpec
+from vllm_ascend.models.glm54.config import validate_glm54_config
+from vllm_ascend.models.glm54.kv_cache import LoopKVCache
+from vllm_ascend.models.glm54.loop import DampGate, LoopConfig
+from vllm_ascend.models.glm54.model import Glm54DummyModel, expand_loop_moe_calls
+
+
+def config():
+    return SimpleNamespace(
+        model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(
+                glm54_dummy=True,
+                loop_start_layer=2,
+                loop_end_layer=4,
+                loop_window_size=128,
+                num_hidden_layers=6,
+                q_lora_rank=128,
+                qk_rope_head_dim=64,
+                num_attention_heads=16,
+            ),
+            enforce_eager=True,
+            dtype=torch.bfloat16,
+        ),
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=1,
+            pipeline_parallel_size=1,
+            data_parallel_size=1,
+            prefill_context_parallel_size=1,
+            decode_context_parallel_size=1,
+            enable_expert_parallel=False,
+            use_sequence_parallel_moe=False,
+        ),
+        cache_config=SimpleNamespace(cache_dtype="auto", enable_prefix_caching=False),
+        compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.NONE),
+        quant_config=None,
+        speculative_config=None,
+        kv_transfer_config=None,
+    )
+
+
+@pytest.mark.parametrize("field", ["enforce_eager", "pp", "tp_heads", "quant", "mtp", "pd", "dtype"])
+def test_unsupported_execution_is_rejected(field):
+    value = config()
+    if field == "enforce_eager":
+        value.model_config.enforce_eager = False
+    elif field == "pp":
+        value.parallel_config.pipeline_parallel_size = 2
+    elif field == "tp_heads":
+        value.parallel_config.tensor_parallel_size = 3
+    elif field == "quant":
+        value.quant_config = object()
+    elif field == "mtp":
+        value.speculative_config = object()
+    elif field == "pd":
+        value.kv_transfer_config = object()
+    else:
+        value.model_config.dtype = torch.float16
+    with pytest.raises(ValueError):
+        validate_glm54_config(value)
+
+
+@pytest.mark.parametrize("tp_size", [1, 8])
+def test_supported_config(tp_size):
+    value = config()
+    value.parallel_config.tensor_parallel_size = tp_size
+    value.parallel_config.enable_expert_parallel = True
+    value.cache_config.enable_prefix_caching = True
+    value.quant_config = SimpleNamespace(get_name=lambda: "fp8")
+    assert validate_glm54_config(value) == LoopConfig(2, 4, 128)
+
+
+def test_decode_graph_with_mtp_and_fp8_cache_is_accepted():
+    value = config()
+    value.model_config.enforce_eager = False
+    value.compilation_config.cudagraph_mode = CUDAGraphMode.FULL_DECODE_ONLY
+    value.cache_config.cache_dtype = "fp8"
+    value.speculative_config = SimpleNamespace(method="mtp")
+    assert validate_glm54_config(value) == LoopConfig(2, 4, 128)
+
+
+def test_moe_dispatcher_tracks_invocations_without_duplicating_physical_layers():
+    names = [f"model.layers.{index}.mlp.experts" for index in range(1, 6)]
+    compilation = SimpleNamespace(static_all_moe_layers=["other.model.layers.0.mlp.experts", *names])
+    expand_loop_moe_calls(compilation, 1, LoopConfig(2, 4, 128))
+    assert compilation.static_all_moe_layers == [
+        "other.model.layers.0.mlp.experts",
+        names[0],
+        names[1],
+        names[2],
+        names[1],
+        names[2],
+        names[3],
+        names[4],
+    ]
+    assert len(set(compilation.static_all_moe_layers[1:])) == 5
+
+
+def test_loop_cache_owns_no_weights_and_has_a_separate_allocation_identity():
+    class Source(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = nn.Parameter(torch.ones(4))
+            self.impl = SimpleNamespace()
+            self.qk_rope_head_dim = 64
+
+        def get_kv_cache_spec(self, config):
+            return AscendMLAAttentionSpec(block_size=128, num_kv_heads=1, head_size=576, dtype=torch.bfloat16)
+
+        def get_attn_backend(self):
+            return "physical-backend"
+
+    source = Source()
+    value = SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context={}))
+    cache = LoopKVCache(source, "model.layers.2.loop_kv", 128, value)
+    cache.process_weights_after_loading()
+    cache.process_weights_after_loading(torch.bfloat16)
+    assert list(cache.parameters()) == []
+    spec = cache.get_kv_cache_spec(value)
+    assert isinstance(spec, Glm54WindowCacheSpec)
+    assert spec.sliding_window == 128
+    assert spec.page_size_bytes == 128 * 576 * 2
+    assert cache.qk_rope_head_dim == 64
+    assert value.compilation_config.static_forward_context[cache.layer_name] is cache
+    work_buffer = torch.tensor([[1, 7]])
+    cache.save_topk(work_buffer)
+    work_buffer.zero_()
+    torch.testing.assert_close(cache.saved_indices, torch.tensor([[1, 7]]))
+
+
+def test_existing_sfa_routes_reuse_with_model_rope_without_overwriting_metadata():
+    impl = AscendSFAImpl.__new__(AscendSFAImpl)
+    cos, sin = torch.arange(4), torch.arange(4) + 10
+    impl.position_rope = (cos, sin)
+    metadata = SimpleNamespace(num_input_tokens=2, cos=None, sin=None)
+    hidden = torch.ones(2, 3)
+    cache = (torch.empty(4),)
+    output = torch.empty_like(hidden)
+
+    def attend(actual_hidden, actual_cache, actual_metadata, result):
+        assert actual_hidden is hidden and actual_cache is cache
+        torch.testing.assert_close(actual_metadata.cos, cos[:2])
+        torch.testing.assert_close(actual_metadata.sin, sin[:2])
+        return result.copy_(actual_hidden)
+
+    impl.kv_reuse_forward = attend
+    assert impl.forward("layer", hidden, cache, metadata, output) is output
+    torch.testing.assert_close(output, hidden)
+    assert metadata.cos is None and metadata.sin is None
+
+
+@pytest.mark.parametrize("fail_second_pass", [False, True])
+def test_loop_reuses_layers_materializes_residuals_and_clears_step_state(fail_second_pass):
+    model = Glm54DummyModel.__new__(Glm54DummyModel)
+    nn.Module.__init__(model)
+    model.loop_config = LoopConfig(2, 4, 128)
+    model.end_layer = 6
+    model.loop_caches = [
+        SimpleNamespace(impl=SimpleNamespace(kv_reuse_forward=None), attend=object(), saved_indices=object())
+        for _ in range(2)
+    ]
+    model.attention_impls = [SimpleNamespace(position_rope=None) for _ in range(6)]
+    model.rope_axes = torch.tensor([0, 1])
+    model.rope_frequency = torch.tensor([1.0, 0.01])
+    calls = []
+
+    class Layer(nn.Module):
+        def __init__(self, index):
+            super().__init__()
+            self.index = index
+
+        def forward(self, positions, hidden, residual, scaling):
+            assert model.attention_impls[self.index].position_rope is not None
+            calls.append((self.index, id(self)))
+            if fail_second_pass and self.index == 3 and model.loop_caches[0].impl.kv_reuse_forward is not None:
+                raise RuntimeError("interrupted loop")
+            inputs = hidden if residual is None else hidden + residual
+            return torch.full_like(inputs, self.index + 1), inputs
+
+    class Norm(nn.Module):
+        def forward(self, hidden, residual=None):
+            return hidden if residual is None else (hidden + residual, residual)
+
+    model.layers = nn.ModuleList(Layer(index) for index in range(6))
+    model.damp_gates = nn.ModuleList(DampGate(4) for _ in range(2))
+    for gate in model.damp_gates:
+        with torch.no_grad():
+            gate.proj.weight.zero_()
+            gate.proj.bias.zero_()
+    model.norm = Norm()
+    inputs = torch.randn(3, 4)
+    if fail_second_pass:
+        with pytest.raises(RuntimeError, match="interrupted loop"):
+            model.forward(None, torch.arange(3), inputs_embeds=inputs)
+    else:
+        output = model.forward(None, torch.arange(3), inputs_embeds=inputs)
+        assert [index for index, _ in calls] == [0, 1, 2, 3, 2, 3, 4, 5]
+        assert calls[2] == calls[4] and calls[3] == calls[5]
+        torch.testing.assert_close(output, inputs + 21)
+    for cache in model.loop_caches:
+        assert cache.impl.kv_reuse_forward is None
+        assert cache.saved_indices is None
+    assert all(impl.position_rope is None for impl in model.attention_impls)
+
+
+def test_cycle_input_is_preserved_when_decoder_updates_its_input_in_place():
+    model = Glm54DummyModel.__new__(Glm54DummyModel)
+    nn.Module.__init__(model)
+    model.loop_config = LoopConfig(0, 1, 128)
+    model.end_layer = 1
+    model.loop_caches = []
+
+    class Layer(nn.Module):
+        def forward(self, positions, hidden, residual, scaling):
+            return hidden.add_(2), None
+
+    model.layers = nn.ModuleList([Layer()])
+    model.damp_gates = nn.ModuleList(DampGate(4) for _ in range(2))
+    for gate in model.damp_gates:
+        nn.init.zeros_(gate.proj.weight)
+        nn.init.zeros_(gate.proj.bias)
+    model.norm = nn.Identity()
+    inputs = torch.randn(3, 4)
+    saved = inputs.clone()
+    output = model.forward(None, torch.arange(3), inputs_embeds=inputs)
+    torch.testing.assert_close(output, saved + 2)
+    torch.testing.assert_close(inputs, saved)
