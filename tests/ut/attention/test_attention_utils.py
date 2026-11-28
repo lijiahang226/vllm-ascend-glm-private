@@ -18,7 +18,7 @@ from unittest.mock import MagicMock
 
 import pytest
 import torch
-from vllm.v1.kv_cache_interface import CrossAttentionSpec
+from vllm.v1 import kv_cache_interface
 
 from vllm_ascend.attention import utils as attention_utils
 from vllm_ascend.attention.utils import (
@@ -210,11 +210,18 @@ def test_select_seq_lens_reads_the_speculator_capability(
 
 
 def test_select_seq_lens_cross_attention_uses_npu_seq_lens() -> None:
-    kv_cache_spec = CrossAttentionSpec(block_size=16, num_kv_heads=8, head_size=128, dtype=torch.float16)
+    legacy_spec_type = getattr(kv_cache_interface, "CrossAttentionSpec", None)
+    # With layer-config planning, the builder passes the attention type separately from the layout.
+    spec_type = legacy_spec_type or kv_cache_interface.AttentionSpec
+    kv_cache_spec = spec_type(block_size=16, num_kv_heads=8, head_size=128, dtype=torch.float16)
 
     # Cross-attention wins even under dspark + GLM5.2.
     seq_lens = _select_seq_lens(
-        _common_attn_metadata(), kv_cache_spec, _spec_config("dspark", True), _vllm_config("glm5_next")
+        _common_attn_metadata(),
+        kv_cache_spec,
+        _spec_config("dspark", True),
+        _vllm_config("glm5_next"),
+        is_cross_attention=legacy_spec_type is None,
     )
 
     assert seq_lens is NPU_SEQ_LENS
