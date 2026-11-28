@@ -53,13 +53,17 @@ def config():
     )
 
 
-@pytest.mark.parametrize("field", ["enforce_eager", "pp", "tp_heads", "quant", "mtp", "pd", "dtype"])
+@pytest.mark.parametrize("field", ["enforce_eager", "pp", "pcp", "dcp", "tp_heads", "quant", "mtp", "pd", "dtype"])
 def test_unsupported_execution_is_rejected(field):
     value = config()
     if field == "enforce_eager":
         value.model_config.enforce_eager = False
     elif field == "pp":
         value.parallel_config.pipeline_parallel_size = 2
+    elif field == "pcp":
+        value.parallel_config.prefill_context_parallel_size = 2
+    elif field == "dcp":
+        value.parallel_config.decode_context_parallel_size = 2
     elif field == "tp_heads":
         value.parallel_config.tensor_parallel_size = 3
     elif field == "quant":
@@ -74,7 +78,7 @@ def test_unsupported_execution_is_rejected(field):
         validate_glm54_config(value)
 
 
-@pytest.mark.parametrize(("tp_size", "dp_size"), [(1, 1), (8, 1), (8, 2)])
+@pytest.mark.parametrize(("tp_size", "dp_size"), [(1, 1), (8, 1), (4, 2), (8, 2)])
 def test_supported_config(tp_size, dp_size):
     value = config()
     value.parallel_config.tensor_parallel_size = tp_size
@@ -85,8 +89,12 @@ def test_supported_config(tp_size, dp_size):
     assert validate_glm54_config(value) == LoopConfig(2, 4, 128)
 
 
-def test_decode_graph_with_mtp_and_fp8_cache_is_accepted():
+@pytest.mark.parametrize("dp_size", [1, 2])
+def test_decode_graph_with_mtp_and_fp8_cache_is_accepted(dp_size):
     value = config()
+    value.parallel_config.tensor_parallel_size = 4
+    value.parallel_config.data_parallel_size = dp_size
+    value.parallel_config.enable_expert_parallel = True
     value.model_config.enforce_eager = False
     value.compilation_config.cudagraph_mode = CUDAGraphMode.FULL_DECODE_ONLY
     value.cache_config.cache_dtype = "fp8"

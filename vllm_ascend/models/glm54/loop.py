@@ -9,6 +9,7 @@ from vllm.forward_context import get_forward_context
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.mla_v1 import AscendMLAAttention
 from vllm_ascend.models.glm54.cache_config import Glm54WindowCacheSpec
+from vllm_ascend.ops.tilelang.two_bank_mla_config import LATENT_DIM_LIMIT, ROPE_DIM_LIMIT
 
 
 class DampGate(nn.Module):
@@ -104,15 +105,22 @@ def two_bank_mla(
         safe_positions = torch.where(valid, positions, 0).clamp(0, table.shape[1] * page_size - 1)
         pages = table[requests[:, None], safe_positions // page_size].long()
         slots = pages * page_size + safe_positions % page_size
-        if quant_block_size is not None:
+        if quant_block_size is not None and len(cache) == 1:
             (packed,) = cache
             rows = packed.view(torch.uint8).reshape(-1, packed.shape[-1])[slots]
             latent_dim, rope_dim = q_latent.shape[-1], q_rope.shape[-1]
             latent, rope, scales = rows.split((latent_dim, rope_dim * 2, latent_dim // quant_block_size * 4), dim=-1)
-            latent = latent.view(packed.dtype).float().unflatten(-1, (-1, quant_block_size))
-            scales = scales.contiguous().view(torch.float32)
-            return (latent * scales.unsqueeze(-1)).flatten(-2), rope.contiguous().view(torch.bfloat16)
-        return tuple(component.reshape(-1, component.shape[-1])[slots] for component in cache)
+            latent = latent.view(packed.dtype).float().unflatten(-1, (latent_dim // quant_block_size, quant_block_size))
+            scales = scales.clone(memory_format=torch.contiguous_format).view(torch.float32)
+            rotary = (
+                rope.clone(memory_format=torch.contiguous_format).view(torch.bfloat16)
+                if rope_dim
+                else torch.empty((*rows.shape[:-1], 0), device=rows.device, dtype=torch.bfloat16)
+            )
+            return (latent * scales.unsqueeze(-1)).flatten(-2), rotary
+        return tuple(
+            component.reshape(component.shape[0] * page_size, component.shape[-1])[slots] for component in cache
+        )
 
     local_block_table = block_table if local_block_table is None else local_block_table
     output = torch.empty_like(q_latent)
@@ -130,7 +138,8 @@ def two_bank_mla(
         latent = torch.cat((sparse_latent, local_latent), dim=1).float().masked_fill_(~mask[:, :, None], 0)
         rope = torch.cat((sparse_rope, local_rope), dim=1).float().masked_fill_(~mask[:, :, None], 0)
         scores = torch.einsum("thd,tkd->thk", q_latent[tile].float(), latent)
-        scores += torch.einsum("thd,tkd->thk", q_rope[tile].float(), rope)
+        if q_rope.shape[-1]:
+            scores += torch.einsum("thd,tkd->thk", q_rope[tile].float(), rope)
         scores = (scores * scale).masked_fill(~mask[:, None, :], -torch.inf)
         # Same-position entries from different passes are separate softmax terms.
         output[tile] = torch.einsum("thk,tkd->thd", scores.softmax(dim=-1), latent)
@@ -205,16 +214,15 @@ class LoopKVCache(AscendMLAAttention):
         attention = two_bank_mla
         if impl.uses_packed_sfa_main_cache:
             kwargs["quant_block_size"] = impl.sfa_qsfa_tile_size
-        elif (
+        if (
             get_ascend_config().ascend_fusion_config.fusion_ops_two_bank_mla
-            and metadata.num_prefills == 0
-            and q_latent.shape[-1] == 512
-            and q_rope.shape[-1] == 64
+            and (not impl.uses_packed_sfa_main_cache or impl.enable_sparse_sfa_c8)
+            and 1 <= q_latent.shape[-1] <= LATENT_DIM_LIMIT
+            and 0 <= q_rope.shape[-1] <= ROPE_DIM_LIMIT
         ):
-            from vllm_ascend.ops.tilelang.two_bank_mla import CUBE_MAX_HEADS, two_bank_mla_tilelang
+            from vllm_ascend.ops.tilelang.two_bank_mla import two_bank_mla_tilelang
 
-            if q_latent.shape[1] <= CUBE_MAX_HEADS:
-                attention = two_bank_mla_tilelang
+            attention = two_bank_mla_tilelang
         latent_output = attention(
             q_latent,
             q_rope,

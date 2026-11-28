@@ -4,14 +4,52 @@ import math
 
 import torch
 
-CUBE_MAX_HEADS = 16
+from .two_bank_mla_config import (
+    ALL_ROWS,
+    BF16_DMA_ALIGNMENT,
+    COMPLETE_ROWS,
+    LATENT_DIM_LIMIT,
+    MAX_ACTIVE_BLOCKS,
+    MAX_PACKED_DMA_BYTES,
+    MAX_TRIM_TOPK,
+    MIN_TRIM_TOPK,
+    PARTIAL_ROWS,
+    PIPELINE_CHANNEL_TILE,
+    ROPE_DIM_LIMIT,
+    WIDE_HEAD_TILE,
+    select_head_tile,
+    select_split_count,
+)
+
+
+def _use_pipelined_c8(q_latent, q_rope, head_tile, splits, formats, use_dma, quant_block_size):
+    return (
+        head_tile == WIDE_HEAD_TILE
+        and q_latent.shape[1] % head_tile == 0
+        and splits == 1
+        and all(fmt != "c16" for fmt in formats)
+        and all(use_dma)
+        and quant_block_size % PIPELINE_CHANNEL_TILE == 0
+        and q_latent.shape[-1] % PIPELINE_CHANNEL_TILE == 0
+        and q_rope.shape[-1] > 0
+        and q_rope.shape[-1] % PIPELINE_CHANNEL_TILE == 0
+        and q_latent.dtype == torch.bfloat16
+        and all(
+            value.stride(-1) == 1
+            and value.storage_offset() % BF16_DMA_ALIGNMENT == 0
+            and value.stride(1) >= value.shape[-1]
+            and value.stride(1) % BF16_DMA_ALIGNMENT == 0
+            and value.stride(0) % BF16_DMA_ALIGNMENT == 0
+            for value in (q_latent, q_rope)
+        )
+    )
 
 
 def two_bank_mla_tilelang(
     q_latent: torch.Tensor,
     q_rope: torch.Tensor,
-    first_cache: tuple[torch.Tensor, torch.Tensor],
-    local_cache: tuple[torch.Tensor, torch.Tensor],
+    first_cache: tuple[torch.Tensor, ...],
+    local_cache: tuple[torch.Tensor, ...],
     first_indices: torch.Tensor,
     block_table: torch.Tensor,
     query_start_loc: torch.Tensor,
@@ -19,11 +57,18 @@ def two_bank_mla_tilelang(
     window: int,
     scale: float,
     local_block_table: torch.Tensor | None = None,
+    *,
+    quant_block_size: int | None = None,
 ) -> torch.Tensor:
     """Attend jointly to indexed global KV and causal window KV on Ascend 950.
 
-    Caches are read-only [pages, page_size, 1, channels] BF16/FP16 tensors.
-    Page strides may include padding. Tables use absolute logical page IDs;
+    Each read-only bank independently contains BF16/FP16 (latent, RoPE)
+    tensors or one native SFA FP8 E4M3FN/INT8 packed tensor. C8 rows contain
+    latent payload bytes, BF16 RoPE bytes, then FP32 scales per
+    quant_block_size latent channels. C8 is dequantized on chip to FP32 for
+    both matrix products and joint softmax. Caches have shape
+    [pages, page_size, 1, channels] and support arbitrary strides.
+    Tables use absolute logical page IDs;
     the local table must retain every query's window throughout this call.
     Metadata values follow vLLM's packed-query contract: starts begins at zero,
     ends at the token count, and seq_lens includes this step's queries.
@@ -36,12 +81,15 @@ def two_bank_mla_tilelang(
         raise ValueError("queries must have matching [tokens, heads, channels] shapes")
     tokens, heads, latent_dim = q_latent.shape
     rope_dim = q_rope.shape[-1]
-    if heads < 1 or not 1 <= latent_dim <= 512 or not 1 <= rope_dim <= 128:
-        raise ValueError("expected heads > 0, latent_dim in [1, 512], and rope_dim in [1, 128]")
+    if heads < 1 or not 1 <= latent_dim <= LATENT_DIM_LIMIT or not 0 <= rope_dim <= ROPE_DIM_LIMIT:
+        raise ValueError("expected heads > 0, latent_dim in [1, 512], and rope_dim in [0, 128]")
     if q_latent.dtype not in (torch.bfloat16, torch.float16) or q_rope.dtype != q_latent.dtype:
         raise ValueError("queries must use one BF16 or FP16 dtype")
-    if len(first_cache) != 2 or len(local_cache) != 2:
-        raise ValueError("each KV bank must contain latent and RoPE tensors")
+    if len(first_cache) not in (1, 2) or len(local_cache) not in (1, 2):
+        raise ValueError("each KV bank must contain one packed tensor or latent and RoPE tensors")
+    packed = len(first_cache) == 1 or len(local_cache) == 1
+    if packed and (type(quant_block_size) is not int or quant_block_size <= 0 or latent_dim % quant_block_size):
+        raise ValueError("C8 quant_block_size must be a positive divisor of latent_dim")
     page_size = first_cache[0].shape[1] if first_cache[0].ndim == 4 else 0
     if page_size <= 0:
         raise ValueError("KV caches must have a positive page size")
@@ -49,9 +97,17 @@ def two_bank_mla_tilelang(
         if any(component.ndim != 4 for component in bank):
             raise ValueError("KV caches must have shape [pages, page_size, 1, channels]")
         pages = bank[0].shape[0]
-        for component, channels in zip(bank, (latent_dim, rope_dim)):
-            if component.shape != (pages, page_size, 1, channels) or component.dtype != q_latent.dtype:
-                raise ValueError("KV cache shapes and dtypes must match the queries and page size")
+        if len(bank) == 1:
+            row_bytes = latent_dim + 2 * rope_dim + 4 * (latent_dim // quant_block_size)
+            if bank[0].shape != (pages, page_size, 1, row_bytes) or bank[0].dtype not in (
+                torch.float8_e4m3fn,
+                torch.int8,
+            ):
+                raise ValueError("C8 cache must use the native packed SFA FP8 E4M3FN or INT8 layout")
+        else:
+            for component, channels in zip(bank, (latent_dim, rope_dim)):
+                if component.shape != (pages, page_size, 1, channels) or component.dtype != q_latent.dtype:
+                    raise ValueError("KV cache shapes and dtypes must match the queries and page size")
         if tokens and pages == 0:
             raise ValueError("nonempty queries require nonempty KV banks")
     if local_block_table is None:
@@ -72,8 +128,8 @@ def two_bank_mla_tilelang(
     if first_indices.shape[0] != tokens:
         raise ValueError("sparse indices must contain one row per query token")
     metadata = (first_indices, block_table, local_block_table, query_start_loc, seq_lens)
-    if any(value.dtype not in (torch.int32, torch.int64) or not value.is_contiguous() for value in metadata):
-        raise ValueError("attention metadata must be contiguous int32 or int64 tensors")
+    if any(value.dtype not in (torch.int32, torch.int64) for value in metadata):
+        raise ValueError("attention metadata must use int32 or int64")
     tensors = (q_rope, *first_cache, *local_cache, *metadata)
     if any(value.device != q_latent.device for value in tensors):
         raise ValueError("queries, caches and metadata must be on the same device")
@@ -83,74 +139,80 @@ def two_bank_mla_tilelang(
     if q_latent.device.type != "npu":
         raise ValueError("TileLang two-bank MLA requires an Ascend 950 NPU")
 
+    banks, formats, use_dma = [], [], []
+    for bank in (first_cache, local_cache):
+        if len(bank) == 1:
+            raw = bank[0].view(torch.uint8)
+            rotary = q_latent.as_strided((*raw.shape[:3], max(rope_dim, 1)), (0, 0, 0, 0))
+            banks.append((raw, rotary))
+            formats.append("fp8" if bank[0].dtype == torch.float8_e4m3fn else "int8")
+            use_dma.append(raw.stride(-1) == 1 and raw.shape[-1] <= MAX_PACKED_DMA_BYTES)
+        else:
+            latent, rotary = bank
+            if rope_dim == 0:
+                rotary = q_latent.as_strided((*latent.shape[:3], 1), (0, 0, 0, 0))
+            banks.append((latent, rotary))
+            formats.append("c16")
+            use_dma.append(latent.stride(-1) == 1 and (rope_dim == 0 or rotary.stride(-1) == 1))
+    if rope_dim == 0:
+        q_rope = q_latent.as_strided((tokens, heads, 1), (0, 0, 0))
     topk = first_indices.shape[-1]
-    # An unused nonempty argument avoids zero-extent buffer layouts in TileLang.
-    indices = (
-        first_indices.view(tokens, topk)
-        if topk
-        else torch.empty((tokens, 1), dtype=first_indices.dtype, device=first_indices.device)
+    # Positive-extent aliases avoid zero-sized TileLang buffer layouts.
+    indices = first_indices.squeeze(1) if first_indices.ndim == 3 else first_indices
+    if topk == 0:
+        indices = torch.empty((1, 1), dtype=first_indices.dtype, device=q_latent.device).expand(tokens, 1)
+    splits = select_split_count(tokens, heads, topk, window, packed)
+    state = torch.empty(
+        (tokens, splits, heads, latent_dim + 2) if splits > 1 else (1, 1, 1, 1),
+        dtype=torch.float32,
+        device=q_latent.device,
     )
     dtype = str(q_latent.dtype).removeprefix("torch.")
-    strides = tuple(value.stride() for value in (q_latent, q_rope, *first_cache, *local_cache))
     index_dtypes = tuple(str(value.dtype).removeprefix("torch.") for value in metadata)
-    # Keep Cube within one head tile; larger shapes use the Vector kernel.
-    if latent_dim == 512 and rope_dim == 64 and heads <= CUBE_MAX_HEADS:
-        from .two_bank_mla_cube_kernel import (
-            HEAD_TILE,
-            KEY_TILE,
-            QUERY_DIM,
-            prepare_two_bank_mla,
-            two_bank_mla_cube_kernel,
-        )
+    from .two_bank_mla_kernel import index_limits, merge_parts, two_bank_mla_kernel
 
-        padded_heads = (heads + HEAD_TILE - 1) // HEAD_TILE * HEAD_TILE
-        padded_keys = (topk + window + KEY_TILE - 1) // KEY_TILE * KEY_TILE
-        packed_query = torch.empty((tokens, padded_heads, QUERY_DIM), device=q_latent.device, dtype=q_latent.dtype)
-        packed_kv = torch.empty((tokens, padded_keys, QUERY_DIM), device=q_latent.device, dtype=q_latent.dtype)
-        valid = torch.empty((tokens, padded_keys), device=q_latent.device, dtype=torch.int32)
-        prepare = prepare_two_bank_mla(heads, topk, window, page_size, dtype, strides, index_dtypes)
-        prepare(
+    head_tile = select_head_tile(tokens, heads, all(fmt != "c16" for fmt in formats))
+    pipelined = _use_pipelined_c8(q_latent, q_rope, head_tile, splits, formats, use_dma, quant_block_size)
+    trim_keys = pipelined and tokens >= MAX_ACTIVE_BLOCKS and MIN_TRIM_TOPK <= topk <= MAX_TRIM_TOPK
+    if trim_keys:
+        limits = torch.empty((tokens,), dtype=torch.int32, device=q_latent.device)
+        index_limits(topk, index_dtypes[0])(indices, limits)
+    else:
+        limits = state.view(torch.int32).reshape(-1)[:1]
+    # Keep the static pipeline for complete rows; each pass owns disjoint output rows.
+    for trim_mode in (COMPLETE_ROWS, PARTIAL_ROWS) if trim_keys else (ALL_ROWS,):
+        kernel = two_bank_mla_kernel(
+            heads,
+            latent_dim,
+            rope_dim,
+            topk,
+            window,
+            page_size,
+            float(scale),
+            dtype,
+            index_dtypes,
+            splits,
+            tuple(formats),
+            tuple(use_dma),
+            quant_block_size if packed else latent_dim,
+            head_tile,
+            pipelined,
+            trim_mode,
+        )
+        kernel(
             q_latent,
             q_rope,
-            *first_cache,
-            *local_cache,
+            *banks[0],
+            *banks[1],
             indices,
             block_table,
             local_block_table,
             query_start_loc,
             seq_lens,
-            packed_query,
-            packed_kv,
-            valid,
+            limits,
+            state,
+            output,
         )
-        kernel = two_bank_mla_cube_kernel(heads, topk, window, float(scale), dtype)
-        kernel(packed_query, packed_kv, valid, output)
-        return output
-
-    from .two_bank_mla_kernel import two_bank_mla_kernel
-
-    kernel = two_bank_mla_kernel(
-        heads,
-        latent_dim,
-        rope_dim,
-        topk,
-        window,
-        page_size,
-        float(scale),
-        dtype,
-        strides,
-        index_dtypes,
-    )
-    kernel(
-        q_latent,
-        q_rope,
-        *first_cache,
-        *local_cache,
-        indices,
-        block_table,
-        local_block_table,
-        query_start_loc,
-        seq_lens,
-        output,
-    )
+    if splits > 1:
+        merge_parts(heads, latent_dim, splits, dtype)(state, output)
     return output
