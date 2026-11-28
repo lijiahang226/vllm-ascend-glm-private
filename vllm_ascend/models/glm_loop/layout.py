@@ -4,6 +4,8 @@
 import re
 from dataclasses import dataclass
 
+from vllm.models.glm_loop.common.layout import GLM_LOOP_REQUIRED_INDEX_TOPK
+
 _LAYER_NAME = re.compile(r"^(?P<prefix>(?:[a-zA-Z0-9_]+\.)*layers\.)(?P<index>\d+)(?P<suffix>(?:\..*)?)$")
 _DAMP_GATE = re.compile(r"^loop_region_gate_1_(\d+)\.(weight|bias)$")
 
@@ -105,6 +107,8 @@ class GlmLoopLayout:
 
 def expand_glm_loop_config(model_config) -> GlmLoopLayout:
     text = model_config.hf_text_config
+    if text.index_topk != GLM_LOOP_REQUIRED_INDEX_TOPK:
+        raise ValueError(f"GLM LoopLM requires index_topk={GLM_LOOP_REQUIRED_INDEX_TOPK}, got {text.index_topk!r}")
     layout = GlmLoopLayout.from_config(text)
     physical = layout.physical_layers
     for attr, supported in (

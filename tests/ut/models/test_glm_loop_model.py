@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 import pytest
 import torch
+import torch.nn.functional as F
 from torch import nn
 from vllm.model_executor.layers.fused_moe.config import RoutedScaleMode
 from vllm.model_executor.layers.fused_moe.router.grouped_topk_router import grouped_topk
@@ -13,6 +14,7 @@ from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
 from vllm.model_executor.layers.quantization.dequant_linear import DequantLinearMethod
 from vllm.model_executor.layers.sparse_attn_indexer import fuse_indexer_wk_weights_proj
 from vllm.model_executor.models.utils import PPMissingLayer
+from vllm.models.glm_loop.common.layout import compute_glm_loop_damp_beta
 from vllm.sequence import IntermediateTensors
 
 from vllm_ascend.models.glm_loop.layout import GlmLoopLayout, expand_glm_loop_config
@@ -29,6 +31,7 @@ def raw_model_config():
         layer_types=["indexed_attention"] * 6,
         mlp_layer_types=["dense"] + ["sparse"] * 5,
         indexer_types=["full", "shared", "full", "shared", "full", "shared"],
+        index_topk=2048,
         hidden_act="silu",
         scoring_func="sigmoid",
         topk_method="noaux_tc",
@@ -186,15 +189,38 @@ def test_two_pass_forward_and_pp_match_independent_dense_oracle(cut, coda):
         torch.testing.assert_close(run_stage(stage1, None, positions, False, True, it), expected)
 
 
-def test_gate_bf16_uses_activation_epsilon_and_fp32_accumulation():
-    gate = nn.Linear(4, 1, dtype=torch.bfloat16)
+@pytest.mark.parametrize("use_bias", [False, True])
+def test_gate_bf16_matches_native_activation_and_projection_dtype(use_bias):
+    gate = nn.Linear(4, 1, bias=use_bias, dtype=torch.bfloat16)
     with torch.no_grad():
         gate.weight.copy_(torch.tensor([[1.0, -2.0, 1.0, 0.5]]))
-        gate.bias.fill_(0.125)
+        if use_bias:
+            gate.bias.fill_(0.125)
     x = torch.tensor([[0.001, 0.003, 0.005, -0.1], [0.2, -0.3, 1.5, 2.0]], dtype=torch.bfloat16)
-    normalized = x.float() / (x.float().square().mean(-1, keepdim=True) + torch.finfo(x.dtype).eps).sqrt()
-    expected = (normalized @ gate.weight.float().T + gate.bias.float()).sigmoid()
-    torch.testing.assert_close(compute_damp_beta(gate, x), expected)
+    normalized = F.rms_norm(x, (x.size(-1),))
+    expected = torch.sigmoid(F.linear(normalized, gate.weight, gate.bias))
+    torch.testing.assert_close(compute_damp_beta(gate, x), expected, rtol=0, atol=0)
+
+
+def test_bf16_two_cycle_forward_matches_native_operation_order():
+    gen = torch.Generator().manual_seed(8475)
+    width = 32
+    layout = GlmLoopLayout(0, 1, 2, 0)
+    x = torch.randn(16, width, generator=gen).bfloat16()
+    weight = nn.Parameter((torch.randn(width, width, generator=gen) / width**0.5).bfloat16())
+    gates = nn.ModuleList([nn.Linear(width, 1, dtype=torch.bfloat16) for _ in range(layout.cycles)])
+    with torch.no_grad():
+        for gate in gates:
+            gate.weight.copy_(torch.randn(1, width, generator=gen) / width**0.5)
+            gate.bias.copy_(torch.randn(1, generator=gen))
+        expected = x
+        for gate in gates:
+            beta = compute_glm_loop_damp_beta(gate, expected)
+            cycle_output = torch.tanh(expected @ weight) + expected
+            expected = expected + beta * (cycle_output - expected)
+        model = new_decoder(layout, [weight], gates, 0, layout.executed_layers)
+        actual = run_stage(model, x, torch.arange(len(x)).repeat(3, 1), True, True)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
 def test_glm_moe_uses_normalized_sigmoid_and_scales_only_routed_output(monkeypatch):

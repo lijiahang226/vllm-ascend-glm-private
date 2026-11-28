@@ -6,6 +6,7 @@ import json
 import pytest
 from transformers import AutoConfig
 from transformers.models.auto.configuration_auto import CONFIG_MAPPING
+from vllm.engine.arg_utils import EngineArgs
 from vllm.transformers_utils.config import get_config, get_hf_text_config
 
 from vllm_ascend import register
@@ -75,3 +76,17 @@ def test_glm_loop_registration_is_idempotent():
 def test_glm_loop_rejects_crossed_subconfigs():
     with pytest.raises(ValueError, match="Expected glm_loop_text"):
         GlmLoopConfig(text_config={"model_type": "glm_loop_vision"})
+
+
+@pytest.mark.parametrize("index_topk", [8, 2048])
+def test_model_config_enforces_native_index_topk(tmp_path, index_topk):
+    config = GlmLoopConfig(architectures=["GlmLoopForConditionalGeneration"], text_config={"index_topk": index_topk})
+    config.save_pretrained(tmp_path)
+    args = EngineArgs(model=str(tmp_path), skip_tokenizer_init=True, max_model_len=128, load_format="dummy")
+    if index_topk == 2048:
+        resolved = args.create_model_config()
+        assert resolved.hf_text_config.index_topk == 2048
+        assert resolved.hf_text_config.num_hidden_layers == 106
+    else:
+        with pytest.raises(ValueError, match="requires index_topk=2048, got 8"):
+            args.create_model_config()

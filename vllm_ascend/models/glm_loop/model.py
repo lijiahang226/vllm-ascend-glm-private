@@ -5,7 +5,6 @@ from collections.abc import Iterable
 from copy import copy
 
 import torch
-import torch.nn.functional as F
 from torch import nn
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
@@ -25,6 +24,7 @@ from vllm.model_executor.models.deepseek_v2 import (
 )
 from vllm.model_executor.models.interfaces import SupportsMRoPE
 from vllm.model_executor.models.utils import PPMissingLayer, make_empty_intermediate_tensors_factory, make_layers
+from vllm.models.glm_loop.common.layout import compute_glm_loop_damp_beta as compute_damp_beta
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 
@@ -98,13 +98,6 @@ class GlmLoopDecoderLayer(DeepseekV2DecoderLayer):
             self.self_attn, vllm_config, f"{prefix}.self_attn", topk_indices_buffer
         )
         return layer
-
-
-def compute_damp_beta(gate: nn.Linear, hidden: torch.Tensor) -> torch.Tensor:
-    # The checkpoint's parameter-free gate norm uses the activation dtype's
-    # default epsilon. Accumulate both the normalization and sigmoid in FP32.
-    normalized = F.rms_norm(hidden.float(), (hidden.size(-1),), eps=torch.finfo(hidden.dtype).eps)
-    return torch.sigmoid(F.linear(normalized, gate.weight.float(), gate.bias.float()))
 
 
 @support_torch_compile(
@@ -215,7 +208,7 @@ class GlmLoopModel(DeepseekV2Model):
             if in_loop and (offset + 1) % layout.loop == 0:
                 assert cycle_input is not None and beta is not None
                 output = hidden if residual is None else hidden + residual
-                hidden = torch.lerp(cycle_input.float(), output.float(), beta).to(output.dtype)
+                hidden = cycle_input + beta * (output - cycle_input)
                 residual = None
         if not pp.is_last_rank:
             if residual is None:
