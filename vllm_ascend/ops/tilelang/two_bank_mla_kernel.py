@@ -8,6 +8,7 @@ from tilelang.layout import make_ascend_compact_nz_layout
 
 from .two_bank_mla_config import (
     ALL_ROWS,
+    COMPENSATED_GEOMETRY,
     HEAD_TILE,
     INDEX_LIMIT_BLOCKS,
     KEY_TILE,
@@ -18,6 +19,9 @@ from .two_bank_mla_config import (
 
 QK_PANEL = 64
 VALUE_PANEL = 128
+COMPENSATED_QK_PANEL = 192
+OUTPUT_PANEL = 128
+PACKED_DMA_ALIGNMENT = 32
 VF_THREADS = 128
 MASKED_SCORE = -3.4028234663852886e38
 FP8_TO_FP32_EXP_BIAS = 120
@@ -43,14 +47,24 @@ def two_bank_mla_kernel(
     head_tile=HEAD_TILE,
     pipelined=False,
     trim_mode=ALL_ROWS,
+    compensated=False,
 ):
     has_packed = any(f != "c16" for f in formats)
+    assert not compensated or (pipelined and (latent_dim, rope_dim) == COMPENSATED_GEOMETRY)
+    # Keep high/low BF16 components; accumulate QK and all four PV products in FP32.
     key_tile = QUANT_KEY_TILE if has_packed else KEY_TILE
-    compute_dtype = "float32" if has_packed else dtype
+    compute_dtype = "bfloat16" if compensated else "float32" if has_packed else dtype
+    qk_panel = COMPENSATED_QK_PANEL if compensated else QK_PANEL
     scale_groups = latent_dim // quant_block_size
     packed_bytes = latent_dim + 2 * rope_dim + 4 * scale_groups
     packed_dma = any(f != "c16" and dma for f, dma in zip(formats, use_dma))
-    raw_width = max(32, tilelang.math.next_power_of_2(packed_bytes)) if packed_dma else 32
+    raw_width = PACKED_DMA_ALIGNMENT
+    if packed_dma:
+        raw_width = (
+            tilelang.math.cdiv(packed_bytes, PACKED_DMA_ALIGNMENT) * PACKED_DMA_ALIGNMENT
+            if compensated
+            else max(PACKED_DMA_ALIGNMENT, tilelang.math.next_power_of_2(packed_bytes))
+        )
     scale_width = scale_groups if packed_dma else 1
     global_channels = packed_bytes if formats[0] != "c16" else latent_dim
     local_channels = packed_bytes if formats[1] != "c16" else latent_dim
@@ -100,7 +114,7 @@ def two_bank_mla_kernel(
 
     # Interleave even/odd probabilities into compact NZ for the Cube PV input.
     @T.macro
-    def softmax_c16(scores, mask, prob, maximum, mass, alpha):
+    def softmax_c16(scores, mask, prob, low, maximum, mass, alpha):
         with T.SimdVF():
             full = S.pset(32, "PAT_ALL")
             one = S.pset(32, "PAT_VL1")
@@ -138,14 +152,17 @@ def two_bank_mla_kernel(
                 dst = S.vsstb(packed, dst, T.int32(((rows + 1) << 16) | 1), half_mask, update=True)
 
     @T.macro
-    def softmax_c8(scores, mask, prob, maximum, mass, alpha):
+    def softmax_c8(scores, mask, prob, low, maximum, mass, alpha):
         with T.SimdVF():
             full = S.pset(32, "PAT_ALL")
             one = S.pset(32, "PAT_VL1")
             zero = S.vdup(T.float32(0), "float32", full)
             negative = S.vdup(T.float32(neg), "float32", full)
             valid = S.vcmps(S.vld(mask[0], "NORM"), T.int32(0), full, op="gt")
-            dst = S.make_ubuf_ptr(T.access_ptr(prob[0, 0], "w", rows + 1, bc), "float32")
+            dst = S.make_ubuf_ptr(T.access_ptr(prob[0, 0], "w", rows + 1, bc), compute_dtype)
+            if compensated:
+                half_mask = S.pset(16, "PAT_VL64")
+                low_ptr = S.make_ubuf_ptr(T.access_ptr(low[0, 0], "w", rows + 1, bc), "bfloat16")
             for r in range(rows):
                 logits = S.vsel(S.vmuls(S.vld(scores[r, 0], "NORM"), T.float32(scale), full), negative, valid)
                 old = S.vld(maximum[r], "BRC_B32")
@@ -156,7 +173,16 @@ def two_bank_mla_kernel(
                 S.vsts(maximum[r], mx, one, "ONEPT_B32")
                 S.vsts(mass[r], total, one, "ONEPT_B32")
                 S.vsts(alpha[r], adjustment, one, "ONEPT_B32")
-                dst = S.vsstb(p, dst, T.int32(((rows + 1) << 16) | 1), full, update=True)
+                if compensated:
+                    rounded = S.vcvt(p, "bfloat16", full, part=0)
+                    restored = S.vcvt(rounded, "float32", full, part=0)
+                    residual = S.vcvt(S.vsub(p, restored, full), "bfloat16", full, part=0)
+                    packed_high = T.reinterpret(S.vpack(T.reinterpret(rounded, "uint32x64"), part=0), "bfloat16x128")
+                    packed_low = T.reinterpret(S.vpack(T.reinterpret(residual, "uint32x64"), part=0), "bfloat16x128")
+                    dst = S.vsstb(packed_high, dst, T.int32(((rows + 1) << 16) | 1), half_mask, update=True)
+                    low_ptr = S.vsstb(packed_low, low_ptr, T.int32(((rows + 1) << 16) | 1), half_mask, update=True)
+                else:
+                    dst = S.vsstb(p, dst, T.int32(((rows + 1) << 16) | 1), full, update=True)
 
     softmax = softmax_c8 if has_packed else softmax_c16
 
@@ -221,8 +247,10 @@ def two_bank_mla_kernel(
                         destination[r, latent_padded + column] = value_r
 
     @T.macro
-    def load_packed(Packed, pages, offsets, mask, sid, destination, raw, scales, data_format, dma):
-        """Decode unaligned byte fields without rounding scaled latents to BF16."""
+    def load_packed(
+        Packed, pages, offsets, mask, sid, destination, low, high_l1, low_l1, raw, scales, data_format, dma
+    ):
+        """Decode packed latent and rotary fields into Cube operands."""
         if dma:
             with T.SimdVF():
                 full_byte = S.pset(8, "PAT_ALL")
@@ -230,6 +258,8 @@ def two_bank_mla_kernel(
                 for r in range(key_tile // 2):
                     for c in range(0, raw_width // 256 * 256, 256):
                         S.vsts(raw[r, c], zero_byte, full_byte, "NORM_B8")
+                    if raw_width >= 256 and raw_width % 256:
+                        S.vsts(raw[r, raw_width - 256], zero_byte, full_byte, "NORM_B8")
                     if raw_width < 256:
                         byte_tail = S.pset(8, "PAT_VL" + str(raw_width))
                         S.vsts(raw[r, 0], zero_byte, byte_tail, "NORM_B8")
@@ -252,8 +282,19 @@ def two_bank_mla_kernel(
                 with T.SimdVF():
                     full = S.pset(32, "PAT_ALL")
                     destination_ptr = S.make_ubuf_ptr(
-                        T.access_ptr(destination[0, panel * QK_PANEL], "w", key_tile // 2 + 1, QK_PANEL), "float32"
+                        T.access_ptr(
+                            destination[0, 0 if compensated else panel * QK_PANEL], "w", key_tile // 2 + 1, QK_PANEL
+                        ),
+                        compute_dtype,
                     )
+                    if compensated:
+                        half_mask = S.pset(16, "PAT_VL64")
+                        low_ptr = S.make_ubuf_ptr(
+                            T.access_ptr(
+                                low[0, 0 if compensated else panel * QK_PANEL], "w", key_tile // 2 + 1, QK_PANEL
+                            ),
+                            "bfloat16",
+                        )
                     for r in range(key_tile // 2):
                         payload = S.vld(raw[r, panel * QK_PANEL], "UNPK4_B8")
                         if data_format == "fp8":
@@ -263,9 +304,33 @@ def two_bank_mla_kernel(
                             decoded = S.vcvt(integer, "float32")
                         factor = S.vld(scales[r, panel * QK_PANEL // quant_block_size], "BRC_B32")
                         scaled = S.vmul(decoded, factor, full)
-                        destination_ptr = S.vsstb(
-                            scaled, destination_ptr, T.int32(((key_tile // 2 + 1) << 16) | 1), full, update=True
-                        )
+                        if compensated:
+                            rounded = S.vcvt(scaled, "bfloat16", full, part=0)
+                            restored = S.vcvt(rounded, "float32", full, part=0)
+                            residual = S.vcvt(S.vsub(scaled, restored, full), "bfloat16", full, part=0)
+                            packed_high = T.reinterpret(
+                                S.vpack(T.reinterpret(rounded, "uint32x64"), part=0), "bfloat16x128"
+                            )
+                            packed_low = T.reinterpret(
+                                S.vpack(T.reinterpret(residual, "uint32x64"), part=0), "bfloat16x128"
+                            )
+                            destination_ptr = S.vsstb(
+                                packed_high,
+                                destination_ptr,
+                                T.int32(((key_tile // 2 + 1) << 16) | 1),
+                                half_mask,
+                                update=True,
+                            )
+                            low_ptr = S.vsstb(
+                                packed_low, low_ptr, T.int32(((key_tile // 2 + 1) << 16) | 1), half_mask, update=True
+                            )
+                        else:
+                            destination_ptr = S.vsstb(
+                                scaled, destination_ptr, T.int32(((key_tile // 2 + 1) << 16) | 1), full, update=True
+                            )
+                if compensated:
+                    T.dual_copy(destination[: key_tile // 2, :], high_l1[:, panel * QK_PANEL : (panel + 1) * QK_PANEL])
+                    T.dual_copy(low[: key_tile // 2, :], low_l1[:, panel * QK_PANEL : (panel + 1) * QK_PANEL])
         else:
             for panel in T.serial(latent_padded // QK_PANEL):
                 with T.SimtVF(threads=VF_THREADS):
@@ -308,7 +373,9 @@ def two_bank_mla_kernel(
                                 value_k = decoded * scale_k
                             else:
                                 value_k = T.cast(T.reinterpret(byte, "int8"), "float32") * scale_k
-                        destination[r, column] = value_k
+                        destination[r, column] = T.cast(value_k, compute_dtype)
+                        if compensated:
+                            low[r, column] = T.cast(value_k - T.cast(destination[r, column], "float32"), "bfloat16")
         if pipelined and dma and latent_dim % QK_PANEL == 0 and rope_dim % QK_PANEL == 0:
             for panel in T.serial(rope_padded // QK_PANEL):
                 with T.SimdVF():
@@ -319,14 +386,49 @@ def two_bank_mla_kernel(
                     )
                     dst = S.make_ubuf_ptr(
                         T.access_ptr(
-                            destination[0, latent_padded + panel * QK_PANEL], "w", key_tile // 2 + 1, QK_PANEL
+                            destination[0, 0 if compensated else latent_padded + panel * QK_PANEL],
+                            "w",
+                            key_tile // 2 + 1,
+                            QK_PANEL,
                         ),
-                        "float32",
+                        compute_dtype,
                     )
+                    if compensated:
+                        half_mask = S.pset(16, "PAT_VL64")
+                        low_ptr = S.make_ubuf_ptr(
+                            T.access_ptr(
+                                low[0, 0 if compensated else latent_padded + panel * QK_PANEL],
+                                "w",
+                                key_tile // 2 + 1,
+                                QK_PANEL,
+                            ),
+                            "bfloat16",
+                        )
+                        zero = T.reinterpret(S.vdup(T.uint16(0), "uint16", half_mask), "bfloat16x128")
                     for r in range(key_tile // 2):
                         packed_rope, src = S.vld(src, "UNPK_B16", post_inc=raw_width // 2)
-                        decoded_rope = S.vcvt(packed_rope, "float32")
-                        dst = S.vsstb(decoded_rope, dst, T.int32(((key_tile // 2 + 1) << 16) | 1), full, update=True)
+                        if compensated:
+                            packed = T.reinterpret(
+                                S.vpack(T.reinterpret(packed_rope, "uint32x64"), part=0), "bfloat16x128"
+                            )
+                            dst = S.vsstb(packed, dst, T.int32(((key_tile // 2 + 1) << 16) | 1), half_mask, update=True)
+                            low_ptr = S.vsstb(
+                                zero, low_ptr, T.int32(((key_tile // 2 + 1) << 16) | 1), half_mask, update=True
+                            )
+                        else:
+                            decoded_rope = S.vcvt(packed_rope, "float32")
+                            dst = S.vsstb(
+                                decoded_rope, dst, T.int32(((key_tile // 2 + 1) << 16) | 1), full, update=True
+                            )
+                if compensated:
+                    T.dual_copy(
+                        destination[: key_tile // 2, :],
+                        high_l1[:, latent_padded + panel * QK_PANEL : latent_padded + (panel + 1) * QK_PANEL],
+                    )
+                    T.dual_copy(
+                        low[: key_tile // 2, :],
+                        low_l1[:, latent_padded + panel * QK_PANEL : latent_padded + (panel + 1) * QK_PANEL],
+                    )
         else:
             for panel in T.serial(rope_padded // QK_PANEL):
                 with T.SimtVF(threads=VF_THREADS):
@@ -345,7 +447,11 @@ def two_bank_mla_kernel(
                                 lo = T.cast(Packed[pages[row], offsets[row], 0, offset], "uint16")
                                 hi = T.cast(Packed[pages[row], offsets[row], 0, offset + 1], "uint16")
                             value_r = T.cast(T.reinterpret(lo | (hi << 8), "bfloat16"), "float32")
-                        destination[r, latent_padded + column] = value_r
+                        destination[r, latent_padded + column] = T.cast(value_r, compute_dtype)
+                        if compensated:
+                            low[r, latent_padded + column] = T.cast(
+                                value_r - T.cast(destination[r, latent_padded + column], "float32"), "bfloat16"
+                            )
 
     @T.prim_func
     def main(
@@ -368,7 +474,7 @@ def two_bank_mla_kernel(
         tasks = tokens * groups * splits
         workers = T.min(tasks, MAX_ACTIVE_BLOCKS)
         with T.MixedKernel(workers, sids=2) as (worker, sid):
-            if pipelined:
+            if has_packed:
                 T.set_hf32_mode(None)
             for wave in T.serial(T.ceildiv(tasks - worker, workers)):
                 task = wave * workers + worker
@@ -390,15 +496,17 @@ def two_bank_mla_kernel(
                     q_l1 = T.alloc_l1((head_tile, q_width), compute_dtype)
                     kv_l1 = T.alloc_l1((key_tile, kv_width), compute_dtype)
                     p_l1 = T.alloc_l1((head_tile, key_tile), compute_dtype)
-                    q_l0 = T.alloc_l0a((head_tile, QK_PANEL), compute_dtype)
-                    k_l0 = T.alloc_l0b((key_tile, QK_PANEL), compute_dtype)
+                    q_l0 = T.alloc_l0a((head_tile, qk_panel), compute_dtype)
+                    k_l0 = T.alloc_l0b((key_tile, qk_panel), compute_dtype)
                     p_l0 = T.alloc_l0a((head_tile, key_tile), compute_dtype)
                     v_l0 = T.alloc_l0b((key_tile, VALUE_PANEL), compute_dtype)
                     score_l0 = T.alloc_l0c((head_tile, key_tile), "float32")
                     value_l0 = T.alloc_l0c((head_tile, VALUE_PANEL), "float32")
                     q_ub = T.alloc_shared((rows + 1, QK_PANEL if pipelined else q_width), compute_dtype)
-                    q_nd = T.alloc_shared((rows, latent_dim if pipelined else 1), dtype)
-                    kv_ub = T.alloc_shared((key_tile // 2 + 1, kv_width), compute_dtype)
+                    q_nd = T.alloc_shared(
+                        (rows, OUTPUT_PANEL if compensated else latent_dim if pipelined else 1), dtype
+                    )
+                    kv_ub = T.alloc_shared((key_tile // 2 + 1, QK_PANEL if compensated else kv_width), compute_dtype)
                     kv_nd = T.alloc_shared((key_tile // 2, kv_width), dtype)
                     raw = T.alloc_shared((key_tile // 2, raw_width), "uint8")
                     scales = T.alloc_shared((key_tile // 2, scale_width), "float32")
@@ -410,6 +518,17 @@ def two_bank_mla_kernel(
                             prob: make_ascend_compact_nz_layout(prob),
                         }
                     )
+                    kv_low = T.alloc_shared((key_tile // 2 + 1, QK_PANEL) if compensated else (1, 1), "bfloat16")
+                    prob_low = T.alloc_shared((rows + 1, key_tile) if compensated else (1, 1), "bfloat16")
+                    kv_low_l1 = T.alloc_l1((key_tile, kv_width) if compensated else (1, 1), "bfloat16")
+                    p_low_l1 = T.alloc_l1((head_tile, key_tile) if compensated else (1, 1), "bfloat16")
+                    if compensated:
+                        T.annotate_layout(
+                            {
+                                kv_low: make_ascend_compact_nz_layout(kv_low),
+                                prob_low: make_ascend_compact_nz_layout(prob_low),
+                            }
+                        )
                     scores = T.alloc_shared((rows, key_tile), "float32")
                     mask = T.alloc_shared((key_tile,), "int32")
                     pages = T.alloc_shared((key_tile,), "int64")
@@ -428,26 +547,28 @@ def two_bank_mla_kernel(
                                 q_l1: 1,
                                 q_ub: 1,
                                 q_nd: 1,
-                                kv_ub: (1, "auto"),
-                                raw: (1, "auto"),
-                                scales: (1, "auto"),
+                                kv_ub: 1 if compensated else (1, "auto"),
+                                raw: 2 if compensated else (1, "auto"),
+                                scales: 1 if compensated else (1, "auto"),
                                 kv_l1: 2,
                                 p_l1: 2,
                                 p_l0: 2,
                                 score_l0: 2,
-                                scores: 2,
-                                prob: 2,
-                                alpha: 2,
+                                scores: 1 if compensated else 2,
+                                prob: 1 if compensated else 2,
+                                alpha: 1 if compensated else 2,
                                 q_l0: 2,
-                                k_l0: 2,
+                                k_l0: 1 if compensated else 2,
                                 v_l0: 1,
-                                value_l0: 2,
-                                partial: 2,
+                                value_l0: 1 if compensated else 2,
+                                partial: 1 if compensated else 2,
                                 mask: 2,
                                 pages: 2,
                                 offsets: 2,
                             }
                         )
+                    if compensated:
+                        T.annotate_buffer_versions({kv_low: 1, prob_low: 1, kv_low_l1: 2, p_low_l1: 2})
                     with T.SimdVF():
                         full = S.pset(32, "PAT_ALL")
                         zero = S.vdup(T.float32(0), "float32", full)
@@ -479,10 +600,21 @@ def two_bank_mla_kernel(
                                 )
                             with T.SimdVF():
                                 full = S.pset(32, "PAT_ALL")
-                                dst = S.make_ubuf_ptr(T.access_ptr(q_ub[0, 0], "w", rows + 1, QK_PANEL), "float32")
+                                dst = S.make_ubuf_ptr(T.access_ptr(q_ub[0, 0], "w", rows + 1, QK_PANEL), compute_dtype)
+                                if compensated:
+                                    half_mask = S.pset(16, "PAT_VL64")
                                 for r in range(rows):
-                                    decoded = S.vcvt(S.vld(q_nd[r, 0], "UNPK_B16"), "float32")
-                                    dst = S.vsstb(decoded, dst, T.int32(((rows + 1) << 16) | 1), full, update=True)
+                                    packed_query = S.vld(q_nd[r, 0], "UNPK_B16")
+                                    if compensated:
+                                        packed = T.reinterpret(
+                                            S.vpack(T.reinterpret(packed_query, "uint32x64"), part=0), "bfloat16x128"
+                                        )
+                                        dst = S.vsstb(
+                                            packed, dst, T.int32(((rows + 1) << 16) | 1), half_mask, update=True
+                                        )
+                                    else:
+                                        decoded = S.vcvt(packed_query, "float32")
+                                        dst = S.vsstb(decoded, dst, T.int32(((rows + 1) << 16) | 1), full, update=True)
                             T.dual_copy(q_ub[:rows, :], q_l1[:, panel * QK_PANEL : (panel + 1) * QK_PANEL])
                     else:
                         for panel in T.serial(q_width // QK_PANEL):
@@ -523,7 +655,19 @@ def two_bank_mla_kernel(
                                 load_dense(Global, GlobalR, pages, offsets, mask, sid, kv_ub, kv_nd, use_dma[0])
                             else:
                                 load_packed(
-                                    Global, pages, offsets, mask, sid, kv_ub, raw, scales, formats[0], use_dma[0]
+                                    Global,
+                                    pages,
+                                    offsets,
+                                    mask,
+                                    sid,
+                                    kv_ub,
+                                    kv_low,
+                                    kv_l1,
+                                    kv_low_l1,
+                                    raw,
+                                    scales,
+                                    formats[0],
+                                    use_dma[0],
                                 )
                         else:
                             with T.SimtVF(threads=VF_THREADS):
@@ -540,24 +684,53 @@ def two_bank_mla_kernel(
                                 load_dense(Local, LocalR, pages, offsets, mask, sid, kv_ub, kv_nd, use_dma[1])
                             else:
                                 load_packed(
-                                    Local, pages, offsets, mask, sid, kv_ub, raw, scales, formats[1], use_dma[1]
+                                    Local,
+                                    pages,
+                                    offsets,
+                                    mask,
+                                    sid,
+                                    kv_ub,
+                                    kv_low,
+                                    kv_l1,
+                                    kv_low_l1,
+                                    raw,
+                                    scales,
+                                    formats[1],
+                                    use_dma[1],
                                 )
                         if kv_width > q_width:
                             with T.SimtVF(threads=VF_THREADS):
                                 for r, c in T.Parallel(key_tile // 2, QK_PANEL):
                                     kv_ub[r, q_width + c] = 0
-                        T.dual_copy(kv_ub[: key_tile // 2, :], kv_l1)
-                        for panel in T.serial(q_width // QK_PANEL):
-                            T.copy(q_l1[:, panel * QK_PANEL : (panel + 1) * QK_PANEL], q_l0)
-                            T.copy(kv_l1[:, panel * QK_PANEL : (panel + 1) * QK_PANEL], k_l0)
+                        if not compensated:
+                            T.dual_copy(kv_ub[: key_tile // 2, :], kv_l1)
+                        for panel in T.serial(q_width // qk_panel):
+                            T.copy(q_l1[:, panel * qk_panel : (panel + 1) * qk_panel], q_l0)
+                            T.copy(kv_l1[:, panel * qk_panel : (panel + 1) * qk_panel], k_l0)
                             T.gemm(q_l0, k_l0, score_l0, transpose_B=True, clear_accum=panel == 0)
+                            if compensated:
+                                T.copy(kv_low_l1[:, panel * qk_panel : (panel + 1) * qk_panel], k_l0)
+                                T.gemm(q_l0, k_l0, score_l0, transpose_B=True, clear_accum=False)
                         T.dual_copy(score_l0, scores)
-                        softmax(scores, mask, prob, maximum, mass, alpha)
+                        softmax(scores, mask, prob, prob_low, maximum, mass, alpha)
                         T.dual_copy(prob[:rows, :], p_l1)
-                        T.copy(p_l1, p_l0)
+                        if compensated:
+                            T.dual_copy(prob_low[:rows, :], p_low_l1)
+                        else:
+                            T.copy(p_l1, p_l0)
                         for panel in T.serial(v_width // VALUE_PANEL):
+                            if compensated:
+                                T.copy(p_l1, p_l0)
                             T.copy(kv_l1[:, panel * VALUE_PANEL : (panel + 1) * VALUE_PANEL], v_l0)
                             T.gemm(p_l0, v_l0, value_l0, clear_accum=True)
+                            if compensated:
+                                T.copy(kv_low_l1[:, panel * VALUE_PANEL : (panel + 1) * VALUE_PANEL], v_l0)
+                                T.gemm(p_l0, v_l0, value_l0, clear_accum=False)
+                                T.copy(p_low_l1, p_l0)
+                                T.copy(kv_l1[:, panel * VALUE_PANEL : (panel + 1) * VALUE_PANEL], v_l0)
+                                T.gemm(p_l0, v_l0, value_l0, clear_accum=False)
+                                T.copy(kv_low_l1[:, panel * VALUE_PANEL : (panel + 1) * VALUE_PANEL], v_l0)
+                                T.gemm(p_l0, v_l0, value_l0, clear_accum=False)
                             T.dual_copy(value_l0, partial)
                             with T.SimdVF():
                                 full = S.pset(32, "PAT_ALL")
@@ -573,7 +746,29 @@ def two_bank_mla_kernel(
                                             full,
                                             "NORM_B32",
                                         )
-                    if pipelined:
+                    if compensated:
+                        for panel in T.serial(latent_dim // OUTPUT_PANEL):
+                            with T.SimdVF():
+                                full = S.pset(32, "PAT_ALL")
+                                one = S.vdup(T.float32(1), "float32", full)
+                                for r in range(rows):
+                                    denom = S.vld(mass[r], "BRC_B32")
+                                    denom = S.vsel(denom, one, S.vcmps(denom, T.float32(0), full, op="gt"))
+                                    for c in range(0, OUTPUT_PANEL, 64):
+                                        value = S.vdiv(
+                                            S.vld(numerator[r, panel * OUTPUT_PANEL + c], "NORM"), denom, full
+                                        )
+                                        converted = S.vcvt(value, dtype, full, sat=False)
+                                        S.vsts(q_nd[r, c], converted, full, "PK_B32")
+                            T.copy(
+                                q_nd,
+                                Out[
+                                    token,
+                                    head + sid * rows : head + (sid + 1) * rows,
+                                    panel * OUTPUT_PANEL : (panel + 1) * OUTPUT_PANEL,
+                                ],
+                            )
+                    elif pipelined:
                         with T.SimdVF():
                             full = S.pset(32, "PAT_ALL")
                             one = S.vdup(T.float32(1), "float32", full)

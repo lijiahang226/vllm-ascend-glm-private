@@ -7,6 +7,7 @@ import torch
 from .two_bank_mla_config import (
     ALL_ROWS,
     BF16_DMA_ALIGNMENT,
+    COMPENSATED_GEOMETRY,
     COMPLETE_ROWS,
     LATENT_DIM_LIMIT,
     MAX_ACTIVE_BLOCKS,
@@ -15,6 +16,7 @@ from .two_bank_mla_config import (
     MIN_TRIM_TOPK,
     PARTIAL_ROWS,
     PIPELINE_CHANNEL_TILE,
+    REUSE_HEAD_TILE,
     ROPE_DIM_LIMIT,
     WIDE_HEAD_TILE,
     select_head_tile,
@@ -173,6 +175,14 @@ def two_bank_mla_tilelang(
 
     head_tile = select_head_tile(tokens, heads, all(fmt != "c16" for fmt in formats))
     pipelined = _use_pipelined_c8(q_latent, q_rope, head_tile, splits, formats, use_dma, quant_block_size)
+    compensated = (
+        pipelined
+        and (latent_dim, rope_dim) == COMPENSATED_GEOMETRY
+        and tokens >= MAX_ACTIVE_BLOCKS
+        and heads % REUSE_HEAD_TILE == 0
+    )
+    if compensated:
+        head_tile = REUSE_HEAD_TILE
     trim_keys = pipelined and tokens >= MAX_ACTIVE_BLOCKS and MIN_TRIM_TOPK <= topk <= MAX_TRIM_TOPK
     if trim_keys:
         limits = torch.empty((tokens,), dtype=torch.int32, device=q_latent.device)
@@ -198,6 +208,7 @@ def two_bank_mla_tilelang(
             head_tile,
             pipelined,
             trim_mode,
+            compensated,
         )
         kernel(
             q_latent,
