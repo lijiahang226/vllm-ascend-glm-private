@@ -36,6 +36,7 @@ def test_loop2_preprocessing_writes_only_window_slots(monkeypatch, use_prolog):
     attention = Mock(return_value=query)
     monkeypatch.setattr(loop_module, "two_bank_mla", attention)
     impl = AscendSFAImpl.__new__(AscendSFAImpl)
+    impl.pcp_enabled = False
     impl.kv_reuse_prolog_weight_uk = weight_uk if use_prolog else None
     impl.enable_sparse_sfa_c8 = True
     impl.enable_sparse_sfa_turboquant = False

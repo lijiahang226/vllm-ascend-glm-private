@@ -83,6 +83,29 @@ def two_bank_mla_tilelang(
     if q_latent.device.type != "npu":
         raise ValueError("TileLang two-bank MLA requires an Ascend 950 NPU")
 
+    if latent_dim == 512 and rope_dim == 64 and heads > CUBE_MAX_HEADS:
+        # A multi-head-tile prepare kernel overflows the A5 SIMT stack.
+        # Keep each launch within one head tile while allowing PCP/TP1's
+        # full head count to use Cube instead of the slower Vector kernel.
+        for start in range(0, heads, CUBE_MAX_HEADS):
+            end = min(start + CUBE_MAX_HEADS, heads)
+            output[:, start:end].copy_(
+                two_bank_mla_tilelang(
+                    q_latent[:, start:end],
+                    q_rope[:, start:end],
+                    first_cache,
+                    local_cache,
+                    first_indices,
+                    block_table,
+                    query_start_loc,
+                    seq_lens,
+                    window,
+                    scale,
+                    local_block_table,
+                )
+            )
+        return output
+
     topk = first_indices.shape[-1]
     # An unused nonempty argument avoids zero-extent buffer layouts in TileLang.
     indices = (
@@ -93,7 +116,7 @@ def two_bank_mla_tilelang(
     dtype = str(q_latent.dtype).removeprefix("torch.")
     strides = tuple(value.stride() for value in (q_latent, q_rope, *first_cache, *local_cache))
     index_dtypes = tuple(str(value.dtype).removeprefix("torch.") for value in metadata)
-    # Keep Cube within one head tile; larger shapes use the Vector kernel.
+    # Larger head counts were split above to keep Cube within one head tile.
     if latent_dim == 512 and rope_dim == 64 and heads <= CUBE_MAX_HEADS:
         from .two_bank_mla_cube_kernel import (
             HEAD_TILE,

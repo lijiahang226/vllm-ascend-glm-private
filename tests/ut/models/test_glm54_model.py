@@ -145,6 +145,7 @@ def test_loop_cache_owns_no_weights_and_has_a_separate_allocation_identity():
 
 def test_existing_sfa_routes_reuse_with_model_rope_without_overwriting_metadata():
     impl = AscendSFAImpl.__new__(AscendSFAImpl)
+    impl._parallel_o_proj = None
     cos, sin = torch.arange(4), torch.arange(4) + 10
     impl.position_rope = (cos, sin)
     metadata = SimpleNamespace(num_input_tokens=2, cos=None, sin=None)
