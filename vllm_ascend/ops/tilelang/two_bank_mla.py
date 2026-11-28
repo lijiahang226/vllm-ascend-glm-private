@@ -18,6 +18,7 @@ from .two_bank_mla_config import (
     MIN_TRIM_TOPK,
     PARTIAL_ROWS,
     PIPELINE_CHANNEL_TILE,
+    QUANT_KEY_TILE,
     REUSE_HEAD_TILE,
     ROPE_DIM_LIMIT,
     WIDE_HEAD_TILE,
@@ -196,6 +197,31 @@ def two_bank_mla_tilelang(
     )
     if compensated:
         head_tile = REUSE_HEAD_TILE
+    extra_metadata = ()
+    if (
+        compensated
+        and heads == REUSE_HEAD_TILE
+        and tokens >= MAX_ACTIVE_BLOCKS
+        and topk >= MIN_TRIM_TOPK
+        and all(f == "int8" for f in formats)
+    ):
+        from .two_bank_mla_kernel import prepare_metadata
+
+        metadata_width = (math.ceil(topk / QUANT_KEY_TILE) + math.ceil(window / QUANT_KEY_TILE)) * QUANT_KEY_TILE
+        prepared_pages = torch.empty((tokens, metadata_width), dtype=torch.int64, device=q_latent.device)
+        prepared_offsets = torch.empty((tokens, metadata_width), dtype=torch.int32, device=q_latent.device)
+        prepared_mask = torch.empty_like(prepared_offsets)
+        prepare_metadata(topk, window, page_size, index_dtypes, banks[0][0].shape[0], banks[1][0].shape[0])(
+            indices,
+            block_table,
+            local_block_table,
+            query_start_loc,
+            seq_lens,
+            prepared_pages,
+            prepared_offsets,
+            prepared_mask,
+        )
+        extra_metadata = (prepared_pages, prepared_offsets, prepared_mask)
     trim_keys = pipelined and tokens >= MAX_ACTIVE_BLOCKS and MIN_TRIM_TOPK <= topk <= MAX_TRIM_TOPK
     if trim_keys:
         limits = torch.empty((tokens,), dtype=torch.int32, device=q_latent.device)
@@ -222,6 +248,7 @@ def two_bank_mla_tilelang(
             pipelined,
             trim_mode,
             compensated,
+            prepared_metadata=bool(extra_metadata),
         )
         kernel(
             q_latent,
@@ -236,6 +263,7 @@ def two_bank_mla_tilelang(
             limits,
             state,
             output,
+            *extra_metadata,
         )
     if splits > 1:
         merge_parts(heads, latent_dim, splits, dtype)(state, output)
