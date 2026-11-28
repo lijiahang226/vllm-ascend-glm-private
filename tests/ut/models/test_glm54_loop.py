@@ -31,6 +31,61 @@ def attention_update(monkeypatch):
     return mock
 
 
+def test_later_slot_dispatches_with_source_bank_and_its_own_metadata(monkeypatch):
+    impl = AscendSFAImpl.__new__(AscendSFAImpl)
+    impl._parallel_o_proj = None
+    impl.pcp_enabled = False
+    impl.enable_sparse_sfa_c8 = False
+    impl.enable_sparse_sfa_turboquant = False
+    impl.topk_indices_buffer = torch.tensor([[0], [1]])
+    impl.scale = 0.5
+    query = torch.ones(2, 1, 4)
+    impl.preprocess_kv_reuse = Mock(return_value=(query, query))
+    impl._start_o_proj_weight_gather = Mock()
+    impl._v_up_proj = lambda value: value.flatten(1)
+    impl._finalize_o_proj = lambda value, output: output.copy_(value)
+    source = Mock(impl=impl, layer_name="model.layers.2.attn", kv_cache=(torch.empty(1),))
+    config = SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context={}))
+    cache = loop_module.LoopKVCache(source, "model.layers.4.attn", 128, config)
+    cache.kv_cache = (torch.empty(2),)
+    main = SimpleNamespace(
+        num_actual_tokens=2,
+        num_input_tokens=2,
+        cos=None,
+        sin=None,
+        block_table=torch.tensor([[1]]),
+        query_start_loc=torch.tensor([0, 2]),
+        seq_lens=torch.tensor([2]),
+    )
+    window = SimpleNamespace(
+        num_input_tokens=2,
+        cos=torch.ones(2, 1, 1, 4),
+        sin=torch.zeros(2, 1, 1, 4),
+        block_table=torch.tensor([[2]]),
+        slot_mapping=torch.tensor([8, 9]),
+    )
+    context = SimpleNamespace(attn_metadata={source.layer_name: main, cache.layer_name: window})
+    monkeypatch.setattr(loop_module, "get_forward_context", lambda: context)
+    monkeypatch.setattr(
+        loop_module,
+        "get_ascend_config",
+        lambda: SimpleNamespace(ascend_fusion_config=SimpleNamespace(fusion_ops_two_bank_mla=False)),
+    )
+    attention = Mock(return_value=query)
+    monkeypatch.setattr(loop_module, "two_bank_mla", attention)
+    output = torch.empty(2, 4)
+    cache.impl.forward(cache.layer_name, torch.ones(2, 4), cache.kv_cache, window, output)
+    torch.testing.assert_close(output, torch.ones_like(output))
+    assert attention.call_args.args[2] is source.kv_cache
+    assert attention.call_args.args[3] is cache.kv_cache
+    assert attention.call_args.args[5] is main.block_table
+    assert attention.call_args.kwargs["local_block_table"] is window.block_table
+    assert impl.preprocess_kv_reuse.call_args.kwargs["attn_metadata"] is window
+    assert main.cos is None and main.sin is None
+    impl.kv_reuse_prolog_weight_uk = torch.empty(3)
+    assert cache.impl.kv_reuse_prolog_weight_uk is impl.kv_reuse_prolog_weight_uk
+
+
 @pytest.mark.parametrize("use_prolog", [True, False], ids=["prolog", "native"])
 @pytest.mark.parametrize("mode", ["prefill", "mixed", "decode", "decode-c16", "spec-decode", "pcp-prefill"])
 def test_loop2_preprocessing_writes_only_window_slots(monkeypatch, attention_update, use_prolog, mode):
@@ -94,7 +149,7 @@ def test_loop2_preprocessing_writes_only_window_slots(monkeypatch, attention_upd
     config = SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context={}))
     loop = loop_module.LoopKVCache(source, "loop", 128, config)
     loop.kv_cache = window_cache
-    loop.save_topk(torch.tensor([[[0]], [[1]], [[-1]]]))
+    impl.topk_indices_buffer = torch.tensor([[0], [1], [-1]])
     before = backing.clone()
 
     def write_window(cache, slots, attn_metadata):
@@ -134,7 +189,7 @@ def test_loop2_preprocessing_writes_only_window_slots(monkeypatch, attention_upd
         tilelang.assert_called_once()
         args, kwargs = tilelang.call_args
         assert args[2] is main_cache and args[3] is window_cache
-        torch.testing.assert_close(args[4], loop.saved_indices[:2])
+        torch.testing.assert_close(args[4], impl.topk_indices_buffer[:2])
         assert args[5] is main.block_table and kwargs["local_block_table"] is window.block_table
         assert kwargs["quant_block_size"] == impl.sfa_qsfa_tile_size
     else:
@@ -142,7 +197,7 @@ def test_loop2_preprocessing_writes_only_window_slots(monkeypatch, attention_upd
         torch_banks.assert_called_once()
         args, kwargs = torch_banks.call_args
         assert args[2] is main_cache and args[3] is window_cache
-        torch.testing.assert_close(args[4], loop.saved_indices[:2])
+        torch.testing.assert_close(args[4], impl.topk_indices_buffer[:2])
         assert args[5] is main.block_table and kwargs["local_block_table"] is window.block_table
         assert kwargs["separate_banks"]
         assert kwargs["quant_block_size"] == (None if mode == "decode-c16" else impl.sfa_qsfa_tile_size)

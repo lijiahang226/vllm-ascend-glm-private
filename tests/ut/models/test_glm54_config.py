@@ -17,10 +17,12 @@ from vllm_ascend.models.glm54.config import (
     Glm54MTPArchitecture,
     draft_hf_config,
 )
+from vllm_ascend.models.glm54.layout import Glm54Layout
 from vllm_ascend.models.glm54.model import Glm54ForCausalLM
+from vllm_ascend.quantization.configs import modelslim_config
 
 
-def test_config_keeps_physical_layer_count_and_checkpoint_hyperparameters():
+def test_config_expands_execution_slots_and_preserves_checkpoint_hyperparameters():
     values = {
         "num_hidden_layers": 78,
         "num_nextn_predict_layers": 1,
@@ -52,14 +54,16 @@ def test_config_keeps_physical_layer_count_and_checkpoint_hyperparameters():
     config = Glm54Config(
         text_config=deepcopy(values), vision_config={"depth": 24, "hidden_size": 1024}, quantization_config=quant
     )
-    model_config = SimpleNamespace(hf_config=config, hf_text_config=config.text_config)
+    model_config = SimpleNamespace(hf_config=config, hf_text_config=config.text_config, get_model_arch_config=Mock())
     Glm54ModelConfig.verify_and_update_model_config(model_config)
     assert config.get_text_config() is config.text_config
-    assert all(getattr(config.text_config, key) == value for key, value in values.items())
+    assert all(getattr(config.text_config, key) == value for key, value in values.items() if key != "num_hidden_layers")
+    assert config.text_config.num_hidden_layers == 106
+    assert config.text_config.loop_physical_num_hidden_layers == 78
     assert config.text_config.index_topk_pattern.count("F") == 21
     assert config.vision_config.depth == 24
     assert config.quantization_config["modules_to_not_convert"] == [
-        "language_model.model.layers.54.self_attn.q_b_proj",
+        "language_model.model.layers.82.self_attn.q_b_proj",
         "model.visual.blocks.0.attn.qkv",
     ]
     assert quant == original_quant
@@ -74,21 +78,46 @@ def test_config_keeps_physical_layer_count_and_checkpoint_hyperparameters():
     assert config.text_config.model_type == "glm_loop_text"
 
 
+def test_modelslim_looks_up_physical_checkpoint_layers_for_expanded_slots(monkeypatch):
+    quant = modelslim_config.AscendModelSlimConfig(
+        {
+            "model.language_model.layers.26.self_attn.q_b_proj.weight": "W8A8_DYNAMIC",
+            "model.language_model.layers.54.self_attn.q_b_proj.weight": "W8A8_DYNAMIC",
+        }
+    )
+    text = SimpleNamespace(
+        num_hidden_layers=106,
+        loop_physical_num_hidden_layers=78,
+        loop_prelude_layers=26,
+        loop_layers=28,
+        loop_cycles=2,
+    )
+    current = SimpleNamespace(model_config=SimpleNamespace(hf_text_config=text))
+    monkeypatch.setattr(modelslim_config, "get_current_vllm_config_or_none", lambda: current)
+    assert quant.quant_prefix_mapper("glm_loop", "language_model.model.layers.54.self_attn.q_b_proj") == (
+        "model.language_model.layers.26.self_attn.q_b_proj"
+    )
+    assert quant.quant_prefix_mapper("glm_loop", "language_model.model.layers.82.self_attn.q_b_proj") == (
+        "model.language_model.layers.54.self_attn.q_b_proj"
+    )
+
+
 @pytest.fixture
 def checkpoint_language_model():
     model = Glm54ForCausalLM.__new__(Glm54ForCausalLM)
     nn.Module.__init__(model)
     model.config = SimpleNamespace(num_hidden_layers=3)
     model.model = nn.Module()
+    model.model.loop_layout = Glm54Layout(1, 1, 2, 3)
     model.model.damp_gates = nn.ModuleList(nn.Module() for _ in range(2))
     for gate in model.model.damp_gates:
         gate.proj = nn.Linear(4, 1)
-    model.model.layers = nn.ModuleList(nn.Linear(4, 4, bias=False) for _ in range(3))
+    model.model.layers = nn.ModuleList(nn.Linear(4, 4, bias=False) for _ in range(4))
     model.make_empty_intermediate_tensors = Mock()
     return model
 
 
-def test_checkpoint_loader_maps_cycle_gates_once_and_keeps_coda_physical_numbers(checkpoint_language_model):
+def test_checkpoint_loader_maps_cycle_gates_and_coda_without_loading_mtp_as_target(checkpoint_language_model):
     model = checkpoint_language_model
     weights = [
         ("model.language_model.layers.2.weight", torch.full((4, 4), 7.0)),
@@ -101,10 +130,10 @@ def test_checkpoint_loader_maps_cycle_gates_once_and_keeps_coda_physical_numbers
         ]
     loaded = model.load_weights(iter(weights))
     assert loaded == {
-        "model.layers.2.weight",
+        "model.layers.3.weight",
         *(f"model.damp_gates.{cycle}.proj.{param}" for cycle in range(2) for param in ("weight", "bias")),
     }
-    assert torch.all(model.model.layers[2].weight == 7)
+    assert torch.all(model.model.layers[3].weight == 7)
     for cycle in range(2):
         assert torch.all(model.model.damp_gates[cycle].proj.weight == cycle + 2)
         assert model.model.damp_gates[cycle].proj.bias[0] == cycle + 0.25

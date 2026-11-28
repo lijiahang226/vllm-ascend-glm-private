@@ -9,6 +9,8 @@ from vllm.config import CUDAGraphMode
 from vllm.model_executor.models.config import VerifyAndUpdateConfig
 from vllm.transformers_utils.model_arch_config_convertor import ModelArchConfigConvertorBase
 
+from vllm_ascend.models.glm54.layout import Glm54Layout, expand_glm54_config, map_quantization_layers
+
 GLM54_TARGET_TYPES = ("glm_loop", "glm_loop_text")
 GLM54_MTP_TYPE = "glm_loop_mtp"
 GLM54_MTP_ARCHITECTURE = "GlmLoopMTPModel"
@@ -22,12 +24,13 @@ class LoopConfig:
 
     @classmethod
     def from_hf_config(cls, config):
+        physical_layers = getattr(config, "loop_physical_num_hidden_layers", getattr(config, "num_hidden_layers", 0))
         if hasattr(config, "loop_prelude_layers"):
             start = config.loop_prelude_layers
             end = start + config.loop_layers
             if config.loop_cycles != 2:
                 raise ValueError("GLM-5.4 currently requires two loop cycles")
-            if end + config.loop_coda_layers != config.num_hidden_layers:
+            if end + config.loop_coda_layers != physical_layers:
                 raise ValueError("GLM-5.4 physical layers must equal prelude + loop + coda")
             values = (start, end, config.loop_swa_window)
         else:
@@ -37,7 +40,7 @@ class LoopConfig:
         if any(type(value) is not int for value in values):
             raise ValueError("Loop bounds and window size must be integers")
         start, end, window = values
-        if not 0 <= start < end <= config.num_hidden_layers or window <= 0:
+        if not 0 <= start < end <= physical_layers or window <= 0:
             raise ValueError(
                 "Expected 0 <= loop_start_layer < loop_end_layer <= num_hidden_layers and a positive window"
             )
@@ -53,7 +56,7 @@ class Glm54TextConfig(PretrainedConfig):
         super().__init__(**kwargs)
         if hasattr(self, "indexer_types"):
             if (
-                len(self.indexer_types) != self.num_hidden_layers
+                len(self.indexer_types) != getattr(self, "loop_physical_num_hidden_layers", self.num_hidden_layers)
                 or not self.indexer_types
                 or self.indexer_types[0] != "full"
                 or any(kind not in ("full", "shared") for kind in self.indexer_types)
@@ -100,10 +103,15 @@ class Glm54MTPArchitecture(Glm54Architecture):
 
 def draft_hf_config(config):
     text = deepcopy(config.get_text_config())
+    layout = Glm54Layout.from_config(text)
+    text.num_hidden_layers = layout.physical_layers
+    text.index_topk_pattern = "".join("F" if kind == "full" else "S" for kind in text.indexer_types)
     text.model_type = GLM54_MTP_TYPE
     text.architectures = [GLM54_MTP_ARCHITECTURE]
     text.n_predict = text.num_nextn_predict_layers
     if quant := getattr(config, "quantization_config", None):
+        if hasattr(config.get_text_config(), "loop_physical_num_hidden_layers"):
+            quant = map_quantization_layers(quant, layout, expand=False)
         text.quantization_config = _map_quantization_config(quant, "model.")
     return text
 
@@ -127,11 +135,17 @@ class Glm54ModelConfig(VerifyAndUpdateConfig):
     @staticmethod
     def verify_and_update_model_config(model_config):
         text = model_config.hf_text_config
+        LoopConfig.from_hf_config(text)
+        already_expanded = hasattr(text, "loop_physical_num_hidden_layers")
+        layout = expand_glm54_config(text)
         prefix = "language_model.model." if model_config.hf_config is not text else "model."
         for config in (model_config.hf_config, text):
             quant = getattr(config, "quantization_config", None)
             if isinstance(quant, dict):
+                if config is not text and not already_expanded:
+                    quant = map_quantization_layers(quant, layout, expand=True)
                 config.quantization_config = _map_quantization_config(quant, prefix)
+        model_config.model_arch_config = model_config.get_model_arch_config()
 
     @staticmethod
     def verify_and_update_config(vllm_config):

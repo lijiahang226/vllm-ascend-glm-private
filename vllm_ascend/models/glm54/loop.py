@@ -1,15 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import weakref
+from copy import copy
 
 import torch
 from torch import nn
 from vllm.forward_context import get_forward_context
+from vllm.model_executor.models.utils import extract_layer_index
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.mla_v1 import AscendMLAAttention
-from vllm_ascend.attention.sfa_v1 import AscendSFAMetadata, needs_pcp_kv_gather
+from vllm_ascend.attention.sfa_v1 import AscendSFAImpl, AscendSFAMetadata, needs_pcp_kv_gather
 from vllm_ascend.attention.utils import merge_prefill_chunks
 from vllm_ascend.models.glm54.cache_config import Glm54WindowCacheSpec
 
@@ -196,6 +198,53 @@ def two_bank_mla(
     return output
 
 
+class LoopAttentionImpl:
+    """Slot-local execution with projections prepared by the first-cycle owner."""
+
+    forward = AscendSFAImpl.forward
+
+    def __init__(self, cache):
+        self._cache_ref = weakref.ref(cache)
+        self.layer_name = cache.layer_name
+        self.position_rope = None
+        self.skip_topk = True
+        self.has_indexer = False
+        self.indexer = None
+
+    def __getattr__(self, name):
+        return getattr(self._cache_ref()._source_ref().impl, name)
+
+    def _forward_impl(self, layer_name, hidden_states, kv_cache, attn_metadata, output):
+        if attn_metadata is None:
+            return output.zero_()
+        cache = self._cache_ref()
+        source = cache._source_ref()
+        metadata = copy(get_forward_context().attn_metadata[source.layer_name])
+        metadata.cos, metadata.sin = attn_metadata.cos, attn_metadata.sin
+        return cache.attend(hidden_states, source.kv_cache, metadata, output)
+
+
+class LoopAttention(nn.Module):
+    def __init__(self, source, prefix, window, vllm_config):
+        super().__init__()
+        original = source.mla_attn
+        wrapper = type(original).__new__(type(original))
+        nn.Module.__init__(wrapper)
+        wrapper.hidden_size = original.hidden_size
+        wrapper.output_token_shard_size = original.output_token_shard_size
+        wrapper.prefix = prefix
+        wrapper.mla_attn = LoopKVCache(original.mla_attn, f"{prefix}.attn", window, vllm_config)
+        wrapper.skip_topk = True
+        self.mla_attn = wrapper
+        context = vllm_config.compilation_config.static_forward_context
+        if prefix in context:
+            raise ValueError(f"Duplicate loop attention: {prefix}")
+        context[prefix] = wrapper
+
+    def forward(self, positions, hidden_states, llama_4_scaling=None):
+        return self.mla_attn(positions, hidden_states)
+
+
 class LoopKVCache(AscendMLAAttention):
     """An independently managed window cache for the second loop pass."""
 
@@ -204,10 +253,9 @@ class LoopKVCache(AscendMLAAttention):
         self._source_ref = weakref.ref(source)
         self.layer_name = prefix
         self.kv_cache = torch.tensor([])
-        self.impl = source.impl
-        self.impl.has_kv_reuse_cache = True
+        source.impl.has_kv_reuse_cache = True
+        self.impl = LoopAttentionImpl(self)
         self.window = window
-        self.saved_indices: torch.Tensor | None = None
         context = vllm_config.compilation_config.static_forward_context
         if prefix in context:
             raise ValueError(f"Duplicate loop cache: {prefix}")
@@ -235,15 +283,12 @@ class LoopKVCache(AscendMLAAttention):
             cache_dtype_str=source.cache_dtype_str,
             sliding_window=self.window,
             uses_packed_sfa_main_cache=source.uses_packed_sfa_main_cache,
+            source_layer_index=extract_layer_index(self._source_ref().layer_name),
         )
 
     def process_weights_after_loading(self, act_dtype=None):
         # The physical layer owns projection weights and their postprocessing.
         pass
-
-    def save_topk(self, indices: torch.Tensor) -> None:
-        # The indexer can overwrite its work buffer before the second pass.
-        self.saved_indices = indices.clone()
 
     def _use_fused_decode(self, metadata: AscendSFAMetadata, q_latent: torch.Tensor, q_rope: torch.Tensor) -> bool:
         # Ascend C8 keeps continuous scales. The reference allows fused decode
@@ -283,9 +328,10 @@ class LoopKVCache(AscendMLAAttention):
             impl._finalize_o_proj(impl._v_up_proj(latent_output), output[:input_tokens])
             output[input_tokens:].zero_()
             return output
-        assert self.saved_indices is not None
+        indices = self._source_ref().impl.topk_indices_buffer
+        assert indices is not None
         q_latent, q_rope = q_latent[:num_tokens], q_rope[:num_tokens]
-        first_indices = self.saved_indices[:num_tokens]
+        first_indices = indices[:num_tokens]
         quant_block_size = impl.sfa_qsfa_tile_size if impl.uses_packed_sfa_main_cache else None
         if self._use_fused_decode(metadata, q_latent, q_rope):
             from vllm_ascend.ops.tilelang.two_bank_mla import two_bank_mla_tilelang

@@ -875,10 +875,6 @@ class AscendSFAImpl(MLAAttentionImpl):
     has_kv_reuse_cache: bool = False
     kv_reuse_prolog_weight_uk: torch.Tensor | None = None
     position_rope: tuple[torch.Tensor, torch.Tensor] | None = None
-    on_topk_selected: Callable[[torch.Tensor], None] | None = None
-    kv_reuse_forward: (
-        Callable[[torch.Tensor, tuple[torch.Tensor, ...], AscendSFAMetadata, torch.Tensor], torch.Tensor] | None
-    ) = None
 
     def __init__(
         self,
@@ -2367,10 +2363,6 @@ class AscendSFAImpl(MLAAttentionImpl):
         output: torch.Tensor | None = None,
     ) -> torch.Tensor:
         assert output is not None, "Output tensor must be provided."
-        if attn_metadata is not None and self.kv_reuse_forward is not None:
-            # The second loop pass needs the same PCP O-projection batch
-            # context as the first pass, including empty decode ranks.
-            return self.kv_reuse_forward(hidden_states, kv_cache, attn_metadata, output)
         if self.enable_sparse_sfa_turboquant:
             assert self.turboquant is not None
             # Build the transform tensors outside graph capture.
@@ -2565,8 +2557,6 @@ class AscendSFAImpl(MLAAttentionImpl):
         # forward cannot provide the save event or fallback load gate for them.
         with attention_transfer_window():
             if has_local_query:
-                if self.on_topk_selected is not None:
-                    self.on_topk_selected(topk_indices)
                 attn_output = self._execute_sparse_flash_attention_process(
                     ql_nope,
                     q_pe,

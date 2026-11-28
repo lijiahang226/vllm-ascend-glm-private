@@ -43,6 +43,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import UnquantizedEmbed
 from vllm.model_executor.models.utils import WeightsMapper
 
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
+from vllm_ascend.models.glm54.layout import Glm54Layout
 from vllm_ascend.utils import (
     ASCEND_QUANTIZATION_METHOD,
     C8_MXFP_KV_CACHE_DTYPE,
@@ -726,6 +727,17 @@ class AscendModelSlimConfig(QuantizationConfig):
 
     def quant_prefix_mapper(self, model_type: str, prefix: str) -> str:
         self.model_type = model_type
+        if model_type in ("glm_loop", "glm_loop_text"):
+            vllm_config = get_current_vllm_config_or_none()
+            config = getattr(getattr(vllm_config, "model_config", None), "hf_text_config", None)
+            if config is not None and hasattr(config, "loop_physical_num_hidden_layers"):
+                layout = Glm54Layout.from_config(config)
+                prefix = re.sub(
+                    r"(layers\.)(\d+)(?=\.)",
+                    lambda match: f"{match[1]}{layout.physical_layer(int(match[2]))}",
+                    prefix,
+                    count=1,
+                )
         # Some model paths, e.g. qwen3-vl and qwen3_5_moe MTP drafter,
         # initialize lm_head with prefix="lm_head", while the quant description
         # key is mapped to "language_model.lm_head.weight".

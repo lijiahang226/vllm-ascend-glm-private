@@ -9,6 +9,8 @@ from torch import nn
 from vllm.compilation.wrapper import TorchCompileWithNoGuardsWrapper
 from vllm.config import CUDAGraphMode
 from vllm.config.compilation import CompilationMode
+from vllm.distributed import parallel_state
+from vllm.model_executor import offloader
 from vllm.model_executor.models import deepseek_v2
 
 from vllm_ascend.attention.sfa_v1 import AscendSFAImpl
@@ -16,6 +18,7 @@ from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.models.glm54 import model as glm54_model
 from vllm_ascend.models.glm54.cache_config import Glm54WindowCacheSpec
 from vllm_ascend.models.glm54.config import LoopConfig, validate_glm54_config
+from vllm_ascend.models.glm54.layout import Glm54Layout
 from vllm_ascend.models.glm54.loop import DampGate, LoopKVCache
 from vllm_ascend.models.glm54.model import Glm54DummyModel, expand_loop_moe_calls
 
@@ -124,6 +127,7 @@ def test_loop_cache_owns_no_weights_and_has_a_separate_allocation_identity():
             self.weight = nn.Parameter(torch.ones(4))
             self.impl = SimpleNamespace()
             self.qk_rope_head_dim = 64
+            self.layer_name = "model.layers.2.attn"
 
         def get_kv_cache_spec(self, config):
             return AscendMLAAttentionSpec(block_size=128, num_kv_heads=1, head_size=576, dtype=torch.bfloat16)
@@ -144,9 +148,9 @@ def test_loop_cache_owns_no_weights_and_has_a_separate_allocation_identity():
     assert cache.qk_rope_head_dim == 64
     assert value.compilation_config.static_forward_context[cache.layer_name] is cache
     work_buffer = torch.tensor([[1, 7]])
-    cache.save_topk(work_buffer)
-    work_buffer.zero_()
-    torch.testing.assert_close(cache.saved_indices, torch.tensor([[1, 7]]))
+    source.impl.topk_indices_buffer = work_buffer
+    assert cache.impl.topk_indices_buffer is work_buffer
+    assert spec.source_layer_index == 2
 
 
 def test_existing_sfa_routes_reuse_with_model_rope_without_overwriting_metadata():
@@ -159,13 +163,13 @@ def test_existing_sfa_routes_reuse_with_model_rope_without_overwriting_metadata(
     cache = (torch.empty(4),)
     output = torch.empty_like(hidden)
 
-    def attend(actual_hidden, actual_cache, actual_metadata, result):
+    def attend(layer_name, actual_hidden, actual_cache, actual_metadata, result):
         assert actual_hidden is hidden and actual_cache is cache
         torch.testing.assert_close(actual_metadata.cos, cos[:2])
         torch.testing.assert_close(actual_metadata.sin, sin[:2])
         return result.copy_(actual_hidden)
 
-    impl.kv_reuse_forward = attend
+    impl._forward_impl = attend
     assert impl.forward("layer", hidden, cache, metadata, output) is output
     torch.testing.assert_close(output, hidden)
     assert metadata.cos is None and metadata.sin is None
@@ -204,30 +208,89 @@ def test_single_token_sequence_parallel_restores_live_row_between_layers(monkeyp
     torch.testing.assert_close(states, torch.zeros(1, 4))
 
 
+def test_expanded_slots_share_weights_and_keep_one_topk_buffer_per_anchor(monkeypatch):
+    value = config()
+    text = value.model_config.hf_config
+    text.hidden_size, text.vocab_size, text.index_topk = 4, 8, 2
+    text.rms_norm_eps = 1e-5
+    text.indexer_types = ["full", "shared"] * 3
+    value.scheduler_config = SimpleNamespace(max_num_batched_tokens=8)
+    value.parallel_config.enable_eplb = False
+    value.parallel_config.eplb_config = SimpleNamespace(num_redundant_experts=0)
+    value.compilation_config.static_forward_context = {}
+    value.compilation_config.static_all_moe_layers = []
+
+    class PhysicalLayer(nn.Module):
+        def __init__(self, *, vllm_config, prefix, topk_indices_buffer):
+            super().__init__()
+            self.hidden_size, self.use_mha, self.use_sequence_parallel_moe = 4, False, False
+            self.routed_scaling_factor = 1.0
+            self.mlp = nn.Linear(4, 4, bias=False)
+            self.input_layernorm = nn.Identity()
+            self.post_attention_layernorm = nn.Identity()
+            self.self_attn = nn.Module()
+            wrapper = nn.Module()
+            wrapper.hidden_size, wrapper.output_token_shard_size = 4, 1
+            attention = nn.Module()
+            attention.layer_name = f"{prefix}.self_attn.attn"
+            attention.impl = AscendSFAImpl.__new__(AscendSFAImpl)
+            attention.impl.topk_indices_buffer = topk_indices_buffer
+            wrapper.mla_attn = attention
+            self.self_attn.mla_attn = wrapper
+            vllm_config.compilation_config.static_forward_context[attention.layer_name] = attention
+            vllm_config.compilation_config.static_all_moe_layers.append(f"{prefix}.mlp.experts")
+
+    monkeypatch.setattr(glm54_model, "DeepseekV2DecoderLayer", PhysicalLayer)
+    monkeypatch.setattr(parallel_state, "get_pp_group", lambda: SimpleNamespace(rank_in_group=0, world_size=1))
+    monkeypatch.setattr(offloader, "get_offloader", lambda: SimpleNamespace(wrap_modules=list))
+    monkeypatch.setattr(deepseek_v2, "current_platform", SimpleNamespace(device_type="cpu"))
+    monkeypatch.setattr(deepseek_v2, "VocabParallelEmbedding", lambda *args, **kwargs: nn.Identity())
+    monkeypatch.setattr(deepseek_v2, "get_fused_shared_expert_layers", lambda *args, **kwargs: [])
+    monkeypatch.setattr(deepseek_v2, "RMSNorm", lambda *args, **kwargs: nn.Identity())
+    model = Glm54DummyModel(vllm_config=value, prefix="model")
+    assert len(model.layers) == 8
+    assert model.layers[4].mlp is model.layers[2].mlp
+    assert model.layers[5].mlp is model.layers[3].mlp
+    assert model.layers[4].input_layernorm is model.layers[2].input_layernorm
+    assert len(list(model.layers.parameters())) == 6
+    implementations = model.attention_impls
+    assert implementations[2] is not implementations[4]
+    assert model.layers[4].self_attn.mla_attn.skip_topk
+    assert implementations[4].skip_topk and not implementations[4].has_indexer
+    assert implementations[2].topk_indices_buffer is implementations[3].topk_indices_buffer
+    assert implementations[4].topk_indices_buffer is implementations[2].topk_indices_buffer
+    assert implementations[5].topk_indices_buffer is implementations[2].topk_indices_buffer
+    implementations[2].topk_indices_buffer.fill_(2)
+    implementations[6].topk_indices_buffer.fill_(9)
+    assert torch.all(implementations[4].topk_indices_buffer == 2)
+    assert value.compilation_config.static_all_moe_layers == [
+        f"model.layers.{index}.mlp.experts" for index in (0, 1, 2, 3, 2, 3, 6, 7)
+    ]
+
+
 @pytest.mark.parametrize("fail_second_pass", [False, True])
 def test_loop_reuses_layers_materializes_residuals_and_clears_step_state(fail_second_pass):
     model = Glm54DummyModel.__new__(Glm54DummyModel)
     nn.Module.__init__(model)
     model.loop_config = LoopConfig(2, 4, 128)
-    model.end_layer = 6
-    model.loop_caches = [
-        SimpleNamespace(impl=SimpleNamespace(kv_reuse_forward=None), attend=object(), saved_indices=object())
-        for _ in range(2)
-    ]
-    model.attention_impls = [SimpleNamespace(position_rope=None) for _ in range(6)]
+    model.loop_layout = Glm54Layout(2, 2, 2, 6)
+    model.end_layer = 8
+    model.attention_impls = [SimpleNamespace(position_rope=None) for _ in range(8)]
     model.rope_axes = torch.tensor([0, 1])
     model.rope_frequency = torch.tensor([1.0, 0.01])
     calls = []
 
     class Layer(nn.Module):
-        def __init__(self, index):
+        def __init__(self, index, slot):
             super().__init__()
             self.index = index
+            self.slot = slot
+            self.use_sequence_parallel_moe = False
 
         def forward(self, positions, hidden, residual, scaling):
-            assert model.attention_impls[self.index].position_rope is not None
+            assert model.attention_impls[self.slot].position_rope is not None
             calls.append((self.index, id(self)))
-            if fail_second_pass and self.index == 3 and model.loop_caches[0].impl.kv_reuse_forward is not None:
+            if fail_second_pass and self.slot == 5:
                 raise RuntimeError("interrupted loop")
             inputs = hidden if residual is None else hidden + residual
             return torch.full_like(inputs, self.index + 1), inputs
@@ -236,7 +299,7 @@ def test_loop_reuses_layers_materializes_residuals_and_clears_step_state(fail_se
         def forward(self, hidden, residual=None):
             return hidden if residual is None else (hidden + residual, residual)
 
-    model.layers = nn.ModuleList(Layer(index) for index in range(6))
+    model.layers = nn.ModuleList(Layer(index, slot) for slot, index in enumerate([0, 1, 2, 3, 2, 3, 4, 5]))
     model.damp_gates = nn.ModuleList(DampGate(4) for _ in range(2))
     for gate in model.damp_gates:
         with torch.no_grad():
@@ -250,11 +313,8 @@ def test_loop_reuses_layers_materializes_residuals_and_clears_step_state(fail_se
     else:
         output = model.forward(None, torch.arange(3), inputs_embeds=inputs)
         assert [index for index, _ in calls] == [0, 1, 2, 3, 2, 3, 4, 5]
-        assert calls[2] == calls[4] and calls[3] == calls[5]
+        assert calls[2] != calls[4] and calls[3] != calls[5]
         torch.testing.assert_close(output, inputs + 21)
-    for cache in model.loop_caches:
-        assert cache.impl.kv_reuse_forward is None
-        assert cache.saved_indices is None
     assert all(impl.position_rope is None for impl in model.attention_impls)
 
 
@@ -262,14 +322,16 @@ def test_cycle_input_is_preserved_when_decoder_updates_its_input_in_place():
     model = Glm54DummyModel.__new__(Glm54DummyModel)
     nn.Module.__init__(model)
     model.loop_config = LoopConfig(0, 1, 128)
-    model.end_layer = 1
-    model.loop_caches = []
+    model.loop_layout = Glm54Layout(0, 1, 2, 1)
+    model.end_layer = 2
 
     class Layer(nn.Module):
+        use_sequence_parallel_moe = False
+
         def forward(self, positions, hidden, residual, scaling):
             return hidden.add_(2), None
 
-    model.layers = nn.ModuleList([Layer()])
+    model.layers = nn.ModuleList([Layer(), Layer()])
     model.damp_gates = nn.ModuleList(DampGate(4) for _ in range(2))
     for gate in model.damp_gates:
         nn.init.zeros_(gate.proj.weight)
@@ -289,6 +351,9 @@ def test_decode_graph_preserves_python_loop_execution(monkeypatch):
     text.vocab_size = 8
     text.model_type = "glm_loop"
     text.rms_norm_eps = 1e-5
+    text.index_topk = 2
+    text.indexer_types = ["full"] * text.num_hidden_layers
+    value.scheduler_config = SimpleNamespace(max_num_batched_tokens=16)
     value.model_config.enforce_eager = False
     value.parallel_config.enable_eplb = False
     value.parallel_config.eplb_config = SimpleNamespace(num_redundant_experts=0)
@@ -309,6 +374,7 @@ def test_decode_graph_preserves_python_loop_execution(monkeypatch):
     monkeypatch.setattr(TorchCompileWithNoGuardsWrapper, "__init__", compile_init)
 
     model = Glm54DummyModel(vllm_config=value)
+    model.loop_layout = Glm54Layout(0, 0, 2, 0)
     compile_init.assert_not_called()
     inputs = torch.randn(6, 4)
     positions = torch.arange(6).repeat(3, 1)

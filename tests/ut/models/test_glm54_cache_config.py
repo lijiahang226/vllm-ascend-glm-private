@@ -72,6 +72,30 @@ def test_native_pages_and_indexer_ownership_survive_grouping():
     assert glm54_pool_bytes(groups) == 983040
 
 
+def test_expanded_window_slots_alias_only_their_first_cycle_owners():
+    original = make_specs()
+    specs = {}
+    for name, spec in original.items():
+        index = int(name.split(".")[2])
+        if isinstance(spec, Glm54WindowCacheSpec):
+            name = f"model.layers.{index + 2}.attn"
+            spec = replace(spec, source_layer_index=index)
+        elif index >= 4:
+            name = name.replace(f"layers.{index}.", f"layers.{index + 2}.")
+        specs[name] = spec
+    config = make_config(specs)
+    groups = glm54_cache_groups(config, specs)
+    assert set(groups[1].layer_names) == {"model.layers.4.attn", "model.layers.5.attn"}
+    plan = glm54_cache_config(config, groups, glm54_pool_bytes(groups) * 8)
+    owners = {name: index for index, tensor in enumerate(plan.kv_cache_tensors) for name in tensor.layers}
+    assert owners["model.layers.4.attn"] == owners["model.layers.2.attn"]
+    assert owners["model.layers.5.attn"] == owners["model.layers.3.attn"]
+    assert len({owners[name] for name in groups[0].layer_names}) == len(groups[0].layer_names)
+    specs["model.layers.4.attn"] = replace(specs["model.layers.4.attn"], source_layer_index=99)
+    with pytest.raises(ValueError, match="no physical attention owner"):
+        glm54_cache_groups(config, specs)
+
+
 def test_full_checkpoint_uses_two_retention_groups_with_native_page_sizes():
     specs = make_specs(layers=78, index_stride=4, loop_layers=tuple(range(26, 54)))
     for name in list(specs):
