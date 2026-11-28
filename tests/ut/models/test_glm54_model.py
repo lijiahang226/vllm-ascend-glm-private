@@ -172,6 +172,39 @@ def test_existing_sfa_routes_reuse_with_model_rope_without_overwriting_metadata(
     assert metadata.cos is None and metadata.sin is None
 
 
+def test_single_token_sequence_parallel_restores_live_row_between_layers(monkeypatch):
+    live_hidden = torch.tensor([[2.0, 3.0]])
+    live_residual = torch.tensor([[5.0, 7.0]])
+    padding = torch.zeros_like(live_hidden)
+
+    class ShardedLayer(nn.Module):
+        use_sequence_parallel_moe = True
+
+        def forward(self, positions, hidden, residual, scaling):
+            return padding, padding
+
+    class NextLayer(nn.Module):
+        use_sequence_parallel_moe = False
+
+        def forward(self, positions, hidden, residual, scaling):
+            torch.testing.assert_close(hidden, live_hidden)
+            torch.testing.assert_close(residual, live_residual)
+            return hidden, residual
+
+    model = Glm54DummyModel.__new__(Glm54DummyModel)
+    nn.Module.__init__(model)
+    model.layers = nn.ModuleList([ShardedLayer(), NextLayer()])
+    gathered = torch.cat((torch.cat((live_hidden, live_residual), dim=-1), torch.zeros(1, 4)))
+    all_gather = Mock(return_value=gathered)
+    monkeypatch.setattr(glm54_model, "tensor_model_parallel_all_gather", all_gather)
+
+    model._run_layers(torch.arange(1), live_hidden, None, 0, 2)
+
+    states, dim = all_gather.call_args.args
+    assert dim == 0
+    torch.testing.assert_close(states, torch.zeros(1, 4))
+
+
 @pytest.mark.parametrize("fail_second_pass", [False, True])
 def test_loop_reuses_layers_materializes_residuals_and_clears_step_state(fail_second_pass):
     model = Glm54DummyModel.__new__(Glm54DummyModel)

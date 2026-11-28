@@ -48,8 +48,15 @@ class Glm54Model(DeepseekV2Model):
             impl.on_topk_selected = cache.save_topk
 
     def _run_layers(self, positions, hidden_states, residual, start, end):
+        single_token = positions.shape[0] == 1
         for idx in range(start, end):
-            hidden_states, residual = self.layers[idx](positions, hidden_states, residual, None)
+            layer = self.layers[idx]
+            hidden_states, residual = layer(positions, hidden_states, residual, None)
+            if single_token and layer.use_sequence_parallel_moe:
+                # A one-row shard looks like the full input to the next decoder layer.
+                states = torch.cat((hidden_states, residual), dim=-1)
+                states = tensor_model_parallel_all_gather(states, 0)[:1]
+                hidden_states, residual = states.chunk(2, dim=-1)
         return hidden_states, residual
 
     @staticmethod
