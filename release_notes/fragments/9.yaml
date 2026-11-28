@@ -2,6 +2,5 @@ pr: 9
 entries:
   - category: feature
     text: >-
-      GLM-5.4 BF16 colocated serving on Ascend supports combining
-      `--data-parallel-size` and `--decode-context-parallel-size` with
-      expert parallelism.
+      GLM-5.4 BF16 colocated serving on Ascend supports decode context
+      parallelism via `--decode-context-parallel-size`.
