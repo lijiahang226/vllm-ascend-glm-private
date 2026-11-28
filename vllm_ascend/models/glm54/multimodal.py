@@ -21,9 +21,11 @@ class Glm54ProcessingInfo(Glm5NextProcessingInfo):
     def get_num_frames_with_most_features(
         self,
         seq_len: int,
-        mm_counts: Mapping[str, int],
+        mm_counts: Mapping[str, int] | int,
     ) -> int:
-        if mm_counts.get("video", 0) == 0:
+        # vLLM's older dummy-input builder passes only the video count.
+        num_videos = mm_counts.get("video", 0) if isinstance(mm_counts, Mapping) else mm_counts
+        if num_videos == 0:
             return 0
         return super().get_num_frames_with_most_features(seq_len, mm_counts)
 

@@ -124,6 +124,24 @@ def test_glm54_get_num_frames_with_most_features_accepts_mm_counts_mapping():
     assert 0 < num_tokens <= 8000
 
 
+@pytest.mark.parametrize("num_images", [0, 1])
+def test_dummy_builder_skips_video_frames_when_video_is_disabled(monkeypatch, num_images):
+    info = _make_processing_info()
+    builder = glm54_mm.Glm4vDummyInputsBuilder(info)
+    images = Mock(return_value=[])
+    videos = Mock(return_value=[])
+    monkeypatch.setattr(builder, "_get_dummy_images", images)
+    monkeypatch.setattr(builder, "_get_dummy_videos", videos)
+
+    # Exercise the installed vLLM builder: older versions pass an integer,
+    # while newer versions pass the complete modality-count mapping.
+    builder.get_dummy_mm_data(32768, {"image": num_images, "video": 0}, {})
+
+    assert images.call_args.kwargs["num_images"] == num_images
+    assert videos.call_args.kwargs["num_videos"] == 0
+    assert videos.call_args.kwargs["num_frames"] == 0
+
+
 def test_vision_rot_pos_emb_supports_large_capture_strips_without_oob(monkeypatch, cpu_vllm_config):
     monkeypatch.setattr(glm5next_mm, "is_vit_use_data_parallel", lambda: False)
     monkeypatch.setattr(glm5next_mm, "get_tensor_model_parallel_world_size", lambda: 1)
