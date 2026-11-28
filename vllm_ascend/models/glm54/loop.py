@@ -43,7 +43,10 @@ def interleaved_rope(positions, inverse_frequency, axes, dtype):
     if positions.ndim == 1:
         positions = positions.expand(3, -1)
     phase = positions[axes].T.float() * inverse_frequency
-    return tuple(value.repeat_interleave(2, dim=-1).to(dtype)[:, None, None, :] for value in (phase.cos(), phase.sin()))
+    # Ascend MLA groups interleaved input pairs into real/imaginary halves;
+    # its Q/K kernels need the same frequency vector in both halves. The
+    # indexer's interleaved rotation consumes the first half of this cache.
+    return tuple(torch.cat((value, value), dim=-1).to(dtype)[:, None, None, :] for value in (phase.cos(), phase.sin()))
 
 
 def register_mrope(module, config, device):
