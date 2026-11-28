@@ -10,9 +10,8 @@ from vllm.config import CUDAGraphMode
 from vllm_ascend.attention.sfa_v1 import AscendSFAImpl
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.models.glm54.cache_config import Glm54WindowCacheSpec
-from vllm_ascend.models.glm54.config import validate_glm54_config
-from vllm_ascend.models.glm54.kv_cache import LoopKVCache
-from vllm_ascend.models.glm54.loop import DampGate, LoopConfig
+from vllm_ascend.models.glm54.config import LoopConfig, validate_glm54_config
+from vllm_ascend.models.glm54.loop import DampGate, LoopKVCache
 from vllm_ascend.models.glm54.model import Glm54DummyModel, expand_loop_moe_calls
 
 

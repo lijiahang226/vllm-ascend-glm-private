@@ -10,8 +10,7 @@ from vllm.model_executor.models.utils import extract_layer_index
 from vllm_ascend.attention.sfa_v1 import AscendSFAImpl
 from vllm_ascend.models.deepseek_mtp import AscendGlmMoeDsaForCausalLM
 from vllm_ascend.models.glm54.config import validate_glm54_config
-from vllm_ascend.models.glm54.kv_cache import LoopKVCache
-from vllm_ascend.models.glm54.loop import DampGate, interleaved_rope, register_mrope
+from vllm_ascend.models.glm54.loop import DampGate, LoopKVCache, interleaved_rope, register_mrope
 
 
 def expand_loop_moe_calls(compilation_config, first_owned_entry, loop):

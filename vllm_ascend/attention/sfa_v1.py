@@ -1700,6 +1700,63 @@ class AscendSFAImpl(MLAAttentionImpl):
             x = x.transpose(0, 1).reshape(-1, self.local_num_heads * self.v_head_dim)
         return x
 
+    def preprocess_kv_reuse(
+        self,
+        hidden_states: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        *,
+        target_cache: tuple[torch.Tensor, ...],
+        slot_mapping: torch.Tensor,
+        attn_metadata: M,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Prepare the query and write KV for a pass that reuses saved Top-K."""
+        if self.kv_reuse_prolog_weight_uk is not None:
+            _, q_latent, q_rope, _ = self._sfa_preprocess_prolog_v3(
+                hidden_states,
+                target_cache,
+                cos,
+                sin,
+                slot_mapping,
+                attn_metadata=attn_metadata,
+                weight_uk=self.kv_reuse_prolog_weight_uk,
+                use_indexer=False,
+            )
+            return q_latent, q_rope
+
+        q_c, kv = self._project_native_qkv(hidden_states)
+        kv_outputs = self.exec_kv(kv, cos, sin, target_cache, slot_mapping, attn_metadata)
+        return self._finish_native_qkv(
+            q_c, kv_outputs, cos, sin, target_cache, slot_mapping, attn_metadata, notify_hooks=False
+        )
+
+    def _finish_native_qkv(
+        self,
+        q_c: torch.Tensor,
+        kv_outputs: tuple | Callable[[], tuple],
+        cos: torch.Tensor | None,
+        sin: torch.Tensor | None,
+        kv_cache: tuple[torch.Tensor, ...],
+        slot_mapping: torch.Tensor,
+        attn_metadata: M,
+        *,
+        notify_hooks: bool = True,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        q_latent, q_rope = self._q_proj_and_k_up_proj(q_c)
+        if callable(kv_outputs):
+            kv_outputs = kv_outputs()
+        if self.qk_rope_head_dim:
+            q_rope = self.rope_single(q_rope, cos, sin)
+        if notify_hooks:
+            self._on_query_ready(q_latent, q_rope, attn_metadata)
+        if self.uses_packed_sfa_main_cache:
+            k_rope, k_latent = kv_outputs[:2]
+            scale = kv_outputs[2] if len(kv_outputs) == 3 else None
+            self._store_packed_kv_cache(k_rope, k_latent, scale, kv_cache, slot_mapping, attn_metadata)
+        if notify_hooks:
+            self._on_kv_cache_written(kv_cache, attn_metadata)
+        return q_latent, q_rope
+
     def _sfa_preprocess_prolog_v3(
         self,
         hidden_states: torch.Tensor,
@@ -2447,18 +2504,9 @@ class AscendSFAImpl(MLAAttentionImpl):
                 assert k_hidden_states is not None and indexer_attn_metadata is not None
                 k_hidden_states = self.indexer.prepare_pcp_hidden(k_hidden_states, indexer_attn_metadata)
             self._start_o_proj_weight_gather()
-            ql_nope, q_pe = self._q_proj_and_k_up_proj(q_c)
-            if callable(kv_outputs):
-                kv_outputs = kv_outputs()
-            k_pe, k_nope = kv_outputs[:2]
-            knope_scale = kv_outputs[2] if len(kv_outputs) == 3 else None
-            if self.qk_rope_head_dim:
-                q_pe = self.rope_single(q_pe, cos, sin)
-            self._on_query_ready(ql_nope, q_pe, attn_metadata)
-
-            if self.uses_packed_sfa_main_cache:
-                self._store_packed_kv_cache(k_pe, k_nope, knope_scale, kv_cache, slot_mapping_sfa, attn_metadata)
-            self._on_kv_cache_written(kv_cache, attn_metadata)
+            ql_nope, q_pe = self._finish_native_qkv(
+                q_c, kv_outputs, cos, sin, kv_cache, slot_mapping_sfa, attn_metadata
+            )
 
         # Return G to its token owners while the indexer and attention run.
         finish_gate = project_gate() if project_gate is not None else None

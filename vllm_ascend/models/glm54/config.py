@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from copy import deepcopy
+from dataclasses import dataclass
 
 import torch
 from transformers import PretrainedConfig
@@ -8,11 +9,39 @@ from vllm.config import CUDAGraphMode
 from vllm.model_executor.models.config import VerifyAndUpdateConfig
 from vllm.transformers_utils.model_arch_config_convertor import ModelArchConfigConvertorBase
 
-from vllm_ascend.models.glm54.loop import LoopConfig
-
 GLM54_TARGET_TYPES = ("glm_loop", "glm_loop_text")
 GLM54_MTP_TYPE = "glm_loop_mtp"
 GLM54_MTP_ARCHITECTURE = "GlmLoopMTPModel"
+
+
+@dataclass(frozen=True)
+class LoopConfig:
+    start: int
+    end: int
+    window: int
+
+    @classmethod
+    def from_hf_config(cls, config):
+        if hasattr(config, "loop_prelude_layers"):
+            start = config.loop_prelude_layers
+            end = start + config.loop_layers
+            if config.loop_cycles != 2:
+                raise ValueError("GLM-5.4 currently requires two loop cycles")
+            if end + config.loop_coda_layers != config.num_hidden_layers:
+                raise ValueError("GLM-5.4 physical layers must equal prelude + loop + coda")
+            values = (start, end, config.loop_swa_window)
+        else:
+            if getattr(config, "glm54_dummy", False) is not True:
+                raise ValueError("GLM-5.4 requires loop regions in the checkpoint config")
+            values = (config.loop_start_layer, config.loop_end_layer, config.loop_window_size)
+        if any(type(value) is not int for value in values):
+            raise ValueError("Loop bounds and window size must be integers")
+        start, end, window = values
+        if not 0 <= start < end <= config.num_hidden_layers or window <= 0:
+            raise ValueError(
+                "Expected 0 <= loop_start_layer < loop_end_layer <= num_hidden_layers and a positive window"
+            )
+        return cls(start, end, window)
 
 
 class Glm54TextConfig(PretrainedConfig):
