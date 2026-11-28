@@ -1045,6 +1045,25 @@ Expected output: MetaService starts successfully with no errors.
 
 The `kv_connector_extra_config` fields used in the scripts above are documented in [kv-transfer-config Common Parameters](#kv-transfer-config-common-parameters).
 
+##### GLM-5.4 layerwise pooling
+
+Run GLM-5.4 with `--enforce-eager` and this `--kv-transfer-config`:
+
+```json
+{
+  "kv_connector": "AscendStoreConnector",
+  "kv_role": "kv_both",
+  "kv_connector_extra_config": {
+    "backend": "memcache",
+    "use_layerwise": true
+  }
+}
+```
+
+Use resident KV caches with PCP=1 and MTP, KVPP, and `layerwise_num_shared_buffers`
+disabled. The pool restores matched pages before their execution slot uses
+them. It saves main KV after the first pass and window KV after the second pass.
+
 #### Step 6: Memcache and vLLM Separated Deployment {: #Memcache-and-vLLM-Separated-Deployment }
 
 This deployment mode runs Memcache and vLLM in different processes (distinct from vLLM PD disaggregation). In the default co-located mode, vLLM loads the model weights before the KV connector initializes Memcache, so Memcache may not be able to reserve sufficient memory from the remaining available space. Starting a standalone Memcache process before vLLM allows Memcache to reserve a larger memory pool.

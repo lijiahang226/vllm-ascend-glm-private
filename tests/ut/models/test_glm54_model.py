@@ -90,6 +90,34 @@ def test_supported_config(tp_size, dp_size):
     assert validate_glm54_config(value) == LoopConfig(2, 4, 128)
 
 
+@pytest.mark.parametrize("unsupported", [None, "backend", "bulk", "offload", "pcp", "mtp", "graph"])
+def test_layerwise_memcache_config(unsupported):
+    value = config()
+    extra = {"backend": "memcache", "use_layerwise": True}
+    value.kv_transfer_config = SimpleNamespace(
+        kv_connector="AscendStoreConnector",
+        kv_connector_extra_config=extra,
+    )
+    if unsupported is None:
+        assert validate_glm54_config(value) == LoopConfig(2, 4, 128)
+        return
+    if unsupported == "backend":
+        extra["backend"] = "mooncake"
+    elif unsupported == "bulk":
+        extra["use_layerwise"] = False
+    elif unsupported == "offload":
+        extra["layerwise_num_shared_buffers"] = 4
+    elif unsupported == "pcp":
+        value.parallel_config.prefill_context_parallel_size = 2
+    elif unsupported == "mtp":
+        value.speculative_config = SimpleNamespace(method="mtp")
+    else:
+        value.model_config.enforce_eager = False
+        value.compilation_config.cudagraph_mode = CUDAGraphMode.FULL_DECODE_ONLY
+    with pytest.raises(ValueError, match="eager Layerwise Memcache"):
+        validate_glm54_config(value)
+
+
 @pytest.mark.parametrize("dp_size", [1, 2])
 def test_decode_graph_with_mtp_and_fp8_cache_is_accepted(dp_size):
     value = config()

@@ -173,8 +173,19 @@ def validate_glm54_config(vllm_config):
     spec = vllm_config.speculative_config
     if spec is not None and getattr(spec, "method", None) != "mtp":
         raise ValueError("GLM-5.4 supports MTP speculative decoding")
-    if vllm_config.kv_transfer_config is not None:
-        raise ValueError("GLM-5.4 does not yet support KV transfer")
+    transfer = vllm_config.kv_transfer_config
+    if transfer is not None:
+        extra = getattr(transfer, "kv_connector_extra_config", {}) or {}
+        if not (
+            getattr(transfer, "kv_connector", None) == "AscendStoreConnector"
+            and str(extra.get("backend", "")).lower() == "memcache"
+            and extra.get("use_layerwise") is True
+            and extra.get("layerwise_num_shared_buffers") is None
+            and parallel.prefill_context_parallel_size == 1
+            and model.enforce_eager
+            and spec is None
+        ):
+            raise ValueError("GLM-5.4 KV transfer requires eager Layerwise Memcache with resident KV, PCP=1 and no MTP")
     if getattr(parallel, "enable_dbo", False) or getattr(parallel, "enable_eplb", False):
         raise ValueError("GLM-5.4 does not support DBO or EPLB")
     if getattr(config, "llama_4_scaling", None) is not None:

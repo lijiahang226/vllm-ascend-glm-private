@@ -120,6 +120,10 @@ def test_loop2_preprocessing_writes_only_window_slots(monkeypatch, attention_upd
     window = SimpleNamespace(slot_mapping=torch.tensor([8, 9, -1]), block_table=torch.tensor([[2]]))
     context = SimpleNamespace(attn_metadata={"loop": window})
     monkeypatch.setattr(loop_module, "get_forward_context", lambda: context)
+    wait_window = Mock()
+    save_window = Mock()
+    monkeypatch.setattr(loop_module, "wait_for_kv_layer_from_connector", wait_window)
+    monkeypatch.setattr(loop_module, "maybe_save_kv_layer_to_connector", save_window)
     tilelang = Mock(return_value=query + 4)
     torch_banks = Mock(return_value=query + 4)
     monkeypatch.setattr(tilelang_module, "two_bank_mla_tilelang", tilelang)
@@ -145,6 +149,7 @@ def test_loop2_preprocessing_writes_only_window_slots(monkeypatch, attention_upd
     impl._start_o_proj_weight_gather = Mock()
     impl._finalize_o_proj = Mock()
     impl._v_up_proj = Mock()
+    save_window.side_effect = lambda *_: impl._finalize_o_proj.assert_called_once()
     source = Mock(impl=impl)
     config = SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context={}))
     loop = loop_module.LoopKVCache(source, "loop", 128, config)
@@ -153,6 +158,8 @@ def test_loop2_preprocessing_writes_only_window_slots(monkeypatch, attention_upd
     before = backing.clone()
 
     def write_window(cache, slots, attn_metadata):
+        wait_window.assert_called_once_with(loop.layer_name)
+        save_window.assert_not_called()
         assert cache is window_cache
         assert attn_metadata is window
         torch.testing.assert_close(slots, window.slot_mapping[:2])
@@ -202,6 +209,9 @@ def test_loop2_preprocessing_writes_only_window_slots(monkeypatch, attention_upd
         assert kwargs["separate_banks"]
         assert kwargs["quant_block_size"] == (None if mode == "decode-c16" else impl.sfa_qsfa_tile_size)
     torch.testing.assert_close(impl._v_up_proj.call_args.args[0], query + 4)
+    save_window.assert_called_once()
+    saved_name, saved_cache = save_window.call_args.args
+    assert saved_name == loop.layer_name and saved_cache[0] is window_cache[0]
     before[2, :2].fill_(7)
     torch.testing.assert_close(backing, before, rtol=0, atol=0)
 

@@ -12,7 +12,11 @@ from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.mla_v1 import AscendMLAAttention
 from vllm_ascend.attention.sfa_v1 import AscendSFAImpl, AscendSFAMetadata, needs_pcp_kv_gather
-from vllm_ascend.attention.utils import merge_prefill_chunks
+from vllm_ascend.attention.utils import (
+    maybe_save_kv_layer_to_connector,
+    merge_prefill_chunks,
+    wait_for_kv_layer_from_connector,
+)
 from vllm_ascend.models.glm54.cache_config import Glm54WindowCacheSpec
 
 
@@ -307,6 +311,12 @@ class LoopKVCache(AscendMLAAttention):
         )
 
     def attend(self, hidden_states, main_cache, metadata, output):
+        wait_for_kv_layer_from_connector(self.layer_name)
+        result = self._attend(hidden_states, main_cache, metadata, output)
+        maybe_save_kv_layer_to_connector(self.layer_name, list(self.kv_cache))
+        return result
+
+    def _attend(self, hidden_states, main_cache, metadata, output):
         impl = self.impl
         num_tokens = metadata.num_actual_tokens
         gather_kv = impl.pcp_enabled and needs_pcp_kv_gather(metadata, impl.is_pcp_decode_sharded)
