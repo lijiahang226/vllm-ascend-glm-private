@@ -304,6 +304,55 @@ def _build_ascend_rms_norm(with_bias: bool) -> AscendRMSNorm:
 
 
 @pytest.mark.parametrize("with_bias", [False, True])
+def test_missing_fused_rms_norm_kernel_preserves_native_residual_and_bias(with_bias, default_vllm_config):
+    default_vllm_config.quant_config = None
+    x = torch.arange(16, dtype=torch.float32).reshape(2, 8) / 8
+    residual = torch.flip(x, dims=[1]) / 2
+    expected_residual = x + residual
+
+    def native(x, residual, weight, eps):
+        result = x + residual
+        inv_rms = torch.rsqrt(result.square().mean(dim=-1, keepdim=True) + eps)
+        return result * inv_rms * weight, inv_rms, result
+
+    with (
+        patch.object(ascend_layernorm, "enable_custom_op", return_value=True),
+        patch.object(ascend_layernorm, "_has_add_rms_norm_bias", return_value=False),
+        patch("torch_npu.npu_add_rms_norm", side_effect=native) as native_call,
+        patch("torch.ops._C_ascend.npu_add_rms_norm_bias", create=True) as fused,
+    ):
+        layer = _build_ascend_rms_norm(with_bias)
+        layer.weight.data.copy_(torch.arange(1, 9, dtype=torch.float32))
+        actual, actual_residual = layer.forward_oot(x, residual)
+    normalized = torch.nn.functional.rms_norm(expected_residual, (8,), layer.weight, layer.variance_epsilon)
+    torch.testing.assert_close(actual, normalized + 0.25 if with_bias else normalized)
+    torch.testing.assert_close(actual_residual, expected_residual)
+    native_call.assert_called_once()
+    fused.assert_not_called()
+
+
+def test_fused_rms_norm_requires_workspace_and_launch_symbols(monkeypatch, tmp_path):
+    vendors = tmp_path / "vendors"
+    vendors.mkdir()
+    (vendors / "config.ini").write_text("load_priority=extra\n")
+    monkeypatch.setenv("ASCEND_OPP_PATH", str(tmp_path))
+    monkeypatch.delenv("ASCEND_CUSTOM_OPP_PATH", raising=False)
+    vendor_api = str(vendors / "extra/op_api/lib/libcust_opapi.so")
+    handle = MagicMock(spec=["aclnnAddRmsNormBias"])
+    check_symbols = ascend_layernorm._has_add_rms_norm_bias.__wrapped__
+
+    def load(path):
+        if path == vendor_api:
+            return handle
+        raise OSError(path)
+
+    monkeypatch.setattr(ascend_layernorm.ctypes, "CDLL", load)
+    assert not check_symbols()
+    handle = MagicMock(spec=["aclnnAddRmsNormBias", "aclnnAddRmsNormBiasGetWorkspaceSize"])
+    assert check_symbols()
+
+
+@pytest.mark.parametrize("with_bias", [False, True])
 @patch("torch.ops._C_ascend.npu_add_rms_norm_bias", side_effect=mock_add_rms_norm_bias, create=True)
 @patch("torch_npu.npu_add_rms_norm", side_effect=mock_add_rms_norm, create=True)
 @patch("vllm_ascend.ops.layernorm.enable_custom_op", return_value=False)
@@ -334,8 +383,9 @@ def test_ascend_rms_norm_residual_falls_back_to_native_when_custom_ops_disabled(
 @patch("torch.ops._C_ascend.npu_add_rms_norm_bias", side_effect=mock_add_rms_norm_bias, create=True)
 @patch("torch_npu.npu_add_rms_norm", side_effect=mock_add_rms_norm, create=True)
 @patch("vllm_ascend.ops.layernorm.enable_custom_op", return_value=True)
+@patch("vllm_ascend.ops.layernorm._has_add_rms_norm_bias", return_value=True)
 def test_ascend_rms_norm_residual_uses_fused_op_when_custom_ops_enabled(
-    mock_enable, mock_native, mock_fused, default_vllm_config
+    mock_available, mock_enable, mock_native, mock_fused, default_vllm_config
 ):
     """With custom ops enabled, the residual path goes through the fused
     npu_add_rms_norm_bias call site with the exact argument order."""
@@ -347,6 +397,7 @@ def test_ascend_rms_norm_residual_uses_fused_op_when_custom_ops_enabled(
     out_x, out_residual = layer.forward_oot(x, residual)
 
     mock_enable.assert_called_once()
+    mock_available.assert_called_once()
     mock_fused.assert_called_once_with(x, residual, layer.weight, layer.bias, layer.variance_epsilon)
     mock_native.assert_not_called()
     assert torch.allclose(out_x, 2 * x)

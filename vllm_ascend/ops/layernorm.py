@@ -14,6 +14,10 @@
 # This file is a part of the vllm-ascend project.
 #
 
+import ctypes
+import os
+from functools import cache
+from pathlib import Path
 
 import torch
 from torch import nn
@@ -30,6 +34,37 @@ from vllm_ascend.utils import enable_custom_op
 # id cannot be recycled by a later allocation, and the identity check makes a
 # stale entry harmless either way.
 _NORM_BIAS_IN_QUANT_DESCRIPTION: dict[int, tuple[dict, bool]] = {}
+
+
+@cache
+def _has_add_rms_norm_bias() -> bool:
+    """Check the ACLNN entrypoints used by the registered Torch extension."""
+    # Use the same vendor roots and sonames as aclnn_torch_adapter/op_api_common.h.
+    # A Torch schema can be present even when its CANN kernel is absent.
+    roots = [Path(path) for path in os.environ.get("ASCEND_CUSTOM_OPP_PATH", "").split(os.pathsep) if path]
+    opp = os.environ.get("ASCEND_OPP_PATH")
+    if opp:
+        vendors = Path(opp) / "vendors"
+        try:
+            priorities = (vendors / "config.ini").read_text().splitlines()
+        except OSError:
+            priorities = []
+        for line in priorities:
+            if line.startswith("load_priority="):
+                roots.extend(vendors / name for name in line.removeprefix("load_priority=").split(",") if name)
+                break
+    libraries = [str(root / "op_api/lib/libcust_opapi.so") for root in roots]
+    libraries.extend(("libopapi_transformer.so", "libopapi.so"))
+    symbols = {"aclnnAddRmsNormBias", "aclnnAddRmsNormBiasGetWorkspaceSize"}
+    for library in libraries:
+        try:
+            handle = ctypes.CDLL(library)
+        except OSError:
+            continue
+        symbols = {name for name in symbols if not hasattr(handle, name)}
+        if not symbols:
+            return True
+    return False
 
 
 def _quant_description_has_norm_bias(quant_description: dict) -> bool:
@@ -62,6 +97,7 @@ class AscendRMSNorm(RMSNorm):
             self.register_buffer("weight", weight, persistent=False)
 
         vllm_config = get_current_vllm_config()
+        self._use_add_rms_norm_bias = enable_custom_op() and _has_add_rms_norm_bias()
         self.bias = None
         self.bias_loaded = False
 
@@ -93,7 +129,7 @@ class AscendRMSNorm(RMSNorm):
         import torch_npu
 
         if residual is not None:
-            if enable_custom_op():
+            if self._use_add_rms_norm_bias:
                 x, _, residual = torch.ops._C_ascend.npu_add_rms_norm_bias(
                     x, residual, self.weight, self.bias, self.variance_epsilon
                 )
