@@ -1,6 +1,0 @@
-pr: 9
-entries:
-  - category: feature
-    text: >-
-      GLM-5.4 BF16 colocated serving on Ascend supports decode context
-      parallelism via `--decode-context-parallel-size`.
