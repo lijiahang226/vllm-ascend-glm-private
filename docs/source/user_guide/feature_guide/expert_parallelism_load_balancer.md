@@ -51,6 +51,7 @@ The following table summarizes the code paths supported by MRv2 EPLB. W8A8 is co
 | W8A8 / W8A8 Dynamic | Enabled | Uses persistent per-expert weight and scale tensors. |
 | W4A8 | Enabled | Uses persistent per-expert weight, scale, and scale-bias tensors. |
 | W4A4 MXFP | Enabled | 950PR&950DT Products; keeps native ND expert tensors. |
+| Native block-FP8 checkpoint | Conditional | On MXFP8-capable hardware, EPLB moves the converted MXFP8 expert weights together with their runtime scales. With EPLB enabled, expert dimensions that require BF16 fallback are rejected during weight loading. |
 | W8A8 MXFP | Enabled | 950PR&950DT Products; keeps native ND expert tensors. |
 | W4A8 MXFP | Rejected | The expert-weight layout does not support EPLB movement; startup fails with `EPLB is not supported ...`. |
 | W4A16 | Rejected | The expert-weight layout does not support EPLB movement; startup fails with `EPLB is not supported ...`. |

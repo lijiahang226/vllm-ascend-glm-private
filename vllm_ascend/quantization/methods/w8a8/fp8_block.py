@@ -335,6 +335,9 @@ class AscendFp8BlockFusedMoEMethod(AscendMoEScheme):
     """
 
     quant_type: QuantType = QuantType.NONE
+    # The native checkpoint is converted before EPLB registers weight views.
+    # Only the MXFP8 runtime layout is enabled for online movement here.
+    supports_eplb = True
 
     def __init__(self, weight_block_size: tuple[int, int], moe_config):
         _require_fp8_weight_matmul()
@@ -410,6 +413,10 @@ class AscendFp8BlockFusedMoEMethod(AscendMoEScheme):
             _supports_mx_regroup(getattr(layer, name).shape[-1], self.mxfp8_method.group_size) for name in weight_names
         )
         if not self.use_mxfp8:
+            if self.mxfp8_method.use_expert_weight_list:
+                raise ValueError(
+                    "Native block-FP8 EPLB requires MXFP8-aligned expert weights; BF16 fallback is unsupported"
+                )
             logger.warning_once(
                 "Expert reduction dims of %s are not all multiples of the MXFP8 group size %d; "
                 "serving this layer in %s instead of MXFP8.",
