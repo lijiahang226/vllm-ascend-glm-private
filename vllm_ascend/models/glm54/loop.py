@@ -19,7 +19,8 @@ from vllm_ascend.attention.sfa_v1 import (
     AscendSFAMetadataBuilder,
     needs_pcp_kv_gather,
 )
-from vllm_ascend.attention.utils import merge_prefill_chunks
+from vllm_ascend.attention.utils import SFA_QSFA_TILE_SIZE, get_cann_sfa_lse_op, merge_prefill_chunks
+from vllm_ascend.device.device_config import AscendDeviceType, get_ascend_device_type
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.models.glm54.cache_config import Glm54WindowCacheSpec
 
@@ -76,6 +77,7 @@ def register_mrope(module, config, device):
 _REFERENCE_QUERY_TILE = 64
 _FUSED_DECODE_LATENT_DIM = 512
 _FUSED_DECODE_ROPE_DIM = 64
+_CANN_SWA_WINDOW = 128
 
 
 def _merge_bank_lse(
@@ -127,6 +129,45 @@ def _torch_bank_state(q_latent, q_rope, latent, rope, mask, scale):
     return output.to(q_latent.dtype), scores.logsumexp(dim=-1).masked_fill(empty.squeeze(-1), -torch.inf)
 
 
+def _cann_window_state(q_latent, q_rope, cache, block_table, query_ends, seq_lens, positions, sinks, scale):
+    packed = len(cache) == 1
+    op = get_cann_sfa_lse_op(packed)
+    if op is None:
+        return None
+    window_start = (positions + 1 - _CANN_SWA_WINDOW).clamp_min(0)
+    indices = window_start[:, None] + torch.arange(_CANN_SWA_WINDOW, device=positions.device)
+    indices = indices.masked_fill(indices > positions[:, None], -1).to(torch.int32).unsqueeze(1)
+    kwargs = dict(
+        block_table=block_table,
+        actual_seq_lengths_query=query_ends.to(torch.int32),
+        actual_seq_lengths_kv=seq_lens.to(torch.int32),
+        layout_query="TND",
+        layout_kv="PA_BSND",
+        sparse_mode=3,
+        attention_mode=2,
+        sinks=sinks,
+        return_softmax_lse=True,
+    )
+    if packed:
+        output, maximum, mass = op(
+            torch.cat((q_latent, q_rope), dim=-1), cache[0], cache[0], indices, scale, 2, 2, **kwargs
+        )
+    else:
+        output, maximum, mass = op(
+            q_latent.contiguous(),
+            cache[0],
+            cache[0],
+            indices,
+            scale,
+            query_rope=q_rope.contiguous(),
+            key_rope=cache[1],
+            **kwargs,
+        )
+    padding = positions < 0
+    lse = maximum.squeeze(0) + mass.squeeze(0).log()
+    return output.masked_fill(padding[:, None, None], 0), lse.masked_fill(padding[:, None], -torch.inf)
+
+
 def two_bank_mla(
     q_latent: torch.Tensor,
     q_rope: torch.Tensor,
@@ -142,6 +183,7 @@ def two_bank_mla(
     *,
     quant_block_size: int | None = None,
     separate_banks: bool = False,
+    window_sinks: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Torch MLA over indexed first-pass KV and causal second-pass KV.
 
@@ -163,9 +205,7 @@ def two_bank_mla(
         - query_start_loc[request_ids]
     )
     sparse_positions = first_indices.reshape(num_tokens, -1).long()
-    local_positions = query_positions[:, None] - torch.arange(window - 1, -1, -1, device=q_latent.device)
     sparse_mask = (sparse_positions >= 0) & (sparse_positions <= query_positions[:, None])
-    local_mask = local_positions >= 0
     page_size = first_cache[0].shape[1]
 
     def gather(cache, positions, table, valid, requests):
@@ -190,6 +230,22 @@ def two_bank_mla(
         )
 
     local_block_table = block_table if local_block_table is None else local_block_table
+    window_state = None
+    if separate_banks and window_sinks is not None:
+        window_state = _cann_window_state(
+            q_latent,
+            q_rope,
+            local_cache,
+            local_block_table,
+            query_start_loc[1:],
+            seq_lens,
+            query_positions,
+            window_sinks,
+            scale,
+        )
+    if window_state is None:
+        local_positions = query_positions[:, None] - torch.arange(window - 1, -1, -1, device=q_latent.device)
+        local_mask = local_positions >= 0
     output = torch.empty_like(q_latent)
     # The gathered KV workspace is bounded independently of the prefill chunk.
     for start in range(0, num_tokens, _REFERENCE_QUERY_TILE):
@@ -198,16 +254,20 @@ def two_bank_mla(
         sparse_latent, sparse_rope = gather(
             first_cache, sparse_positions[tile], block_table, sparse_mask[tile], requests
         )
-        local_latent, local_rope = gather(
-            local_cache, local_positions[tile], local_block_table, local_mask[tile], requests
-        )
+        if window_state is None:
+            local_latent, local_rope = gather(
+                local_cache, local_positions[tile], local_block_table, local_mask[tile], requests
+            )
         if separate_banks:
             main, main_lse = _torch_bank_state(
                 q_latent[tile], q_rope[tile], sparse_latent, sparse_rope, sparse_mask[tile], scale
             )
-            local, local_lse = _torch_bank_state(
-                q_latent[tile], q_rope[tile], local_latent, local_rope, local_mask[tile], scale
-            )
+            if window_state is None:
+                local, local_lse = _torch_bank_state(
+                    q_latent[tile], q_rope[tile], local_latent, local_rope, local_mask[tile], scale
+                )
+            else:
+                local, local_lse = window_state[0][tile], window_state[1][tile]
             output[tile] = _merge_bank_lse(main, main_lse, local, local_lse)
         else:
             scores, latent = _torch_bank_scores(
@@ -288,6 +348,7 @@ class LoopKVCache(AscendMLAAttention):
         source.impl.has_kv_reuse_cache = True
         self.impl = LoopAttentionImpl(self)
         self.window = window
+        self.window_sinks: torch.Tensor | None = None
         context = vllm_config.compilation_config.static_forward_context
         if prefix in context:
             raise ValueError(f"Duplicate loop cache: {prefix}")
@@ -367,6 +428,24 @@ class LoopKVCache(AscendMLAAttention):
             and q_rope.shape[-1] == _FUSED_DECODE_ROPE_DIM
         )
 
+    def _get_window_sinks(self, q_latent, q_rope, quant_block_size):
+        packed = len(self.kv_cache) == 1
+        if (
+            q_latent.device.type != "npu"
+            or get_ascend_device_type() != AscendDeviceType.A5
+            or self.window != _CANN_SWA_WINDOW
+            or self.kv_cache[0].shape[1] != _CANN_SWA_WINDOW
+            or q_latent.shape[-1] != _FUSED_DECODE_LATENT_DIM
+            or q_rope.shape[-1] != _FUSED_DECODE_ROPE_DIM
+            or (packed and (self.kv_cache[0].dtype != torch.float8_e4m3fn or quant_block_size != SFA_QSFA_TILE_SIZE))
+            or get_cann_sfa_lse_op(packed) is None
+        ):
+            return None
+        if self.window_sinks is None:
+            # A noncontributing sink selects ACLNN V2 for packed KV. Keep it alive across ACLGraph replays.
+            self.window_sinks = q_latent.new_full((q_latent.shape[1],), -torch.inf, dtype=torch.float32)
+        return self.window_sinks
+
     def attend(self, hidden_states, main_cache, metadata, output):
         impl = self._source_ref().impl
         num_tokens = metadata.num_actual_tokens
@@ -431,6 +510,7 @@ class LoopKVCache(AscendMLAAttention):
                 local_block_table=local_metadata.block_table,
                 quant_block_size=quant_block_size,
                 separate_banks=True,
+                window_sinks=None if gather_kv else self._get_window_sinks(q_latent, q_rope, quant_block_size),
             )
         if input_tokens > num_tokens:
             latent_output = torch.nn.functional.pad(latent_output, (0, 0, 0, 0, 0, input_tokens - num_tokens))

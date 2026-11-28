@@ -223,6 +223,22 @@ def get_quant_flashmla_ops() -> tuple[Callable, Callable] | None:
     return None
 
 
+@lru_cache(maxsize=2)
+def get_cann_sfa_lse_op(packed: bool) -> Callable | None:
+    if not _has_flashmla_module():
+        return None
+    import_module("cann_ops_transformer")
+    name = "kv_quant_sparse_flash_attention" if packed else "sparse_flash_attention"
+    packet = getattr(torch.ops.cann_ops_transformer, name, None)
+    if packet is None:
+        return None
+    op = packet.default
+    arguments = {argument.name for argument in op._schema.arguments}
+    if len(op._schema.returns) == 3 and {"sinks", "return_softmax_lse"} <= arguments:
+        return op
+    return None
+
+
 class PreprocessType(enum.Enum):
     NATIVE = "native"
     PROLOG_V3 = "prolog_v3"

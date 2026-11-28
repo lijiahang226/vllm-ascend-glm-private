@@ -32,6 +32,44 @@ def attention_update(monkeypatch):
     return mock
 
 
+@pytest.mark.parametrize("packed", [False, True])
+def test_cann_window_uses_own_pages_and_masks_graph_padding(monkeypatch, packed):
+    q = torch.zeros(4, 2, 512, dtype=torch.bfloat16)
+    rope = torch.zeros(4, 2, 64, dtype=torch.bfloat16)
+    cache = (
+        (torch.zeros(2, 128, 1, 656, dtype=torch.float8_e4m3fn),)
+        if packed
+        else (
+            torch.zeros(2, 128, 1, 512, dtype=torch.bfloat16),
+            torch.zeros(2, 128, 1, 64, dtype=torch.bfloat16),
+        )
+    )
+    table = torch.tensor([[0, 1], [1, 0]], dtype=torch.int32)
+    position = torch.tensor([0, 1, 130, -1])
+    sinks = torch.full((2,), -torch.inf)
+    maximum = torch.ones(1, 4, 2)
+    mass = torch.full_like(maximum, 2)
+    op = Mock(return_value=(q + 7, maximum, mass))
+    lookup = Mock(return_value=op)
+    monkeypatch.setattr(loop_module, "get_cann_sfa_lse_op", lookup)
+    output, lse = loop_module._cann_window_state(
+        q, rope, cache, table, torch.tensor([3, 4]), torch.tensor([131, 0]), position, sinks, 0.2
+    )
+    lookup.assert_called_once_with(packed)
+    args, kwargs = op.call_args
+    assert args[1] is cache[0] and args[2] is cache[0]
+    assert kwargs["block_table"] is table and kwargs["sinks"] is sinks and kwargs["return_softmax_lse"]
+    indices = args[3][:, 0]
+    torch.testing.assert_close(indices[0, :2], torch.tensor([0, -1], dtype=torch.int32))
+    torch.testing.assert_close(indices[1, :3], torch.tensor([0, 1, -1], dtype=torch.int32))
+    torch.testing.assert_close(indices[2], torch.arange(3, 131, dtype=torch.int32))
+    assert torch.all(indices[3] == -1)
+    torch.testing.assert_close(output[:3], q[:3] + 7)
+    torch.testing.assert_close(output[3], q[3])
+    torch.testing.assert_close(lse[:3], (maximum + mass.log())[0, :3])
+    assert torch.isneginf(lse[3]).all()
+
+
 def test_later_slot_dispatches_with_source_bank_and_its_own_metadata(monkeypatch):
     impl = AscendSFAImpl.__new__(AscendSFAImpl)
     impl._parallel_o_proj = None
