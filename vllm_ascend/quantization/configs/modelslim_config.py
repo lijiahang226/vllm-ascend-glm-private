@@ -179,6 +179,11 @@ UPDATED_PACKED_MODULES_MAPPING: dict[str, dict[str, list[str]]] = {
         "fused_qkv_a_proj": ["q_a_proj", "kv_a_proj_with_mqa"],
         "fused_qkvbfg_a_proj": ["q_proj", "k_proj", "v_proj", "b_proj", "f_a_proj", "g_a_proj"],
     },
+    "glm_loop": {
+        "gate_up_proj": ["gate_proj", "up_proj"],
+        "experts": ["experts.0.gate_proj", "experts.0.up_proj", "experts.0.down_proj"],
+        "fused_qkv_a_proj": ["q_a_proj", "kv_a_proj_with_mqa"],
+    },
     "glm5_next_mtp": {
         "gate_up_proj": ["gate_proj", "up_proj"],
         "experts": ["experts.0.gate_proj", "experts.0.up_proj", "experts.0.down_proj"],
@@ -739,25 +744,35 @@ class AscendModelSlimConfig(QuantizationConfig):
             )
             prefix = hf_to_vllm_mapper._map_name(prefix)
 
-        if model_type in ("glm5_next", "glm5_next_text"):
-            candidate = None
+        if model_type in ("glm5_next", "glm5_next_text", "glm_loop", "glm_loop_text"):
+            candidates: tuple[str, ...] = ()
             if prefix.startswith("language_model.model."):
-                candidate = prefix.replace(
-                    "language_model.model.",
-                    "model.language_model.",
-                    1,
+                candidates = (
+                    prefix.replace(
+                        "language_model.model.",
+                        "model.language_model.",
+                        1,
+                    ),
                 )
             elif prefix.startswith("language_model.lm_head"):
-                candidate = prefix.replace("language_model.lm_head", "lm_head", 1)
+                candidates = (prefix.replace("language_model.lm_head", "lm_head", 1),)
             elif prefix.startswith("model.layers."):
-                candidate = prefix.replace(
-                    "model.layers.",
-                    "language_model.model.layers.",
-                    1,
+                candidates = (
+                    prefix.replace(
+                        "model.layers.",
+                        "language_model.model.layers.",
+                        1,
+                    ),
+                    prefix.replace(
+                        "model.layers.",
+                        "model.language_model.layers.",
+                        1,
+                    ),
                 )
-            if candidate and not self._has_quant_weight(prefix):
-                if self._has_quant_weight(candidate):
-                    return candidate
+            if candidates and not self._has_quant_weight(prefix):
+                for candidate in candidates:
+                    if self._has_quant_weight(candidate):
+                        return candidate
 
         if model_type == "glm5_next_mtp" and prefix.startswith("model.layers."):
             candidate = prefix.replace(
@@ -798,7 +813,10 @@ class AscendModelSlimConfig(QuantizationConfig):
         # reads to pick its packing branch. Work on a private copy instead.
         self.packed_modules_mapping = deepcopy(self.packed_modules_mapping)
         # Only update packed_modules_mapping if the upstream model definition not satisfies our scenario.
-        mapping_model_type = "glm5_next" if model_type == "glm5_next_text" else model_type
+        mapping_model_type = {
+            "glm5_next_text": "glm5_next",
+            "glm_loop_text": "glm_loop",
+        }.get(model_type, model_type)
         if mapping_model_type in UPDATED_PACKED_MODULES_MAPPING:
             self.packed_modules_mapping.update(UPDATED_PACKED_MODULES_MAPPING[mapping_model_type])
         if model_type in ("kimi_k3", "kimi_linear"):
