@@ -6,6 +6,8 @@ from unittest.mock import Mock
 import pytest
 import torch
 
+from vllm_ascend.attention import utils as attention_utils
+from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.sfa_v1 import AscendSFAImpl
 from vllm_ascend.models.glm54 import loop as loop_module
 from vllm_ascend.models.glm54.config import LoopConfig
@@ -15,18 +17,44 @@ from vllm_ascend.ops.tilelang.two_bank_mla import _use_pipelined_c8, two_bank_ml
 from vllm_ascend.ops.tilelang.two_bank_mla_config import select_head_tile, select_split_count
 
 
+@pytest.fixture
+def attention_update(monkeypatch):
+    def update(lses, outputs, update_type):
+        assert update_type == 0
+        assert all(tensor.dtype == torch.float32 for tensor in (*lses, *outputs))
+        scores = torch.stack(lses)
+        weights = scores.masked_fill(scores.isinf(), -torch.inf).softmax(dim=0)
+        return (torch.stack(outputs) * weights.unsqueeze(-1)).sum(dim=0), None
+
+    mock = Mock(side_effect=update)
+    monkeypatch.setattr(attention_utils.torch_npu, "npu_attention_update", mock)
+    return mock
+
+
 @pytest.mark.parametrize("use_prolog", [True, False], ids=["prolog", "native"])
-@pytest.mark.parametrize("fused", [False, True], ids=["torch", "tilelang"])
-def test_loop2_preprocessing_writes_only_window_slots(monkeypatch, use_prolog, fused):
+@pytest.mark.parametrize("mode", ["prefill", "mixed", "decode", "decode-c16", "spec-decode", "pcp-prefill"])
+def test_loop2_preprocessing_writes_only_window_slots(monkeypatch, attention_update, use_prolog, mode):
+    fused = mode in ("decode", "spec-decode")
+    state = {
+        "prefill": AscendAttentionState.ChunkedPrefill,
+        "mixed": AscendAttentionState.SpecDecoding,
+        "decode": AscendAttentionState.DecodeOnly,
+        "decode-c16": AscendAttentionState.DecodeOnly,
+        "spec-decode": AscendAttentionState.SpecDecoding,
+        "pcp-prefill": AscendAttentionState.DecodeOnly,
+    }[mode]
     backing = torch.zeros((3, 4, 1, 32), dtype=torch.int8)
     backing[1].fill_(3)
     main_cache, window_cache = (backing.view_as(backing),), (backing.view_as(backing),)
     hidden_states = torch.zeros(3, 8)
-    query = torch.zeros(2, 1, 8, dtype=torch.bfloat16)
+    query = torch.zeros(2, 1, 512, dtype=torch.bfloat16)
+    rotary = torch.zeros(2, 1, 64, dtype=torch.bfloat16)
     weight_uk = torch.empty(1, 8, 8)
     main = SimpleNamespace(
         num_actual_tokens=2,
-        num_prefills=1,
+        num_decode_tokens=1 if mode == "mixed" else (0 if mode == "prefill" else 2),
+        attn_state=state,
+        pcp_has_global_prefill=mode == "pcp-prefill",
         cos=torch.ones(3, 1, 1, 8),
         sin=torch.zeros(3, 1, 1, 8),
         slot_mapping=torch.tensor([4, 5, -1]),
@@ -37,27 +65,26 @@ def test_loop2_preprocessing_writes_only_window_slots(monkeypatch, use_prolog, f
     window = SimpleNamespace(slot_mapping=torch.tensor([8, 9, -1]), block_table=torch.tensor([[2]]))
     context = SimpleNamespace(attn_metadata={"loop": window})
     monkeypatch.setattr(loop_module, "get_forward_context", lambda: context)
-    reference = Mock(return_value=query)
-    tilelang = Mock(return_value=query)
-    monkeypatch.setattr(loop_module, "two_bank_mla", reference)
+    tilelang = Mock(return_value=query + 4)
+    torch_banks = Mock(return_value=query + 4)
     monkeypatch.setattr(tilelang_module, "two_bank_mla_tilelang", tilelang)
+    monkeypatch.setattr(loop_module, "two_bank_mla", torch_banks)
     monkeypatch.setattr(
         loop_module,
         "get_ascend_config",
-        lambda: SimpleNamespace(ascend_fusion_config=SimpleNamespace(fusion_ops_two_bank_mla=fused)),
+        lambda: SimpleNamespace(ascend_fusion_config=SimpleNamespace(fusion_ops_two_bank_mla=True)),
     )
     impl = AscendSFAImpl.__new__(AscendSFAImpl)
     impl.pcp_enabled = False
     impl.kv_reuse_prolog_weight_uk = weight_uk if use_prolog else None
-    impl.enable_sparse_sfa_c8 = True
+    impl.enable_sparse_sfa_c8 = mode != "decode-c16"
     impl.enable_sparse_sfa_turboquant = False
     impl.sfa_qsfa_tile_size = 4
     impl.qk_rope_head_dim = 8
     impl.scale = 0.5
     impl._project_native_qkv = Mock(return_value=(query, query))
-    impl.exec_kv = Mock(return_value=(query, query, query))
     impl._q_proj_and_k_up_proj = Mock(return_value=(query, query))
-    impl.rope_single = Mock(return_value=query)
+    impl.rope_single = Mock(return_value=rotary)
     impl._on_query_ready = Mock()
     impl._on_kv_cache_written = Mock()
     impl._start_o_proj_weight_gather = Mock()
@@ -81,34 +108,52 @@ def test_loop2_preprocessing_writes_only_window_slots(monkeypatch, use_prolog, f
         assert weight_uk is impl.kv_reuse_prolog_weight_uk
         assert use_indexer is False
         write_window(cache, slots, attn_metadata)
-        return hidden, query, query, None
+        return hidden, query, rotary, None
 
     def write_packed_kv(k_rope, k_latent, scale, cache, slots, attn_metadata):
         write_window(cache, slots, attn_metadata)
 
+    def exec_kv(kv, cos, sin, cache, slots, attn_metadata):
+        if mode == "decode-c16":
+            write_window(cache, slots, attn_metadata)
+        return query, query, query
+
+    impl.exec_kv = Mock(side_effect=exec_kv)
     impl._sfa_preprocess_prolog_v3 = Mock(side_effect=write_prolog)
     impl._store_packed_kv_cache = Mock(side_effect=write_packed_kv)
     loop.attend(hidden_states, main_cache, main, torch.zeros(3, 8))
     assert impl._sfa_preprocess_prolog_v3.call_count == int(use_prolog)
     assert impl._project_native_qkv.call_count == int(not use_prolog)
     assert impl.exec_kv.call_count == int(not use_prolog)
-    assert impl._store_packed_kv_cache.call_count == int(not use_prolog)
+    assert impl._store_packed_kv_cache.call_count == int(not use_prolog and mode != "decode-c16")
     impl._on_query_ready.assert_not_called()
     impl._on_kv_cache_written.assert_not_called()
-    attention, unused = (tilelang, reference) if fused else (reference, tilelang)
-    attention.assert_called_once()
-    unused.assert_not_called()
-    args, kwargs = attention.call_args
-    assert args[2] is main_cache and args[3] is window_cache
-    torch.testing.assert_close(args[4], loop.saved_indices[:2])
-    assert args[5] is main.block_table and kwargs["local_block_table"] is window.block_table
-    assert kwargs["quant_block_size"] == impl.sfa_qsfa_tile_size
+    if fused:
+        attention_update.assert_not_called()
+        torch_banks.assert_not_called()
+        tilelang.assert_called_once()
+        args, kwargs = tilelang.call_args
+        assert args[2] is main_cache and args[3] is window_cache
+        torch.testing.assert_close(args[4], loop.saved_indices[:2])
+        assert args[5] is main.block_table and kwargs["local_block_table"] is window.block_table
+        assert kwargs["quant_block_size"] == impl.sfa_qsfa_tile_size
+    else:
+        tilelang.assert_not_called()
+        torch_banks.assert_called_once()
+        args, kwargs = torch_banks.call_args
+        assert args[2] is main_cache and args[3] is window_cache
+        torch.testing.assert_close(args[4], loop.saved_indices[:2])
+        assert args[5] is main.block_table and kwargs["local_block_table"] is window.block_table
+        assert kwargs["separate_banks"]
+        assert kwargs["quant_block_size"] == (None if mode == "decode-c16" else impl.sfa_qsfa_tile_size)
+    torch.testing.assert_close(impl._v_up_proj.call_args.args[0], query + 4)
     before[2, :2].fill_(7)
     torch.testing.assert_close(backing, before, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("window", [1, 3, 128])
-def test_two_bank_matches_concatenated_attention_with_ragged_paged_history(window):
+@pytest.mark.parametrize("separate_banks", [False, True])
+def test_two_bank_matches_concatenated_attention_with_ragged_paged_history(window, separate_banks, attention_update):
     torch.manual_seed(17)
     page_size, latent_dim, rope_dim, heads = 4, 8, 4, 2
     first = tuple(torch.randn(7, page_size, 1, dim) for dim in (latent_dim, rope_dim))
@@ -148,6 +193,7 @@ def test_two_bank_matches_concatenated_attention_with_ragged_paged_history(windo
         window,
         0.3,
         local_block_table=local_table,
+        separate_banks=separate_banks,
     )
     torch.testing.assert_close(result, torch.stack(expected))
     for actual, original in zip(first, first_before):
@@ -198,15 +244,34 @@ def test_packed_fp8_banks_match_dense_reference_across_query_tiles():
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
-def test_split_lse_merge_matches_union():
+def test_split_lse_merge_matches_union(attention_update):
     torch.manual_seed(29)
     scores = torch.randn(2, 9) * 30
     values = torch.randn(9, 5)
     left, right = scores[:, :4], scores[:, 4:]
-    outputs = torch.stack((left.softmax(-1) @ values[:4], right.softmax(-1) @ values[4:]), dim=1)
-    lse = torch.stack((left.logsumexp(-1), right.logsumexp(-1)), dim=1)
-    merged = (outputs * lse.softmax(-1).unsqueeze(-1)).sum(1)
+    merged = loop_module._merge_bank_lse(
+        left.softmax(-1) @ values[:4], left.logsumexp(-1), right.softmax(-1) @ values[4:], right.logsumexp(-1)
+    )
     torch.testing.assert_close(merged, scores.softmax(-1) @ values)
+
+
+def test_split_lse_treats_empty_banks_and_padded_rows_as_absent(attention_update):
+    main = (torch.tensor([2.0, float("nan")], dtype=torch.bfloat16).view(1, 2, 1, 1),)
+    local = (torch.tensor([6.0, float("nan")], dtype=torch.bfloat16).view(1, 2, 1, 1),)
+    merged = two_bank_mla(
+        torch.zeros(3, 1, 1, dtype=torch.bfloat16),
+        torch.empty(3, 1, 0, dtype=torch.bfloat16),
+        (*main, torch.empty(1, 2, 1, 0, dtype=torch.bfloat16)),
+        (*local, torch.empty(1, 2, 1, 0, dtype=torch.bfloat16)),
+        torch.tensor([[0, 1], [-1, -1], [-1, -1]]),
+        torch.tensor([[0], [0], [0]]),
+        torch.tensor([0, 1, 2, 3]),
+        torch.tensor([1, 1, 0]),
+        2,
+        1.0,
+        separate_banks=True,
+    )
+    torch.testing.assert_close(merged.flatten(), torch.tensor([4, 6, 0], dtype=torch.bfloat16))
 
 
 def test_empty_queries():

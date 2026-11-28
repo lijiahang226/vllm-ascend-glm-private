@@ -7,10 +7,11 @@ from torch import nn
 from vllm.forward_context import get_forward_context
 
 from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.mla_v1 import AscendMLAAttention
-from vllm_ascend.attention.sfa_v1 import needs_pcp_kv_gather
+from vllm_ascend.attention.sfa_v1 import AscendSFAMetadata, needs_pcp_kv_gather
+from vllm_ascend.attention.utils import merge_prefill_chunks
 from vllm_ascend.models.glm54.cache_config import Glm54WindowCacheSpec
-from vllm_ascend.ops.tilelang.two_bank_mla_config import LATENT_DIM_LIMIT, ROPE_DIM_LIMIT
 
 
 class DampGate(nn.Module):
@@ -60,6 +61,43 @@ def register_mrope(module, config, device):
 
 
 _REFERENCE_QUERY_TILE = 64
+_FUSED_DECODE_LATENT_DIM = 512
+_FUSED_DECODE_ROPE_DIM = 64
+
+
+def _merge_bank_lse(
+    main: torch.Tensor, main_lse: torch.Tensor, window: torch.Tensor, window_lse: torch.Tensor
+) -> torch.Tensor:
+    # Update needs a finite LSE on fully padded rows. Give the main bank unit
+    # weight there to preserve the reference merge's both-empty behavior.
+    both_empty = (main_lse == -torch.inf) & (window_lse == -torch.inf)
+    main_lse = main_lse.masked_fill(both_empty, 0)
+    merged, _, _ = merge_prefill_chunks(
+        [main.flatten(0, -2).float(), window.flatten(0, -2).float()],
+        [main_lse.flatten(), window_lse.flatten()],
+        None,
+        return_lse=False,
+    )
+    return merged.view_as(main).to(main.dtype)
+
+
+def _torch_bank_scores(q_latent, q_rope, latent, rope, mask, scale):
+    latent = latent.float().masked_fill(~mask[:, :, None], 0)
+    scores = torch.einsum("thd,tkd->thk", q_latent.float(), latent)
+    if q_rope.shape[-1]:
+        rope = rope.float().masked_fill(~mask[:, :, None], 0)
+        scores += torch.einsum("thd,tkd->thk", q_rope.float(), rope)
+    return (scores * scale).masked_fill(~mask[:, None, :], -torch.inf), latent
+
+
+def _torch_bank_state(q_latent, q_rope, latent, rope, mask, scale):
+    scores, latent = _torch_bank_scores(q_latent, q_rope, latent, rope, mask, scale)
+    if scores.shape[-1] == 0:
+        return torch.zeros_like(q_latent), scores.new_full(scores.shape[:2], -torch.inf)
+    empty = ~mask.any(dim=-1)[:, None, None]
+    scores = scores.masked_fill(empty, 0)
+    output = torch.einsum("thk,tkd->thd", scores.softmax(dim=-1), latent)
+    return output.to(q_latent.dtype), scores.logsumexp(dim=-1).masked_fill(empty.squeeze(-1), -torch.inf)
 
 
 def two_bank_mla(
@@ -76,8 +114,9 @@ def two_bank_mla(
     local_block_table: torch.Tensor | None = None,
     *,
     quant_block_size: int | None = None,
+    separate_banks: bool = False,
 ) -> torch.Tensor:
-    """Eager reference MLA over indexed first-pass KV and causal second-pass KV.
+    """Torch MLA over indexed first-pass KV and causal second-pass KV.
 
     Both banks use engine-managed pages and separate logical block tables.
     The local table must retain the windows for every query in this chunk,
@@ -135,15 +174,25 @@ def two_bank_mla(
         local_latent, local_rope = gather(
             local_cache, local_positions[tile], local_block_table, local_mask[tile], requests
         )
-        mask = torch.cat((sparse_mask[tile], local_mask[tile]), dim=1)
-        latent = torch.cat((sparse_latent, local_latent), dim=1).float().masked_fill_(~mask[:, :, None], 0)
-        rope = torch.cat((sparse_rope, local_rope), dim=1).float().masked_fill_(~mask[:, :, None], 0)
-        scores = torch.einsum("thd,tkd->thk", q_latent[tile].float(), latent)
-        if q_rope.shape[-1]:
-            scores += torch.einsum("thd,tkd->thk", q_rope[tile].float(), rope)
-        scores = (scores * scale).masked_fill(~mask[:, None, :], -torch.inf)
-        # Same-position entries from different passes are separate softmax terms.
-        output[tile] = torch.einsum("thk,tkd->thd", scores.softmax(dim=-1), latent)
+        if separate_banks:
+            main, main_lse = _torch_bank_state(
+                q_latent[tile], q_rope[tile], sparse_latent, sparse_rope, sparse_mask[tile], scale
+            )
+            local, local_lse = _torch_bank_state(
+                q_latent[tile], q_rope[tile], local_latent, local_rope, local_mask[tile], scale
+            )
+            output[tile] = _merge_bank_lse(main, main_lse, local, local_lse)
+        else:
+            scores, latent = _torch_bank_scores(
+                q_latent[tile],
+                q_rope[tile],
+                torch.cat((sparse_latent, local_latent), dim=1),
+                torch.cat((sparse_rope, local_rope), dim=1),
+                torch.cat((sparse_mask[tile], local_mask[tile]), dim=1),
+                scale,
+            )
+            # Same-position entries from different passes are separate softmax terms.
+            output[tile] = torch.einsum("thk,tkd->thd", scores.softmax(dim=-1), latent)
     return output
 
 
@@ -196,6 +245,19 @@ class LoopKVCache(AscendMLAAttention):
         # The indexer can overwrite its work buffer before the second pass.
         self.saved_indices = indices.clone()
 
+    def _use_fused_decode(self, metadata: AscendSFAMetadata, q_latent: torch.Tensor, q_rope: torch.Tensor) -> bool:
+        # Ascend C8 keeps continuous scales. The reference allows fused decode
+        # for those scales without the power-of-two path's head/token cutoff.
+        return (
+            get_ascend_config().ascend_fusion_config.fusion_ops_two_bank_mla
+            and self.impl.enable_sparse_sfa_c8
+            and metadata.attn_state in (AscendAttentionState.DecodeOnly, AscendAttentionState.SpecDecoding)
+            and not metadata.pcp_has_global_prefill
+            and metadata.num_decode_tokens == metadata.num_actual_tokens
+            and q_latent.shape[-1] == _FUSED_DECODE_LATENT_DIM
+            and q_rope.shape[-1] == _FUSED_DECODE_ROPE_DIM
+        )
+
     def attend(self, hidden_states, main_cache, metadata, output):
         impl = self.impl
         num_tokens = metadata.num_actual_tokens
@@ -222,32 +284,42 @@ class LoopKVCache(AscendMLAAttention):
             output[input_tokens:].zero_()
             return output
         assert self.saved_indices is not None
-        kwargs = {"local_block_table": local_metadata.block_table}
-        attention = two_bank_mla
-        if impl.uses_packed_sfa_main_cache:
-            kwargs["quant_block_size"] = impl.sfa_qsfa_tile_size
-        if (
-            get_ascend_config().ascend_fusion_config.fusion_ops_two_bank_mla
-            and (not impl.uses_packed_sfa_main_cache or impl.enable_sparse_sfa_c8)
-            and 1 <= q_latent.shape[-1] <= LATENT_DIM_LIMIT
-            and 0 <= q_rope.shape[-1] <= ROPE_DIM_LIMIT
-        ):
+        q_latent, q_rope = q_latent[:num_tokens], q_rope[:num_tokens]
+        first_indices = self.saved_indices[:num_tokens]
+        quant_block_size = impl.sfa_qsfa_tile_size if impl.uses_packed_sfa_main_cache else None
+        if self._use_fused_decode(metadata, q_latent, q_rope):
             from vllm_ascend.ops.tilelang.two_bank_mla import two_bank_mla_tilelang
 
-            attention = two_bank_mla_tilelang
-        latent_output = attention(
-            q_latent[:num_tokens],
-            q_rope[:num_tokens],
-            main_cache,
-            self.kv_cache,
-            self.saved_indices[:num_tokens],
-            metadata.block_table,
-            metadata.query_start_loc,
-            metadata.seq_lens,
-            self.window,
-            impl.scale,
-            **kwargs,
-        )
+            latent_output = two_bank_mla_tilelang(
+                q_latent,
+                q_rope,
+                main_cache,
+                self.kv_cache,
+                first_indices,
+                metadata.block_table,
+                metadata.query_start_loc,
+                metadata.seq_lens,
+                self.window,
+                impl.scale,
+                local_block_table=local_metadata.block_table,
+                quant_block_size=quant_block_size,
+            )
+        else:
+            latent_output = two_bank_mla(
+                q_latent,
+                q_rope,
+                main_cache,
+                self.kv_cache,
+                first_indices,
+                metadata.block_table,
+                metadata.query_start_loc,
+                metadata.seq_lens,
+                self.window,
+                impl.scale,
+                local_block_table=local_metadata.block_table,
+                quant_block_size=quant_block_size,
+                separate_banks=True,
+            )
         if input_tokens > num_tokens:
             latent_output = torch.nn.functional.pad(latent_output, (0, 0, 0, 0, 0, input_tokens - num_tokens))
         impl._finalize_o_proj(impl._v_up_proj(latent_output), output[:input_tokens])
