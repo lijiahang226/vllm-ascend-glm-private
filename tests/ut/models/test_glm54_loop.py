@@ -10,19 +10,23 @@ from vllm_ascend.attention.sfa_v1 import AscendSFAImpl
 from vllm_ascend.models.glm54 import loop as loop_module
 from vllm_ascend.models.glm54.config import LoopConfig
 from vllm_ascend.models.glm54.loop import DampGate, interleaved_rope, mrope_axis_map, two_bank_mla
-from vllm_ascend.ops.tilelang.two_bank_mla import two_bank_mla_tilelang
+from vllm_ascend.ops.tilelang import two_bank_mla as tilelang_module
+from vllm_ascend.ops.tilelang.two_bank_mla import _use_pipelined_c8, two_bank_mla_tilelang
+from vllm_ascend.ops.tilelang.two_bank_mla_config import select_head_tile, select_split_count
 
 
 @pytest.mark.parametrize("use_prolog", [True, False], ids=["prolog", "native"])
-def test_loop2_preprocessing_writes_only_window_slots(monkeypatch, use_prolog):
-    backing = torch.zeros((3, 4, 1, 8), dtype=torch.uint8)
+@pytest.mark.parametrize("fused", [False, True], ids=["torch", "tilelang"])
+def test_loop2_preprocessing_writes_only_window_slots(monkeypatch, use_prolog, fused):
+    backing = torch.zeros((3, 4, 1, 32), dtype=torch.int8)
     backing[1].fill_(3)
     main_cache, window_cache = (backing.view_as(backing),), (backing.view_as(backing),)
     hidden_states = torch.zeros(3, 8)
-    query = torch.zeros(2, 1, 8)
+    query = torch.zeros(2, 1, 8, dtype=torch.bfloat16)
     weight_uk = torch.empty(1, 8, 8)
     main = SimpleNamespace(
         num_actual_tokens=2,
+        num_prefills=1,
         cos=torch.ones(3, 1, 1, 8),
         sin=torch.zeros(3, 1, 1, 8),
         slot_mapping=torch.tensor([4, 5, -1]),
@@ -33,8 +37,15 @@ def test_loop2_preprocessing_writes_only_window_slots(monkeypatch, use_prolog):
     window = SimpleNamespace(slot_mapping=torch.tensor([8, 9, -1]), block_table=torch.tensor([[2]]))
     context = SimpleNamespace(attn_metadata={"loop": window})
     monkeypatch.setattr(loop_module, "get_forward_context", lambda: context)
-    attention = Mock(return_value=query)
-    monkeypatch.setattr(loop_module, "two_bank_mla", attention)
+    reference = Mock(return_value=query)
+    tilelang = Mock(return_value=query)
+    monkeypatch.setattr(loop_module, "two_bank_mla", reference)
+    monkeypatch.setattr(tilelang_module, "two_bank_mla_tilelang", tilelang)
+    monkeypatch.setattr(
+        loop_module,
+        "get_ascend_config",
+        lambda: SimpleNamespace(ascend_fusion_config=SimpleNamespace(fusion_ops_two_bank_mla=fused)),
+    )
     impl = AscendSFAImpl.__new__(AscendSFAImpl)
     impl.pcp_enabled = False
     impl.kv_reuse_prolog_weight_uk = weight_uk if use_prolog else None
@@ -63,7 +74,7 @@ def test_loop2_preprocessing_writes_only_window_slots(monkeypatch, use_prolog):
         assert cache is window_cache
         assert attn_metadata is window
         torch.testing.assert_close(slots, window.slot_mapping[:2])
-        cache[0].view(-1, 8)[slots] = 7
+        cache[0].view(-1, backing.shape[-1])[slots] = 7
 
     def write_prolog(hidden, cache, cos, sin, slots, *, attn_metadata, weight_uk, use_indexer):
         assert hidden.shape[0] == cos.shape[0] == sin.shape[0] == 2
@@ -84,10 +95,14 @@ def test_loop2_preprocessing_writes_only_window_slots(monkeypatch, use_prolog):
     assert impl._store_packed_kv_cache.call_count == int(not use_prolog)
     impl._on_query_ready.assert_not_called()
     impl._on_kv_cache_written.assert_not_called()
+    attention, unused = (tilelang, reference) if fused else (reference, tilelang)
+    attention.assert_called_once()
+    unused.assert_not_called()
     args, kwargs = attention.call_args
     assert args[2] is main_cache and args[3] is window_cache
     torch.testing.assert_close(args[4], loop.saved_indices[:2])
     assert args[5] is main.block_table and kwargs["local_block_table"] is window.block_table
+    assert kwargs["quant_block_size"] == impl.sfa_qsfa_tile_size
     before[2, :2].fill_(7)
     torch.testing.assert_close(backing, before, rtol=0, atol=0)
 
@@ -338,3 +353,131 @@ def test_tilelang_empty_input_requires_no_compiler_or_device():
     output = two_bank_mla_tilelang(*inputs)
     assert output.shape == inputs[0].shape
     assert output.dtype == inputs[0].dtype
+
+
+@pytest.mark.parametrize("storage_dtype", [torch.float8_e4m3fn, torch.int8])
+@pytest.mark.parametrize("packed_banks", [(True, False), (False, True), (True, True)])
+@pytest.mark.parametrize("rope_dim", [0, 4])
+def test_independent_c8_banks_match_dequantized_reference(storage_dtype, packed_banks, rope_dim):
+    torch.manual_seed(43)
+    shape = (2, 3, 1)
+    dense, caches = [], []
+    for packed in packed_banks:
+        payload = torch.randint(-7, 8, (*shape, 8)).to(storage_dtype)
+        rope = torch.randn(*shape, rope_dim, dtype=torch.bfloat16)
+        scales = torch.rand(*shape, 2) + 0.1
+        latent = (payload.float().unflatten(-1, (2, 4)) * scales.unsqueeze(-1)).flatten(-2)
+        dense.append((latent, rope))
+        if packed:
+            raw = torch.cat((payload.view(torch.uint8), rope.view(torch.uint8), scales.view(torch.uint8)), dim=-1)
+            caches.append((raw.view(storage_dtype),))
+        else:
+            caches.append(dense[-1])
+    q = torch.randn(2, 3, 8, dtype=torch.bfloat16)
+    qr = torch.randn(2, 3, rope_dim, dtype=torch.bfloat16)
+    metadata = (
+        torch.tensor([[0, 3, -1], [1, 4, -1]], dtype=torch.int32),
+        torch.tensor([[1, 0]], dtype=torch.int32),
+        torch.tensor([0, 2], dtype=torch.int32),
+        torch.tensor([5], dtype=torch.int32),
+        3,
+        0.2,
+        torch.tensor([[0, 1]], dtype=torch.int32),
+    )
+    expected = two_bank_mla(q, qr, *dense, *metadata)
+    actual = two_bank_mla(q, qr, *caches, *metadata, quant_block_size=4)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("block_size", [None, 0, -1, 3, True])
+def test_tilelang_rejects_invalid_c8_blocks(block_size):
+    inputs = tilelang_inputs()
+    inputs[2] = (torch.empty(1, 4, 1, 24, dtype=torch.int8),)
+    with pytest.raises(ValueError, match="quant_block_size"):
+        two_bank_mla_tilelang(*inputs, quant_block_size=block_size)
+
+
+@pytest.mark.parametrize("channels,dtype", [(23, torch.int8), (24, torch.uint8)])
+def test_tilelang_rejects_incompatible_packed_cache(channels, dtype):
+    inputs = tilelang_inputs()
+    inputs[2] = (torch.empty(1, 4, 1, channels, dtype=dtype),)
+    with pytest.raises(ValueError, match="native packed SFA"):
+        two_bank_mla_tilelang(*inputs, quant_block_size=4)
+
+
+def test_tilelang_empty_c8_nope_requires_no_compiler():
+    inputs = tilelang_inputs()
+    inputs[0] = torch.empty(0, 129, 512, dtype=torch.bfloat16)
+    inputs[1] = torch.empty(0, 129, 0, dtype=torch.bfloat16)
+    inputs[2] = inputs[3] = (torch.empty(0, 7, 1, 528, dtype=torch.int8),)
+    inputs[4] = inputs[4][:0]
+    inputs[5] = inputs[5][:0, :0]
+    inputs[6] = torch.tensor([0], dtype=torch.int32)
+    inputs[7] = inputs[7][:0]
+    assert two_bank_mla_tilelang(*inputs, quant_block_size=128).shape == inputs[0].shape
+
+
+@pytest.mark.parametrize("packed", [False, True])
+def test_split_workspace_is_bounded_independently_of_prefill_size(packed):
+    for tokens in (1, 2, 3, 17, 31, 32, 33, 129, 8193):
+        for heads in (1, 8, 16, 17, 31, 33, 65, 129, 496, 512, 513):
+            for topk, window in ((0, 1), (33, 127), (2048, 128), (2049, 129)):
+                splits = select_split_count(tokens, heads, topk, window, packed)
+                assert 1 <= splits <= 32
+                if splits > 1:
+                    assert tokens * splits * heads * (512 + 2) * 4 < 2 * 1024**2
+
+
+@pytest.mark.parametrize(
+    "tokens,packed,expected",
+    [(1, True, 32), (3, True, 8), (15, True, 2), (16, True, 2), (33, True, 1), (1, False, 17)],
+)
+def test_split_variants_reuse_regular_batch_kernels(tokens, packed, expected):
+    assert select_split_count(tokens, 8, 2048, 128, packed) == expected
+
+
+@pytest.mark.parametrize(
+    "tokens,heads,both_packed,expected",
+    [(1, 64, True, 16), (16, 8, True, 16), (16, 64, True, 32), (256, 64, False, 16), (256, 64, True, 32)],
+)
+def test_wide_head_tiles_preserve_small_decode_and_split_workspace(tokens, heads, both_packed, expected):
+    assert select_head_tile(tokens, heads, both_packed) == expected
+    if expected == 32:
+        assert select_split_count(tokens, heads, 2048, 128, True) == 1
+
+
+@pytest.mark.parametrize(
+    "heads,latent_dim,rope_dim,dtype,layout,expected",
+    [
+        (64, 512, 64, torch.bfloat16, "dense", True),
+        (96, 128, 128, torch.bfloat16, "dense", True),
+        (65, 512, 64, torch.bfloat16, "dense", False),
+        (64, 511, 64, torch.bfloat16, "dense", False),
+        (64, 512, 0, torch.bfloat16, "dense", False),
+        (64, 512, 64, torch.float16, "dense", False),
+        (64, 512, 64, torch.bfloat16, "channels", False),
+        (64, 512, 64, torch.bfloat16, "heads", False),
+        (64, 512, 64, torch.bfloat16, "tokens", False),
+        (64, 512, 64, torch.bfloat16, "broadcast", False),
+        (64, 512, 64, torch.bfloat16, "offset", False),
+    ],
+)
+def test_pipelined_c8_requires_aligned_query_dma(heads, latent_dim, rope_dim, dtype, layout, expected):
+    q = torch.empty(33, heads, latent_dim, dtype=dtype)
+    qr = torch.empty(33, heads, rope_dim, dtype=dtype)
+    if layout == "channels":
+        q = torch.empty(33, heads, latent_dim * 2, dtype=dtype)[..., ::2]
+    elif layout == "heads":
+        q = torch.empty(33, heads, latent_dim + 1, dtype=dtype)[..., :latent_dim]
+    elif layout == "tokens":
+        q = torch.empty(33 * (heads * latent_dim + 1), dtype=dtype).as_strided(
+            (33, heads, latent_dim), (heads * latent_dim + 1, latent_dim, 1)
+        )
+    elif layout == "broadcast":
+        q = q[:, :1].expand(-1, heads, -1)
+    elif layout == "offset":
+        q = torch.empty(33, heads, latent_dim + 16, dtype=dtype)[..., 1 : latent_dim + 1]
+    assert _use_pipelined_c8(q, qr, 32, 1, ("fp8", "int8"), (True, True), 128) == expected
+    assert not _use_pipelined_c8(q, qr, 16, 2, ("fp8", "int8"), (True, True), 128)
+    assert not _use_pipelined_c8(q, qr, 32, 1, ("fp8", "c16"), (True, True), 128)
+    assert not _use_pipelined_c8(q, qr, 32, 1, ("fp8", "int8"), (True, False), 128)
