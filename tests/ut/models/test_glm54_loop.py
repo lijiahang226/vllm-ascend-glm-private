@@ -47,6 +47,7 @@ def test_loop2_preprocessing_writes_only_window_slots(monkeypatch, use_prolog, f
         lambda: SimpleNamespace(ascend_fusion_config=SimpleNamespace(fusion_ops_two_bank_mla=fused)),
     )
     impl = AscendSFAImpl.__new__(AscendSFAImpl)
+    impl.pcp_enabled = False
     impl.kv_reuse_prolog_weight_uk = weight_uk if use_prolog else None
     impl.enable_sparse_sfa_c8 = True
     impl.enable_sparse_sfa_turboquant = False

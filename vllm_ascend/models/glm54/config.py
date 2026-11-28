@@ -143,15 +143,8 @@ def validate_glm54_config(vllm_config):
     config = getattr(model, "hf_text_config", model.hf_config)
     loop = LoopConfig.from_hf_config(config)
     parallel = vllm_config.parallel_config
-    if any(
-        getattr(parallel, name) != 1
-        for name in (
-            "pipeline_parallel_size",
-            "prefill_context_parallel_size",
-            "decode_context_parallel_size",
-        )
-    ):
-        raise ValueError("GLM-5.4 currently requires PP=PCP=DCP=1")
+    if parallel.pipeline_parallel_size != 1 or parallel.decode_context_parallel_size != 1:
+        raise ValueError("GLM-5.4 currently requires PP=DCP=1")
     if config.num_attention_heads % parallel.tensor_parallel_size:
         raise ValueError("GLM-5.4 attention heads must be divisible by TP size")
     if not model.enforce_eager and vllm_config.compilation_config.cudagraph_mode != CUDAGraphMode.FULL_DECODE_ONLY:

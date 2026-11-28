@@ -8,6 +8,7 @@ from vllm.forward_context import get_forward_context
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.mla_v1 import AscendMLAAttention
+from vllm_ascend.attention.sfa_v1 import needs_pcp_kv_gather
 from vllm_ascend.models.glm54.cache_config import Glm54WindowCacheSpec
 from vllm_ascend.ops.tilelang.two_bank_mla_config import LATENT_DIM_LIMIT, ROPE_DIM_LIMIT
 
@@ -198,18 +199,29 @@ class LoopKVCache(AscendMLAAttention):
     def attend(self, hidden_states, main_cache, metadata, output):
         impl = self.impl
         num_tokens = metadata.num_actual_tokens
-        if num_tokens == 0:
+        gather_kv = impl.pcp_enabled and needs_pcp_kv_gather(metadata, impl.is_pcp_decode_sharded)
+        input_tokens = metadata.num_input_tokens if gather_kv else num_tokens
+        if input_tokens == 0:
             return output.zero_()
-        assert self.saved_indices is not None
         local_metadata = get_forward_context().attn_metadata[self.layer_name]
+        slots = (
+            impl._get_sfa_kv_slot_mapping(local_metadata) if gather_kv else local_metadata.slot_mapping[:input_tokens]
+        )
         q_latent, q_rope = impl.preprocess_kv_reuse(
-            hidden_states[:num_tokens],
-            metadata.cos[:num_tokens],
-            metadata.sin[:num_tokens],
+            hidden_states[:input_tokens],
+            metadata.cos[:input_tokens],
+            metadata.sin[:input_tokens],
             target_cache=self.kv_cache,
-            slot_mapping=local_metadata.slot_mapping[:num_tokens],
+            slot_mapping=slots,
             attn_metadata=local_metadata,
         )
+        impl._start_o_proj_weight_gather()
+        if num_tokens == 0:
+            latent_output = torch.zeros_like(q_latent)
+            impl._finalize_o_proj(impl._v_up_proj(latent_output), output[:input_tokens])
+            output[input_tokens:].zero_()
+            return output
+        assert self.saved_indices is not None
         kwargs = {"local_block_table": local_metadata.block_table}
         attention = two_bank_mla
         if impl.uses_packed_sfa_main_cache:
@@ -224,8 +236,8 @@ class LoopKVCache(AscendMLAAttention):
 
             attention = two_bank_mla_tilelang
         latent_output = attention(
-            q_latent,
-            q_rope,
+            q_latent[:num_tokens],
+            q_rope[:num_tokens],
             main_cache,
             self.kv_cache,
             self.saved_indices[:num_tokens],
@@ -236,7 +248,8 @@ class LoopKVCache(AscendMLAAttention):
             impl.scale,
             **kwargs,
         )
-        impl._start_o_proj_weight_gather()
-        impl._finalize_o_proj(impl._v_up_proj(latent_output), output[:num_tokens])
-        output[num_tokens:].zero_()
+        if input_tokens > num_tokens:
+            latent_output = torch.nn.functional.pad(latent_output, (0, 0, 0, 0, 0, input_tokens - num_tokens))
+        impl._finalize_o_proj(impl._v_up_proj(latent_output), output[:input_tokens])
+        output[input_tokens:].zero_()
         return output

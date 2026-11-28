@@ -53,15 +53,13 @@ def config():
     )
 
 
-@pytest.mark.parametrize("field", ["enforce_eager", "pp", "pcp", "dcp", "tp_heads", "quant", "mtp", "pd", "dtype"])
+@pytest.mark.parametrize("field", ["enforce_eager", "pp", "dcp", "tp_heads", "quant", "mtp", "pd", "dtype"])
 def test_unsupported_execution_is_rejected(field):
     value = config()
     if field == "enforce_eager":
         value.model_config.enforce_eager = False
     elif field == "pp":
         value.parallel_config.pipeline_parallel_size = 2
-    elif field == "pcp":
-        value.parallel_config.prefill_context_parallel_size = 2
     elif field == "dcp":
         value.parallel_config.decode_context_parallel_size = 2
     elif field == "tp_heads":
@@ -153,6 +151,7 @@ def test_loop_cache_owns_no_weights_and_has_a_separate_allocation_identity():
 
 def test_existing_sfa_routes_reuse_with_model_rope_without_overwriting_metadata():
     impl = AscendSFAImpl.__new__(AscendSFAImpl)
+    impl._parallel_o_proj = None
     cos, sin = torch.arange(4), torch.arange(4) + 10
     impl.position_rope = (cos, sin)
     metadata = SimpleNamespace(num_input_tokens=2, cos=None, sin=None)

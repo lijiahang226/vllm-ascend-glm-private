@@ -1712,16 +1712,21 @@ class AscendSFAImpl(MLAAttentionImpl):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Prepare the query and write KV for a pass that reuses saved Top-K."""
         if self.kv_reuse_prolog_weight_uk is not None:
+            gather_kv = self.pcp_enabled and needs_pcp_kv_gather(attn_metadata, self.is_pcp_decode_sharded)
+            fused_slots = attn_metadata.pcp_prolog_local_slots if gather_kv else slot_mapping
+            assert fused_slots is not None
             _, q_latent, q_rope, _ = self._sfa_preprocess_prolog_v3(
                 hidden_states,
                 target_cache,
                 cos,
                 sin,
-                slot_mapping,
+                fused_slots,
                 attn_metadata=attn_metadata,
                 weight_uk=self.kv_reuse_prolog_weight_uk,
                 use_indexer=False,
             )
+            if gather_kv:
+                self._sync_pcp_kv_cache(target_cache, attn_metadata)
             return q_latent, q_rope
 
         q_c, kv = self._project_native_qkv(hidden_states)
@@ -2337,8 +2342,6 @@ class AscendSFAImpl(MLAAttentionImpl):
                 cos, sin = self.position_rope
                 attn_metadata.cos = cos[: attn_metadata.num_input_tokens]
                 attn_metadata.sin = sin[: attn_metadata.num_input_tokens]
-            if self.kv_reuse_forward is not None:
-                return self.kv_reuse_forward(hidden_states, kv_cache, attn_metadata, output)
         if self._parallel_o_proj is None:
             return self._forward_impl(layer_name, hidden_states, kv_cache, attn_metadata, output)
         # A short prefill shard can look like decode locally. Preserve the
@@ -2364,6 +2367,10 @@ class AscendSFAImpl(MLAAttentionImpl):
         output: torch.Tensor | None = None,
     ) -> torch.Tensor:
         assert output is not None, "Output tensor must be provided."
+        if attn_metadata is not None and self.kv_reuse_forward is not None:
+            # The second loop pass needs the same PCP O-projection batch
+            # context as the first pass, including empty decode ranks.
+            return self.kv_reuse_forward(hidden_states, kv_cache, attn_metadata, output)
         if self.enable_sparse_sfa_turboquant:
             assert self.turboquant is not None
             # Build the transform tensors outside graph capture.
