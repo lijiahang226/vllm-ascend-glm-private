@@ -1158,6 +1158,30 @@ class TestQuantPrefixMapper(TestBase):
                     expected,
                 )
 
+    def test_glm54_mtp_uses_target_modelslim_description(self):
+        checkpoint_prefix = "model.language_model.layers.78.self_attn"
+        config = AscendModelSlimConfig(
+            {
+                f"{checkpoint_prefix}.q_a_proj.weight": "W8A8_DYNAMIC",
+                f"{checkpoint_prefix}.kv_a_proj_with_mqa.weight": "W8A8_DYNAMIC",
+                f"{checkpoint_prefix}.indexer.wq_b.weight": "W8A8_DYNAMIC",
+            }
+        )
+        config.apply_vllm_mapper(WeightsMapper(orig_to_new_prefix={"model.language_model.": "language_model.model."}))
+        config.packed_modules_mapping = {"fused_qkv_a_proj": ["q_a_proj", "kv_a_proj_with_mqa"]}
+
+        for projection in ("fused_qkv_a_proj", "indexer.wq_b"):
+            with self.subTest(projection=projection):
+                self.assertEqual(
+                    get_quant_type_for_layer(
+                        config.quant_description,
+                        f"model.layers.78.self_attn.{projection}",
+                        config.packed_modules_mapping,
+                        prefix_mapper=lambda name: config.quant_prefix_mapper("glm_loop_mtp", name),
+                    ),
+                    "W8A8_DYNAMIC",
+                )
+
     def test_non_gemma4_moe_experts_prefix_is_not_rewritten(self):
         config = AscendModelSlimConfig()
 
