@@ -8,7 +8,8 @@ import torch
 
 from vllm_ascend.attention import utils as attention_utils
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
-from vllm_ascend.attention.sfa_v1 import AscendSFAImpl
+from vllm_ascend.attention.context_parallel.sfa_cp import AscendSFADCPImpl
+from vllm_ascend.attention.sfa_v1 import AscendSFAImpl, AscendSFAMetadataBuilder
 from vllm_ascend.models.glm54 import loop as loop_module
 from vllm_ascend.models.glm54.config import LoopConfig
 from vllm_ascend.models.glm54.loop import DampGate, interleaved_rope, mrope_axis_map, two_bank_mla
@@ -84,6 +85,52 @@ def test_later_slot_dispatches_with_source_bank_and_its_own_metadata(monkeypatch
     assert main.cos is None and main.sin is None
     impl.kv_reuse_prolog_weight_uk = torch.empty(3)
     assert cache.impl.kv_reuse_prolog_weight_uk is impl.kv_reuse_prolog_weight_uk
+
+
+def test_later_slot_dcp_uses_owner_topk_and_live_window_positions(monkeypatch):
+    impl = AscendSFADCPImpl.__new__(AscendSFADCPImpl)
+    impl._parallel_o_proj = None
+    impl.pcp_enabled = False
+    impl.enable_sparse_sfa_c8 = False
+    impl.enable_sparse_sfa_turboquant = False
+    impl.topk_indices_buffer = torch.tensor([[5], [7], [-1]], dtype=torch.int32)
+    query = torch.ones(2, 1, 4)
+    impl.preprocess_kv_reuse = Mock(return_value=(query, query))
+    impl._start_o_proj_weight_gather = Mock()
+    impl._v_up_proj = lambda value: value.flatten(1)
+    impl._finalize_o_proj = lambda value, output: output.copy_(value)
+    impl._execute_sparse_flash_attention_process = Mock(return_value=(query * 2, torch.zeros(2, 1, 1)))
+    source = Mock(impl=impl, layer_name="model.layers.2.attn", kv_cache=(torch.empty(1),))
+    config = SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context={}))
+    cache = loop_module.LoopKVCache(source, "model.layers.4.attn", 3, config)
+    cache.kv_cache = (torch.empty(2),)
+    main = SimpleNamespace(num_actual_tokens=2, cum_query_lens=torch.tensor([2]), seq_lens=torch.tensor([130]))
+    window = SimpleNamespace(
+        num_input_tokens=2,
+        cos=torch.ones(2, 1, 1, 4),
+        sin=torch.zeros(2, 1, 1, 4),
+        slot_mapping=torch.tensor([8, 9]),
+        positions=torch.tensor([0, 129, 777]),
+        cum_query_lens=torch.tensor([2]),
+        seq_lens=torch.tensor([130]),
+    )
+    context = SimpleNamespace(attn_metadata={source.layer_name: main, cache.layer_name: window})
+    monkeypatch.setattr(loop_module, "get_forward_context", lambda: context)
+    window_attention = Mock(return_value=(query * 4, torch.zeros(1, 2, 1), torch.ones(1, 2, 1)))
+    monkeypatch.setattr(loop_module.DeviceOperator, "execute_sparse_flash_attention_process", window_attention)
+
+    output = torch.empty(2, 4)
+    cache.impl.forward(cache.layer_name, torch.ones(2, 4), cache.kv_cache, window, output)
+
+    assert cache.get_attn_backend().get_builder_cls() is AscendSFAMetadataBuilder
+    torch.testing.assert_close(output, torch.full_like(output, 3))
+    indexed_args, indexed_kwargs = impl._execute_sparse_flash_attention_process.call_args
+    assert indexed_args[2] is source.kv_cache and indexed_kwargs["return_lse"]
+    torch.testing.assert_close(indexed_args[3], torch.tensor([[[5]], [[7]]], dtype=torch.int32))
+    window_args, window_kwargs = window_attention.call_args
+    assert window_args[3] is cache.kv_cache and window_args[5] is window
+    assert window_kwargs == {"sparse_mode": 0, "return_lse": True}
+    torch.testing.assert_close(window_args[4], torch.tensor([[[0, -1, -1]], [[129, 128, 127]]], dtype=torch.int32))
 
 
 @pytest.mark.parametrize("use_prolog", [True, False], ids=["prolog", "native"])
@@ -327,6 +374,29 @@ def test_split_lse_treats_empty_banks_and_padded_rows_as_absent(attention_update
         separate_banks=True,
     )
     torch.testing.assert_close(merged.flatten(), torch.tensor([4, 6, 0], dtype=torch.bfloat16))
+
+
+def test_dcp_bank_merge_matches_union():
+    torch.manual_seed(29)
+    scores = torch.randn(2, 9) * 30
+    values = torch.randn(9, 5)
+    left, right = scores[:, :4], scores[:, 4:]
+    merged = loop_module.merge_bank_attention(
+        left.softmax(-1) @ values[:4],
+        left.logsumexp(-1, keepdim=True),
+        right.softmax(-1) @ values[4:],
+        right.logsumexp(-1, keepdim=True),
+    )
+    torch.testing.assert_close(merged, scores.softmax(-1) @ values)
+
+
+def test_dcp_bank_merge_handles_empty_graph_rows():
+    indexed = torch.tensor([2, torch.nan, torch.nan], dtype=torch.bfloat16).view(3, 1, 1)
+    window = torch.tensor([torch.nan, 6, torch.nan], dtype=torch.bfloat16).view(3, 1, 1)
+    indexed_lse = torch.tensor([0, -torch.inf, -torch.inf]).view(3, 1, 1)
+    window_lse = torch.tensor([-torch.inf, 0, -torch.inf]).view(3, 1, 1)
+    merged = loop_module.merge_bank_attention(indexed, indexed_lse, window, window_lse)
+    torch.testing.assert_close(merged.flatten(), torch.tensor([2, 6, 0], dtype=torch.bfloat16))
 
 
 def test_empty_queries():

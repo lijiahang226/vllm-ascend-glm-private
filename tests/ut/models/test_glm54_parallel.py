@@ -13,14 +13,24 @@ from vllm_ascend.models.glm54.config import LoopConfig, validate_glm54_config
 from vllm_ascend.models.glm54.loop import LoopKVCache
 
 
+@pytest.mark.parametrize("dcp_size", [1, 8])
+def test_dp8_allows_decode_context_parallelism_with_expert_parallel(dcp_size):
+    value = config()
+    value.parallel_config.data_parallel_size = 8
+    value.parallel_config.tensor_parallel_size = 8
+    value.parallel_config.decode_context_parallel_size = dcp_size
+    value.parallel_config.enable_expert_parallel = True
+    assert validate_glm54_config(value) == LoopConfig(2, 4, 128)
+
+
 def test_pcp8_dp2_config_keeps_pp_and_dcp_guards():
     value = config()
     value.parallel_config.prefill_context_parallel_size = 8
     value.parallel_config.data_parallel_size = 2
     assert validate_glm54_config(value) == LoopConfig(2, 4, 128)
-    for field in ("pipeline_parallel_size", "decode_context_parallel_size"):
+    for field, message in (("pipeline_parallel_size", "PP=1"), ("decode_context_parallel_size", "DCP=1 with PCP")):
         setattr(value.parallel_config, field, 2)
-        with pytest.raises(ValueError, match="PP=DCP=1"):
+        with pytest.raises(ValueError, match=message):
             validate_glm54_config(value)
         setattr(value.parallel_config, field, 1)
 
