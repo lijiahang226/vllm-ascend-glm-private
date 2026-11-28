@@ -1,12 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 
+from inspect import signature
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
 
+import pytest
 import torch
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
+from vllm.v1.worker.gpu import block_table as gpu_block_table
 from vllm.v1.worker.gpu.block_table import BlockTables
 
 from vllm_ascend.worker.v2.block_table import AscendBlockTables
@@ -119,6 +122,35 @@ def test_init_forwards_single_group_slot_mapping_enabled():
     ):
         AscendBlockTables([4], 2, 8, [4], torch.device("cpu"), slot_mapping_enabled=[True])
     assert seen["kwargs"]["slot_mapping_enabled"] == [True]
+
+
+@pytest.mark.skipif(
+    "num_computed_tokens" not in signature(BlockTables.gather_block_tables).parameters, reason="legacy block table"
+)
+@pytest.mark.parametrize(("cp_size", "expected_reach"), [(1, [0, 5]), (2, [0, 0])])
+def test_sliding_window_reach_reaches_native_gather(monkeypatch, cp_size, expected_reach):
+    # Only substitute accelerator storage and the kernel launch. The parent
+    # constructor, layout tensors and public gather method all run normally.
+    def cpu_storage(size, dtype, device=None):
+        tensor = torch.zeros(size, dtype=dtype, device="cpu")
+        return SimpleNamespace(gpu=tensor, copy_to_uva=MagicMock(return_value=tensor))
+
+    monkeypatch.setattr(gpu_block_table, "StagedWriteTensor", cpu_storage)
+    monkeypatch.setattr(gpu_block_table, "UvaBackedTensor", cpu_storage)
+    monkeypatch.setattr(gpu_block_table, "FusedStagedWriter", MagicMock())
+    kernel = MagicMock()
+    monkeypatch.setattr(gpu_block_table, "_gather_block_tables_kernel", kernel)
+    tables = AscendBlockTables([4, 8], 2, 32, [8, 4], torch.device("cpu"), cp_size=cp_size, sliding_window_reach=[0, 5])
+    # At position 13 the block [0, 8) falls entirely below a five-token reach.
+    computed = torch.tensor([12, 13], dtype=torch.int32)
+    tables.gather_block_tables(torch.tensor([1, 0], dtype=torch.int32), 2, num_computed_tokens=computed)
+
+    launched = kernel.__getitem__.return_value.call_args
+    assert tables.sliding_window_reach.tolist() == expected_reach
+    assert launched.kwargs["MASK_SLIDING_WINDOW"] is (cp_size == 1)
+    assert launched.args[7] is (computed if cp_size == 1 else tables.sliding_window_reach)
+    assert launched.args[8] is tables.sliding_window_reach
+    assert launched.args[9].tolist() == [4, 8]
 
 
 def _make_uninitialized_tables():
