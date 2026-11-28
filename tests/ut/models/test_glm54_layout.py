@@ -55,3 +55,29 @@ def test_quantization_exclusions_expand_shared_slots_and_restore_physical_draft_
     expand_glm54_config(config)
     assert config.quantization_config == expanded
     assert map_quantization_layers(expanded, layout, expand=False) == original
+
+
+def test_mtp_quantization_exclusions_do_not_alias_target_slots():
+    original = {
+        "ignored_layers": ["model.layers.78.enorm"],
+        "modules_to_not_convert": ["model.layers.50.self_attn.o_proj", "model.layers.78.self_attn.o_proj"],
+    }
+    config = SimpleNamespace(
+        num_hidden_layers=78,
+        loop_prelude_layers=26,
+        loop_layers=28,
+        loop_cycles=2,
+        quantization_config=original,
+    )
+    layout = expand_glm54_config(config)
+    expanded = config.quantization_config
+    # Target slot 78 repeats physical layer 50; physical layer 78 is the first MTP layer.
+    assert expanded == {
+        "ignored_layers": ["model.layers.106.enorm"],
+        "modules_to_not_convert": [
+            "model.layers.50.self_attn.o_proj",
+            "model.layers.78.self_attn.o_proj",
+            "model.layers.106.self_attn.o_proj",
+        ],
+    }
+    assert map_quantization_layers(expanded, layout, expand=False) == original
