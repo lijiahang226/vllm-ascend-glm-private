@@ -500,8 +500,9 @@ def two_bank_mla_kernel(
                     k_l0 = T.alloc_l0b((key_tile, qk_panel), compute_dtype)
                     p_l0 = T.alloc_l0a((head_tile, key_tile), compute_dtype)
                     v_l0 = T.alloc_l0b((key_tile, VALUE_PANEL), compute_dtype)
-                    p_low_l0 = T.alloc_l0a((head_tile, key_tile) if compensated else (1, 1), compute_dtype)
-                    v_low_l0 = T.alloc_l0b((key_tile, VALUE_PANEL) if compensated else (1, 1), compute_dtype)
+                    if compensated:
+                        p_low_l0 = T.alloc_l0a((head_tile, key_tile), compute_dtype)
+                        v_low_l0 = T.alloc_l0b((key_tile, VALUE_PANEL), compute_dtype)
                     score_l0 = T.alloc_l0c((head_tile, key_tile), "float32")
                     value_l0 = T.alloc_l0c((head_tile, VALUE_PANEL), "float32")
                     q_ub = T.alloc_shared((rows + 1, QK_PANEL if pipelined else q_width), compute_dtype)
@@ -563,7 +564,7 @@ def two_bank_mla_kernel(
                                 k_l0: 1 if compensated else 2,
                                 v_l0: 1,
                                 value_l0: 1 if compensated else 2,
-                                partial: 1 if compensated else 2,
+                                partial: 2,
                                 mask: 2,
                                 pages: 2,
                                 offsets: 2,

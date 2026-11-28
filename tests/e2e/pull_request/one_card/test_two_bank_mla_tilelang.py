@@ -70,6 +70,9 @@ def make_bank(pages, page_size, latent_dim, rope_dim, storage_dtype, strided):
         (torch.float8_e4m3fn, torch.int8, 96, 512, 64, False, [33, 0, 1], True),
         (torch.int8, torch.int8, 128, 512, 64, False, [33, 0, 1], True),
         (torch.float8_e4m3fn, torch.int8, 64, 512, 64, False, [33, 0, 1], True),
+        (torch.float8_e4m3fn, torch.float8_e4m3fn, 64, 512, 64, False, [3, 0, 1], True),
+        (torch.int8, torch.int8, 64, 512, 64, False, [3, 0, 1], True),
+        (torch.float8_e4m3fn, torch.int8, 64, 512, 64, False, [3, 0, 1], True),
     ],
 )
 def test_two_bank_c8_and_c16_graph_replay(
