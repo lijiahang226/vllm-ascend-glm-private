@@ -74,7 +74,8 @@ def test_config_keeps_physical_layer_count_and_checkpoint_hyperparameters():
     assert config.text_config.model_type == "glm_loop_text"
 
 
-def test_checkpoint_loader_maps_cycle_gates_once_and_keeps_coda_physical_numbers():
+@pytest.fixture
+def checkpoint_language_model():
     model = Glm54ForCausalLM.__new__(Glm54ForCausalLM)
     nn.Module.__init__(model)
     model.config = SimpleNamespace(num_hidden_layers=3)
@@ -83,6 +84,12 @@ def test_checkpoint_loader_maps_cycle_gates_once_and_keeps_coda_physical_numbers
     for gate in model.model.damp_gates:
         gate.proj = nn.Linear(4, 1)
     model.model.layers = nn.ModuleList(nn.Linear(4, 4, bias=False) for _ in range(3))
+    model.make_empty_intermediate_tensors = Mock()
+    return model
+
+
+def test_checkpoint_loader_maps_cycle_gates_once_and_keeps_coda_physical_numbers(checkpoint_language_model):
+    model = checkpoint_language_model
     weights = [
         ("model.language_model.layers.2.weight", torch.full((4, 4), 7.0)),
         ("model.language_model.layers.3.enorm.weight", torch.ones(4)),
@@ -105,7 +112,8 @@ def test_checkpoint_loader_maps_cycle_gates_once_and_keeps_coda_physical_numbers
         model.load_weights(iter(weights[:-1]))
 
 
-def test_multimodal_wrapper_keeps_vision_dimensions_and_disables_clamping(monkeypatch):
+@pytest.fixture
+def checkpoint_multimodal_model(monkeypatch, checkpoint_language_model):
     config = Glm54Config(
         text_config={"hidden_size": 6144}, vision_config={"depth": 24, "hidden_size": 1024, "rms_norm_eps": 1e-5}
     )
@@ -113,12 +121,10 @@ def test_multimodal_wrapper_keeps_vision_dimensions_and_disables_clamping(monkey
     monkeypatch.setattr(cls, "_mark_tower_model", lambda *args: nullcontext())
     monkeypatch.setattr(cls, "_mark_language_model", lambda *args: nullcontext())
     monkeypatch.setattr(cls, "set_moe_parameters", lambda self: None)
-    tower = Mock(return_value=nn.Identity())
+    tower = Mock(return_value=nn.Linear(4, 1, bias=False))
     monkeypatch.setattr(multimodal, "Glm5NextVisionTransformer", tower)
     monkeypatch.setattr(multimodal, "build_mm_input_norm", lambda _: nn.Identity())
-    language = nn.Module()
-    language.make_empty_intermediate_tensors = Mock()
-    monkeypatch.setattr(multimodal, "init_vllm_registered_model", lambda **kwargs: language)
+    monkeypatch.setattr(multimodal, "init_vllm_registered_model", lambda **kwargs: checkpoint_language_model)
     value = SimpleNamespace(
         model_config=SimpleNamespace(
             hf_config=config,
@@ -128,11 +134,41 @@ def test_multimodal_wrapper_keeps_vision_dimensions_and_disables_clamping(monkey
             ),
         )
     )
-    cls(vllm_config=value)
+    return cls(vllm_config=value), tower, config
+
+
+def test_multimodal_wrapper_keeps_vision_dimensions_and_disables_clamping(checkpoint_multimodal_model):
+    _, tower, config = checkpoint_multimodal_model
     assert tower.call_args.args == (config.text_config, config.vision_config)
     assert tower.call_args.kwargs["apply_swiglu_limit"] is False
     assert tower.call_args.kwargs["norm_eps"] == 1e-5
     assert config.vision_config.depth == 24
+
+
+def test_multimodal_loader_checks_cycle_gates_after_interleaved_weight_groups(checkpoint_multimodal_model):
+    model, _, _ = checkpoint_multimodal_model
+    weights = [
+        ("loop_region_gate_1_0.weight", torch.full((1, 4), 2.0)),
+        ("loop_region_gate_1_0.bias", torch.tensor([0.25])),
+        ("model.visual.weight", torch.full((1, 4), 4.0)),
+        ("loop_region_gate_1_1.weight", torch.full((1, 4), 3.0)),
+        ("loop_region_gate_1_1.bias", torch.tensor([1.25])),
+    ]
+    loaded = model.load_weights(iter(weights))
+    assert loaded == {
+        "visual.weight",
+        *(
+            f"language_model.model.damp_gates.{cycle}.proj.{parameter}"
+            for cycle in range(2)
+            for parameter in ("weight", "bias")
+        ),
+    }
+    assert torch.all(model.visual.weight == 4)
+    for cycle, gate in enumerate(model.language_model.model.damp_gates):
+        assert torch.all(gate.proj.weight == cycle + 2)
+        assert gate.proj.bias[0] == cycle + 0.25
+    with pytest.raises(ValueError, match=r"missing cycle gate tensors.*damp_gates\.1\.proj\.bias"):
+        model.load_weights(iter(weights[:-1]))
 
 
 def test_config_registration_loads_nested_checkpoint_types(tmp_path):

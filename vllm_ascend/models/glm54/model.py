@@ -90,8 +90,17 @@ class Glm54Model(DeepseekV2Model):
                 impl.position_rope = None
 
 
+def check_cycle_gate_weights(loaded: set[str], prefix: str = "") -> None:
+    required = {
+        f"{prefix}model.damp_gates.{cycle}.proj.{parameter}" for cycle in range(2) for parameter in ("weight", "bias")
+    }
+    if missing := required - loaded:
+        raise ValueError(f"GLM-5.4 checkpoint is missing cycle gate tensors: {sorted(missing)}")
+
+
 class Glm54ForCausalLM(AscendGlmMoeDsaForCausalLM, SupportsMRoPE):
     model_cls = Glm54Model
+    validate_gate_weights_on_load = True
 
     def get_mrope_input_positions(self, input_tokens, mm_features):
         if mm_features:
@@ -112,11 +121,8 @@ class Glm54ForCausalLM(AscendGlmMoeDsaForCausalLM, SupportsMRoPE):
                 yield name.replace(".self_attn.indexers_proj.", ".self_attn.indexer.weights_proj."), tensor
 
         loaded = super().load_weights(physical_weights())
-        required = {
-            f"model.damp_gates.{cycle}.proj.{parameter}" for cycle in range(2) for parameter in ("weight", "bias")
-        }
-        if missing := required - loaded:
-            raise ValueError(f"GLM-5.4 checkpoint is missing cycle gate tensors: {sorted(missing)}")
+        if self.validate_gate_weights_on_load:
+            check_cycle_gate_weights(loaded)
         return loaded
 
 
