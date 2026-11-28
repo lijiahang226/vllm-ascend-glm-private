@@ -85,6 +85,7 @@ from vllm_ascend.quantization.methods import (
 )
 from vllm_ascend.quantization.methods.kv_cache.turboquant import TURBOQUANT_CACHE_DTYPE
 from vllm_ascend.quantization.methods.kv_cache.turboquant.latent import TurboQuantLatent
+from vllm_ascend.quantization.methods.w8a8.fp8_block import AscendFp8BlockLinearMethod
 from vllm_ascend.utils import (
     ACL_FORMAT_FRACTAL_ND,
     ACL_FORMAT_FRACTAL_NZ,
@@ -871,6 +872,8 @@ class AscendSFAImpl(MLAAttentionImpl):
     o_proj_full_pools: ClassVar[dict[Any, torch.Tensor]] = {}
     o_proj_weight_switch_pool_key = "sfa_pcp_o_proj"
     force_native_preprocess: bool = False
+    has_kv_reuse_cache: bool = False
+    kv_reuse_prolog_weight_uk: torch.Tensor | None = None
     position_rope: tuple[torch.Tensor, torch.Tensor] | None = None
     on_topk_selected: Callable[[torch.Tensor], None] | None = None
     kv_reuse_forward: (
@@ -1133,9 +1136,13 @@ class AscendSFAImpl(MLAAttentionImpl):
         self.preprocess_type = self._resolve_preprocess_type(act_dtype)
 
         if self.preprocess_type == PreprocessType.NATIVE:
+            if self.has_kv_reuse_cache:
+                self._prepare_kv_reuse_prolog()
             self.W_UK_T = maybe_trans_nz(self.W_UK_T)
 
-        if self.preprocess_type == PreprocessType.PROLOG_V3 and self.enable_sparse_sfa_c8:
+        if (
+            self.preprocess_type == PreprocessType.PROLOG_V3 or self.kv_reuse_prolog_weight_uk is not None
+        ) and self.enable_sparse_sfa_c8:
             if self.sfa_qsfa_kr_cache_dummy is None:
                 self.sfa_qsfa_kr_cache_dummy = torch.empty(
                     0,
@@ -1175,6 +1182,28 @@ class AscendSFAImpl(MLAAttentionImpl):
     @staticmethod
     def _get_layer_quant_method(layer: torch.nn.Module | None):
         return getattr(getattr(layer, "quant_method", None), "quant_method", None)
+
+    def _prepare_kv_reuse_prolog(self) -> None:
+        self.kv_reuse_prolog_weight_uk = None
+        if (
+            type(self) is not AscendSFAImpl
+            or not hasattr(torch_npu, "npu_mla_prolog_v3")
+            or self.enable_sparse_sfa_turboquant
+            or self.q_a_layernorm is None
+            or self.kv_a_layernorm is None
+            or getattr(self.q_proj, "_chunk_size", 0)
+        ):
+            return
+        for layer in (self.fused_qkv_a_proj, self.q_proj):
+            method = self._get_layer_quant_method(layer)
+            if isinstance(method, AscendFp8BlockLinearMethod) and method.use_mxfp8:
+                method = method.mxfp8_method
+            if type(method) is not AscendW8A8MXFP8DynamicLinearMethod:
+                return
+
+        self._quant_type = AscendW8A8MXFP8DynamicLinearMethod
+        self._process_weights_for_fused_prolog_v3(keep_native=True)
+        self.kv_reuse_prolog_weight_uk = self.W_UK_T
 
     def _resolve_preprocess_type(self, act_dtype: torch.dtype) -> PreprocessType:
         quant_method = self._get_layer_quant_method(self.fused_qkv_a_proj)
@@ -1279,7 +1308,7 @@ class AscendSFAImpl(MLAAttentionImpl):
             reasons.append("NoPE PROLOG_V3 does not support PCP/DCP.")
         return reasons
 
-    def _process_weights_for_fused_prolog_v3(self) -> None:
+    def _process_weights_for_fused_prolog_v3(self, *, keep_native: bool = False) -> None:
         assert self.fused_qkv_a_proj is not None
         assert self.q_proj is not None
 
@@ -1297,12 +1326,16 @@ class AscendSFAImpl(MLAAttentionImpl):
             self.fused_qkv_a_proj.weight.data = self.fused_qkv_a_proj.weight.data.T
 
         fused_weight = self.fused_qkv_a_proj.weight.data
-        if qt is AscendW8A8DynamicLinearMethod and self.enable_sparse_sfa_c8 and self.c8_cache_dtype == torch.int8:
-            # Slice logical ND weights to avoid unsupported INT8 NZ TransData.
+        if keep_native or (
+            qt is AscendW8A8DynamicLinearMethod and self.enable_sparse_sfa_c8 and self.c8_cache_dtype == torch.int8
+        ):
+            # Native matmuls can retain NZ weights. Slice the logical ND matrix for Prolog.
             fused_weight = torch_npu.npu_format_cast(fused_weight, ACL_FORMAT_FRACTAL_ND)
         weight_dq = fused_weight[..., : self.q_lora_rank].contiguous()
         weight_dkv_kr = fused_weight[..., self.q_lora_rank :].contiguous()
-        if qt is not None:
+        if keep_native:
+            weight_uq_qr = torch_npu.npu_format_cast(self.q_proj.weight.data, ACL_FORMAT_FRACTAL_ND)
+        elif qt is not None:
             weight_uq_qr = self.q_proj.weight.data.contiguous()
         else:
             weight_uq_qr = self.q_proj.weight.data.T.contiguous()
@@ -1338,6 +1371,7 @@ class AscendSFAImpl(MLAAttentionImpl):
         # breaks the next layerwise reload, so RL keeps them.
         if (
             self.is_kv_consumer
+            and not keep_native
             and not self.rl_weight_update_enabled
             and not getattr(self, "_nope_native_indexer_query", False)
         ):
@@ -1675,6 +1709,8 @@ class AscendSFAImpl(MLAAttentionImpl):
         slot_mapping: torch.Tensor,
         *,
         attn_metadata: M | None = None,
+        weight_uk: torch.Tensor | None = None,
+        use_indexer: bool = True,
     ) -> tuple[
         torch.Tensor,
         torch.Tensor,
@@ -1696,13 +1732,13 @@ class AscendSFAImpl(MLAAttentionImpl):
         common: dict[str, Any] = dict(
             weight_dq=self.weight_dq,
             weight_uq_qr=self.weight_uq_qr,
-            weight_uk=self.W_UK_T,
+            weight_uk=self.W_UK_T if weight_uk is None else weight_uk,
             weight_dkv_kr=self.weight_dkv_kr,
             rmsnorm_gamma_cq=self.q_a_layernorm.weight.data,
             rmsnorm_gamma_ckv=self.kv_a_layernorm.weight.data,
             rmsnorm_epsilon_cq=self.q_a_layernorm.variance_epsilon,
             rmsnorm_epsilon_ckv=self.kv_a_layernorm.variance_epsilon,
-            query_norm_flag=self.has_indexer and not getattr(self, "_nope_native_indexer_query", False),
+            query_norm_flag=use_indexer and self.has_indexer and not getattr(self, "_nope_native_indexer_query", False),
             qc_qr_scale=1.0,
             kc_scale=1.0,
             cache_mode="PA_BSND",
@@ -1784,6 +1820,8 @@ class AscendSFAImpl(MLAAttentionImpl):
         ql_nope = ql_nope.view(-1, num_h, self.kv_lora_rank)
         q_pe = q_pe.view(hidden_states.shape[0], num_h, self.qk_rope_head_dim)
 
+        if not use_indexer:
+            return hidden_states, ql_nope, q_pe, None
         if getattr(self, "_nope_native_indexer_query", False):
             # KPool consumes the original BF16 query; Prolog's INT8 query would change its top-k inputs.
             assert self.fused_qkv_a_proj is not None

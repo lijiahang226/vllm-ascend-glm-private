@@ -21,6 +21,7 @@ class LoopKVCache(AscendMLAAttention):
         self.layer_name = prefix
         self.kv_cache = torch.tensor([])
         self.impl = source.impl
+        self.impl.has_kv_reuse_cache = True
         self.window = window
         self.saved_indices: torch.Tensor | None = None
         context = vllm_config.compilation_config.static_forward_context
@@ -67,15 +68,28 @@ class LoopKVCache(AscendMLAAttention):
             return output.zero_()
         assert self.saved_indices is not None
         local_metadata = get_forward_context().attn_metadata[self.layer_name]
-        q_c, kv = impl._project_native_qkv(hidden_states[:num_tokens])
+        hidden_states = hidden_states[:num_tokens]
         cos, sin = metadata.cos[:num_tokens], metadata.sin[:num_tokens]
         slots = local_metadata.slot_mapping[:num_tokens]
-        kv_components = impl.exec_kv(kv, cos, sin, self.kv_cache, slots, local_metadata)
-        if impl.uses_packed_sfa_main_cache:
-            k_rope, k_latent, scales = kv_components
-            impl._store_packed_kv_cache(k_rope, k_latent, scales, self.kv_cache, slots, local_metadata)
-        q_latent, q_rope = impl._q_proj_and_k_up_proj(q_c)
-        q_rope = impl.rope_single(q_rope, cos, sin)
+        if impl.kv_reuse_prolog_weight_uk is not None:
+            _, q_latent, q_rope, _ = impl._sfa_preprocess_prolog_v3(
+                hidden_states,
+                self.kv_cache,
+                cos,
+                sin,
+                slots,
+                attn_metadata=local_metadata,
+                weight_uk=impl.kv_reuse_prolog_weight_uk,
+                use_indexer=False,
+            )
+        else:
+            q_c, kv = impl._project_native_qkv(hidden_states)
+            kv_components = impl.exec_kv(kv, cos, sin, self.kv_cache, slots, local_metadata)
+            if impl.uses_packed_sfa_main_cache:
+                k_rope, k_latent, scales = kv_components
+                impl._store_packed_kv_cache(k_rope, k_latent, scales, self.kv_cache, slots, local_metadata)
+            q_latent, q_rope = impl._q_proj_and_k_up_proj(q_c)
+            q_rope = impl.rope_single(q_rope, cos, sin)
         kwargs = {"local_block_table": local_metadata.block_table}
         attention = two_bank_mla
         if impl.uses_packed_sfa_main_cache:

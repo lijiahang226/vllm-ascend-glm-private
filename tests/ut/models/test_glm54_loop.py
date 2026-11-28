@@ -1,12 +1,66 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
 
+from vllm_ascend.models.glm54 import kv_cache
 from vllm_ascend.models.glm54.loop import DampGate, LoopConfig, interleaved_rope, mrope_axis_map, two_bank_mla
 from vllm_ascend.ops.tilelang.two_bank_mla import two_bank_mla_tilelang
+
+
+def test_loop2_prolog_writes_only_window_slots(monkeypatch):
+    backing = torch.zeros((3, 4, 1, 8), dtype=torch.uint8)
+    backing[1].fill_(3)
+    main_cache, window_cache = (backing.view_as(backing),), (backing.view_as(backing),)
+    hidden_states = torch.zeros(3, 8)
+    query = torch.zeros(2, 1, 8)
+    weight_uk = torch.empty(1, 8, 8)
+    main = SimpleNamespace(
+        num_actual_tokens=2,
+        cos=torch.ones(3, 1, 1, 8),
+        sin=torch.zeros(3, 1, 1, 8),
+        slot_mapping=torch.tensor([4, 5, -1]),
+        block_table=torch.tensor([[1]]),
+        query_start_loc=torch.tensor([0, 2]),
+        seq_lens=torch.tensor([2]),
+    )
+    window = SimpleNamespace(slot_mapping=torch.tensor([8, 9, -1]), block_table=torch.tensor([[2]]))
+    context = SimpleNamespace(attn_metadata={"loop": window})
+    monkeypatch.setattr(kv_cache, "get_forward_context", lambda: context)
+    attention = Mock(return_value=query)
+    monkeypatch.setattr(kv_cache, "two_bank_mla", attention)
+    impl = Mock(kv_reuse_prolog_weight_uk=weight_uk, uses_packed_sfa_main_cache=True, sfa_qsfa_tile_size=4)
+    source = Mock(impl=impl)
+    config = SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context={}))
+    loop = kv_cache.LoopKVCache(source, "loop", 128, config)
+    loop.kv_cache = window_cache
+    loop.save_topk(torch.tensor([[[0]], [[1]], [[-1]]]))
+    before = backing.clone()
+
+    def write_prolog(hidden, cache, cos, sin, slots, *, attn_metadata, weight_uk, use_indexer):
+        assert hidden.shape[0] == cos.shape[0] == sin.shape[0] == 2
+        assert cache is window_cache
+        assert attn_metadata is window and weight_uk is impl.kv_reuse_prolog_weight_uk
+        assert use_indexer is False
+        torch.testing.assert_close(slots, window.slot_mapping[:2])
+        cache[0].view(-1, 8)[slots] = 7
+        return hidden, query, query, None
+
+    impl._sfa_preprocess_prolog_v3.side_effect = write_prolog
+    loop.attend(hidden_states, main_cache, main, torch.zeros(3, 8))
+    impl._sfa_preprocess_prolog_v3.assert_called_once()
+    impl._project_native_qkv.assert_not_called()
+    impl.exec_kv.assert_not_called()
+    impl._store_packed_kv_cache.assert_not_called()
+    args, kwargs = attention.call_args
+    assert args[2] is main_cache and args[3] is window_cache
+    torch.testing.assert_close(args[4], loop.saved_indices[:2])
+    assert args[5] is main.block_table and kwargs["local_block_table"] is window.block_table
+    before[2, :2].fill_(7)
+    torch.testing.assert_close(backing, before, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("window", [1, 3, 128])
