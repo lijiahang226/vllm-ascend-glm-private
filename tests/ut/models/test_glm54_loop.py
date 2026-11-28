@@ -401,7 +401,7 @@ def test_physical_loop_layout_from_full_checkpoint():
         LoopConfig.from_hf_config(config)
 
 
-def test_mrope_interleaves_three_axes_and_reduces_to_text_rope():
+def test_mrope_matches_ascend_rotary_layout_and_reduces_to_text_rope():
     expected_axes = [0, 1, 2] * 8 + [1, 1, 2, 1, 1, 2, 2, 2]
     assert mrope_axis_map([8, 12, 12]) == expected_axes
     axes = torch.tensor(expected_axes)
@@ -409,12 +409,16 @@ def test_mrope_interleaves_three_axes_and_reduces_to_text_rope():
     positions = torch.tensor([[3, 4], [7, 9], [11, 15]])
     cos, sin = interleaved_rope(positions, frequency, axes, torch.float32)
     expected_angles = torch.stack([positions[axis] * frequency[column] for column, axis in enumerate(axes)], dim=1)
-    torch.testing.assert_close(cos[:, 0, 0, ::2], expected_angles.cos())
-    torch.testing.assert_close(sin[:, 0, 0, 1::2], expected_angles.sin())
+    torch.testing.assert_close(cos[:, 0, 0, :32], expected_angles.cos())
+    torch.testing.assert_close(sin[:, 0, 0, :32], expected_angles.sin())
+    torch.testing.assert_close(cos[..., :32], cos[..., 32:])
+    torch.testing.assert_close(sin[..., :32], sin[..., 32:])
     text_cos, text_sin = interleaved_rope(positions[0], frequency, axes, torch.float32)
     text_angles = positions[0, :, None] * frequency
-    torch.testing.assert_close(text_cos[:, 0, 0], text_angles.cos().repeat_interleave(2, -1))
-    torch.testing.assert_close(text_sin[:, 0, 0], text_angles.sin().repeat_interleave(2, -1))
+    torch.testing.assert_close(text_cos[:, 0, 0, :32], text_angles.cos())
+    torch.testing.assert_close(text_sin[:, 0, 0, :32], text_angles.sin())
+    torch.testing.assert_close(text_cos[..., :32], text_cos[..., 32:])
+    torch.testing.assert_close(text_sin[..., :32], text_sin[..., 32:])
 
 
 def tilelang_inputs():
