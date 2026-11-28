@@ -83,6 +83,16 @@ RuntimeComponentShape = tuple[int, int, int, int]
 KVCacheRuntimeShapes = tuple[RuntimeComponentShape, ...]
 
 
+def is_glm_loop_sfa(text_config: Any) -> bool:
+    return getattr(text_config, "model_type", None) in ("glm_loop_text", "glm_loop_mtp") or getattr(
+        text_config, "architectures", None
+    ) == ["Glm54DummyForCausalLM"]
+
+
+def sfa_uses_model_rope(text_config: Any) -> bool:
+    return is_glm_loop_sfa(text_config) and "mrope_section" in (getattr(text_config, "rope_parameters", None) or {})
+
+
 def combine_cache_components(data: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
     """Recover a packed-page alias from adjacent data and scale components.
 

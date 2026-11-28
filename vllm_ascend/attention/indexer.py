@@ -49,6 +49,8 @@ from vllm_ascend.attention.context_parallel.sfa_dcp_utils import (
 from vllm_ascend.attention.context_parallel.sharded_indexer import use_local_topk_output
 from vllm_ascend.attention.utils import (
     has_requests_to_run_as_prefill,
+    is_glm_loop_sfa,
+    sfa_uses_model_rope,
     split_decodes_and_prefills,
     uses_pcp_sharded_layout,
 )
@@ -436,9 +438,11 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         self.k_cache = AscendSFAIndexerCache(self.k_cache, spec, backend_cls=type(self))
         vllm_indexer.k_cache = self.k_cache
 
-        model_type = get_current_vllm_config().model_config.hf_config.model_type
-        self.is_rope_neox_style = model_type not in ["glm_moe_dsa"]
-        self.use_torch_npu_lightning_indexer = model_type in ["glm_moe_dsa", "kimi_k31"]
+        model_config = vllm_config.model_config
+        model_type = model_config.hf_config.model_type
+        glm_loop = is_glm_loop_sfa(getattr(model_config, "hf_text_config", None))
+        self.is_rope_neox_style = not glm_loop and model_type != "glm_moe_dsa"
+        self.use_torch_npu_lightning_indexer = glm_loop or model_type in ("glm_moe_dsa", "kimi_k31")
 
         # Cache-write gathers for parallel layouts: PCP all-gathers every
         # non-replicated token across the CP group. Base layout is a no-op.
@@ -1258,7 +1262,8 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         # Match the logical block size selected for BlockTable.
         self.kernel_block_size = select_common_block_size(kv_cache_spec.block_size, [AscendSFAIndexerBackend])
-        self.use_rope = getattr(vllm_config.model_config.hf_text_config, "index_rope_dim", None) != 0
+        text_config = vllm_config.model_config.hf_text_config
+        self.use_rope = getattr(text_config, "index_rope_dim", None) != 0 and not sfa_uses_model_rope(text_config)
         scheduler_config = vllm_config.scheduler_config
         self.decode_threshold = 1
         self.speculative_config = vllm_config.speculative_config
