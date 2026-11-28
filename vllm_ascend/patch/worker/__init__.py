@@ -16,6 +16,7 @@
 #
 
 from vllm.triton_utils import HAS_TRITON
+from vllm.v1 import kv_cache_interface
 
 import vllm_ascend.patch.worker.patch_worker_profiler  # noqa
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
@@ -33,7 +34,10 @@ if HAS_TRITON:
 import vllm_ascend.patch.worker.patch_distributed  # noqa
 import vllm_ascend.patch.worker.patch_minimax_m2  # noqa
 import vllm_ascend.patch.worker.patch_mamba_utils  # noqa
-import vllm_ascend.patch.worker.patch_bind_kv_cache  # noqa
+
+if not hasattr(kv_cache_interface, "KVCacheLayerConfig"):
+    # Newer runners bind layers through their own bind_kv_cache method.
+    import vllm_ascend.patch.worker.patch_bind_kv_cache  # noqa
 import vllm_ascend.patch.worker.patch_step3p5  # noqa
 
 if get_current_hardware_profile().supports(HardwareCapability.STANDARD_WORKER_PATCHES):

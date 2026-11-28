@@ -45,6 +45,7 @@ from vllm_ascend.models.qwen_gdn_recoverssm import (
     gdn_mamba_state_shape_from_config,
 )
 from vllm_ascend.ops.gdn_checkpoint import initialize_gdn_checkpoints
+from vllm_ascend.utils import DENSE_SP_MODEL_TYPES
 
 _GDN_PATCH_TARGET = _GDNBaseCls
 _GDN_ORIGINAL_INIT = _GDN_PATCH_TARGET.__init__
@@ -65,12 +66,6 @@ def _flashcomm_switch_enabled(vllm_config) -> bool:
     if bool(switch):
         return True
     return os.getenv("VLLM_ASCEND_ENABLE_FLASHCOMM1", "0").strip().lower() in ("1", "true")
-
-
-# Dense (non-MoE) model families that run sequence parallelism through the
-# FlashComm switch on Ascend. The Qwen3.5 dense family covers Qwen3.5-27B,
-# Qwen3.6-27B and Qwen3.8-27B dense checkpoints (model_type "qwen3_5_text").
-DENSE_SP_MODEL_TYPES = ("qwen3_5_text",)
 
 
 def enable_dense_sp(vllm_config=None) -> bool:

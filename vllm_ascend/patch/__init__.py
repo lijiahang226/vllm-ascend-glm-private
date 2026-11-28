@@ -28,6 +28,17 @@
 
 # What's Patched and how it works:
 # --------------------------------
+# * Spec-based cache planning, binding and EPLB patch installation:
+#   Target: the legacy cache coordinator, worker KV allocator and EPLB validator.
+#   Why: newer vLLM represents each layer's cache as a physical spec and manager
+#        policy. Its allocator binds owner views itself. EPLB now has a Platform hook.
+#   How: install the existing spec-based scheduler and worker patches only on
+#        the spec-based interface. Install the legacy EPLB hooks only when its
+#        Platform configuration hook is absent.
+#   Related PR: the manager-bound KV and EPLB hooks already exist in paired vLLM.
+#   Future plan: remove the spec-based branches when all supported pins expose
+#        KVCacheLayerConfig and Platform.check_and_update_eplb_config.
+# --------------------------------
 # * platform/patch_dp_supervisor.py:
 #   Target: vllm.entrypoints.launchers.dp_supervisor._build_device_ids.
 #   Why: Multi-port external load balancing assigns too few devices to each
@@ -241,6 +252,9 @@
 #       module so model imports pick up the Ascend runner. `worker/patch_fused_moe.py`
 #       reuses this platform patch to avoid double-wrapping the factory during
 #       worker initialization.
+#       Select the routed scaling keyword from the installed factory signature.
+#       Builds reporting the release version can already require RoutedScaleMode.
+#       Forward the mode through the runner so output scaling occurs exactly once.
 #       The existing Ascend EPLB mapping hook reads the router's fixed fusion
 #       choice to avoid remapping physical IDs, preserving upstream
 #       BaseRouter._select_experts. Remove this check when upstream exposes
@@ -252,6 +266,8 @@
 #       for selecting the MoE runner implementation. Register warmup from the
 #       selected Ascend router initialization when that hook is available.
 #       Until then the factory registers EPLB map variants during model construction.
+#       Remove scaling translation when all supported factory/runner pairs share
+#       the enum contract and all Ascend model callers pass it directly.
 #
 #   2. `vllm.model_executor.layers.fused_moe.FusedMoEFactory`
 #    Why:
@@ -639,7 +655,9 @@
 #       remote-state aggregation into PPHandler. Copying release-only fields
 #       fails at import and does not provide the required decoder identity.
 #    How:
-#       Replace the module's decoder class with an EagleModelMixin subclass of
+#       Detect runner-owned relay by EagleModelMixin.aux_hidden_state_slot_keys
+#       so source builds select the correct API. For this relay, replace the
+#       module's decoder class with an EagleModelMixin subclass of
 #       the decorated, Ascend-patched native decoder. Native slot bookkeeping
 #       and PPHandler own local/remote relay; Ascend retains capture and TP
 #       gathering.

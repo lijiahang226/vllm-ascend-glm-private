@@ -47,7 +47,7 @@ from vllm.utils.torch_utils import direct_register_custom_op
 
 from vllm_ascend.device.hardware_profile import HardwareCapability, WeightLayoutPolicy, get_current_hardware_profile
 from vllm_ascend.ops.linear_op import get_parallel_op, get_replicated_op
-from vllm_ascend.utils import is_internal_npu_format, maybe_trans_nz, vllm_version_is
+from vllm_ascend.utils import is_internal_npu_format, maybe_trans_nz
 from vllm_ascend.weight_switch import WeightSwitchGatherSpec, WeightSwitchMixin
 
 
@@ -283,8 +283,8 @@ class AscendMergedColumnParallelLinear(MergedColumnParallelLinear):
         disable_tp: bool = False,
         padding_size: int = 0,
     ):
-        if vllm_version_is("0.34.0") and padding_size:
-            raise ValueError("Merged-linear output padding requires the verified vLLM main revision")
+        if padding_size and not hasattr(self, "_zero_output_padding"):
+            raise ValueError("Merged-linear output padding requires vLLM weight-loader padding support")
         # #66784's inherited weight loaders read this even without padding.
         self.padding_size = padding_size
         self.custom_op, self.tp_rank, self.tp_size = get_parallel_op(disable_tp, prefix, self, "column")
@@ -308,12 +308,19 @@ class AscendMergedColumnParallelLinear(MergedColumnParallelLinear):
         )
         # vLLM #63752: custom allocation bypasses the stacked initializer.
         self.loaded_shard_ids: dict[str, set[str | int]] = {}
-        # #66784's pad-fill helpers only exist on the verified main revision.
-        if not vllm_version_is("0.34.0"):
-            for name in self.padding_fill_params():
+        if padding_size:
+            # vLLM reloads padding through either a layer-level parameter list
+            # or a fill_on_reload flag on its padded weight and bias.
+            padding_fill_params = getattr(self, "padding_fill_params", None)
+            names = padding_fill_params() if padding_fill_params is not None else ("weight", "bias")
+            for name in names:
                 param = getattr(self, name)
+                if param is None:
+                    continue
                 self._zero_output_padding(param)
                 set_weight_attrs(param, {"weight_loader_numel": param[:-padding_size].numel()})
+                if padding_fill_params is None:
+                    param.fill_on_reload = True
 
     def forward(
         self,

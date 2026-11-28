@@ -29,7 +29,7 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed import get_dp_group
 from vllm.forward_context import get_forward_context, set_forward_context
 from vllm.utils.platform_utils import is_pin_memory_available
-from vllm.v1.kv_cache_interface import CircularBufferSpec, KVCacheConfig
+from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.utils import CpuGpuBuffer
 from vllm.v1.worker.dp_utils import skip_dp_coordination
 from vllm.v1.worker.gpu.model_states.default import DefaultModelState
@@ -167,6 +167,8 @@ class AscendModelState(DefaultModelState):
         self.prompt_logprobs_worker = None
 
     def _initialize_decoder_replay_metadata(self, attn_groups, kv_cache_config) -> None:
+        from vllm.v1.kv_cache_interface import CircularBufferSpec
+
         from vllm_ascend.attention.dsa_v41 import AscendDSAV41MetadataBuilder
 
         assert self.decoder_replay is not None

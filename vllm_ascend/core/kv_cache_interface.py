@@ -11,19 +11,14 @@ from typing_extensions import Self
 from vllm.config import CacheConfig, VllmConfig
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import get_dtype_size
-from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
+from vllm.v1 import kv_cache_interface
+from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager
 from vllm.v1.kv_cache_interface import (
-    CircularBufferSpec,
-    FullAttentionSpec,
     KVCacheSpec,
     KVCacheTensor,
     MambaSpec,
     MLAAttentionSpec,
-    SlidingWindowMLASpec,
-    SlidingWindowSpec,
-    UniformTypeKVCacheSpecs,
 )
-from vllm.v1.kv_cache_spec_registry import KVCacheSpecRegistry
 
 
 @dataclass(kw_only=True)
@@ -39,12 +34,38 @@ def get_kv_cache_compression_ratio(kv_cache_spec: KVCacheSpec) -> int:
     return kv_cache_spec.tokens_per_state
 
 
+def get_group_layer_specs(group) -> dict[str, KVCacheSpec]:
+    """Get the physical spec of each owner on this pipeline stage."""
+    if hasattr(group, "kv_cache_specs"):
+        return group.kv_cache_specs
+    spec = group.kv_cache_spec
+    if hasattr(spec, "kv_cache_specs"):
+        return {name: spec.kv_cache_specs[name] for name in group.layer_names}
+    return dict.fromkeys(group.layer_names, spec)
+
+
+def get_group_specs(group) -> Iterable[KVCacheSpec]:
+    """Return the whole group's specs, including layers on other pipeline stages."""
+    if hasattr(group, "distinct_specs"):
+        return group.distinct_specs
+    spec = getattr(group, "kv_cache_spec", None)
+    if spec is None:
+        return ()
+    return spec.kv_cache_specs.values() if hasattr(spec, "kv_cache_specs") else (spec,)
+
+
 def is_circular_kv_cache_spec(kv_cache_spec: KVCacheSpec) -> bool:
     """Resolve the fixed-block addressing capability through grouped specs."""
-    if isinstance(kv_cache_spec, UniformTypeKVCacheSpecs):
+    if hasattr(kv_cache_spec, "manager_config"):
+        return issubclass(kv_cache_spec.manager_config.manager_cls, CircularBufferManager)
+    if hasattr(kv_cache_spec, "kv_cache_spec"):
+        return is_circular_kv_cache_spec(kv_cache_spec.kv_cache_spec)
+    if isinstance(kv_cache_spec, getattr(kv_cache_interface, "UniformTypeKVCacheSpecs", ())):
         specs = tuple(kv_cache_spec.kv_cache_specs.values())
         return bool(specs) and all(is_circular_kv_cache_spec(spec) for spec in specs)
-    return isinstance(kv_cache_spec, CircularBufferSpec) or getattr(kv_cache_spec, "is_circular", False)
+    return isinstance(kv_cache_spec, getattr(kv_cache_interface, "CircularBufferSpec", ())) or getattr(
+        kv_cache_spec, "is_circular", False
+    )
 
 
 def is_prefix_cacheable(kv_cache_spec: KVCacheSpec) -> bool:
@@ -53,7 +74,7 @@ def is_prefix_cacheable(kv_cache_spec: KVCacheSpec) -> bool:
     ``prefix_cacheable`` is the upstream API on the lanes that define it; the
     release lane predates it, so an unset attribute means cacheable.
     """
-    if isinstance(kv_cache_spec, UniformTypeKVCacheSpecs):
+    if isinstance(kv_cache_spec, getattr(kv_cache_interface, "UniformTypeKVCacheSpecs", ())):
         return all(is_prefix_cacheable(spec) for spec in kv_cache_spec.kv_cache_specs.values())
     return bool(getattr(kv_cache_spec, "prefix_cacheable", True)) and bool(
         getattr(kv_cache_spec, "participates_in_prefix_caching", True)
@@ -213,7 +234,12 @@ class AscendMLAAttentionSpec(MLAAttentionSpec):
 
     # Per-rank query heads used by FlashMLA layout selection. Auxiliary MLA
     # caches without query heads use the one-latent-head cache contract.
-    num_heads: int = 1
+    if hasattr(kv_cache_interface, "KVCacheLayerConfig"):
+        # The planner uses the inherited num_heads property for physical page
+        # strides; the number of query heads is independent of this geometry.
+        query_num_heads: int = 1
+    else:
+        num_heads: int = 1
     scale_dim: int = 0
     scale_dtype: torch.dtype = torch.int8
     # Sparse C8 changes the main cache into one packed byte tensor. Keep that
@@ -409,149 +435,21 @@ class AscendSFAIndexerCacheSpec(MLAAttentionSpec):
         )
 
 
-@dataclass(frozen=True, kw_only=True)
-class AscendSlidingWindowMLASpec(SlidingWindowMLASpec):
-    """Sliding window attention with MLA cache format."""
-
-    cache_dtype_str: str | None = None
-    # DeepseekV4-only: see MLAAttentionSpec.model_version.
-    alignment: int | None = None  # Default to None for no padding.
-    model_version: str | None = None
-    indexes_kv_by_block_stride: bool = False
-    bounded_replay: bool = False
-
-    @property
-    def prefix_cacheable(self) -> bool:
-        return not self.bounded_replay
-
-    @property
-    def prefix_replay_tokens(self) -> int:
-        return self.sliding_window if self.bounded_replay else 0
-
-    def __post_init__(self):
-        pass
-
-    @classmethod
-    def merge(cls, specs: list[Self]) -> Self:
-        assert all(isinstance(spec, AscendSlidingWindowMLASpec) for spec in specs), (
-            "All attention layers in the same KV cache group must be AscendSlidingWindowMLASpec."
-        )
-        assert len({spec.alignment for spec in specs}) == 1
-        assert len({spec.indexes_kv_by_block_stride for spec in specs}) == 1
-        return replace(
-            super().merge(specs),
-            alignment=specs[0].alignment,
-            indexes_kv_by_block_stride=specs[0].indexes_kv_by_block_stride,
-        )
-
-
-@dataclass(frozen=True, kw_only=True)
-class AscendIndexerKPoolTailSpec(SlidingWindowSpec):
-    """One fixed FP32 ``[ring_capacity, 2 * head_size]`` page per request.
-
-    ``block_size`` is the logical pool size (``compress_ratio``), while
-    ``ring_capacity`` also retains speculative rows. The dedicated manager
-    owns one complete ring per request and never slides or grows it.
-    """
-
-    compress_ratio: int
-    ring_capacity: int
-    dcp_sharded: bool = False
-    model_version: str = "glm5_next"
-    cache_role: str = "indexer_tail"
-    indexes_kv_by_block_stride: bool = True
-
-    @property
-    def is_circular(self) -> bool:
-        return True
-
-    @property
-    def prefix_cacheable(self) -> bool:
-        return False
-
-    def get_num_kernel_states(self, kernel_block_size: int) -> int:
-        # One logical pool block owns the whole ring, including lookahead.
-        return self.ring_capacity
-
-    @property
-    def unpadded_page_size_bytes(self) -> int:
-        # The tail stores a fixed K/gate pair; the parent handles page padding.
-        return 2 * self.ring_capacity * self.head_size * get_dtype_size(self.dtype)
-
-    def __post_init__(self) -> None:
-        super().__post_init__()
-        if self.dtype != torch.float32:
-            raise ValueError(f"Indexer K-pool tail must use FP32, got {self.dtype}.")
-        if self.num_kv_heads != 1 or self.head_size <= 0:
-            raise ValueError("Indexer K-pool tail requires one K/gate pair with positive head size.")
-        if self.compress_ratio <= 1 or self.ring_capacity < self.compress_ratio:
-            raise ValueError("Tail ring capacity must be at least the compression ratio, which must exceed one.")
-        if self.block_size != self.compress_ratio:
-            raise ValueError("Tail logical block size must equal the compression ratio.")
-        if self.sliding_window != self.compress_ratio:
-            raise ValueError("Tail sliding_window describes the logical pool size and must equal compress_ratio.")
-
-    @classmethod
-    def merge(cls, specs: list[Self]) -> Self:
-        assert all(isinstance(spec, cls) for spec in specs)
-        return super().merge(specs)
-
-    def max_memory_usage_bytes(self, vllm_config: VllmConfig) -> int:
-        del vllm_config
-        return self.page_size_bytes
-
-    def max_admission_blocks_per_request(self, max_in_flight_tokens: int, max_model_len: int) -> int:
-        return 1
-
-    def max_num_blocks_per_req(self, vllm_config: VllmConfig, max_len: int) -> int:
-        return 1
-
-    def is_uniform_with_collection(self, kv_cache_specs: dict[str, KVCacheSpec]) -> bool:
-        return all(
-            isinstance(spec, AscendIndexerKPoolTailSpec)
-            and spec.block_size == self.block_size
-            and spec.compress_ratio == self.compress_ratio
-            and spec.ring_capacity == self.ring_capacity
-            for spec in kv_cache_specs.values()
-        )
-
-
-@dataclass(frozen=True, kw_only=True)
-class AscendCircularBufferSpec(CircularBufferSpec):
-    """Circular state whose physical pages participate in Ascend KV zeroing."""
-
-    def is_uniform_with_collection(self, kv_cache_specs: dict[str, KVCacheSpec]) -> bool:
-        return all(isinstance(spec, AscendCircularBufferSpec) for spec in kv_cache_specs.values())
+if not hasattr(kv_cache_interface, "KVCacheLayerConfig"):
+    from vllm_ascend.core._legacy_kv_cache_specs import (
+        AscendCircularBufferSpec as AscendCircularBufferSpec,
+    )
+    from vllm_ascend.core._legacy_kv_cache_specs import (
+        AscendIndexerKPoolTailSpec as AscendIndexerKPoolTailSpec,
+    )
+    from vllm_ascend.core._legacy_kv_cache_specs import (
+        AscendSlidingWindowMLASpec as AscendSlidingWindowMLASpec,
+    )
 
 
 def register_ascend_kv_cache_specs() -> None:
-    from vllm_ascend.core.single_type_kv_cache_manager import AscendCircularBufferManager
-    from vllm_ascend.models.glm5next.kv_cache import KpoolTailManager
+    # On the layer-config API each layer binds its own allocation manager.
+    if not hasattr(kv_cache_interface, "KVCacheLayerConfig"):
+        from vllm_ascend.core._legacy_kv_cache_specs import register_ascend_kv_cache_specs as register
 
-    KVCacheSpecRegistry.register(
-        kvcache_spec_cls=AscendCircularBufferSpec,
-        manager_class=AscendCircularBufferManager,
-        uniform_type_base_spec=AscendCircularBufferSpec,
-    )
-
-    KVCacheSpecRegistry.register(
-        kvcache_spec_cls=AscendMLAAttentionSpec,
-        manager_class=FullAttentionManager,
-        uniform_type_base_spec=FullAttentionSpec,
-    )
-    KVCacheSpecRegistry.register(
-        kvcache_spec_cls=AscendSFAIndexerCacheSpec,
-        manager_class=FullAttentionManager,
-        uniform_type_base_spec=FullAttentionSpec,
-    )
-    KVCacheSpecRegistry.register(
-        kvcache_spec_cls=AscendSlidingWindowMLASpec,
-        manager_class=SlidingWindowManager,
-        uniform_type_base_spec=SlidingWindowMLASpec,
-    )
-
-    KVCacheSpecRegistry.register(
-        kvcache_spec_cls=AscendIndexerKPoolTailSpec,
-        manager_class=KpoolTailManager,
-        uniform_type_base_spec=AscendIndexerKPoolTailSpec,
-    )
+        register()

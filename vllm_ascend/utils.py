@@ -1094,6 +1094,9 @@ def mlp_tp_enable() -> bool:
     return get_ascend_config().finegrained_tp_config.mlp_tensor_parallel_size > 1
 
 
+DENSE_SP_MODEL_TYPES = ("qwen3_5_text",)
+
+
 def enable_sp(vllm_config=None) -> bool:
     if vllm_config is None:
         try:
@@ -1108,6 +1111,11 @@ def enable_sp(vllm_config=None) -> bool:
 
     if bool(vllm_config.parallel_config.use_sequence_parallel_moe):
         return True
+
+    model_config = getattr(vllm_config, "model_config", None)
+    text_config = getattr(model_config, "hf_text_config", None)
+    if getattr(text_config, "model_type", None) not in DENSE_SP_MODEL_TYPES:
+        return False
 
     # Dense-family sequence parallelism: the predicate is owned by the
     # Qwen3.5 patch (vllm_ascend.patch.worker.patch_qwen3_5). The lazy import

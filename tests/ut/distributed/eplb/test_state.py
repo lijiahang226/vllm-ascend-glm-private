@@ -7,6 +7,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
+from vllm.config import ParallelConfig
 from vllm.config.utils import hash_config_cached
 from vllm.distributed.eplb import eplb_state as upstream_eplb_state
 
@@ -463,7 +464,7 @@ def test_from_mapping_requires_release_valid_expert_count(monkeypatch):
 
 
 def test_init_sets_cuda_device_index_for_npu(monkeypatch):
-    parallel_config = MagicMock()
+    parallel_config = ParallelConfig()
     monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 5)
     monkeypatch.setattr(upstream_eplb_state, "CpuGpuEvent", MagicMock)
 

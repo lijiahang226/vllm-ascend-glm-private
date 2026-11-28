@@ -26,6 +26,7 @@ from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.distributed import get_tensor_model_parallel_rank, get_tensor_model_parallel_world_size
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype
+from vllm.v1 import kv_cache_interface
 from vllm.v1.attention.backend import (  # type: ignore
     AttentionBackend,
     AttentionCGSupport,
@@ -39,7 +40,7 @@ from vllm.v1.attention.backends.registry import (  # type: ignore
     register_backend,
 )
 from vllm.v1.attention.ops.pcp import _gather_prefill_cache_inputs  # type: ignore[import-not-found]
-from vllm.v1.kv_cache_interface import AttentionSpec, CrossAttentionSpec
+from vllm.v1.kv_cache_interface import AttentionSpec
 
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 from vllm_ascend.attention.attention_mask import AttentionMaskBuilder
@@ -253,6 +254,15 @@ class AscendAttentionMetadataBuilder(AttentionMetadataBuilder[AscendMetadata]):
         self.use_pcp = self.pcp_size > 1
         self.model_config = vllm_config.model_config
         self.compilation_config = vllm_config.compilation_config
+        # On the layer-config API self- and cross-attention use the same
+        # tensor spec. The layer still declares which attention it performs.
+        self.is_cross_attention = isinstance(
+            kv_cache_spec, getattr(kv_cache_interface, "CrossAttentionSpec", ())
+        ) or any(
+            getattr(self.compilation_config.static_forward_context.get(name), "attn_type", None)
+            == AttentionType.ENCODER_DECODER
+            for name in layer_names
+        )
         self.device = device
         self.max_num_blocks_per_req = cdiv(
             self.model_config.max_model_len, AscendAttentionBackend.get_supported_kernel_block_sizes()[0]
@@ -320,11 +330,12 @@ class AscendAttentionMetadataBuilder(AttentionMetadataBuilder[AscendMetadata]):
             kv_cache_spec=self.kv_cache_spec,
             speculative_config=self.speculative_config,
             vllm_config=self.vllm_config,
+            is_cross_attention=self.is_cross_attention,
         )
         slot_mapping = common_attn_metadata.slot_mapping[:num_actual_tokens]
         # this slot_mapping override doesn't work since vllm will override it again. We should fix it vllm.
         # see: https://github.com/vllm-project/vllm/blob/ce88756b967c2c5006746a424c15dd59a284ed8c/vllm/model_executor/layers/attention/cross_attention.py#L117
-        if isinstance(self.kv_cache_spec, CrossAttentionSpec):
+        if self.is_cross_attention:
             slot_mapping = common_attn_metadata.slot_mapping.to(torch.int32)
 
         attn_state = common_attn_metadata.attn_state

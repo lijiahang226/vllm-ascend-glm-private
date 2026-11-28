@@ -24,7 +24,6 @@ from vllm_ascend.ops.linear import (
 from vllm_ascend.ops.linear_op import DCPGroupColumnParallelOp
 from vllm_ascend.quantization.method_adapters import AscendLinearMethod
 from vllm_ascend.quantization.methods.w8a8.w8a8_dynamic import AscendW8A8DynamicLinearMethod
-from vllm_ascend.utils import vllm_version_is
 
 
 class BaseLinearTest(unittest.TestCase):
@@ -339,10 +338,8 @@ class TestAscendMergedColumnParallelLinear(BaseLinearTest):
             kwargs: dict[str, Any] = dict(
                 input_size=8, output_sizes=[4, 6], bias=True, disable_tp=True, padding_size=padding_size
             )
-            if vllm_version_is("0.34.0") and padding_size:
-                # v0.34.0 lacks the upstream pad-fill helpers, so the layer
-                # refuses padded allocations instead of mismatching weights.
-                with self.assertRaisesRegex(ValueError, "requires the verified"):
+            if padding_size and not hasattr(AscendMergedColumnParallelLinear, "_zero_output_padding"):
+                with self.assertRaisesRegex(ValueError, "requires vLLM weight-loader padding support"):
                     AscendMergedColumnParallelLinear(**kwargs)
                 continue
             layer = AscendMergedColumnParallelLinear(**kwargs)
@@ -362,6 +359,9 @@ class TestAscendMergedColumnParallelLinear(BaseLinearTest):
                     torch.testing.assert_close(layer.bias[10:], torch.zeros_like(layer.bias[10:]))
                     self.assertEqual(layer.weight.weight_loader_numel, 80)
                     self.assertEqual(layer.bias.weight_loader_numel, 10)
+                    if not hasattr(layer, "padding_fill_params"):
+                        self.assertTrue(layer.weight.fill_on_reload)
+                        self.assertTrue(layer.bias.fill_on_reload)
                     self.assertEqual(layer._checkpoint_output_sizes, [4, 6])
                     self.assertEqual(layer.shard_ids, (0, 1))
 

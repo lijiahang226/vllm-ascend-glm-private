@@ -15,11 +15,13 @@
 # limitations under the License.
 
 
+from vllm.platforms.interface import Platform
+from vllm.v1 import kv_cache_interface
+
 import vllm_ascend.patch.platform.patch_distributed  # noqa
 import vllm_ascend.patch.platform.patch_dp_supervisor  # noqa
 import vllm_ascend.patch.platform.patch_kimi_k31_config  # noqa
 import vllm_ascend.patch.platform.patch_kv_cache_admission  # noqa
-import vllm_ascend.patch.platform.patch_mamba_block_aligned_split  # noqa
 import vllm_ascend.patch.platform.patch_parallel_config  # noqa
 import vllm_ascend.patch.platform.patch_pp_mtp  # noqa
 import vllm_ascend.patch.platform.patch_use_v2_model_runner  # noqa
@@ -32,17 +34,25 @@ else:
 import vllm_ascend.patch.platform.patch_structured_output  # noqa
 import vllm_ascend.patch.platform.patch_torch_accelerator  # noqa
 import vllm_ascend.patch.platform.patch_torch_utils  # noqa
-import vllm_ascend.patch.platform.patch_mamba_manager  # noqa
 
 import vllm_ascend.patch.platform.patch_balance_schedule  # noqa
 import vllm_ascend.patch.platform.patch_engine_core  # noqa
 import vllm_ascend.patch.platform.patch_metrics_level  # noqa
 
-import vllm_ascend.patch.platform.patch_kv_cache_coordinator  # noqa
+# On the spec-based API the scheduler, coordinator and Mamba manager share
+# Ascend's prefix-hit policy. Newer vLLM binds managers through each layer's
+# ManagerConfig and derives lookup groups and checkpoint boundaries itself.
+if not hasattr(kv_cache_interface, "KVCacheLayerConfig"):
+    import vllm_ascend.patch.platform.patch_kv_cache_coordinator  # noqa
+    import vllm_ascend.patch.platform.patch_mamba_block_aligned_split  # noqa
+    import vllm_ascend.patch.platform.patch_mamba_manager  # noqa
 import vllm_ascend.patch.platform.patch_speculative_config  # noqa
 import vllm_ascend.patch.platform.patch_replayssm_config  # noqa
 
-import vllm_ascend.patch.platform.patch_eplb  # noqa
+# Newer releases negotiate EPLB support and policy through Platform. The
+# legacy extension mutates a validator and transfer worker that no longer exist.
+if not hasattr(Platform, "check_and_update_eplb_config"):
+    import vllm_ascend.patch.platform.patch_eplb  # noqa
 import vllm_ascend.patch.platform.patch_fused_moe  # noqa
 
 # The Ascend Engram adapter requires `vllm.config.engram` (vLLM main/v0.31.0+).

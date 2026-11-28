@@ -8,10 +8,8 @@ import torch
 from vllm.distributed.kv_transfer import get_kv_transfer_group
 
 from vllm_ascend.ascend_config import KVPPConfig
-from vllm_ascend.core.kv_cache_placement import build_kvpp_layer_layout, create_kvpp_cache_allocation_plan
 from vllm_ascend.distributed.kvpp import BroadcastKVPPTransport
 from vllm_ascend.distributed.parallel_state import get_kvpp_group
-from vllm_ascend.worker.kvpp_cache import get_kvpp_cache_specs
 
 
 def _uses_layerwise_store(transfer: Any) -> bool:
@@ -48,6 +46,9 @@ class KVPPRuntime:
         config = KVPPConfig.from_vllm_config(vllm_config)
         if config.size <= 1:
             return cls()
+        from vllm_ascend.core.kv_cache_placement import build_kvpp_layer_layout, create_kvpp_cache_allocation_plan
+        from vllm_ascend.worker.kvpp_cache import get_kvpp_cache_specs
+
         if kv_caches is None:
             kv_caches = {
                 name: static_forward_context[name].kv_cache

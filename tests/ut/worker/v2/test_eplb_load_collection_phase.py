@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import torch
+from vllm.config import ParallelConfig
 from vllm.distributed.eplb.policy import DefaultEplbPolicy
 
 from vllm_ascend.ascend_config import EplbConfig
@@ -18,6 +19,19 @@ from vllm_ascend.worker.v2.eplb import (
 
 
 class TestEplbLoadCollectionPhase(unittest.TestCase):
+    def test_disabled_eplb_skips_policy_and_communicator(self):
+        parallel_config = ParallelConfig(enable_eplb=False)
+        with (
+            patch("vllm_ascend.worker.v2.eplb.create_eplb_policy") as create_policy,
+            patch("vllm_ascend.worker.v2.eplb.resolve_ascend_eplb_communicator") as resolve_comm,
+        ):
+            controller = AscendEPLBController(parallel_config, torch.device("cpu"))
+            controller.prepare_load()
+        self.assertIsNone(controller.eplb_policy)
+        self.assertIsNone(controller.state)
+        create_policy.assert_not_called()
+        resolve_comm.assert_not_called()
+
     def test_load_collection_phase_semantics(self):
         cases = [
             ("all", [True, False], True),

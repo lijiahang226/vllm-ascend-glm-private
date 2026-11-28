@@ -15,11 +15,11 @@ from vllm.utils.torch_utils import get_dtype_size
 # Both supported versions expose planning helpers in kv_cache_planning.
 from vllm.v1.core.kv_cache_planning import may_override_num_blocks
 from vllm.v1.kv_cache_interface import (
-    KVCacheGroupSpec,
     KVCacheSpec,
     KVCacheTensor,
-    UniformTypeKVCacheSpecs,
 )
+
+from vllm_ascend.core.kv_cache_interface import get_group_specs
 
 from . import SLOT_BYTES, TURBOQUANT_CACHE_DTYPE
 
@@ -37,16 +37,13 @@ def uses_turboquant_groups(groups):
     return any(
         getattr(spec, "cache_dtype_str", None) == TURBOQUANT_CACHE_DTYPE
         for group in groups
-        if group is not None and getattr(group, "kv_cache_spec", None) is not None
-        for spec in (
-            group.kv_cache_spec.kv_cache_specs.values()
-            if isinstance(group.kv_cache_spec, UniformTypeKVCacheSpecs)
-            else (group.kv_cache_spec,)
-        )
+        for spec in get_group_specs(group)
     )
 
 
 def group_specs(grouped_specs):
+    from vllm.v1.kv_cache_interface import KVCacheGroupSpec, UniformTypeKVCacheSpecs
+
     # Keep C4 and its indexer in one metadata group. Preserve all per-layer
     # specs, including state padding; only C4 values are quantized.
     largest_page = max(spec.page_size_bytes for group in grouped_specs for spec in group.kv_cache_specs.values())

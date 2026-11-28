@@ -21,6 +21,7 @@ from vllm.distributed.eplb import eplb_communicator as _eplb_communicator
 from vllm.distributed.eplb import eplb_state as _eplb_state
 from vllm.logger import logger
 from vllm.model_executor.layers.fused_moe import routed_experts as _routed_experts
+from vllm.platforms.interface import Platform
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.torch_utils import PIN_MEMORY
 
@@ -896,11 +897,12 @@ def _patch_async_move_to_workspace() -> None:
         _eplb_state._move_to_workspace = _wrap_move_to_workspace(original_move)
 
 
-_patch_eplb_policy_config()
-_patch_eplb_communicator_config()
-_patch_parallel_config()
-_patch_initial_expert_layout()
-_patch_communicator_factory()
-_patch_explicit_transfer_execution()
-_patch_changed_layer_transfer()
-_patch_async_move_to_workspace()
+if not hasattr(Platform, "check_and_update_eplb_config"):
+    _patch_eplb_policy_config()
+    _patch_eplb_communicator_config()
+    _patch_parallel_config()
+    _patch_initial_expert_layout()
+    _patch_communicator_factory()
+    _patch_explicit_transfer_execution()
+    _patch_changed_layer_transfer()
+    _patch_async_move_to_workspace()

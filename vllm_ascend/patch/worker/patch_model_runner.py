@@ -4,6 +4,7 @@
 from contextlib import AbstractContextManager
 
 from vllm.config.compilation import CUDAGraphMode
+from vllm.v1 import kv_cache_interface
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu import model_runner as upstream
 from vllm.v1.worker.gpu.dp_utils import dispatch_cg_and_sync_dp as _dispatch_cg_and_sync_dp
@@ -245,4 +246,5 @@ upstream.copy_kv_cache_blocks_inplace = copy_kv_cache_blocks_inplace
 
 upstream.dispatch_cg_and_sync_dp = dispatch_cg_and_sync_dp
 
-upstream.GPUModelRunner.initialize_kv_cache = initialize_kv_cache
+if not hasattr(kv_cache_interface, "KVCacheLayerConfig"):
+    upstream.GPUModelRunner.initialize_kv_cache = initialize_kv_cache

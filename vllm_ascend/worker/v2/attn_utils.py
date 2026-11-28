@@ -19,6 +19,7 @@
 
 
 import math
+import sys
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -43,19 +44,16 @@ from vllm.model_executor.layers.attention.attention import Attention
 from vllm.model_executor.layers.attention.mla_attention import MLAAttention
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.utils.torch_utils import get_dtype_size
+from vllm.v1 import kv_cache_interface
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadataBuilder
 from vllm.v1.attention.backends.utils import get_dcp_local_seq_lens
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
-    EncoderOnlyAttentionSpec,
-    FullAttentionSpec,
     KVCacheConfig,
     KVCacheSpec,
     KVQuantMode,
     MambaSpec,
     MLAAttentionSpec,
-    SlidingWindowSpec,
-    UniformTypeKVCacheSpecs,
     compute_layer_kv_cache_shape_bytes,
 )
 from vllm.v1.worker.gpu.attn_utils import get_shared_kv_cache_layers
@@ -69,8 +67,6 @@ from vllm_ascend.attention.attention_c8_mxfp import (
 )
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.dsa_attn_kv_plan import get_dsa_attn_kv_plan
-from vllm_ascend.attention.dsa_v1 import AscendDSAMetadataBuilder
-from vllm_ascend.attention.dsa_v41 import AscendDSAV41MetadataBuilder, DeepseekV41CacheBackend
 from vllm_ascend.attention.sfa_v1 import AscendSFAMetadataBuilder
 from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
@@ -79,13 +75,12 @@ from vllm_ascend.attention.utils import (
     use_component_major_mla_pd_layout,
 )
 from vllm_ascend.core.kv_cache_interface import (
-    AscendIndexerKPoolTailSpec,
     AscendMLAAttentionSpec,
     AscendSFAIndexerCacheSpec,
+    get_group_specs,
     get_kv_cache_compression_ratio,
     requires_padded_page_layout,
 )
-from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import KV_CACHE_BUFFER_ALIGNMENT
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
     allocate_cache_backing,
     get_layerwise_reuse_layout,
@@ -93,18 +88,6 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwis
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_manager import (
     allocate_kv_cache_tensors_for_sparse_kv_offload,
     reshape_kv_cache_tensors_for_sparse_kv_offload,
-)
-from vllm_ascend.models.glm5next.cache_views import view_compressed_indexer_cache, view_kpool_tail_cache
-from vllm_ascend.models.qwen4_exp.cache_config import (
-    GDN,
-    HIDDEN,
-    PLE,
-    QSA_COMPRESSED,
-    QSA_MAIN,
-    QSA_RAW,
-    build_qwen4_kv_cache_layout,
-    make_qsa_kernel_page_cache,
-    make_slab_view,
 )
 from vllm_ascend.quantization.methods.kv_cache.turboquant.cache import uses_turboquant_groups
 from vllm_ascend.quantization.utils import enable_fa_quant
@@ -116,11 +99,37 @@ from vllm_ascend.utils import (
     is_hidden_state_cache_spec,
     kv_cache_spec_uses_packed_sfa_main_cache,
 )
-from vllm_ascend.worker.kvpp_cache import allocate_kvpp_cache
 from vllm_ascend.worker.utils import (
     get_single_raw_mla_backing,
     make_page_strided_cache_view,
 )
+
+# These modules implement allocation for the spec-based runner. On the
+# layer-config runner vLLM allocates owner pages from the physical descriptors.
+if not hasattr(kv_cache_interface, "KVCacheLayerConfig"):
+    from vllm.v1.kv_cache_interface import (
+        EncoderOnlyAttentionSpec,
+        FullAttentionSpec,
+        SlidingWindowSpec,
+        UniformTypeKVCacheSpecs,
+    )
+
+    from vllm_ascend.attention.dsa_v41 import DeepseekV41CacheBackend
+    from vllm_ascend.core.kv_cache_interface import AscendIndexerKPoolTailSpec
+    from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import KV_CACHE_BUFFER_ALIGNMENT
+    from vllm_ascend.models.glm5next.cache_views import view_compressed_indexer_cache, view_kpool_tail_cache
+    from vllm_ascend.models.qwen4_exp.cache_config import (
+        GDN,
+        HIDDEN,
+        PLE,
+        QSA_COMPRESSED,
+        QSA_MAIN,
+        QSA_RAW,
+        build_qwen4_kv_cache_layout,
+        make_qsa_kernel_page_cache,
+        make_slab_view,
+    )
+    from vllm_ascend.worker.kvpp_cache import allocate_kvpp_cache
 
 if TYPE_CHECKING:
     from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext
@@ -435,6 +444,10 @@ def build_attn_metadata(
     attn_metadata: dict[str, Any] = {}
     step_metadata_builders: list[tuple[list[str], Any]] = []
     # Share request-level DSA metadata across cache groups in one execution.
+    # Each attention backend instantiates its builder before batch preparation.
+    # An uninvolved model need not import a DSA-specific allocator or kernel.
+    dsa_builder_type = getattr(sys.modules.get("vllm_ascend.attention.dsa_v1"), "AscendDSAMetadataBuilder", ())
+    v41_builder_type = getattr(sys.modules.get("vllm_ascend.attention.dsa_v41"), "AscendDSAV41MetadataBuilder", ())
     common_ratio_to_sas_metadata: dict[Any, Any] = {}
     common_v41_batch_metadata: dict[str, Any] = {}
     kv_cache_groups = kv_cache_config.kv_cache_groups
@@ -446,7 +459,7 @@ def build_attn_metadata(
                 builder
                 for cache_group in attn_groups
                 for attn_group in cache_group
-                if isinstance(builder := attn_group.get_metadata_builder(0), AscendDSAMetadataBuilder)
+                if isinstance(builder := attn_group.get_metadata_builder(0), dsa_builder_type)
             ),
             None,
         )
@@ -462,14 +475,7 @@ def build_attn_metadata(
                 # Group geometry is fixed for this builder. Keep one device tensor
                 # so metadata preparation does not add an H2D copy on every step.
                 block_sizes = torch.tensor(
-                    [
-                        (
-                            group.kv_cache_spec.first_spec
-                            if isinstance(group.kv_cache_spec, UniformTypeKVCacheSpecs)
-                            else group.kv_cache_spec
-                        ).num_states
-                        for group in kv_cache_groups
-                    ],
+                    [next(iter(get_group_specs(group))).num_states for group in kv_cache_groups],
                     dtype=slot_mappings.dtype,
                     device=slot_mappings.device,
                 ).unsqueeze(1)
@@ -535,8 +541,8 @@ def build_attn_metadata(
             attn_metadata_builder = attn_group.get_metadata_builder(0)
             if callable(getattr(attn_metadata_builder, "prepare_step_metadata", None)):
                 step_metadata_builders.append((attn_group.layer_names, attn_metadata_builder))
-            is_dsa_builder = isinstance(attn_metadata_builder, AscendDSAMetadataBuilder)
-            is_v41_builder = isinstance(attn_metadata_builder, AscendDSAV41MetadataBuilder)
+            is_dsa_builder = isinstance(attn_metadata_builder, dsa_builder_type)
+            is_v41_builder = isinstance(attn_metadata_builder, v41_builder_type)
             is_sfa_builder = isinstance(attn_metadata_builder, AscendSFAMetadataBuilder)
             is_qsa_indexer = isinstance(attn_metadata_builder, QSAMetadataBuilder)
             layer_common = common_attn_metadata

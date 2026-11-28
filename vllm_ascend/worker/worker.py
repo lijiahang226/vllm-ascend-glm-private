@@ -55,17 +55,14 @@ from vllm.sequence import IntermediateTensors
 from vllm.utils.mem_constants import GiB_bytes
 from vllm.utils.mem_utils import MemorySnapshot, format_gib, memory_profiling
 from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE
+from vllm.v1 import kv_cache_interface
 from vllm.v1.core.kv_cache_config_builder import get_kv_cache_config_builder
-from vllm.v1.core.kv_cache_planning import unify_hybrid_kv_cache_specs
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
-    KVCacheGroupSpec,
     KVCacheSpec,
     MambaSpec,
-    SlidingWindowSpec,
-    UniformTypeKVCacheSpecs,
 )
 from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput
 from vllm.v1.utils import report_usage_stats
@@ -85,11 +82,6 @@ from vllm_ascend.ascend_config import KVPPConfig, get_ascend_config, init_ascend
 from vllm_ascend.batch_invariant import init_batch_invariance
 from vllm_ascend.compilation.static_kernel import initialize_static_kernel_runtime, release_static_kernels
 from vllm_ascend.core import kv_cache_dtype_handlers  # noqa: F401
-from vllm_ascend.core.kv_cache_placement import (
-    KVPPPhysicalCachePlan,
-    create_kvpp_cache_allocation_plan,
-    register_kvpp_draft_layers,
-)
 from vllm_ascend.cpu_binding import bind_cpus
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.device_allocator.camem import CaMemAllocator
@@ -103,9 +95,6 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_pl
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
     apply_layerwise_kv_cache_plan,
-)
-from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_manager import (
-    plan_sparse_kv_offload_memory,
 )
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import global_te
 from vllm_ascend.distributed.parallel_state import init_ascend_model_parallel
@@ -126,6 +115,11 @@ from vllm_ascend.utils import (
 if TYPE_CHECKING:
     from vllm.model_executor.model_loader.tensorizer import TensorizerConfig
 
+    from vllm_ascend.core.kv_cache_placement import KVPPPhysicalCachePlan
+
+if not hasattr(kv_cache_interface, "KVCacheLayerConfig"):
+    from vllm.v1.kv_cache_interface import UniformTypeKVCacheSpecs
+
 
 _STATIC_KERNEL_SHUTDOWN_TIMEOUT = timedelta(seconds=3)
 
@@ -134,7 +128,7 @@ _STATIC_KERNEL_SHUTDOWN_TIMEOUT = timedelta(seconds=3)
 def get_kv_cache_groups(
     vllm_config: VllmConfig,
     kv_cache_spec: dict[str, KVCacheSpec],
-) -> list[KVCacheGroupSpec]:
+) -> list:
     return get_kv_cache_config_builder(vllm_config).get_kv_cache_groups(vllm_config, kv_cache_spec)
 
 
@@ -667,6 +661,10 @@ class NPUWorker(GPUWorker):
         if not sparse_kv_offload_config.enabled:
             return int(available_device_memory_bytes)
 
+        from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_manager import (
+            plan_sparse_kv_offload_memory,
+        )
+
         kv_cache_spec = getattr(self, "kv_cache_spec", None) or self.get_kv_cache_spec()
         dram_limit_bytes = int(sparse_kv_offload_config.dram_size_per_dp_GB * GiB_bytes)
         budget = plan_sparse_kv_offload_memory(
@@ -816,6 +814,13 @@ class NPUWorker(GPUWorker):
         derives a num_blocks (and block pool) small enough for the per-layer
         buffers to fit.
         """
+        if (
+            hasattr(kv_cache_interface, "KVCacheLayerConfig")
+            and self.model_config.hf_text_config.model_type == "glm_loop_text"
+        ):
+            # Its native planner already accounts for every owner in the
+            # packed backing region; a second per-layer discount is incorrect.
+            return available_memory
         if self.vllm_config.attention_config.hisparse_config is not None:
             # The combined worker allocates one shared slab with alignment
             # headroom after Core plans the number of blocks.
@@ -1168,9 +1173,19 @@ class NPUWorker(GPUWorker):
         return {(pp_rank, tp_rank): metadata}
 
     def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
+        if hasattr(kv_cache_interface, "KVCacheLayerConfig"):
+            return {name: config.spec for name, config in self.get_kv_cache_layer_configs().items()}
         kv_cache_spec = self.model_runner.get_kv_cache_spec()
         kvpp_config = KVPPConfig.from_vllm_config(self.vllm_config)
         if kvpp_config.size > 1:
+            from vllm.v1.core.kv_cache_planning import unify_hybrid_kv_cache_specs
+            from vllm.v1.kv_cache_interface import SlidingWindowSpec
+
+            from vllm_ascend.core.kv_cache_placement import (
+                create_kvpp_cache_allocation_plan,
+                register_kvpp_draft_layers,
+            )
+
             register_kvpp_draft_layers(
                 self.vllm_config,
                 self.model_runner,

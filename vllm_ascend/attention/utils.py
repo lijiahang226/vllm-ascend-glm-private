@@ -18,15 +18,13 @@ from vllm.forward_context import ForwardContext, get_forward_context
 from vllm.model_executor.layers.attention.mla_attention import MLAAttention, MLACommonMetadataBuilder
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.utils.torch_utils import get_dtype_size
+from vllm.v1 import kv_cache_interface
 from vllm.v1.attention.backend import MLAAttentionImpl
 from vllm.v1.attention.backends.utils import CommonAttentionMetadata
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
-    CrossAttentionSpec,
-    FullAttentionSpec,
     KVCacheSpec,
     MLAAttentionSpec,
-    SlidingWindowMLASpec,
 )
 
 from vllm_ascend.core.kv_cache_interface import get_kv_cache_compression_ratio, supports_component_major_mla_pd
@@ -127,8 +125,9 @@ def supports_strided_mla_cache(
     Attention post-load hooks see upstream MLA specs before the runners add
     Ascend layout metadata, so inspect the geometry and layer markers directly.
     """
+    sliding_window_mla = getattr(kv_cache_interface, "SlidingWindowMLASpec", MLAAttentionSpec)
     if not isinstance(attn_module, MLAAttention) or not isinstance(
-        kv_cache_spec, (MLAAttentionSpec, SlidingWindowMLASpec)
+        kv_cache_spec, (MLAAttentionSpec, sliding_window_mla)
     ):
         return False
     if (
@@ -374,7 +373,7 @@ def using_paged_attention(runtime_shape: int | None, vllm_config: VllmConfig, he
     return bool(pa_shape_list) if runtime_shape is None else runtime_shape in pa_shape_list
 
 
-def requires_contiguous_pa_kv_cache(layer, vllm_config: VllmConfig, spec: FullAttentionSpec) -> bool:
+def requires_contiguous_pa_kv_cache(layer, vllm_config: VllmConfig, spec: AttentionSpec) -> bool:
     """Require contiguous K/V only for unpadded ordinary Attention layers eligible for PA."""
     # Import lazily to avoid a circular dependency with attention_v1.
     from vllm_ascend.attention.attention_v1 import AscendAttentionBackendImpl
@@ -798,6 +797,7 @@ def _select_seq_lens(
     kv_cache_spec: AttentionSpec | None,
     speculative_config: SpeculativeConfig | None,
     vllm_config: VllmConfig,
+    is_cross_attention: bool = False,
 ) -> torch.Tensor:
     """Choose the seq_lens tensor carried by the built attention metadata.
 
@@ -820,7 +820,7 @@ def _select_seq_lens(
     else:
         seq_lens = common_attn_metadata.seq_lens[:num_reqs].to("cpu")
 
-    if isinstance(kv_cache_spec, CrossAttentionSpec):
+    if is_cross_attention or isinstance(kv_cache_spec, getattr(kv_cache_interface, "CrossAttentionSpec", ())):
         seq_lens = common_attn_metadata.seq_lens
     if speculative_config is not None:
         # vLLM #63373 moved this capability off the deprecated legacy field.

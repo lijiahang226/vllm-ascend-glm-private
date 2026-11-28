@@ -254,6 +254,16 @@ class NPUPlatform(Platform):
 
     @classmethod
     def get_kv_cache_config_builder_cls(cls, vllm_config: VllmConfig) -> str:
+        from vllm.v1 import kv_cache_interface
+
+        if (
+            hasattr(kv_cache_interface, "KVCacheLayerConfig")
+            and vllm_config.model_config is not None
+            and vllm_config.model_config.hf_text_config.model_type == "glm_loop_text"
+        ):
+            # FullAttentionManager provides a common block table. The native
+            # planner packs each owning MLA or indexer layer's actual page.
+            return super().get_kv_cache_config_builder_cls(vllm_config)
         return "vllm_ascend.core.kv_cache_config_builder.AscendKVCacheConfigBuilder"
 
     @property

@@ -243,7 +243,7 @@ def prepare_v41_dummy_ring_state(runner: "NPUModelRunner", num_reqs: int) -> Non
     if ring_state_update_skipped():
         return
     for gid, group in enumerate(runner.kv_cache_config.kv_cache_groups):
-        if not is_circular_kv_cache_spec(group.kv_cache_spec):
+        if not is_circular_kv_cache_spec(group):
             continue
         if num_reqs >= runner.kv_cache_config.num_blocks:
             raise ValueError("Insufficient ring pages for dummy graph requests")
