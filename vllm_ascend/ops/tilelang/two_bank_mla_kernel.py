@@ -500,6 +500,8 @@ def two_bank_mla_kernel(
                     k_l0 = T.alloc_l0b((key_tile, qk_panel), compute_dtype)
                     p_l0 = T.alloc_l0a((head_tile, key_tile), compute_dtype)
                     v_l0 = T.alloc_l0b((key_tile, VALUE_PANEL), compute_dtype)
+                    p_low_l0 = T.alloc_l0a((head_tile, key_tile) if compensated else (1, 1), compute_dtype)
+                    v_low_l0 = T.alloc_l0b((key_tile, VALUE_PANEL) if compensated else (1, 1), compute_dtype)
                     score_l0 = T.alloc_l0c((head_tile, key_tile), "float32")
                     value_l0 = T.alloc_l0c((head_tile, VALUE_PANEL), "float32")
                     q_ub = T.alloc_shared((rows + 1, QK_PANEL if pipelined else q_width), compute_dtype)
@@ -547,12 +549,12 @@ def two_bank_mla_kernel(
                                 q_l1: 1,
                                 q_ub: 1,
                                 q_nd: 1,
-                                kv_ub: 1 if compensated else (1, "auto"),
+                                kv_ub: 2 if compensated else (1, "auto"),
                                 raw: 2 if compensated else (1, "auto"),
                                 scales: 1 if compensated else (1, "auto"),
                                 kv_l1: 2,
                                 p_l1: 2,
-                                p_l0: 2,
+                                p_l0: 1 if compensated else 2,
                                 score_l0: 2,
                                 scores: 1 if compensated else 2,
                                 prob: 1 if compensated else 2,
@@ -568,7 +570,9 @@ def two_bank_mla_kernel(
                             }
                         )
                     if compensated:
-                        T.annotate_buffer_versions({kv_low: 1, prob_low: 1, kv_low_l1: 2, p_low_l1: 2})
+                        T.annotate_buffer_versions(
+                            {kv_low: 2, prob_low: 1, kv_low_l1: 2, p_low_l1: 2, p_low_l0: 1, v_low_l0: 1}
+                        )
                     with T.SimdVF():
                         full = S.pset(32, "PAT_ALL")
                         zero = S.vdup(T.float32(0), "float32", full)
@@ -716,21 +720,17 @@ def two_bank_mla_kernel(
                         T.dual_copy(prob[:rows, :], p_l1)
                         if compensated:
                             T.dual_copy(prob_low[:rows, :], p_low_l1)
-                        else:
-                            T.copy(p_l1, p_l0)
+                            T.copy(p_low_l1, p_low_l0)
+                        T.copy(p_l1, p_l0)
                         for panel in T.serial(v_width // VALUE_PANEL):
                             if compensated:
-                                T.copy(p_l1, p_l0)
+                                T.copy(kv_low_l1[:, panel * VALUE_PANEL : (panel + 1) * VALUE_PANEL], v_low_l0)
                             T.copy(kv_l1[:, panel * VALUE_PANEL : (panel + 1) * VALUE_PANEL], v_l0)
                             T.gemm(p_l0, v_l0, value_l0, clear_accum=True)
                             if compensated:
-                                T.copy(kv_low_l1[:, panel * VALUE_PANEL : (panel + 1) * VALUE_PANEL], v_l0)
-                                T.gemm(p_l0, v_l0, value_l0, clear_accum=False)
-                                T.copy(p_low_l1, p_l0)
-                                T.copy(kv_l1[:, panel * VALUE_PANEL : (panel + 1) * VALUE_PANEL], v_l0)
-                                T.gemm(p_l0, v_l0, value_l0, clear_accum=False)
-                                T.copy(kv_low_l1[:, panel * VALUE_PANEL : (panel + 1) * VALUE_PANEL], v_l0)
-                                T.gemm(p_l0, v_l0, value_l0, clear_accum=False)
+                                T.gemm(p_l0, v_low_l0, value_l0, clear_accum=False)
+                                T.gemm(p_low_l0, v_l0, value_l0, clear_accum=False)
+                                T.gemm(p_low_l0, v_low_l0, value_l0, clear_accum=False)
                             T.dual_copy(value_l0, partial)
                             with T.SimdVF():
                                 full = S.pset(32, "PAT_ALL")
