@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """GLM-5.3-Flash vision tower and multimodal processor."""
 
+import math
 from collections.abc import Mapping
 from functools import cached_property, partial
 from typing import Any
@@ -32,6 +33,7 @@ from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.model_executor.layers.rotary_embedding.common import ApplyRotaryEmb
 from vllm.model_executor.models.glm4_1v import (
+    _MAX_FRAMES_PER_VIDEO,
     Glm4vMultiModalProcessor,
     Glm4vProcessingInfo,
 )
@@ -52,6 +54,8 @@ from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.device.hardware_profile import get_current_hardware_profile
 from vllm_ascend.models.glm5next.processor import Glm5NextProcessorKwargs
+
+_DEFAULT_VISION_ROPE_MAX_POSITION = 32768
 
 
 def _requires_2d_nz_input(layer: nn.Module) -> bool:
@@ -147,6 +151,7 @@ class Glm5NextVisionAttention(nn.Module):
         embed_dim: int,
         num_heads: int,
         projection_size: int,
+        attention_bias: bool = True,
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
     ) -> None:
@@ -168,7 +173,7 @@ class Glm5NextVisionAttention(nn.Module):
             head_size=self.hidden_size_per_attention_head,
             total_num_heads=num_heads,
             total_num_kv_heads=num_heads,
-            bias=True,
+            bias=attention_bias,
             quant_config=quant_config,
             prefix=f"{prefix}.qkv_proj" if quant_config else f"{prefix}.qkv",
             disable_tp=use_data_parallel,
@@ -178,7 +183,7 @@ class Glm5NextVisionAttention(nn.Module):
             output_size=embed_dim,
             quant_config=quant_config,
             prefix=f"{prefix}.proj",
-            bias=True,
+            bias=attention_bias,
             disable_tp=use_data_parallel,
         )
 
@@ -258,8 +263,9 @@ class Glm5NextVisionBlock(nn.Module):
         dim: int,
         num_heads: int,
         mlp_hidden_dim: int,
-        swiglu_limit: float,
+        swiglu_limit: float | None,
         norm_layer: partial[nn.Module] | None = None,
+        attention_bias: bool = True,
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
     ) -> None:
@@ -272,6 +278,7 @@ class Glm5NextVisionBlock(nn.Module):
             embed_dim=dim,
             num_heads=num_heads,
             projection_size=dim,
+            attention_bias=attention_bias,
             quant_config=quant_config,
             prefix=f"{prefix}.attn",
         )
@@ -411,9 +418,10 @@ class Glm5NextVisionTransformer(nn.Module):
 
         norm_layer = partial(RMSNorm, eps=norm_eps)
         head_dim = self.hidden_size // self.num_heads
+        attention_bias = getattr(vision_config, "attention_bias", True)
         self.rotary_pos_emb = get_rope(
             head_size=head_dim,
-            max_position=8192,
+            max_position=_DEFAULT_VISION_ROPE_MAX_POSITION,
             is_neox_style=True,
             rope_parameters={"partial_rotary_factor": 0.5},
         )
@@ -425,6 +433,7 @@ class Glm5NextVisionTransformer(nn.Module):
                     mlp_hidden_dim=vision_config.intermediate_size,
                     swiglu_limit=swiglu_limit,
                     norm_layer=norm_layer,
+                    attention_bias=attention_bias,
                     quant_config=quant_config,
                     prefix=f"{prefix}.blocks.{layer_idx}",
                 )
@@ -492,6 +501,15 @@ class Glm5NextVisionTransformer(nn.Module):
         max_grid_size = max(max(h, w) for _, h, w in grid_thw)
 
         cos, sin = self.rotary_pos_emb.get_cos_sin(max_grid_size)
+        if cos.shape[0] < max_grid_size:
+            # Single-strip encoder graph capture grids ([[1, m, budget * m]])
+            # can exceed the cached table length for very large token budgets;
+            # compute the rotary table directly instead of indexing out of bounds.
+            inv_freq = self.rotary_pos_emb._compute_inv_freq(self.rotary_pos_emb.base)
+            t = torch.arange(max_grid_size, device=inv_freq.device, dtype=torch.float)
+            freqs = torch.einsum("i,j -> ij", t, inv_freq)
+            cos = freqs.cos().to(device=cos.device, dtype=cos.dtype)
+            sin = freqs.sin().to(device=sin.device, dtype=sin.dtype)
 
         pos_ids = pos_ids.to(cos.device, non_blocking=True)
         cos_combined = cos[pos_ids].flatten(1)
@@ -656,17 +674,87 @@ class Glm5NextProcessingInfo(Glm4vProcessingInfo):
             proc.temporal_patch_size,
         )
 
+    @staticmethod
+    def _pixels_per_token(proc) -> int:
+        return proc.temporal_patch_size * (proc.patch_size * proc.merge_size) ** 2
+
     def _get_image_max_pixels(self) -> int:
         mm_kwargs = self.ctx.get_merged_mm_kwargs({})
         if (override := mm_kwargs.get("max_pixels")) is not None:
             return int(override)
-        return self._processor_pixel_budget(self.get_hf_processor().image_processor)[1]
+        image_processor = self.get_hf_processor().image_processor
+        image_kwargs = mm_kwargs.get("images_kwargs")
+        if isinstance(image_kwargs, Mapping) and (max_tokens := image_kwargs.get("max_image_tokens")) is not None:
+            return int(max_tokens) * self._pixels_per_token(image_processor)
+        return self._processor_pixel_budget(image_processor)[1]
 
     def _get_video_max_pixels(self) -> int:
         mm_kwargs = self.ctx.get_merged_mm_kwargs({})
         if (override := mm_kwargs.get("max_pixels")) is not None:
             return int(override)
-        return self._processor_pixel_budget(self.get_hf_processor().video_processor)[1]
+        video_processor = self.get_hf_processor().video_processor
+        # Scoped call kwargs do not mutate the cached HF processor's attributes.
+        video_kwargs = mm_kwargs.get("videos_kwargs")
+        if isinstance(video_kwargs, Mapping) and (max_tokens := video_kwargs.get("max_image_tokens")) is not None:
+            return int(max_tokens) * self._pixels_per_token(video_processor)
+        return self._processor_pixel_budget(video_processor)[1]
+
+    def get_image_size_with_most_features(self) -> ImageSize:
+        # The inherited square probe strands budget whenever the token
+        # ceiling is not a perfect square: with max_image_tokens=8000 the
+        # square refits to 2492x2492 (89x89 = 7921 tokens) while a
+        # 2800x2240 canvas reaches 100x80 = 8000, so the encoder cache
+        # comes up short of the processor's own maximum and refuses valid
+        # images. Factor the ceiling into aligned spatial cells instead.
+        vision_config = self.get_hf_config().vision_config
+        image_processor = self.get_hf_processor().image_processor
+        factor = vision_config.patch_size * vision_config.spatial_merge_size * image_processor.patch_expand_factor
+        pixels_per_cell = vision_config.temporal_patch_size * factor * factor
+        max_cells = max(1, self._get_image_max_pixels() // pixels_per_cell)
+        short_side = math.isqrt(max_cells)
+        while max_cells % short_side:
+            short_side -= 1
+        return ImageSize(
+            width=(max_cells // short_side) * factor,
+            height=short_side * factor,
+        )
+
+    def _get_max_video_frames(self, max_tokens: int) -> int:
+        if max_tokens <= 0:
+            return 0
+        video_processor = self.get_hf_processor().video_processor
+        temporal_factor = video_processor.temporal_patch_size
+        expand = video_processor.patch_expand_factor
+        factor = video_processor.patch_size * video_processor.merge_size * expand
+        max_pixels = self._get_video_max_pixels()
+        pixels_per_token = self._pixels_per_token(video_processor)
+        max_video_tokens = max(1, max_pixels // pixels_per_token)
+        target_tokens = min(max_tokens, max_video_tokens)
+
+        # Step by temporal_factor so smart_resize's rounded temporal count
+        # matches _get_vision_info's padded temporal group count, and cap at
+        # _MAX_FRAMES_PER_VIDEO to stay aligned with encoder graph sizing.
+        max_frames = min(
+            _MAX_FRAMES_PER_VIDEO,
+            max_pixels // (factor * factor),
+            target_tokens * temporal_factor // (expand * expand),
+        )
+        if max_frames < temporal_factor:
+            return 0
+        width, height = self.get_image_size_with_most_features()
+        best_frames, best_tokens = temporal_factor, 0
+        for num_frames in range(temporal_factor, max_frames + 1, temporal_factor):
+            _, num_tokens = self._get_vision_info(
+                image_width=width,
+                image_height=height,
+                num_frames=num_frames,
+                max_image_pixels=max_pixels,
+            )
+            if best_tokens < num_tokens <= target_tokens:
+                best_frames, best_tokens = num_frames, num_tokens
+                if best_tokens == target_tokens:
+                    break
+        return best_frames
 
     def _get_video_second_idx_glm46v(
         self,
