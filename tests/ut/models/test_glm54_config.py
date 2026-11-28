@@ -9,7 +9,9 @@ import pytest
 import torch
 from torch import nn
 
+from vllm_ascend.models.deepseek_mtp import AscendDeepSeekMTP
 from vllm_ascend.models.glm54 import multimodal
+from vllm_ascend.models.glm54.checkpoint import check_unquantized_glm54_weight
 from vllm_ascend.models.glm54.config import (
     Glm54Architecture,
     Glm54Config,
@@ -19,6 +21,7 @@ from vllm_ascend.models.glm54.config import (
 )
 from vllm_ascend.models.glm54.layout import Glm54Layout
 from vllm_ascend.models.glm54.model import Glm54ForCausalLM
+from vllm_ascend.models.glm54.mtp import Glm54MTP
 from vllm_ascend.quantization.configs import modelslim_config
 
 
@@ -107,12 +110,13 @@ def checkpoint_language_model():
     model = Glm54ForCausalLM.__new__(Glm54ForCausalLM)
     nn.Module.__init__(model)
     model.config = SimpleNamespace(num_hidden_layers=3)
+    model.quant_config = None
     model.model = nn.Module()
     model.model.loop_layout = Glm54Layout(1, 1, 2, 3)
     model.model.damp_gates = nn.ModuleList(nn.Module() for _ in range(2))
     for gate in model.model.damp_gates:
         gate.proj = nn.Linear(4, 1)
-    model.model.layers = nn.ModuleList(nn.Linear(4, 4, bias=False) for _ in range(4))
+    model.model.layers = nn.ModuleList(nn.Linear(4, 4, bias=False, dtype=torch.bfloat16) for _ in range(4))
     model.make_empty_intermediate_tensors = Mock()
     return model
 
@@ -120,8 +124,8 @@ def checkpoint_language_model():
 def test_checkpoint_loader_maps_cycle_gates_and_coda_without_loading_mtp_as_target(checkpoint_language_model):
     model = checkpoint_language_model
     weights = [
-        ("model.language_model.layers.2.weight", torch.full((4, 4), 7.0)),
-        ("model.language_model.layers.3.enorm.weight", torch.ones(4)),
+        ("model.language_model.layers.2.weight", torch.full((4, 4), 7.0, dtype=torch.bfloat16)),
+        ("model.language_model.layers.3.enorm.weight", torch.ones(4).to(torch.float8_e4m3fn)),
     ]
     for cycle in range(2):
         weights += [
@@ -139,6 +143,38 @@ def test_checkpoint_loader_maps_cycle_gates_and_coda_without_loading_mtp_as_targ
         assert model.model.damp_gates[cycle].proj.bias[0] == cycle + 0.25
     with pytest.raises(ValueError, match="missing cycle gate tensors"):
         model.load_weights(iter(weights[:-1]))
+
+
+@pytest.mark.parametrize("tensor_name", ["weight", "weight_scale_inv"])
+def test_unquantized_checkpoint_rejects_residual_block_fp8(checkpoint_language_model, tensor_name):
+    weight = torch.ones(4, 4)
+    if tensor_name == "weight":
+        weight = weight.to(torch.float8_e4m3fn)
+    name = f"model.language_model.layers.2.{tensor_name}"
+    with pytest.raises(ValueError, match=rf"unconverted FP8 tensor: model\.language_model\.layers\.2\.{tensor_name}"):
+        checkpoint_language_model.load_weights(iter([(name, weight)]))
+
+
+def test_unquantized_checkpoint_keeps_indexer_wk_pair_supported():
+    prefix = "model.language_model.layers.2.self_attn.indexer.wk"
+    check_unquantized_glm54_weight(f"{prefix}.weight", torch.ones(1, 1).to(torch.float8_e4m3fn))
+    check_unquantized_glm54_weight(f"{prefix}.weight_scale_inv", torch.full((1, 1), 0.125))
+
+
+def test_mtp_checkpoint_checks_only_its_own_block_fp8_weights(monkeypatch):
+    model = Glm54MTP.__new__(Glm54MTP)
+    nn.Module.__init__(model)
+    model.config = SimpleNamespace(num_hidden_layers=3, num_nextn_predict_layers=1)
+    model.quant_config = None
+    monkeypatch.setattr(AscendDeepSeekMTP, "load_weights", lambda self, weights: {name for name, _ in weights})
+    raw = torch.ones(1, 1).to(torch.float8_e4m3fn)
+    target = "model.layers.2.self_attn.kv_b_proj.weight"
+    draft = "model.layers.3.self_attn.kv_b_proj.weight"
+    assert model.load_weights(iter([(target, raw), (draft, raw.to(torch.bfloat16))])) == {target, draft}
+    with pytest.raises(ValueError, match=r"unconverted FP8 tensor: model\.layers\.3\.self_attn\.kv_b_proj\.weight"):
+        model.load_weights(iter([(draft, raw)]))
+    model.quant_config = object()
+    assert model.load_weights(iter([(draft, raw)])) == {draft}
 
 
 @pytest.fixture

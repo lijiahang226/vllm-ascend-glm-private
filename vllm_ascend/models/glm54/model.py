@@ -11,6 +11,7 @@ from vllm.model_executor.models.utils import extract_layer_index
 
 from vllm_ascend.attention.sfa_v1 import AscendSFAImpl
 from vllm_ascend.models.deepseek_mtp import AscendGlmMoeDsaForCausalLM
+from vllm_ascend.models.glm54.checkpoint import check_unquantized_glm54_weight
 from vllm_ascend.models.glm54.config import validate_glm54_config
 from vllm_ascend.models.glm54.layout import expand_glm54_config, remap_glm54_weight_name
 from vllm_ascend.models.glm54.loop import DampGate, LoopAttention, interleaved_rope, register_mrope
@@ -186,14 +187,18 @@ class Glm54ForCausalLM(AscendGlmMoeDsaForCausalLM, SupportsMRoPE):
 
     def load_weights(self, weights):
         layout = self.model.loop_layout
+        unquantized = self.quant_config is None
 
         def physical_weights():
-            for name, tensor in weights:
+            for checkpoint_name, tensor in weights:
+                name = checkpoint_name
                 if name.startswith("model.language_model."):
                     name = "model." + name[len("model.language_model.") :]
                 name = remap_glm54_weight_name(name, layout)
                 if name is None:
                     continue
+                if unquantized:
+                    check_unquantized_glm54_weight(checkpoint_name, tensor)
                 if name.startswith("loop_region_gate_1_"):
                     gate, parameter = name.split(".", 1)
                     cycle = int(gate.rsplit("_", 1)[1])
