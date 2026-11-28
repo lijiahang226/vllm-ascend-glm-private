@@ -480,7 +480,8 @@ class AscendSFABackend(AttentionBackend):
 
     @staticmethod
     def get_impl_cls() -> type["AscendSFAImpl"]:
-        if get_current_vllm_config().attention_config.hisparse_config is not None:
+        vllm_config = get_current_vllm_config()
+        if vllm_config.attention_config.hisparse_config is not None:
             from vllm_ascend.attention.sfa_hisparse import AscendHiSparseImpl
 
             return AscendHiSparseImpl
@@ -488,10 +489,15 @@ class AscendSFABackend(AttentionBackend):
             from vllm_ascend.attention.sfa_kv_offload import AscendSFAKVOffloadImpl
 
             return AscendSFAKVOffloadImpl
-        if enable_sfa_dcp_replicated_indexer(get_current_vllm_config()):
+        if enable_sfa_dcp_replicated_indexer(vllm_config):
             from vllm_ascend.attention.context_parallel.sfa_cp import AscendSFADCPImpl
 
             return AscendSFADCPImpl
+        text_config = getattr(getattr(vllm_config, "model_config", None), "hf_text_config", None)
+        if getattr(text_config, "model_type", None) == "glm_loop_text":
+            from vllm_ascend.models.glm_loop.attention import GlmLoopSFAImpl
+
+            return GlmLoopSFAImpl
         return AscendSFAImpl
 
     @staticmethod
@@ -623,7 +629,13 @@ class AscendSFAMetadataBuilder(MLACommonMetadataBuilder[AscendSFAMetadata]):
 
         layer = vllm_config.compilation_config.static_forward_context[layer_names[0]]
         self.nope = layer.qk_rope_head_dim == 0
-        self.use_rope = not getattr(vllm_config.model_config.hf_text_config, "mla_use_nope", False)
+        text_config = vllm_config.model_config.hf_text_config
+        # GLM's multimodal axes arrive at model forward. The scheduler has
+        # only linear token positions and should leave its RoPE buffer alone.
+        self.use_rope = (
+            not getattr(text_config, "mla_use_nope", False)
+            and getattr(text_config, "model_type", None) != "glm_loop_text"
+        )
         self.nope_states: dict[int | None, SparseMLAMetadataState] = {}
 
         self.use_pcp = vllm_config.parallel_config.prefill_context_parallel_size > 1

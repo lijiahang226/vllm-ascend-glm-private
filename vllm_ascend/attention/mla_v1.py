@@ -1,5 +1,5 @@
 from copy import copy
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 from typing import Any, ClassVar, NamedTuple, TypeVar
 
 import numpy as np
@@ -20,6 +20,7 @@ from vllm.model_executor.offloader.base import NoopOffloader, get_offloader
 from vllm.model_executor.utils import replace_parameter
 from vllm.utils.math_utils import cdiv, round_down
 from vllm.utils.torch_utils import kv_cache_dtype_str_to_dtype
+from vllm.v1 import kv_cache_interface
 from vllm.v1.attention.backend import (
     AttentionBackend,  # type: ignore
     AttentionCGSupport,
@@ -177,24 +178,50 @@ class AscendMLAAttention(MLAAttention):
 
     supports_pcp_dcp: ClassVar[bool] = True
 
+    def bind_kv_cache(self, kv_cache: torch.Tensor) -> None:
+        if self._vllm_config.model_config.hf_text_config.model_type == "glm_loop_text":
+            from vllm_ascend.models.glm_loop.attention_ops import glm_cache_planes
+
+            self.kv_cache = glm_cache_planes(kv_cache, (self.impl.kv_lora_rank, self.impl.qk_rope_head_dim))
+        else:
+            super().bind_kv_cache(kv_cache)
+
+    def get_kv_cache_config(self, vllm_config: VllmConfig):
+        # The scheduler owns allocation policy and draft ownership. Replace
+        # only its storage spec, preserving FullAttention/SlidingWindow policy.
+        config = super().get_kv_cache_config(vllm_config)
+        return replace(config, spec=self._ascend_cache_spec(config.spec, vllm_config, config.is_draft))
+
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> AscendMLAAttentionSpec:
         """Publish the complete cache demand using the selected execution format."""
+        if hasattr(kv_cache_interface, "KVCacheLayerConfig"):
+            return self.get_kv_cache_config(vllm_config).spec
         spec = super().get_kv_cache_spec(vllm_config)
+        return self._ascend_cache_spec(spec, vllm_config, spec.is_draft)
+
+    def _ascend_cache_spec(self, spec: MLAAttentionSpec, vllm_config: VllmConfig, is_draft: bool):
         if getattr(getattr(vllm_config, "attention_config", None), "hisparse_config", None) is not None:
             return spec
         values = {field.name: getattr(spec, field.name) for field in fields(spec) if field.init}
         model_type = getattr(vllm_config.model_config.hf_text_config, "model_type", None)
-        storage_heads = self.num_heads
-        if model_type == "kimi_linear":
-            # Preserve the existing Kimi Linear cache head-count contract.
-            storage_heads = spec.num_heads
+        if hasattr(kv_cache_interface, "KVCacheLayerConfig"):
+            values["query_num_heads"] = self.num_heads
+        else:
+            values["num_heads"] = (
+                spec.num_heads
+                if model_type == "kimi_linear"
+                else spec.num_kv_heads
+                if model_type == "glm_loop_text"
+                else self.num_heads
+            )
+        is_draft = is_draft or getattr(self, "is_draft_layer", False)
         head_size, dtype, cache_dtype_str, use_sfa_turboquant, use_sfa_c8, use_sfa_hif8 = self._get_kv_cache_format(
             spec
         )
         speculative_config = getattr(vllm_config, "speculative_config", None)
         draft_config = getattr(speculative_config, "draft_model_config", None)
         if (
-            (spec.is_draft or self.is_draft_layer)
+            is_draft
             and getattr(speculative_config, "method", None) == "dspark"
             and getattr(getattr(draft_config, "hf_config", None), "model_type", None) == "k3_dspark"
             and not (use_sfa_turboquant or use_sfa_c8 or use_sfa_hif8 or getattr(self.impl, "fa_quant_layer", False))
@@ -210,7 +237,6 @@ class AscendMLAAttention(MLAAttention):
         # Preserve upstream metadata and apply all owner fields together.
         # Reuse the physical packing selected by the execution implementation.
         values.update(
-            num_heads=storage_heads,
             model_version=spec.model_version or getattr(self, "model_version", None),
             indexes_kv_by_block_stride=bool(
                 getattr(spec, "indexes_kv_by_block_stride", False) or getattr(self, "indexes_kv_by_block_stride", False)
@@ -223,7 +249,7 @@ class AscendMLAAttention(MLAAttention):
                 # device-resident; an MTP head under another method has no
                 # DSPARK_DRAFT_KV path and must ride the host pipeline (the
                 # blanket is_draft exclusion broke non-dspark MTP PD).
-                not ((spec.is_draft or self.is_draft_layer) and uses_sfa_dspark_kv_transfer(vllm_config))
+                not (is_draft and uses_sfa_dspark_kv_transfer(vllm_config))
                 and getattr(self.impl, "store_kv_cache_on_host", False)
             ),
             head_size=head_size,

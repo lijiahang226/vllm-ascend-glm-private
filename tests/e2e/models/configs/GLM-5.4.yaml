@@ -1,0 +1,25 @@
+# A running colocated server is required by test_glm_loop_generation.py.
+model_name: "glm5.4"
+hardware: "Ascend 950DT"
+serve:
+  tensor_parallel_size: 8
+  pipeline_parallel_size: 2
+  dtype: bfloat16
+  max_model_len: 2048
+  enforce_eager: true
+  block_size: 128
+  enable_prefix_caching: false
+envs:
+  VLLM_PP_LAYER_PARTITION: "26,80"
+endpoint: "http://127.0.0.1:18454/v1"
+generation:
+  prompt: "Write the numbers from one to ten in words."
+  min_tokens: 4
+  max_tokens: 16
+  temperature: 0
+  seed: 7
+acceptance:
+  dataset: "GPQA Diamond"
+  evaluator: "AISBench"
+  dataset_size: 198
+  tpot_ms_strictly_below: 20

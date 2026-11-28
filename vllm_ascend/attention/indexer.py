@@ -18,6 +18,7 @@ from vllm.triton_utils import HAS_TRITON
 from vllm.utils.math_utils import round_up
 from vllm.utils.platform_utils import is_pin_memory_available
 from vllm.utils.torch_utils import get_dtype_size, kv_cache_dtype_str_to_dtype
+from vllm.v1 import kv_cache_interface
 from vllm.v1.attention.backend import (
     AttentionBackend,
     AttentionCGSupport,
@@ -256,17 +257,34 @@ class AscendSFAIndexerCache(DeepseekV32IndexerCache):
         self.head_dim = source.head_dim
         self.dtype = spec.dtype
         self.cache_spec = spec
+        self._glm_loop_cache = get_current_vllm_config().model_config.hf_text_config.model_type == "glm_loop_text"
         # Metadata discovery must use the same backend as the indexer impl,
         # including after the model construction config context has exited.
         self.backend_cls = backend_cls
         self.cache_enabled = True
         get_current_vllm_config().compilation_config.static_forward_context[self.prefix] = self
 
+    def bind_kv_cache(self, kv_cache: torch.Tensor) -> None:
+        if self._glm_loop_cache:
+            from vllm_ascend.models.glm_loop.attention_ops import glm_cache_planes
+
+            if self.cache_spec.scale_dim:
+                raise NotImplementedError("GLM loop indexers require a plain, unquantized cache")
+            self.kv_cache = glm_cache_planes(kv_cache, (self.cache_spec.head_size,))
+        else:
+            super().bind_kv_cache(kv_cache)
+
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> AscendSFAIndexerCacheSpec | None:
         if not self.cache_enabled:
             return None
         # mypy --follow-imports skip cannot see the upstream dataclass fields.
         return replace(self.cache_spec, block_size=vllm_config.cache_config.block_size)  # type: ignore[call-arg]
+
+    def get_kv_cache_config(self, vllm_config: VllmConfig):
+        from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+
+        spec = self.get_kv_cache_spec(vllm_config)
+        return FullAttentionManager.layer_config(spec) if spec is not None else None
 
     def get_attn_backend(self):
         return self.backend_cls
@@ -429,7 +447,12 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
             self.c4_k_op_dtype = torch_npu.float4_e2m1fn_x2
 
         vllm_config = get_current_vllm_config()
-        spec = self._build_cache_spec(self.k_cache.get_kv_cache_spec(vllm_config), vllm_config)
+        source_spec = (
+            self.k_cache.get_kv_cache_config(vllm_config).spec
+            if hasattr(kv_cache_interface, "KVCacheLayerConfig")
+            else self.k_cache.get_kv_cache_spec(vllm_config)
+        )
+        spec = self._build_cache_spec(source_spec, vllm_config)
         # TODO: Make upstream DeepseekV32IndexerCache a PluggableLayer so the
         # Ascend cache layer can be selected directly and create its backend,
         # instead of the backend replacing an already-created cache layer.
@@ -437,7 +460,8 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         vllm_indexer.k_cache = self.k_cache
 
         model_type = get_current_vllm_config().model_config.hf_config.model_type
-        self.is_rope_neox_style = model_type not in ["glm_moe_dsa"]
+        self.is_rope_neox_style = model_type not in ["glm_moe_dsa", "glm_loop", "glm_loop_text"]
+        self._interleaved_native_rope = model_type in ("glm_loop", "glm_loop_text")
         self.use_torch_npu_lightning_indexer = model_type in ["glm_moe_dsa", "kimi_k31"]
 
         # Cache-write gathers for parallel layouts: PCP all-gathers every
@@ -735,7 +759,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
             sin = sin.view(-1, 1, 1, self.qk_rope_head_dim)
 
             k_li_pe = k_li_pe.unsqueeze(2)
-            k_li_pe = torch_npu.npu_rotary_mul(k_li_pe, cos, sin)
+            k_li_pe = self._native_rotary_mul(k_li_pe, cos, sin)
             k_li_pe = k_li_pe.squeeze(2)
 
             k_li = torch.cat([k_li_pe, k_li_nope], dim=-1)  # [b*s,128]
@@ -906,11 +930,19 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
             )
 
             q_li_pe = q_li_pe.unsqueeze(2)
-            q_li_pe = torch_npu.npu_rotary_mul(q_li_pe, cos, sin)
+            q_li_pe = self._native_rotary_mul(q_li_pe, cos, sin)
             q_li_pe = q_li_pe.squeeze(2)
             q_li = torch.cat([q_li_pe, q_li_nope], dim=-1)
 
         return q_li
+
+    def _native_rotary_mul(self, value: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+        if getattr(self, "_interleaved_native_rope", False):
+            # CANN returns all real lanes followed by all imaginary lanes.
+            # Restore the indexer's adjacent pairs before Hadamard and cache writes.
+            rotated = torch_npu.npu_interleave_rope(value, cos, sin)
+            return rotated.unflatten(-1, (2, -1)).transpose(-2, -1).flatten(-2)
+        return torch_npu.npu_rotary_mul(value, cos, sin)
 
     def _forward_q(
         self,
@@ -1251,7 +1283,12 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         # Match the logical block size selected for BlockTable.
         self.kernel_block_size = select_common_block_size(kv_cache_spec.block_size, [AscendSFAIndexerBackend])
-        self.use_rope = getattr(vllm_config.model_config.hf_text_config, "index_rope_dim", None) != 0
+        text_config = vllm_config.model_config.hf_text_config
+        # GLM loop supplies per-request, three-axis frequencies at forward.
+        self.use_rope = (
+            getattr(text_config, "index_rope_dim", None) != 0
+            and getattr(text_config, "model_type", None) != "glm_loop_text"
+        )
         scheduler_config = vllm_config.scheduler_config
         self.decode_threshold = 1
         self.speculative_config = vllm_config.speculative_config

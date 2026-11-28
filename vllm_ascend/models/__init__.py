@@ -2,6 +2,11 @@ from vllm import ModelRegistry
 
 
 def register_model():
+    # Register config verification alongside the matching model classes, after
+    # platform discovery and before ModelConfig resolves the execution layout.
+    from .glm_loop.model_config import register_glm_loop_model_configs
+
+    register_glm_loop_model_configs()
     ModelRegistry.register_model(
         "Lfm2VlForConditionalGeneration",
         "vllm_ascend.models.lfm2_vl:AscendLfm2VLForConditionalGeneration",
@@ -128,6 +133,14 @@ def register_model():
     ModelRegistry.register_model(
         "Glm5NextMTPModel",
         "vllm_ascend.models.glm5next.mtp:Glm5NextMTP",
+    )
+    ModelRegistry.register_model(
+        "GlmLoopForCausalLM",
+        "vllm_ascend.models.glm_loop.model:GlmLoopForCausalLM",
+    )
+    ModelRegistry.register_model(
+        "GlmLoopForConditionalGeneration",
+        "vllm_ascend.models.glm_loop.multimodal:GlmLoopForConditionalGeneration",
     )
     ModelRegistry.register_model(
         "LlamaForCausalLMEagle3", "vllm_ascend.models.llama_eagle3:AscendEagle3LlamaForCausalLM"

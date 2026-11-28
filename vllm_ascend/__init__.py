@@ -74,6 +74,10 @@ def _ensure_global_patch():
 def register():
     """Register the NPU platform."""
 
+    if importlib.util.find_spec("vllm.transformers_utils.configs.glm_loop") is not None:
+        from vllm_ascend.model_executor.glm_loop_config import register_glm_loop_configs
+
+        register_glm_loop_configs()
     return "vllm_ascend.platform.NPUPlatform"
 
 
