@@ -9,7 +9,14 @@ import torch
 from vllm_ascend.attention.sfa_v1 import AscendSFAImpl
 from vllm_ascend.models.glm54 import loop as loop_module
 from vllm_ascend.models.glm54.config import LoopConfig
-from vllm_ascend.models.glm54.loop import DampGate, interleaved_rope, mrope_axis_map, two_bank_mla
+from vllm_ascend.models.glm54.loop import (
+    DampGate,
+    interleaved_rope,
+    merge_bank_attention,
+    mrope_axis_map,
+    sliding_window_indices,
+    two_bank_mla,
+)
 from vllm_ascend.ops.tilelang.two_bank_mla import two_bank_mla_tilelang
 
 
@@ -187,10 +194,27 @@ def test_split_lse_merge_matches_union():
     scores = torch.randn(2, 9) * 30
     values = torch.randn(9, 5)
     left, right = scores[:, :4], scores[:, 4:]
-    outputs = torch.stack((left.softmax(-1) @ values[:4], right.softmax(-1) @ values[4:]), dim=1)
-    lse = torch.stack((left.logsumexp(-1), right.logsumexp(-1)), dim=1)
-    merged = (outputs * lse.softmax(-1).unsqueeze(-1)).sum(1)
+    merged = merge_bank_attention(
+        left.softmax(-1) @ values[:4],
+        left.logsumexp(-1, keepdim=True),
+        right.softmax(-1) @ values[4:],
+        right.logsumexp(-1, keepdim=True),
+    )
     torch.testing.assert_close(merged, scores.softmax(-1) @ values)
+
+
+def test_split_lse_merge_handles_empty_indexed_bank():
+    window = torch.tensor([[[3.0, -1.0]]], dtype=torch.bfloat16)
+    output = merge_bank_attention(
+        torch.full_like(window, torch.nan), torch.full((1, 1, 1), -torch.inf), window, torch.zeros(1, 1, 1)
+    )
+    torch.testing.assert_close(output, window)
+
+
+def test_sliding_window_indices_use_global_request_positions():
+    indices = sliding_window_indices(torch.tensor([0, 1, 130, 131, 5]), window=3)
+    expected = torch.tensor([[0, -1, -1], [1, 0, -1], [130, 129, 128], [131, 130, 129], [5, 4, 3]], dtype=torch.int32)
+    torch.testing.assert_close(indices[:, 0], expected)
 
 
 def test_empty_queries():

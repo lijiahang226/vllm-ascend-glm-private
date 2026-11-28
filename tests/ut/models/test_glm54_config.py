@@ -16,6 +16,7 @@ from vllm_ascend.models.glm54.config import (
     Glm54ModelConfig,
     Glm54MTPArchitecture,
     draft_hf_config,
+    validate_glm54_config,
 )
 from vllm_ascend.models.glm54.model import Glm54ForCausalLM
 
@@ -72,6 +73,37 @@ def test_config_keeps_physical_layer_count_and_checkpoint_hyperparameters():
     assert Glm54MTPArchitecture(draft, draft).get_num_hidden_layers() == 1
     assert draft.quantization_config["modules_to_not_convert"][0] == "model.layers.54.self_attn.q_b_proj"
     assert config.text_config.model_type == "glm_loop_text"
+
+
+@pytest.mark.parametrize("dcp_size", [1, 8])
+def test_config_allows_data_parallel_expert_serving(dcp_size):
+    text = SimpleNamespace(
+        loop_prelude_layers=26,
+        loop_layers=28,
+        loop_coda_layers=24,
+        loop_cycles=2,
+        loop_swa_window=128,
+        num_hidden_layers=78,
+        num_attention_heads=64,
+        q_lora_rank=2048,
+        qk_rope_head_dim=64,
+    )
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(hf_config=text, enforce_eager=True, dtype=torch.bfloat16),
+        parallel_config=SimpleNamespace(
+            pipeline_parallel_size=1,
+            data_parallel_size=8,
+            tensor_parallel_size=8,
+            prefill_context_parallel_size=1,
+            decode_context_parallel_size=dcp_size,
+            enable_expert_parallel=True,
+        ),
+        quant_config=None,
+        cache_config=SimpleNamespace(cache_dtype="auto"),
+        speculative_config=None,
+        kv_transfer_config=None,
+    )
+    assert validate_glm54_config(config).window == 128
 
 
 @pytest.fixture
