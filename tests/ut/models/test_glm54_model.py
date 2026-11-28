@@ -1,14 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
 from torch import nn
+from vllm.compilation.wrapper import TorchCompileWithNoGuardsWrapper
 from vllm.config import CUDAGraphMode
+from vllm.config.compilation import CompilationMode
+from vllm.model_executor.models import deepseek_v2
 
 from vllm_ascend.attention.sfa_v1 import AscendSFAImpl
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
+from vllm_ascend.models.glm54 import model as glm54_model
 from vllm_ascend.models.glm54.cache_config import Glm54WindowCacheSpec
 from vllm_ascend.models.glm54.config import validate_glm54_config
 from vllm_ascend.models.glm54.kv_cache import LoopKVCache
@@ -70,10 +75,11 @@ def test_unsupported_execution_is_rejected(field):
         validate_glm54_config(value)
 
 
-@pytest.mark.parametrize("tp_size", [1, 8])
-def test_supported_config(tp_size):
+@pytest.mark.parametrize(("tp_size", "dp_size"), [(1, 1), (8, 1), (8, 2)])
+def test_supported_config(tp_size, dp_size):
     value = config()
     value.parallel_config.tensor_parallel_size = tp_size
+    value.parallel_config.data_parallel_size = dp_size
     value.parallel_config.enable_expert_parallel = True
     value.cache_config.enable_prefix_caching = True
     value.quant_config = SimpleNamespace(get_name=lambda: "fp8")
@@ -235,3 +241,37 @@ def test_cycle_input_is_preserved_when_decoder_updates_its_input_in_place():
     output = model.forward(None, torch.arange(3), inputs_embeds=inputs)
     torch.testing.assert_close(output, saved + 2)
     torch.testing.assert_close(inputs, saved)
+
+
+def test_decode_graph_preserves_python_loop_execution(monkeypatch):
+    value = config()
+    text = value.model_config.hf_config
+    text.hidden_size = 4
+    text.vocab_size = 8
+    text.model_type = "glm_loop"
+    text.rms_norm_eps = 1e-5
+    value.model_config.enforce_eager = False
+    value.parallel_config.enable_eplb = False
+    value.parallel_config.eplb_config = SimpleNamespace(num_redundant_experts=0)
+    value.compilation_config.mode = CompilationMode.VLLM_COMPILE
+    value.compilation_config.cudagraph_mode = CUDAGraphMode.FULL_DECODE_ONLY
+    value.compilation_config.static_all_moe_layers = []
+    value.speculative_config = SimpleNamespace(method="mtp")
+
+    # Keep construction on CPU while exercising the inherited compile wrapper.
+    monkeypatch.setattr(deepseek_v2, "current_platform", SimpleNamespace(device_type="cpu"))
+    monkeypatch.setattr(deepseek_v2, "get_pp_group", lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True))
+    monkeypatch.setattr(deepseek_v2, "VocabParallelEmbedding", lambda *args, **kwargs: nn.Identity())
+    monkeypatch.setattr(deepseek_v2, "make_layers", lambda *args, **kwargs: (0, 0, nn.ModuleList()))
+    monkeypatch.setattr(deepseek_v2, "get_fused_shared_expert_layers", lambda *args, **kwargs: [])
+    monkeypatch.setattr(deepseek_v2, "RMSNorm", lambda *args, **kwargs: nn.Identity())
+    monkeypatch.setattr(glm54_model, "validate_glm54_config", lambda _: LoopConfig(0, 0, 128))
+    compile_init = Mock(side_effect=AssertionError("Python attention state must not be traced by Dynamo"))
+    monkeypatch.setattr(TorchCompileWithNoGuardsWrapper, "__init__", compile_init)
+
+    model = Glm54DummyModel(vllm_config=value)
+    compile_init.assert_not_called()
+    inputs = torch.randn(6, 4)
+    positions = torch.arange(6).repeat(3, 1)
+    torch.testing.assert_close(model(None, positions, inputs_embeds=inputs), inputs)
+    assert value.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
