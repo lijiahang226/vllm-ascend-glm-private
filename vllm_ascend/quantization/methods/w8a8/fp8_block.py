@@ -412,6 +412,10 @@ class AscendFp8BlockFusedMoEMethod(AscendMoEScheme):
         self.use_mxfp8 = all(
             _supports_mx_regroup(getattr(layer, name).shape[-1], self.mxfp8_method.group_size) for name in weight_names
         )
+        if self.use_mxfp8 and self.mxfp8_method.use_expert_weight_list:
+            # The runtime scale layout packs pairs of E8M0 groups per expert.
+            if any((getattr(layer, name).shape[-1] // self.mxfp8_method.group_size) % 2 for name in weight_names):
+                raise ValueError("Native block-FP8 EPLB requires an even number of MX groups per expert reduction axis")
         if not self.use_mxfp8:
             if self.mxfp8_method.use_expert_weight_list:
                 raise ValueError(
