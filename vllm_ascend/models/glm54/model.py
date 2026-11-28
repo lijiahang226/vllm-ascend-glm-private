@@ -2,6 +2,7 @@
 
 import torch
 from torch import nn
+from vllm.compilation.decorators import ignore_torch_compile
 from vllm.distributed import tensor_model_parallel_all_gather
 from vllm.model_executor.models.deepseek_v2 import DeepseekV2Model
 from vllm.model_executor.models.interfaces import SupportsMRoPE
@@ -23,7 +24,11 @@ def expand_loop_moe_calls(compilation_config, first_owned_entry, loop):
     registered[first_owned_entry:] = prelude + repeated + repeated + coda
 
 
+@ignore_torch_compile
 class Glm54Model(DeepseekV2Model):
+    # The opaque attention operators consume Python state changed between loop
+    # passes. Dynamo cannot represent those changes; ACLGraph still captures
+    # the resulting device operations when FULL_DECODE_ONLY is enabled.
     def __init__(self, *, vllm_config, prefix=""):
         self.loop_config = validate_glm54_config(vllm_config)
         first_moe_entry = len(vllm_config.compilation_config.static_all_moe_layers)
