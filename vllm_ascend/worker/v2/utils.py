@@ -223,19 +223,20 @@ def torch_npu_graph_wrapper(*args, **kwargs):
 
 def prepare_v41_source_rope(runner: "NPUModelRunner") -> None:
     """Prepare V4.1 RoPE and stable PCP buffer owners before capture."""
-    # Lazy imports avoid the model/cache registration cycle.
-    from vllm_ascend.attention.context_parallel.dsa_v41_cp import AscendDSAV41PCPMetadataBuilder
-    from vllm_ascend.attention.dsa_v41 import AscendDSAV41MetadataBuilder
-
-    pcp_builders = []
+    # Dispatch on the installed builders. PCP subclasses inherit the same
+    # static buffer hook, so all of their layers still share one buffer owner.
+    shared_buffer_groups: dict[Callable, list] = {}
     for groups in runner.attn_groups:
         for attn_group in groups:
             for builder in attn_group.metadata_builders:
-                if isinstance(builder, AscendDSAV41MetadataBuilder):
-                    builder.prepare_source_rope()
-                if isinstance(builder, AscendDSAV41PCPMetadataBuilder):
-                    pcp_builders.append(builder)
-    AscendDSAV41PCPMetadataBuilder.prepare_shared_buffers(pcp_builders)
+                if not hasattr(type(builder), "prepare_source_rope"):
+                    continue
+                builder.prepare_source_rope()
+                share_buffers = getattr(type(builder), "prepare_shared_buffers", None)
+                if share_buffers is not None:
+                    shared_buffer_groups.setdefault(share_buffers, []).append(builder)
+    for share_buffers, builders in shared_buffer_groups.items():
+        share_buffers(builders)
 
 
 def prepare_v41_dummy_ring_state(runner: "NPUModelRunner", num_reqs: int) -> None:

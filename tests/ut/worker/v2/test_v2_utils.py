@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 
+import sys
 from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -53,3 +54,35 @@ def test_v2_utils_context_managers_switch_and_restore():
         weak_ref.assert_any_call("graph")
         weak_ref.assert_any_call("draft")
         assert weak_ref.call_count == 2
+
+
+def test_v41_source_rope_prepares_only_installed_builders(monkeypatch):
+    events = []
+
+    class PlainRoPEBuilder:
+        def prepare_source_rope(self):
+            events.append(("rope", self))
+
+    class PCPBuilder(PlainRoPEBuilder):
+        @staticmethod
+        def prepare_shared_buffers(builders):
+            events.append(("share", builders))
+
+    class PCPIndexer(PCPBuilder):
+        pass
+
+    # The GLM builders have no V4.1 hooks. Mark the optional V4.1 modules
+    # unavailable even on old vLLM releases where they could otherwise import.
+    monkeypatch.setitem(sys.modules, "vllm_ascend.attention.dsa_v41", None)
+    monkeypatch.setitem(sys.modules, "vllm_ascend.attention.context_parallel.dsa_v41_cp", None)
+    plain, pcp, indexer = PlainRoPEBuilder(), PCPBuilder(), PCPIndexer()
+    runner = SimpleNamespace(attn_groups=[[SimpleNamespace(metadata_builders=[object()])]])
+    v2_utils.prepare_v41_source_rope(runner)
+    assert not events
+
+    runner.attn_groups = [
+        [SimpleNamespace(metadata_builders=[plain, pcp])],
+        [SimpleNamespace(metadata_builders=[indexer])],
+    ]
+    v2_utils.prepare_v41_source_rope(runner)
+    assert events == [("rope", plain), ("rope", pcp), ("rope", indexer), ("share", [pcp, indexer])]
