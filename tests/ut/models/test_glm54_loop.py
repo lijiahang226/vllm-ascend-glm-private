@@ -1,12 +1,94 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
 
-from vllm_ascend.models.glm54.loop import DampGate, LoopConfig, interleaved_rope, mrope_axis_map, two_bank_mla
+from vllm_ascend.attention.sfa_v1 import AscendSFAImpl
+from vllm_ascend.models.glm54 import loop as loop_module
+from vllm_ascend.models.glm54.config import LoopConfig
+from vllm_ascend.models.glm54.loop import DampGate, interleaved_rope, mrope_axis_map, two_bank_mla
 from vllm_ascend.ops.tilelang.two_bank_mla import two_bank_mla_tilelang
+
+
+@pytest.mark.parametrize("use_prolog", [True, False], ids=["prolog", "native"])
+def test_loop2_preprocessing_writes_only_window_slots(monkeypatch, use_prolog):
+    backing = torch.zeros((3, 4, 1, 8), dtype=torch.uint8)
+    backing[1].fill_(3)
+    main_cache, window_cache = (backing.view_as(backing),), (backing.view_as(backing),)
+    hidden_states = torch.zeros(3, 8)
+    query = torch.zeros(2, 1, 8)
+    weight_uk = torch.empty(1, 8, 8)
+    main = SimpleNamespace(
+        num_actual_tokens=2,
+        cos=torch.ones(3, 1, 1, 8),
+        sin=torch.zeros(3, 1, 1, 8),
+        slot_mapping=torch.tensor([4, 5, -1]),
+        block_table=torch.tensor([[1]]),
+        query_start_loc=torch.tensor([0, 2]),
+        seq_lens=torch.tensor([2]),
+    )
+    window = SimpleNamespace(slot_mapping=torch.tensor([8, 9, -1]), block_table=torch.tensor([[2]]))
+    context = SimpleNamespace(attn_metadata={"loop": window})
+    monkeypatch.setattr(loop_module, "get_forward_context", lambda: context)
+    attention = Mock(return_value=query)
+    monkeypatch.setattr(loop_module, "two_bank_mla", attention)
+    impl = AscendSFAImpl.__new__(AscendSFAImpl)
+    impl.kv_reuse_prolog_weight_uk = weight_uk if use_prolog else None
+    impl.enable_sparse_sfa_c8 = True
+    impl.enable_sparse_sfa_turboquant = False
+    impl.sfa_qsfa_tile_size = 4
+    impl.qk_rope_head_dim = 8
+    impl.scale = 0.5
+    impl._project_native_qkv = Mock(return_value=(query, query))
+    impl.exec_kv = Mock(return_value=(query, query, query))
+    impl._q_proj_and_k_up_proj = Mock(return_value=(query, query))
+    impl.rope_single = Mock(return_value=query)
+    impl._on_query_ready = Mock()
+    impl._on_kv_cache_written = Mock()
+    impl._start_o_proj_weight_gather = Mock()
+    impl._finalize_o_proj = Mock()
+    impl._v_up_proj = Mock()
+    source = Mock(impl=impl)
+    config = SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context={}))
+    loop = loop_module.LoopKVCache(source, "loop", 128, config)
+    loop.kv_cache = window_cache
+    loop.save_topk(torch.tensor([[[0]], [[1]], [[-1]]]))
+    before = backing.clone()
+
+    def write_window(cache, slots, attn_metadata):
+        assert cache is window_cache
+        assert attn_metadata is window
+        torch.testing.assert_close(slots, window.slot_mapping[:2])
+        cache[0].view(-1, 8)[slots] = 7
+
+    def write_prolog(hidden, cache, cos, sin, slots, *, attn_metadata, weight_uk, use_indexer):
+        assert hidden.shape[0] == cos.shape[0] == sin.shape[0] == 2
+        assert weight_uk is impl.kv_reuse_prolog_weight_uk
+        assert use_indexer is False
+        write_window(cache, slots, attn_metadata)
+        return hidden, query, query, None
+
+    def write_packed_kv(k_rope, k_latent, scale, cache, slots, attn_metadata):
+        write_window(cache, slots, attn_metadata)
+
+    impl._sfa_preprocess_prolog_v3 = Mock(side_effect=write_prolog)
+    impl._store_packed_kv_cache = Mock(side_effect=write_packed_kv)
+    loop.attend(hidden_states, main_cache, main, torch.zeros(3, 8))
+    assert impl._sfa_preprocess_prolog_v3.call_count == int(use_prolog)
+    assert impl._project_native_qkv.call_count == int(not use_prolog)
+    assert impl.exec_kv.call_count == int(not use_prolog)
+    assert impl._store_packed_kv_cache.call_count == int(not use_prolog)
+    impl._on_query_ready.assert_not_called()
+    impl._on_kv_cache_written.assert_not_called()
+    args, kwargs = attention.call_args
+    assert args[2] is main_cache and args[3] is window_cache
+    torch.testing.assert_close(args[4], loop.saved_indices[:2])
+    assert args[5] is main.block_table and kwargs["local_block_table"] is window.block_table
+    before[2, :2].fill_(7)
+    torch.testing.assert_close(backing, before, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("window", [1, 3, 128])
