@@ -1124,6 +1124,40 @@ class TestQuantPrefixMapper(TestBase):
 
         self.assertEqual(prefix, quant_prefix)
 
+    def test_glm54_multimodal_quant_prefix_matches_modelslim_checkpoint(self):
+        quant_description = {
+            "model.language_model.layers.0.self_attn.q_a_proj.weight": "W8A8_DYNAMIC",
+            "model.language_model.layers.0.self_attn.kv_a_proj_with_mqa.weight": "W8A8_DYNAMIC",
+            "model.language_model.layers.0.self_attn.kv_b_proj.weight": "FLOAT",
+            "model.language_model.layers.0.mlp.gate_proj.weight": "W8A8_DYNAMIC",
+            "model.language_model.layers.0.mlp.up_proj.weight": "W8A8_DYNAMIC",
+            "model.language_model.layers.3.mlp.experts.0.gate_proj.weight": "W8A8_DYNAMIC",
+            "model.language_model.layers.3.mlp.experts.0.up_proj.weight": "W8A8_DYNAMIC",
+            "model.language_model.layers.3.mlp.experts.0.down_proj.weight": "W8A8_DYNAMIC",
+            "lm_head.weight": "FLOAT",
+        }
+        for model_type in ("glm_loop", "glm_loop_text"):
+            config = AscendModelSlimConfig(quant_description)
+            config._update_packed_modules_mapping(model_type)
+
+            for runtime_prefix, expected in (
+                ("language_model.model.layers.0.self_attn.fused_qkv_a_proj", "W8A8_DYNAMIC"),
+                ("language_model.model.layers.0.self_attn.kv_b_proj", None),
+                ("language_model.model.layers.0.mlp.gate_up_proj", "W8A8_DYNAMIC"),
+                ("language_model.model.layers.3.mlp.experts", "W8A8_DYNAMIC"),
+                ("language_model.lm_head", None),
+                ("model.layers.0.mlp.gate_up_proj", "W8A8_DYNAMIC"),
+            ):
+                self.assertEqual(
+                    get_quant_type_for_layer(
+                        quant_description,
+                        runtime_prefix,
+                        config.packed_modules_mapping,
+                        prefix_mapper=lambda name, mt=model_type, cfg=config: cfg.quant_prefix_mapper(mt, name),
+                    ),
+                    expected,
+                )
+
     def test_non_gemma4_moe_experts_prefix_is_not_rewritten(self):
         config = AscendModelSlimConfig()
 

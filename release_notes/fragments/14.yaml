@@ -1,0 +1,9 @@
+pr: 14
+entries:
+  - category: feature
+    text: >-
+      Added GLM-5.4 text, multimodal and MTP support on Ascend, including
+      data and prefill context parallelism with FULL_DECODE_ONLY execution.
+      Two-bank C8 decode can be enabled with
+      ascend_fusion_config.fusion_ops_two_bank_mla.
+    model: GLM-5.4
