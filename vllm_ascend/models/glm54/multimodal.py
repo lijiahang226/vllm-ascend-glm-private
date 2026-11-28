@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
+from collections.abc import Mapping
+
 from torch import nn
 from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
 from vllm.model_executor.models.glm4_1v import Glm4vDummyInputsBuilder, Glm4vForConditionalGeneration
@@ -16,21 +18,51 @@ from vllm_ascend.models.glm54.model import check_cycle_gate_weights
 
 
 class Glm54ProcessingInfo(Glm5NextProcessingInfo):
-    def get_num_frames_with_most_features(self, seq_len: int, max_videos: int) -> int:
-        if max_videos == 0:
+    def get_num_frames_with_most_features(
+        self,
+        seq_len: int,
+        mm_counts: Mapping[str, int] | int,
+    ) -> int:
+        num_videos = mm_counts.get("video", 0) if isinstance(mm_counts, Mapping) else mm_counts
+        if num_videos <= 0:
             return 0
-        return super().get_num_frames_with_most_features(seq_len, max_videos)
+        image_tokens = mm_counts.get("image", 0) * self.get_max_image_tokens() if isinstance(mm_counts, Mapping) else 0
+        return self._get_max_video_frames((seq_len - image_tokens) // num_videos)
+
+
+class Glm54DummyInputsBuilder(Glm4vDummyInputsBuilder):
+    def get_dummy_mm_data(self, seq_len, mm_counts, mm_options):
+        width, height = self.info.get_image_size_with_most_features()
+        num_frames = self.info.get_num_frames_with_most_features(seq_len, mm_counts)
+        return {
+            "image": self._get_dummy_images(
+                width=width,
+                height=height,
+                num_images=mm_counts.get("image", 0),
+                overrides=mm_options.get("image"),
+            ),
+            "video": self._get_dummy_videos(
+                width=width,
+                height=height,
+                num_frames=num_frames,
+                num_videos=mm_counts.get("video", 0),
+                overrides=mm_options.get("video"),
+            ),
+        }
 
 
 @MULTIMODAL_REGISTRY.register_processor(
-    Glm5NextMultiModalProcessor, info=Glm54ProcessingInfo, dummy_inputs=Glm4vDummyInputsBuilder
+    Glm5NextMultiModalProcessor, info=Glm54ProcessingInfo, dummy_inputs=Glm54DummyInputsBuilder
 )
 class Glm54ForConditionalGeneration(Glm4vForConditionalGeneration, MixtureOfExperts):
-    supports_mm_device_do_normalize = False
+    # Inherit supports_mm_device_do_normalize = True from Glm4vForConditionalGeneration:
+    # Glm5NextProcessor emits uint8 patches when do_rescale=False/do_normalize=False,
+    # matching build_mm_input_norm(self.model_config) on both image and video paths.
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_prefix={
             "model.visual.": "visual.",
             "model.language_model.": "language_model.model.",
+            "model.": "language_model.model.",
             "lm_head.": "language_model.lm_head.",
             "loop_region_gate_": "language_model.loop_region_gate_",
         }
@@ -52,6 +84,8 @@ class Glm54ForConditionalGeneration(Glm4vForConditionalGeneration, MixtureOfExpe
                 self.config.text_config,
                 self.config.vision_config,
                 norm_eps=self.config.vision_config.rms_norm_eps,
+                # Vision tower weights stay BF16 even in quantized checkpoints.
+                quant_config=None,
                 prefix=maybe_prefix(prefix, "visual"),
                 input_norm=build_mm_input_norm(self.model_config),
                 apply_swiglu_limit=False,
@@ -87,6 +121,17 @@ class Glm54ForConditionalGeneration(Glm4vForConditionalGeneration, MixtureOfExpe
             "num_redundant_experts",
         ):
             setattr(self, attribute, getattr(self.language_model, attribute))
+
+    def update_physical_experts_metadata(
+        self,
+        num_physical_experts: int,
+        num_local_physical_experts: int,
+    ) -> None:
+        self.language_model.update_physical_experts_metadata(
+            num_physical_experts,
+            num_local_physical_experts,
+        )
+        self.set_moe_parameters()
 
     def get_encoder_cudagraph_config(self):
         config = super().get_encoder_cudagraph_config()

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from collections import defaultdict
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 
 from vllm.model_executor.models.utils import extract_layer_index
 from vllm.v1.core.kv_cache_planning import may_override_num_blocks
@@ -18,6 +18,7 @@ from vllm_ascend.core.kv_cache_interface import (
 class Glm54WindowCacheSpec(AscendSlidingWindowMLASpec):
     max_tp_shards: int | None = 1
     uses_packed_sfa_main_cache: bool = False
+    source_layer_index: int | None = field(default=None, compare=False)
 
 
 def is_glm54_model(config):
@@ -63,7 +64,8 @@ def glm54_cache_groups(config, specs):
             raise ValueError(f"Indexer has no physical attention owner: {name}")
     windows = defaultdict(list)
     for name in window:
-        if extract_layer_index(name) not in owners:
+        source_index = specs[name].source_layer_index
+        if (extract_layer_index(name) if source_index is None else source_index) not in owners:
             raise ValueError(f"Loop cache has no physical attention owner: {name}")
         windows[specs[name].sliding_window].append(name)
     names = [main + indexers, *(windows[size] for size in sorted(windows))]
@@ -82,7 +84,9 @@ def glm54_cache_slots(groups):
         for name in group.layer_names:
             spec = group.kv_cache_spec.kv_cache_specs[name]
             role = "indexer" if isinstance(spec, AscendSFAIndexerCacheSpec) else "mla"
-            key = (role, spec.page_size_bytes, extract_layer_index(name))
+            source_index = getattr(spec, "source_layer_index", None)
+            owner = extract_layer_index(name) if source_index is None else source_index
+            key = (role, spec.page_size_bytes, owner)
             slots[key].append(name)
     return slots
 
