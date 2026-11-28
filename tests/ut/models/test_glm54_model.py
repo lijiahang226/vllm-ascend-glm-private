@@ -56,7 +56,7 @@ def config():
     )
 
 
-@pytest.mark.parametrize("field", ["enforce_eager", "pp", "tp_heads", "quant", "mtp", "pd", "dtype"])
+@pytest.mark.parametrize("field", ["enforce_eager", "pp", "tp_heads", "quant", "mtp", "pd", "dtype", "cache", "dbo"])
 def test_unsupported_execution_is_rejected(field):
     value = config()
     if field == "enforce_eager":
@@ -71,6 +71,10 @@ def test_unsupported_execution_is_rejected(field):
         value.speculative_config = object()
     elif field == "pd":
         value.kv_transfer_config = object()
+    elif field == "cache":
+        value.cache_config.cache_dtype = "turboquant_4bit_nc"
+    elif field == "dbo":
+        value.parallel_config.enable_dbo = True
     else:
         value.model_config.dtype = torch.float16
     with pytest.raises(ValueError):
@@ -78,25 +82,30 @@ def test_unsupported_execution_is_rejected(field):
 
 
 @pytest.mark.parametrize(("tp_size", "dp_size"), [(1, 1), (8, 1), (4, 2), (8, 2)])
-def test_supported_config(tp_size, dp_size):
+@pytest.mark.parametrize("enable_eplb", [False, True])
+def test_supported_config(tp_size, dp_size, enable_eplb):
     value = config()
     value.parallel_config.tensor_parallel_size = tp_size
     value.parallel_config.data_parallel_size = dp_size
     value.parallel_config.enable_expert_parallel = True
+    value.parallel_config.enable_eplb = enable_eplb
     value.cache_config.enable_prefix_caching = True
     value.quant_config = SimpleNamespace(get_name=lambda: "fp8")
     assert validate_glm54_config(value) == LoopConfig(2, 4, 128)
 
 
 @pytest.mark.parametrize("dp_size", [1, 2])
-def test_decode_graph_with_mtp_and_fp8_cache_is_accepted(dp_size):
+@pytest.mark.parametrize("cache_dtype", ["fp8", "int8"])
+@pytest.mark.parametrize("enable_eplb", [False, True])
+def test_decode_graph_with_mtp_and_c8_cache_is_accepted(dp_size, cache_dtype, enable_eplb):
     value = config()
     value.parallel_config.tensor_parallel_size = 4
     value.parallel_config.data_parallel_size = dp_size
     value.parallel_config.enable_expert_parallel = True
+    value.parallel_config.enable_eplb = enable_eplb
     value.model_config.enforce_eager = False
     value.compilation_config.cudagraph_mode = CUDAGraphMode.FULL_DECODE_ONLY
-    value.cache_config.cache_dtype = "fp8"
+    value.cache_config.cache_dtype = cache_dtype
     value.speculative_config = SimpleNamespace(method="mtp")
     assert validate_glm54_config(value) == LoopConfig(2, 4, 128)
 
