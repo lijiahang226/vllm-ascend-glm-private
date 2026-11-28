@@ -742,7 +742,7 @@ class Glm5NextProcessingInfo(Glm4vProcessingInfo):
         if max_frames < temporal_factor:
             return 0
         width, height = self.get_image_size_with_most_features()
-        best_frames, best_tokens = temporal_factor, 0
+        best_frames, best_tokens = 0, 0
         for num_frames in range(temporal_factor, max_frames + 1, temporal_factor):
             _, num_tokens = self._get_vision_info(
                 image_width=width,

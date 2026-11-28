@@ -21,15 +21,38 @@ class Glm54ProcessingInfo(Glm5NextProcessingInfo):
     def get_num_frames_with_most_features(
         self,
         seq_len: int,
-        mm_counts: Mapping[str, int],
+        mm_counts: Mapping[str, int] | int,
     ) -> int:
-        if mm_counts.get("video", 0) == 0:
+        num_videos = mm_counts.get("video", 0) if isinstance(mm_counts, Mapping) else mm_counts
+        if num_videos <= 0:
             return 0
-        return super().get_num_frames_with_most_features(seq_len, mm_counts)
+        image_tokens = mm_counts.get("image", 0) * self.get_max_image_tokens() if isinstance(mm_counts, Mapping) else 0
+        return self._get_max_video_frames((seq_len - image_tokens) // num_videos)
+
+
+class Glm54DummyInputsBuilder(Glm4vDummyInputsBuilder):
+    def get_dummy_mm_data(self, seq_len, mm_counts, mm_options):
+        width, height = self.info.get_image_size_with_most_features()
+        num_frames = self.info.get_num_frames_with_most_features(seq_len, mm_counts)
+        return {
+            "image": self._get_dummy_images(
+                width=width,
+                height=height,
+                num_images=mm_counts.get("image", 0),
+                overrides=mm_options.get("image"),
+            ),
+            "video": self._get_dummy_videos(
+                width=width,
+                height=height,
+                num_frames=num_frames,
+                num_videos=mm_counts.get("video", 0),
+                overrides=mm_options.get("video"),
+            ),
+        }
 
 
 @MULTIMODAL_REGISTRY.register_processor(
-    Glm5NextMultiModalProcessor, info=Glm54ProcessingInfo, dummy_inputs=Glm4vDummyInputsBuilder
+    Glm5NextMultiModalProcessor, info=Glm54ProcessingInfo, dummy_inputs=Glm54DummyInputsBuilder
 )
 class Glm54ForConditionalGeneration(Glm4vForConditionalGeneration, MixtureOfExperts):
     # Inherit supports_mm_device_do_normalize = True from Glm4vForConditionalGeneration:

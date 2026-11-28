@@ -9,7 +9,7 @@ from unittest.mock import Mock, patch
 import pytest
 import torch
 from torch import nn
-from vllm.config import VllmConfig, set_current_vllm_config
+from vllm.config import DeviceConfig, VllmConfig, set_current_vllm_config
 from vllm.model_executor.layers.fusion.mm_input_norm import FusedMMInputNorm, IdentityInputNorm
 from vllm.model_executor.models.interfaces import (
     MixtureOfExperts,
@@ -28,7 +28,7 @@ from vllm_ascend.models.glm54.multimodal import Glm54ForConditionalGeneration, G
 @pytest.fixture
 def cpu_vllm_config():
     with patch("vllm_ascend.platform.NPUPlatform.check_and_update_config"):
-        config = VllmConfig()
+        config = VllmConfig(device_config=DeviceConfig(device="cpu"))
     with set_current_vllm_config(config), torch.device("cpu"):
         yield config
 
@@ -122,6 +122,32 @@ def test_glm54_get_num_frames_with_most_features_accepts_mm_counts_mapping():
         max_image_pixels=info._get_video_max_pixels(),
     )
     assert 0 < num_tokens <= 8000
+
+
+@pytest.mark.parametrize("seq_len,counts,budget", [(16000, {"image": 1, "video": 2}, 4000), (16000, 2, 8000)])
+def test_video_budget_is_divided_between_requested_videos(monkeypatch, seq_len, counts, budget):
+    info = _make_processing_info()
+    choose_frames = Mock(return_value=6)
+    monkeypatch.setattr(info, "_get_max_video_frames", choose_frames)
+    assert info.get_num_frames_with_most_features(seq_len, counts) == 6
+    choose_frames.assert_called_once_with(budget)
+
+
+def test_video_budget_below_minimum_canvas_returns_no_frames():
+    info = _make_processing_info()
+    assert info.get_num_frames_with_most_features(1, 1) == 0
+
+
+def test_dummy_builder_passes_image_counts_to_video_budgeting(monkeypatch):
+    info = _make_processing_info()
+    builder = glm54_mm.Glm54DummyInputsBuilder(info)
+    images, videos = Mock(return_value=[]), Mock(return_value=[])
+    monkeypatch.setattr(builder, "_get_dummy_images", images)
+    monkeypatch.setattr(builder, "_get_dummy_videos", videos)
+    builder.get_dummy_mm_data(8000, {"image": 1, "video": 1}, {})
+    assert images.call_args.kwargs["num_images"] == 1
+    assert videos.call_args.kwargs["num_videos"] == 1
+    assert videos.call_args.kwargs["num_frames"] == 0
 
 
 def test_vision_rot_pos_emb_supports_large_capture_strips_without_oob(monkeypatch, cpu_vllm_config):
