@@ -16,16 +16,28 @@ from vllm_ascend.models.glm54.model import Glm54ForCausalLM, expand_loop_moe_cal
 from vllm_ascend.ops.fused_moe.eplb import record_expert_tokens
 
 
-@pytest.mark.parametrize(("dbo", "kv_transfer", "error"), [(True, None, "DBO"), (False, object(), "KV transfer")])
-def test_eplb_does_not_bypass_independent_guards(dbo, kv_transfer, error):
+@pytest.mark.parametrize(
+    ("connector", "cache_dtype", "dbo", "error"),
+    [
+        (None, "auto", True, "does not support DBO"),
+        ("MooncakeConnectorV2", "auto", False, "PD requires MooncakePullConnector"),
+        ("MooncakePullConnector", "int8", False, "PD requires BF16 KV cache"),
+        ("MooncakePullConnector", "auto", False, None),
+        ("MooncakePullConnector", "bfloat16", False, None),
+    ],
+)
+def test_eplb_respects_pd_and_dbo_constraints(connector, cache_dtype, dbo, error):
     value = config()
     value.parallel_config.enable_expert_parallel = True
     value.parallel_config.enable_eplb = True
-    assert validate_glm54_config(value) == LoopConfig(2, 4, 128)
     value.parallel_config.enable_dbo = dbo
-    value.kv_transfer_config = kv_transfer
-    with pytest.raises(ValueError, match=error):
-        validate_glm54_config(value)
+    value.cache_config.cache_dtype = cache_dtype
+    value.kv_transfer_config = SimpleNamespace(kv_connector=connector) if connector else None
+    if error is None:
+        assert validate_glm54_config(value) == LoopConfig(2, 4, 128)
+    else:
+        with pytest.raises(ValueError, match=error):
+            validate_glm54_config(value)
 
 
 def test_loop_dispatch_records_103_invocations_in_75_physical_load_rows():

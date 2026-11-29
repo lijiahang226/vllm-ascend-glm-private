@@ -70,7 +70,7 @@ def test_unsupported_execution_is_rejected(field):
     elif field == "mtp":
         value.speculative_config = object()
     elif field == "pd":
-        value.kv_transfer_config = object()
+        value.kv_transfer_config = SimpleNamespace(kv_connector="MooncakeConnectorV2")
     elif field == "cache":
         value.cache_config.cache_dtype = "turboquant_4bit_nc"
     elif field == "dbo":
