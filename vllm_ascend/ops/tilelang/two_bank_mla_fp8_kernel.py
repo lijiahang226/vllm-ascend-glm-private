@@ -382,12 +382,17 @@ def two_bank_mla_fp8_kernel(topk, window, scale):
                     full = S.pset(32, "PAT_ALL")
                     half_mask = S.pset(16, "PAT_VL64")
                     ones = S.vdup(T.float32(1), "float32", full)
+                    heads = S.pset(32, "PAT_VL32")
+                    denominators = S.vld(mass[0], "NORM")
+                    positive = S.vcmps(denominators, T.float32(0), heads, op="gt")
+                    safe_denominators = S.vsel(denominators, ones, positive)
+                    inverse = S.vdiv(ones, safe_denominators, heads)
+                    S.vsts(row_statistics[0], inverse, heads, "NORM_B32")
+                    S.mem_bar("VST_VLD")
                     for row in range(rows):
-                        denominator = S.vld(mass[row], "BRC_B32")
-                        positive = S.vcmps(denominator, T.float32(0), full, op="gt")
-                        safe_denominator = S.vsel(denominator, ones, positive)
+                        normalizer = S.vld(row_statistics[row], "BRC_B32")
                         for col in range(0, 512, 64):
-                            normalized = S.vdiv(S.vld(numerator[row, col], "NORM"), safe_denominator, full)
+                            normalized = S.vmul(S.vld(numerator[row, col], "NORM"), normalizer, full)
                             converted = S.vcvt(normalized, "bfloat16", full, part=0)
                             dense = T.reinterpret(
                                 S.vpack(T.reinterpret(converted, "uint32x64"), part=0), "bfloat16x128"
