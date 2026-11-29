@@ -175,8 +175,25 @@ def validate_glm54_config(vllm_config):
     spec = vllm_config.speculative_config
     if spec is not None and getattr(spec, "method", None) != "mtp":
         raise ValueError("GLM-5.4 supports MTP speculative decoding")
-    if vllm_config.kv_transfer_config is not None:
-        raise ValueError("GLM-5.4 does not yet support KV transfer")
+    transfer = vllm_config.kv_transfer_config
+    if transfer is not None:
+        # Topology entries are (DP, PCP, TP). Keep both TP4 sides symmetric.
+        allowed_topologies = {
+            "kv_producer": {(2, 8, 1), (4, 8, 1), (16, 1, 1), (4, 1, 4)},
+            "kv_consumer": {(16, 1, 1), (32, 1, 1), (4, 1, 4)},
+        }
+        topology = (
+            parallel.data_parallel_size,
+            parallel.prefill_context_parallel_size,
+            parallel.tensor_parallel_size,
+        )
+        if (
+            transfer.kv_connector != "MooncakePullConnector"
+            or topology not in allowed_topologies.get(transfer.kv_role, ())
+            or parallel.decode_context_parallel_size != 1
+            or vllm_config.cache_config.cache_dtype not in ("auto", "bfloat16")
+        ):
+            raise ValueError("GLM-5.4 PD requires a supported Mooncake Pull topology with DCP1 and BF16 KV")
     if getattr(parallel, "enable_dbo", False):
         raise ValueError("GLM-5.4 does not support DBO")
     if getattr(config, "llama_4_scaling", None) is not None:

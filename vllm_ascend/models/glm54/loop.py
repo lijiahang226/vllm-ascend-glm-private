@@ -184,6 +184,7 @@ def two_bank_mla(
     quant_block_size: int | None = None,
     separate_banks: bool = False,
     window_sinks: torch.Tensor | None = None,
+    query_positions: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Torch MLA over indexed first-pass KV and causal second-pass KV.
 
@@ -198,12 +199,13 @@ def two_bank_mla(
     request_ids = torch.repeat_interleave(
         torch.arange(query_lens.numel(), device=q_latent.device), query_lens, output_size=num_tokens
     )
-    query_positions = (
-        seq_lens[request_ids]
-        - query_lens[request_ids]
-        + torch.arange(num_tokens, device=q_latent.device)
-        - query_start_loc[request_ids]
-    )
+    if query_positions is None:
+        query_positions = (
+            seq_lens[request_ids]
+            - query_lens[request_ids]
+            + torch.arange(num_tokens, device=q_latent.device)
+            - query_start_loc[request_ids]
+        )
     sparse_positions = first_indices.reshape(num_tokens, -1).long()
     sparse_mask = (sparse_positions >= 0) & (sparse_positions <= query_positions[:, None])
     page_size = first_cache[0].shape[1]
@@ -511,6 +513,8 @@ class LoopKVCache(AscendMLAAttention):
                 quant_block_size=quant_block_size,
                 separate_banks=True,
                 window_sinks=None if gather_kv else self._get_window_sinks(q_latent, q_rope, quant_block_size),
+                # PCP assigns noncontiguous absolute positions to each rank.
+                query_positions=metadata.positions[:num_tokens] if gather_kv else None,
             )
         if input_tokens > num_tokens:
             latent_output = torch.nn.functional.pad(latent_output, (0, 0, 0, 0, 0, input_tokens - num_tokens))
