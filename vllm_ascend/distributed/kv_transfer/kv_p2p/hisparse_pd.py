@@ -45,12 +45,14 @@ class _HiSparsePullThread(MooncakePullRecvingThread):
     ) -> Callable[[], None] | None:
         if remote_tp_size != self.tp_size or self.pcp_size != 1 or remote_dcp_size != 1:
             raise ValueError("HiSparse Pull requires equal P/D TP, D PCP=1, and P DCP=1")
+        if not transfer_entries_by_layer:
+            return None
         spec = self.kv_cache_specs[spec_index]
+        peer = remote_metadata.metadata_by_pcp_rank[remote_pcp_rank].metadata_by_tp_rank[remote_tp_rank]
         if isinstance(spec, Glm54WindowCacheSpec):
             return self._append_window_reads(
                 spec,
-                remote_pcp_rank,
-                remote_tp_rank,
+                peer.kv_caches_base_addr,
                 remote_metadata,
                 transfer_entries_by_layer,
                 src_list,
@@ -81,7 +83,6 @@ class _HiSparsePullThread(MooncakePullRecvingThread):
             return None
 
         pages_to_reorder: dict[int, tuple[int, int, int]] = {}
-        peer = remote_metadata.metadata_by_pcp_rank[remote_pcp_rank].metadata_by_tp_rank[remote_tp_rank]
         for (local_index, remote_index), entries in host_layers.items():
             self._append_host_layer_reads(
                 spec,
@@ -98,10 +99,9 @@ class _HiSparsePullThread(MooncakePullRecvingThread):
         return partial(self._reorder_host_pages, pages_to_reorder) if pages_to_reorder else None
 
     def _append_window_reads(
-        self, spec, remote_pcp_rank, remote_tp_rank, remote_metadata, entries_by_layer, local_dsts, remote_srcs, lengths
+        self, spec, peer_bases, remote_metadata, entries_by_layer, local_dsts, remote_srcs, lengths
     ):
-        peer = remote_metadata.metadata_by_pcp_rank[remote_pcp_rank].metadata_by_tp_rank[remote_tp_rank]
-        pages: dict[int, dict[int, int]] = {}
+        pages: dict[tuple[int, int], int] = {}
         hf = self.model_config.hf_text_config
         latent_dim, rope_dim = hf.kv_lora_rank, hf.qk_rope_head_dim
         for (local_index, remote_index), entries in entries_by_layer.items():
@@ -112,7 +112,7 @@ class _HiSparsePullThread(MooncakePullRecvingThread):
                 or not cache[0].is_contiguous()
             ):
                 raise ValueError("HiSparse GLM-5.4 requires a packed BF16 window destination")
-            bases = peer.kv_caches_base_addr[remote_index]
+            bases = peer_bases[remote_index]
             if len(bases) != 2:
                 raise ValueError("HiSparse GLM-5.4 requires split NoPE and RoPE window pages on P")
             row_bytes, components = self._host_pull_components(spec, local_index, remote_index, bases, remote_metadata)
@@ -122,18 +122,18 @@ class _HiSparsePullThread(MooncakePullRecvingThread):
             ):
                 raise ValueError("HiSparse GLM-5.4 window component widths differ from its model")
 
-            layer_pages = pages.setdefault(local_index, {})
             for _, local_blocks, remote_blocks in entries:
                 for local_block, remote_block in zip(local_blocks, remote_blocks, strict=True):
                     if local_block == 0:
                         continue
                     if not 0 < local_block < cache.shape[0] or remote_block <= 0:
                         raise ValueError("HiSparse GLM-5.4 window transfer requires matching live pages")
-                    if local_block in layer_pages:
-                        if layer_pages[local_block] != remote_block:
+                    page = (local_index, local_block)
+                    if page in pages:
+                        if pages[page] != remote_block:
                             raise ValueError("HiSparse GLM-5.4 window page has conflicting P sources")
                         continue
-                    layer_pages[local_block] = remote_block
+                    pages[page] = remote_block
                     local_page = cache.data_ptr() + local_block * self.block_strides[local_index][0]
                     self._append_host_page_reads(
                         local_page,
@@ -145,24 +145,22 @@ class _HiSparsePullThread(MooncakePullRecvingThread):
                         remote_srcs,
                         lengths,
                     )
-        if any(pages.values()):
-            return partial(self._pack_window_pages, pages, latent_dim)
-        return None
+        return partial(self._pack_window_pages, tuple(pages), latent_dim) if pages else None
 
-    def _pack_window_pages(self, pages: dict[int, dict[int, int]], latent_dim: int) -> None:
-        first_cache = self.window_caches[next(index for index, blocks in pages.items() if blocks)]
+    def _pack_window_pages(self, pages: tuple[tuple[int, int], ...], latent_dim: int) -> None:
+        first_cache = self.window_caches[pages[0][0]]
         tokens, width = first_cache.shape[-2:]
         scratch = first_cache.new_empty(tokens * width)
+        nope, rope = scratch.split((tokens * latent_dim, tokens * (width - latent_dim)))
+        nope, rope = nope.view(tokens, latent_dim), rope.view(tokens, width - latent_dim)
         # The two READs land in the final HBM page. Convert their planar
         # payload before the connector publishes completion to the scheduler.
         try:
-            for layer_index, blocks in pages.items():
-                cache = self.window_caches[layer_index]
-                for block_id in blocks:
-                    page = cache[block_id, 0]
-                    scratch.copy_(page.view(-1))
-                    page[:, :latent_dim].copy_(scratch[: tokens * latent_dim].view(tokens, latent_dim))
-                    page[:, latent_dim:].copy_(scratch[tokens * latent_dim :].view(tokens, width - latent_dim))
+            for layer_index, block_id in pages:
+                page = self.window_caches[layer_index][block_id, 0]
+                scratch.copy_(page.view(-1))
+                page[:, :latent_dim].copy_(nope)
+                page[:, latent_dim:].copy_(rope)
         finally:
             if first_cache.device.type == "npu":
                 torch.npu.current_stream(first_cache.device).synchronize()

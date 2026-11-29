@@ -707,17 +707,6 @@ class AscendHiSparseImpl(AscendSFAImpl):
         logger.info_once("[hisparse] Resident paged Prefill active: mixed=%s", bool(num_decodes), scope="process")
         return output
 
-    def _resolve_decode_topk(self, logical, metadata):
-        cache = self.hisparse_cache
-        assert cache.source_block_table is not None
-        return cache.swap_in(
-            metadata.req_id_per_token[: logical.shape[0]],
-            block_table=cache.source_block_table,
-            logical_topk_indices=logical,
-            block_size=metadata.block_size,
-            num_valid_rows=metadata.query_start_loc[-1:],
-        )
-
     def _stage_prefill_topk(self, logical, metadata):
         host = self.hisparse_cache.runtime.host_cache
         host = host.view(-1, metadata.prefill.host_staging_plan.block_size, host.shape[-1])
@@ -754,10 +743,17 @@ class AscendHiSparseImpl(AscendSFAImpl):
         num_decode = metadata.num_decode_tokens
         cache = self.hisparse_cache
         if num_decode:
+            assert cache.source_block_table is not None
             # Keep mixed prefill/decode batches on the NPU residency resolver.
             # The generic index-group resident shortcut uses the CUDA sparse
             # index converter when a batch also contains prefill tokens.
-            physical = self._resolve_decode_topk(logical[:num_decode], metadata)
+            physical = cache.swap_in(
+                metadata.req_id_per_token[:num_decode],
+                block_table=cache.source_block_table,
+                logical_topk_indices=logical[:num_decode],
+                block_size=metadata.block_size,
+                num_valid_rows=metadata.query_start_loc[-1:],
+            )
             decode_cache = self.index_group.physical_kv_cache(self.index_group_index)
             if self.has_kv_reuse_cache:
                 self._loop_decode_kv = (decode_cache, physical)
