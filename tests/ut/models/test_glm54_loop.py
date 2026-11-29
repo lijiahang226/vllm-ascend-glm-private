@@ -172,11 +172,16 @@ def test_later_slot_dcp_uses_owner_topk_and_live_window_positions(monkeypatch):
 
 
 @pytest.mark.parametrize("use_prolog", [True, False], ids=["prolog", "native"])
-@pytest.mark.parametrize("mode", ["prefill", "mixed", "decode", "decode-c16", "spec-decode", "pcp-prefill"])
+@pytest.mark.parametrize(
+    "mode",
+    ["prefill", "prefill-no-cache", "prefill-cache-hit", "mixed", "decode", "decode-c16", "spec-decode", "pcp-prefill"],
+)
 def test_loop2_preprocessing_writes_only_window_slots(monkeypatch, attention_update, use_prolog, mode):
-    fused = mode in ("decode", "spec-decode")
+    fused = mode not in ("decode-c16", "pcp-prefill")
     state = {
         "prefill": AscendAttentionState.ChunkedPrefill,
+        "prefill-no-cache": AscendAttentionState.PrefillNoCache,
+        "prefill-cache-hit": AscendAttentionState.PrefillCacheHit,
         "mixed": AscendAttentionState.SpecDecoding,
         "decode": AscendAttentionState.DecodeOnly,
         "decode-c16": AscendAttentionState.DecodeOnly,
@@ -192,7 +197,7 @@ def test_loop2_preprocessing_writes_only_window_slots(monkeypatch, attention_upd
     weight_uk = torch.empty(1, 8, 8)
     main = SimpleNamespace(
         num_actual_tokens=2,
-        num_decode_tokens=1 if mode == "mixed" else (0 if mode == "prefill" else 2),
+        num_decode_tokens=1 if mode == "mixed" else (0 if mode.startswith("prefill") else 2),
         attn_state=state,
         pcp_has_global_prefill=mode == "pcp-prefill",
         cos=torch.ones(3, 1, 1, 8),
@@ -289,6 +294,40 @@ def test_loop2_preprocessing_writes_only_window_slots(monkeypatch, attention_upd
     torch.testing.assert_close(impl._v_up_proj.call_args.args[0], query + 4)
     before[2, :2].fill_(7)
     torch.testing.assert_close(backing, before, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("pcp_enabled", [False, True])
+@pytest.mark.parametrize("global_prefill", [False, True])
+@pytest.mark.parametrize(
+    "state,decode_tokens",
+    [
+        (AscendAttentionState.PrefillNoCache, 0),
+        (AscendAttentionState.PrefillCacheHit, 0),
+        (AscendAttentionState.ChunkedPrefill, 0),
+        (AscendAttentionState.SpecDecoding, 1),
+        (AscendAttentionState.SpecDecoding, 2),
+        (AscendAttentionState.DecodeOnly, 2),
+    ],
+)
+def test_two_bank_fusion_keeps_pcp_prefill_on_original_path(
+    monkeypatch, pcp_enabled, global_prefill, state, decode_tokens
+):
+    monkeypatch.setattr(
+        loop_module,
+        "get_ascend_config",
+        lambda: SimpleNamespace(ascend_fusion_config=SimpleNamespace(fusion_ops_two_bank_mla=True)),
+    )
+    cache = SimpleNamespace(impl=SimpleNamespace(enable_sparse_sfa_c8=True, pcp_enabled=pcp_enabled))
+    metadata = SimpleNamespace(
+        attn_state=state,
+        num_actual_tokens=2,
+        num_decode_tokens=decode_tokens,
+        pcp_has_global_prefill=global_prefill,
+    )
+    query = torch.empty(2, 1, 512, dtype=torch.bfloat16)
+    rotary = torch.empty(2, 1, 64, dtype=torch.bfloat16)
+    expected = not global_prefill and (not pcp_enabled or decode_tokens == 2)
+    assert loop_module.LoopKVCache._use_fused_attention(cache, metadata, query, rotary) == expected
 
 
 @pytest.mark.parametrize("window", [1, 3, 128])
