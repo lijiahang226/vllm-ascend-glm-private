@@ -50,9 +50,11 @@ def _row_group(rows: int) -> int:
     return 1
 
 
-@lru_cache(maxsize=2)
-def _compile_ragged_indices(batch: int):
-    rows = T.dynamic("rows")
+@lru_cache(maxsize=16)
+def _compile_ragged_indices(batch: int, static_rows: int | None = None):
+    if batch not in (2, 4):
+        raise ValueError("Packed short QLI prefill requires two or four requests")
+    rows = T.dynamic("rows") if static_rows is None else static_rows
     group = 16
 
     @T.prim_func
@@ -112,5 +114,8 @@ def short_prefill_indices(
     if query_start_loc is None:
         _compile_indices(_row_group(rows))(sequence_length, out)
     else:
-        _compile_ragged_indices(sequence_length.numel())(query_start_loc, sequence_length, out)
+        # Fixed shapes avoid resolving symbolic dimensions on every host launch.
+        # Keep one shared dynamic kernel per batch for the remaining row counts.
+        static_rows = rows if rows >= 256 and rows & (rows - 1) == 0 else None
+        _compile_ragged_indices(sequence_length.numel(), static_rows)(query_start_loc, sequence_length, out)
     return out.view(rows, 1, 2048)

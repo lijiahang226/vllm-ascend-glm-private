@@ -242,7 +242,7 @@ def test_tilelang_short_qli_prefill_updates_device_length(rows, native_version):
             torch.testing.assert_close(out[:, 0].cpu(), expected, atol=0, rtol=0)
 
 
-@pytest.mark.parametrize("counts", [(511, 513), (33, 109, 371, 511), (1, 2, 3, 5)])
+@pytest.mark.parametrize("counts", [(511, 513), (257, 508), (33, 109, 371, 511), (1, 2, 3, 5)])
 @pytest.mark.parametrize("native_version", ["v1", "v2"])
 def test_tilelang_short_qli_prefill_ragged_batch(counts, native_version):
     torch_npu = _require_950()
