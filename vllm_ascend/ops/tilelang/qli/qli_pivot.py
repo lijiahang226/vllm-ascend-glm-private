@@ -262,9 +262,10 @@ class PivotSelect:
         self.out = torch.empty((rows, 2048), dtype=torch.int32, device=dev)
         self.sample, self.filter, self.finish = compile_select()
 
-    def __call__(self, scores):
+    def __call__(self, scores, out=None):
         n = scores.shape[0]
-        p, v, i, c, f, o = [x[:n] for x in (self.pivot, self.val, self.ids, self.counts, self.flags, self.out)]
+        p, v, i, c, f = [x[:n] for x in (self.pivot, self.val, self.ids, self.counts, self.flags)]
+        o = self.out[:n] if out is None else out
         self.sample(scores, p)
         self.filter(scores, p, v, i, c)
         self.finish(scores, v, i, c, o, f)

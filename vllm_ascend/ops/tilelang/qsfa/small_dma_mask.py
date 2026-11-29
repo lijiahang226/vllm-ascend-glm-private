@@ -10,6 +10,7 @@ from tilelang.layout.ascend import make_ascend_compact_nz_layout, make_ascend_ma
 from tvm import tirx
 
 from .dma import repair_merge
+from .query_layout import causal_offset, length_index, request_index
 
 
 def copy_two_rows(dst, src, pitch):
@@ -30,24 +31,26 @@ def copy_two_rows(dst, src, pitch):
     )
 
 
-def program(k, steps, splits):
+def program(k, steps, splits, query_tokens=6, fixed_grid=True):
     b = T.dynamic("batch")
+    rows = b * query_tokens if query_tokens else T.dynamic("query_rows")
+    metadata_size = b if query_tokens else 2 * rows
     chunks = k // 128
     total = steps
     pages = T.dynamic("pages")
 
     @T.prim_func
     def short_attention(
-        Q: T.Tensor((b * 6 * 64, 576), "bfloat16"),
+        Q: T.Tensor((rows * 64, 576), "bfloat16"),
         Packed: T.Tensor((pages, 164), "float32"),
         Table: T.Tensor((b, 1024), "int32"),
-        Idx: T.Tensor((b * 6, k), "int32"),
-        Lens: T.Tensor((b,), "int32"),
-        Parts: T.Tensor((b * 6 * splits * 64, 512), "float32"),
-        Mass: T.Tensor((b * 6 * splits, 64), "float32"),
-        Flag: T.Tensor((b * 6 * splits, 2), "int32"),
+        Idx: T.Tensor((rows, k), "int32"),
+        Lens: T.Tensor((metadata_size,), "int32"),
+        Parts: T.Tensor((rows * splits * 64, 512), "float32"),
+        Mass: T.Tensor((rows * splits, 64), "float32"),
+        Flag: T.Tensor((rows * splits, 2), "int32"),
     ):
-        with T.MixedKernel(32, sids=2) as (block, sid):
+        with T.MixedKernel(32 if fixed_grid else rows * chunks // steps, sids=2) as (block, sid):
             q = T.alloc_l1((64, 320), "bfloat16")
             keep0 = T.alloc_l0a((64, 64), "bfloat16")
             keep1 = T.alloc_l0a((64, 64), "bfloat16")
@@ -133,12 +136,14 @@ def program(k, steps, splits):
                     chunk = (block * steps + step) % chunks
                     begin = chunk * 128
                     if (step == 0) | (chunk == 0):
-                        T.copy(Table[t0 // 6, 0:1024], page_map)
-                        T.copy(Lens[t0 // 6 : t0 // 6 + 1], lenbuf[0:1])
+                        req = request_index(t0, Lens, query_tokens)
+                        T.copy(Table[req, 0:1024], page_map)
+                        length_idx = length_index(t0, rows, query_tokens)
+                        T.copy(Lens[length_idx : length_idx + 1], lenbuf[0:1])
                     T.copy(Idx[t0, begin : begin + 128], ids)
                     with T.SimdVF():
                         full = T.simd.pset(32, "PAT_ALL")
-                        limit = T.simd.vadds(T.simd.vld(lenbuf[0], dist="BRC_B32"), t0 % 6 - 5)
+                        limit = T.simd.vadds(T.simd.vld(lenbuf[0], dist="BRC_B32"), causal_offset(t0, query_tokens))
                         negative = T.simd.vdup(-1, "int32")
                         lanes = T.simd.vci(0, "int32")
                         ix0 = T.simd.vld(ids[0])

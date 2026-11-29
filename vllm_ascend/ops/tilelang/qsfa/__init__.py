@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from .cq_fine2 import QSFA as CqFine2
+from .general import GeneralQSFA
 from .nov_anchor_qpingtail import QSFA as NovAnchorQpingtail
 from .packed_tail_dma import QSFA as PackedTailDma
 from .packedcast import QSFA as Packedcast
+from .query_layout import normalize_layout
 from .sm15_buf_split import QSFA as Sm15BufSplit
 from .sm15_pair_fine import QSFA as Sm15PairFine
 from .sm15_pair_split import QSFA as Sm15PairSplit
@@ -69,18 +71,21 @@ _SCHEDULES = (
 class QSFA:
     """Single-stream Pass1 operator for a fixed local batch on Ascend 950DT."""
 
-    def __init__(self, q, idx, stats=False):
-        batch, tail = divmod(q.size(0), 6)
-        if tail or not 1 <= batch <= len(_SCHEDULES) or stats:
-            raise ValueError("Expected 1–50 requests, six queries per request and no output statistics")
-        if tuple(q.shape[1:]) != (64, 576) or idx.shape != (batch * 6, 1, 2048):
-            raise ValueError("Expected query [6B, 64, 576] and indices [6B, 1, 2048]")
-        self.batch = batch
-        self.op = _SCHEDULES[batch - 1](q, idx, stats)
+    def __init__(self, q, idx, stats=False, *, query_lengths=6):
+        self.rows = q.size(0)
+        self.batch, tokens, counts = normalize_layout(self.rows, query_lengths)
+        if stats:
+            raise ValueError("Pass1 only produces attention output")
+        if q.shape != (self.rows, 64, 576) or idx.shape != (self.rows, 1, 2048):
+            raise ValueError("Expected query [T, 64, 576] and indices [T, 1, 2048]")
+        if tokens == 6 and self.batch <= len(_SCHEDULES):
+            self.op = _SCHEDULES[self.batch - 1](q, idx, stats)
+        else:
+            self.op = GeneralQSFA(q, idx, tokens, counts)
 
     def __call__(self, q, kv, idx, table, lens):
-        if q.shape != (self.batch * 6, 64, 576) or idx.shape != (self.batch * 6, 1, 2048):
-            raise ValueError("The query and index shapes must match the initialized batch")
+        if q.shape != (self.rows, 64, 576) or idx.shape != (self.rows, 1, 2048):
+            raise ValueError("The query and index shapes must match the initialized layout")
         if kv.ndim != 4 or kv.shape[1:] != (128, 1, 656) or kv.element_size() != 1:
             raise ValueError("Expected a packed KV cache with shape [P, 128, 1, 656] and byte elements")
         if table.shape != (self.batch, 1024) or lens.shape != (self.batch,):

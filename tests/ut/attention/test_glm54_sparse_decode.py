@@ -9,21 +9,21 @@ import pytest
 import torch
 
 from vllm_ascend.ascend_config import AscendFusionConfig
-from vllm_ascend.attention import glm54_sparse_decode
+from vllm_ascend.attention import glm54_sparse_decode as dispatch
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.glm54_sparse_decode import (
     get_catlass_qsfa_query_offsets,
-    get_fixed_qli_length,
-    is_uniform_decode,
+    get_decode_query_lengths,
+    get_qli_decode_shape,
     qsfa_fits_page_table,
 )
 from vllm_ascend.attention.sfa_v1 import AscendSFAImpl
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
 
 
-def _metadata(query_tokens: int, kv_length: int) -> AscendCommonAttentionMetadata:
-    lengths = torch.full((2,), kv_length, dtype=torch.int32)
-    starts = torch.arange(3, dtype=torch.int32) * query_tokens
+def _metadata(query_tokens: int, kv_length: int, batch: int = 2) -> AscendCommonAttentionMetadata:
+    lengths = torch.full((batch,), kv_length, dtype=torch.int32)
+    starts = torch.arange(batch + 1, dtype=torch.int32) * query_tokens
     return AscendCommonAttentionMetadata(
         query_start_loc=starts,
         query_start_loc_cpu=starts,
@@ -31,13 +31,13 @@ def _metadata(query_tokens: int, kv_length: int) -> AscendCommonAttentionMetadat
         seq_lens_cpu=lengths,
         seq_lens_cpu_is_exact=True,
         seq_lens_cpu_upper_bound=lengths,
-        num_reqs=2,
-        num_actual_tokens=2 * query_tokens,
-        num_input_tokens=2 * query_tokens,
+        num_reqs=batch,
+        num_actual_tokens=batch * query_tokens,
+        num_input_tokens=batch * query_tokens,
         max_query_len=query_tokens,
         max_seq_len=kv_length,
-        block_table_tensor=torch.empty((2, 0), dtype=torch.int32),
-        slot_mapping=torch.empty(2 * query_tokens, dtype=torch.int64),
+        block_table_tensor=torch.empty((batch, 0), dtype=torch.int32),
+        slot_mapping=torch.empty(batch * query_tokens, dtype=torch.int64),
         causal=True,
         attn_state=AscendAttentionState.SpecDecoding,
     )
@@ -56,14 +56,31 @@ def test_sparse_decode_switches_are_independent_and_opt_in():
     assert not (qsfa.fusion_ops_two_bank_mla or qli.fusion_ops_two_bank_mla)
 
 
-def test_qsfa_rejects_ragged_queries_and_page_table_overflow():
+@pytest.mark.parametrize("tokens", range(1, 16))
+@pytest.mark.parametrize("batch", [1, 65, 10000])
+def test_decode_shape_accepts_uniform_batches(batch, tokens):
+    metadata = _metadata(tokens, 16384, batch)
+    assert get_decode_query_lengths(metadata) == tokens
+    assert get_qli_decode_shape(metadata) == (16384, tokens)
+
+
+def test_decode_shape_checks_ragged_offsets():
+    metadata = _metadata(8, 16384)
+    ragged = replace(metadata, query_start_loc_cpu=torch.tensor([0, 1, 16]))
+    assert get_decode_query_lengths(ragged) == (1, 15)
+    assert get_qli_decode_shape(ragged) == (16384, (1, 15))
+    for offsets in ([0, 0, 16], [1, 2, 16], [0, 15], [0, 15, 14]):
+        assert get_decode_query_lengths(replace(metadata, query_start_loc_cpu=torch.tensor(offsets))) is None
+    assert get_decode_query_lengths(_metadata(16, 16384)) is None
+    assert get_decode_query_lengths(_metadata(1, 16384, batch=10001)) is None
+    assert get_decode_query_lengths(replace(ragged, num_input_tokens=32)) is None
+
+
+def test_qsfa_rejects_page_table_overflow():
     metadata = _metadata(6, 131072)
-    assert is_uniform_decode(metadata, query_tokens=6, max_batch=50)
     assert qsfa_fits_page_table(metadata, table_width=1024)
     assert not qsfa_fits_page_table(metadata, table_width=1023)
     assert not qsfa_fits_page_table(_metadata(6, 131073), table_width=1025)
-    ragged = replace(metadata, query_start_loc_cpu=torch.tensor([0, 5, 12]))
-    assert not is_uniform_decode(ragged, query_tokens=6, max_batch=50)
 
 
 def test_catlass_qsfa_uses_unpadded_host_offsets_for_decode():
@@ -83,14 +100,20 @@ def test_catlass_qsfa_uses_unpadded_host_offsets_for_decode():
         assert get_catlass_qsfa_query_offsets(replace(ragged, **changes), 1024) is None
 
 
-@pytest.mark.parametrize("eager", [True, False])
-def test_pass1_routes_catlass_qsfa_only_in_eager_mode(monkeypatch, eager):
-    monkeypatch.setattr(glm54_sparse_decode, "_is_eager_npu", lambda _: eager)
+@pytest.mark.parametrize(("eager", "padded_offsets"), [(True, False), (False, False), (True, True)])
+def test_pass1_routes_qsfa_backends(monkeypatch, eager, padded_offsets):
+    monkeypatch.setattr(dispatch, "_is_eager_npu", lambda _: eager)
     output = torch.empty(3, 64, 512, dtype=torch.bfloat16)
     module_name = "vllm_ascend.ops.cutlass.mixed_quant_sparse_flash_mla_quant_mode2"
     kernel = ModuleType(module_name)
     kernel.run = Mock(return_value=(output, None))
     monkeypatch.setitem(sys.modules, module_name, kernel)
+    tilelang_op = Mock(return_value=output)
+    tilelang = Mock(return_value=tilelang_op)
+    monkeypatch.setitem(sys.modules, "vllm_ascend.ops.tilelang.qsfa", SimpleNamespace(QSFA=tilelang))
+    monkeypatch.setattr(torch.npu, "current_stream", lambda device: None)
+    workspace = dispatch._SparseDecodeWorkspace()
+    monkeypatch.setattr(dispatch, "_workspace", lambda stream: workspace)
     fallback = Mock(return_value=output)
     monkeypatch.setattr("vllm_ascend.attention.sfa_v1.DeviceOperator.execute_sparse_flash_attention_process", fallback)
     impl = SimpleNamespace(enable_sparse_sfa_turboquant=False, qk_rope_head_dim=64, scale=0.0625)
@@ -102,9 +125,9 @@ def test_pass1_routes_catlass_qsfa_only_in_eager_mode(monkeypatch, eager):
     offsets = (0, 1, 3)
     metadata = SimpleNamespace(
         block_table=torch.tensor([[0, 1], [1, 0]], dtype=torch.int32),
-        query_start_loc=torch.tensor(offsets, dtype=torch.int32),
+        query_start_loc=torch.tensor((*offsets, offsets[-1]) if padded_offsets else offsets, dtype=torch.int32),
         catlass_qsfa_query_offsets=offsets,
-        use_tilelang_qsfa=True,
+        tilelang_qsfa_query_lengths=(1, 2),
     )
 
     result = AscendSFAImpl._execute_sparse_flash_attention_process(
@@ -112,7 +135,7 @@ def test_pass1_routes_catlass_qsfa_only_in_eager_mode(monkeypatch, eager):
     )
 
     assert result is output
-    if eager:
+    if eager and not padded_offsets:
         kernel.run.assert_called_once()
         args, kwargs = kernel.run.call_args
         torch.testing.assert_close(args[0], torch.cat((q_latent, q_rope), dim=-1))
@@ -123,17 +146,84 @@ def test_pass1_routes_catlass_qsfa_only_in_eager_mode(monkeypatch, eager):
         assert kwargs["seqused_ori_kv"] is lengths
         assert kwargs["query_offsets_cpu"] is offsets
         assert kwargs["ori_mask_mode"] == 3
+        tilelang.assert_not_called()
+        fallback.assert_not_called()
+    elif eager:
+        kernel.run.assert_not_called()
+        tilelang.assert_called_once()
+        assert tilelang.call_args.kwargs["query_lengths"] == (1, 2)
+        tilelang_op.assert_called_once()
         fallback.assert_not_called()
     else:
         kernel.run.assert_not_called()
+        tilelang.assert_not_called()
         fallback.assert_called_once()
 
 
 @pytest.mark.parametrize("length", [16384, 921600])
 def test_qli_requires_matching_exact_kv_lengths(length):
     metadata = _metadata(5, length)
-    assert get_fixed_qli_length(metadata) == length
-    assert get_fixed_qli_length(replace(metadata, seq_lens_cpu_is_exact=False)) is None
-    assert get_fixed_qli_length(replace(metadata, seq_lens_cpu=torch.tensor([length, length - 1]))) is None
-    assert get_fixed_qli_length(replace(metadata, num_input_tokens=15)) is None
-    assert get_fixed_qli_length(_metadata(6, length)) is None
+    assert get_qli_decode_shape(metadata) == (length, 5)
+    assert get_qli_decode_shape(replace(metadata, seq_lens_cpu_is_exact=False)) is None
+    assert get_qli_decode_shape(replace(metadata, seq_lens_cpu=torch.tensor([length, length - 1]))) is None
+    assert get_qli_decode_shape(replace(metadata, num_input_tokens=15)) is None
+    assert get_qli_decode_shape(_metadata(6, length - 1)) is None
+
+
+def test_qsfa_chunks_preserve_row_and_request_order(monkeypatch):
+    counts = (1, 2, 1, 2)
+    rows = sum(counts)
+    q = torch.arange(rows, dtype=torch.bfloat16)[:, None, None].expand(-1, 64, 512)
+    rope = q[:, :, :64]
+    kv = torch.empty(1, 128, 1, 656, dtype=torch.float8_e4m3fn)
+    indices = torch.arange(rows, dtype=torch.int32)[:, None, None].expand(-1, 1, 2048)
+    table = torch.arange(4, dtype=torch.int32)[:, None]
+    lens = torch.arange(4, dtype=torch.int32) + 16
+    observed = []
+
+    class QSFA:
+        def __init__(self, query, ids, *, query_lengths):
+            self.counts = query_lengths
+            self.buf = query.new_empty((query.shape[0], 64, 512))
+
+        def __call__(self, query, kv, ids, pages, lengths):
+            assert torch.equal(query[:, 0, 0].float(), ids[:, 0, 0].float())
+            assert pages.shape == (2, 1024)
+            observed.append((self.counts, pages[:, 0].tolist(), lengths.tolist()))
+            return self.buf.copy_(query[..., :512])
+
+    monkeypatch.setitem(sys.modules, "vllm_ascend.ops.tilelang.qsfa", SimpleNamespace(QSFA=QSFA))
+    monkeypatch.setattr(dispatch, "_is_eager_npu", lambda query: True)
+    monkeypatch.setattr(torch.npu, "current_stream", lambda device: None)
+    monkeypatch.setattr(dispatch, "QSFA_CHUNK_ROWS", 4)
+    workspace = dispatch._SparseDecodeWorkspace()
+    monkeypatch.setattr(dispatch, "_workspace", lambda stream: workspace)
+    result = dispatch.try_qsfa(q, rope, kv, indices, table, lens, 0.0625, query_lengths=counts)
+    assert torch.equal(result, q)
+    assert observed == [((1, 2), [0, 1], [16, 17]), ((1, 2), [2, 3], [18, 19])]
+
+
+def test_qli_reuses_capacity_when_batch_shrinks(monkeypatch):
+    created = []
+    workspace = dispatch._SparseDecodeWorkspace()
+
+    class Indexer:
+        def __init__(self, batch, length, query_tokens):
+            self.batch, self.length = batch, length
+            created.append((batch, length, query_tokens))
+
+        def __call__(self, q, *args, query_lengths):
+            return q
+
+    monkeypatch.setitem(sys.modules, "vllm_ascend.ops.tilelang.qli", SimpleNamespace(Indexer=Indexer))
+    monkeypatch.setattr(dispatch, "_is_eager_npu", lambda query: True)
+    monkeypatch.setattr(torch.npu, "current_stream", lambda device: None)
+    monkeypatch.setattr(dispatch, "_workspace", lambda stream: workspace)
+    key = torch.empty((2, 128, 1, 128), dtype=torch.float8_e4m3fn)
+    key_scales = torch.ones((2, 128, 1, 1))
+    for batch, length, tokens in [(4, 16384, 1), (2, 16384, 9), (4, 16384, 5), (2, 921600, 2)]:
+        q = torch.empty((batch * tokens, 32, 128), dtype=torch.float8_e4m3fn)
+        scale = torch.ones(q.shape[:2])
+        table = torch.zeros((batch, length // 128), dtype=torch.int32)
+        assert dispatch.try_qli(q, scale, q.shape, scale, key, key_scales, table, length, 2048, tokens) is not None
+    assert created == [(4, 16384, 1), (2, 921600, 2)]

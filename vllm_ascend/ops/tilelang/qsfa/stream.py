@@ -9,6 +9,7 @@ from tilelang.language.builtin import access_ptr
 from tilelang.layout.ascend import make_ascend_compact_nz_layout, make_ascend_major_k_layout
 from tvm import tirx
 
+from .query_layout import causal_offset, length_index, request_index
 from .repair import repair
 
 
@@ -30,22 +31,24 @@ def copy_two_rows(dst, src, pitch):
     )
 
 
-def program(k, group):
+def program(k, group, query_tokens=6):
     b = T.dynamic("batch")
+    rows = b * query_tokens if query_tokens else T.dynamic("query_rows")
+    metadata_size = b if query_tokens else 2 * rows
     chunks = k // 128
     pages = T.dynamic("pages")
 
     @T.prim_func
     def short_attention(
-        Q: T.Tensor((b * 6 * 64, 576), "bfloat16"),
+        Q: T.Tensor((rows * 64, 576), "bfloat16"),
         Packed: T.Tensor((pages, 164), "float32"),
         Table: T.Tensor((b, 1024), "int32"),
-        Idx: T.Tensor((b * 6, k), "int32"),
-        Lens: T.Tensor((b,), "int32"),
-        Output: T.Tensor((b * 6 * 64, 512), "bfloat16"),
-        Flag: T.Tensor((b * 6, 2), "int32"),
+        Idx: T.Tensor((rows, k), "int32"),
+        Lens: T.Tensor((metadata_size,), "int32"),
+        Output: T.Tensor((rows * 64, 512), "bfloat16"),
+        Flag: T.Tensor((rows, 2), "int32"),
     ):
-        with T.MixedKernel(T.ceildiv(b * 6, group), sids=2) as (block, sid):
+        with T.MixedKernel(T.ceildiv(rows, group), sids=2) as (block, sid):
             q = T.alloc_l1((64, 320), "bfloat16")
             keep0 = T.alloc_l0a((64, 64), "bfloat16")
             keep1 = T.alloc_l0a((64, 64), "bfloat16")
@@ -126,15 +129,17 @@ def program(k, group):
             )
             for step in T.Pipelined(chunks * group, annotations={"enable_offset": True}):
                 with T.Stage(0):
-                    t0 = T.min(block * group + step // chunks, b * 6 - 1)
+                    t0 = T.min(block * group + step // chunks, rows - 1)
                     chunk = step % chunks
                     if chunk == 0:
-                        T.copy(Table[t0 // 6, 0:1024], page_map)
-                        T.copy(Lens[t0 // 6 : t0 // 6 + 1], lenbuf[0:1])
+                        req = request_index(t0, Lens, query_tokens)
+                        T.copy(Table[req, 0:1024], page_map)
+                        length_idx = length_index(t0, rows, query_tokens)
+                        T.copy(Lens[length_idx : length_idx + 1], lenbuf[0:1])
                     T.copy(Idx[t0, chunk * 128 : (chunk + 1) * 128], ids)
                     with T.SimdVF():
                         full = T.simd.pset(32, "PAT_ALL")
-                        limit = T.simd.vadds(T.simd.vld(lenbuf[0], dist="BRC_B32"), t0 % 6 - 5)
+                        limit = T.simd.vadds(T.simd.vld(lenbuf[0], dist="BRC_B32"), causal_offset(t0, query_tokens))
                         negative = T.simd.vdup(-1, "int32")
                         lanes = T.simd.vci(0, "int32")
                         ix0 = T.simd.vld(ids[0])
@@ -309,7 +314,7 @@ def program(k, group):
                             key[(tile_pair * 2 + 1) * 32 : (tile_pair * 2 + 1) * 32 + 32, 0:576],
                         )
                 with T.Stage(2):
-                    t2 = T.min(block * group + step // chunks, b * 6 - 1)
+                    t2 = T.min(block * group + step // chunks, rows - 1)
                     if step % chunks == 0:
                         T.copy(Q[t2 * 64 : (t2 + 1) * 64, 0:256], q[0:64, 0:256])
                         T.copy(q[0:64, 0:64], keep0)
@@ -378,7 +383,7 @@ def program(k, group):
                     T.copy(key[0:128, 384:512], vb)
                     T.gemm(pa, vb, prod3, transpose_B=False, clear_accum=(step % chunks == 0))
                     if step % chunks == chunks - 1:
-                        t3 = T.min(block * group + step // chunks, b * 6 - 1)
+                        t3 = T.min(block * group + step // chunks, rows - 1)
                         # Compute one reciprocal per head and share it across all four PV tiles.
                         with T.SimdVF():
                             active_heads = T.simd.pset(32, "PAT_VL32")

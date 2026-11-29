@@ -21,12 +21,11 @@ if TYPE_CHECKING:
 
 PAGE_SIZE = 128
 TOPK = 2048
-QSFA_QUERY_TOKENS = 6
-QSFA_MAX_BATCH = 50
+MAX_QUERY_TOKENS = 15
+MAX_BATCH = 10000
+QSFA_CHUNK_ROWS = 4096
 QSFA_TABLE_WIDTH = 1024
 QSFA_SCALE = 0.0625
-QLI_QUERY_TOKENS = 5
-QLI_MAX_BATCH = 64
 QLI_KV_LENGTHS = (16384, 921600)
 
 
@@ -52,22 +51,36 @@ def _is_unpadded_causal_decode(metadata: "AscendCommonAttentionMetadata") -> boo
     )
 
 
-def is_uniform_decode(metadata: "AscendCommonAttentionMetadata", query_tokens: int, max_batch: int) -> bool:
+QueryLengths = int | tuple[int, ...]
+
+
+def get_decode_query_lengths(metadata: "AscendCommonAttentionMetadata") -> QueryLengths | None:
     batch = metadata.num_reqs
     if (
-        batch > max_batch
-        or metadata.num_actual_tokens != batch * query_tokens
+        not 1 <= batch <= MAX_BATCH
+        or not batch <= metadata.num_actual_tokens <= batch * MAX_QUERY_TOKENS
         or not _is_unpadded_causal_decode(metadata)
     ):
-        return False
+        return None
     starts = metadata.query_start_loc_cpu[: batch + 1]
-    return bool((starts.diff() == query_tokens).all())
+    if starts.shape != (batch + 1,) or starts[0] != 0 or starts[-1] != metadata.num_actual_tokens:
+        return None
+    counts = starts.diff()
+    low, high = torch.aminmax(counts)
+    if low < 1 or high > MAX_QUERY_TOKENS:
+        return None
+    return int(low) if low == high else tuple(counts.tolist())
 
 
 def qsfa_fits_page_table(metadata: "AscendCommonAttentionMetadata", table_width: int) -> bool:
     lengths = metadata.seq_lens_cpu_upper_bound
     max_length = min(table_width, QSFA_TABLE_WIDTH) * PAGE_SIZE
-    return lengths is not None and bool((lengths[: metadata.num_reqs] <= max_length).all())
+    return (
+        max_length > 0
+        and lengths is not None
+        and lengths.shape[0] >= metadata.num_reqs
+        and bool((lengths[: metadata.num_reqs] <= max_length).all())
+    )
 
 
 def get_catlass_qsfa_query_offsets(
@@ -87,25 +100,26 @@ def get_catlass_qsfa_query_offsets(
     return None
 
 
-def get_fixed_qli_length(metadata: "AscendCommonAttentionMetadata") -> int | None:
-    if not (
-        metadata.seq_lens_cpu_is_exact
-        and metadata.seq_lens_cpu is not None
-        and is_uniform_decode(metadata, QLI_QUERY_TOKENS, QLI_MAX_BATCH)
-    ):
+def get_qli_decode_shape(metadata: "AscendCommonAttentionMetadata") -> tuple[int, QueryLengths] | None:
+    if not metadata.seq_lens_cpu_is_exact or metadata.seq_lens_cpu is None:
+        return None
+    counts = get_decode_query_lengths(metadata)
+    if counts is None:
         return None
     lengths = metadata.seq_lens_cpu[: metadata.num_reqs]
+    if lengths.shape != (metadata.num_reqs,):
+        return None
     length = int(lengths[0])
     if length in QLI_KV_LENGTHS and bool((lengths == length).all()):
-        return length
+        return length, counts
     return None
 
 
 class _SparseDecodeWorkspace:
     def __init__(self) -> None:
         self.qsfa: QSFA | None = None
+        self.qsfa_shape: tuple[int, QueryLengths] | None = None
         self.qli: Indexer | None = None
-        self.qli_shape: tuple[int, int] | None = None
 
 
 @lru_cache(maxsize=1)
@@ -132,10 +146,12 @@ def try_qsfa(
     lengths: torch.Tensor,
     scale: float,
     *,
-    use_tilelang: bool,
+    query_lengths: QueryLengths | None = None,
     query_start_loc: torch.Tensor | None = None,
     catlass_query_offsets: tuple[int, ...] | None = None,
 ) -> torch.Tensor | None:
+    if table.ndim != 2:
+        return None
     batch = table.shape[0]
     rows = q_latent.shape[0]
     if (
@@ -181,18 +197,39 @@ def try_qsfa(
             query_offsets_cpu=catlass_query_offsets,
         )
         return output
-    if not use_tilelang or rows != batch * QSFA_QUERY_TOKENS or scale != QSFA_SCALE:
+    if query_lengths is None or scale != QSFA_SCALE or not 1 <= batch <= MAX_BATCH:
         return None
-    query = torch.cat((q_latent, q_rope), dim=-1)
-    table = table[:, :QSFA_TABLE_WIDTH]
-    if table.shape[1] < QSFA_TABLE_WIDTH:
-        table = F.pad(table, (0, QSFA_TABLE_WIDTH - table.shape[1]))
-    workspace = _workspace(torch.npu.current_stream(query.device))
-    if workspace.qsfa is None or workspace.qsfa.batch != batch:
-        from vllm_ascend.ops.tilelang.qsfa import QSFA
+    if isinstance(query_lengths, int):
+        if rows != batch * query_lengths:
+            return None
+    elif len(query_lengths) != batch or rows != sum(query_lengths):
+        return None
+    workspace = _workspace(torch.npu.current_stream(q_latent.device))
+    max_width = query_lengths if isinstance(query_lengths, int) else max(query_lengths)
+    chunk_size = batch if rows <= QSFA_CHUNK_ROWS else QSFA_CHUNK_ROWS // max_width
+    output = None if chunk_size == batch else q_latent.new_empty((rows, 64, 512))
+    start = 0
+    for first in range(0, batch, chunk_size):
+        last = min(first + chunk_size, batch)
+        counts = query_lengths if isinstance(query_lengths, int) else query_lengths[first:last]
+        end = start + ((last - first) * counts if isinstance(counts, int) else sum(counts))
+        query = torch.cat((q_latent[start:end], q_rope[start:end]), dim=-1)
+        ids = indices[start:end].contiguous()
+        pages = table[first:last, :QSFA_TABLE_WIDTH]
+        if pages.shape[1] < QSFA_TABLE_WIDTH:
+            pages = F.pad(pages, (0, QSFA_TABLE_WIDTH - pages.shape[1]))
+        shape = (last - first, counts)
+        if workspace.qsfa is None or workspace.qsfa_shape != shape:
+            from vllm_ascend.ops.tilelang.qsfa import QSFA
 
-        workspace.qsfa = QSFA(query, indices)
-    return workspace.qsfa(query, cache, indices.contiguous(), table.contiguous(), lengths.contiguous())
+            workspace.qsfa = QSFA(query, ids, query_lengths=counts)
+            workspace.qsfa_shape = shape
+        result = workspace.qsfa(query, cache, ids, pages.contiguous(), lengths[first:last].contiguous())
+        if output is None:
+            return result
+        output[start:end].copy_(result)
+        start = end
+    return output
 
 
 def try_qli(
@@ -205,9 +242,14 @@ def try_qli(
     table: torch.Tensor,
     length: int,
     topk: int,
+    query_lengths: QueryLengths,
 ) -> torch.Tensor | None:
+    if table.ndim != 2:
+        return None
     batch = table.shape[0]
-    rows = batch * QLI_QUERY_TOKENS
+    if not 1 <= batch <= MAX_BATCH or (isinstance(query_lengths, tuple) and len(query_lengths) != batch):
+        return None
+    rows = batch * query_lengths if isinstance(query_lengths, int) else sum(query_lengths)
     width = length // PAGE_SIZE
     if (
         topk != TOPK
@@ -215,6 +257,7 @@ def try_qli(
         or query.dtype != torch.float8_e4m3fn
         or query_scale is None
         or query_scale.dtype != torch.float32
+        or query_scale.numel() != rows * 32
         or weights.shape != (rows, 32)
         or key.shape[1:] != (PAGE_SIZE, 1, 128)
         or key.dtype != torch.float8_e4m3fn
@@ -228,12 +271,12 @@ def try_qli(
     ):
         return None
     workspace = _workspace(torch.npu.current_stream(query.device))
-    if workspace.qli is None or workspace.qli_shape != (batch, length):
+    if workspace.qli is None or workspace.qli.length != length or workspace.qli.batch < batch:
         from vllm_ascend.ops.tilelang.qli import Indexer
 
         workspace.qli = None
-        workspace.qli = Indexer(batch, length)
-        workspace.qli_shape = (batch, length)
+        initial_tokens = query_lengths if isinstance(query_lengths, int) else query_lengths[0]
+        workspace.qli = Indexer(batch, length, query_tokens=initial_tokens)
     return workspace.qli(
         query.reshape(rows, 32, 128).contiguous(),
         key,
@@ -241,4 +284,5 @@ def try_qli(
         weights.to(torch.float32).contiguous(),
         key_scale.squeeze(-1),
         table[:, :width].contiguous(),
+        query_lengths=query_lengths,
     )

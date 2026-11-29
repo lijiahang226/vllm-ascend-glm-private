@@ -1,0 +1,7 @@
+pr: 27
+entries:
+  - category: feature
+    text: >-
+      The optional GLM-5.4 TileLang QSFA and QLI eager decode operators on Ascend 950
+      now accept 1 to 10,000 requests with 1 to 15 query tokens per request,
+      including batches with different query lengths.

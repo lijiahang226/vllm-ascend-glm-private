@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
+from functools import lru_cache
+
 import tilelang
 import tilelang.ascend.language as T
 from tilelang.ascend.callback import register_ascend_postproc
@@ -8,8 +10,14 @@ from tilelang.layout.ascend import make_ascend_major_k_layout
 from .handoff import single_target_relu
 
 
-def compile_nz(length, per_task, tile_pages):
+@lru_cache(maxsize=15)
+def compile_nz(length, per_task, tile_pages, tokens=5):
     assert length == 16384 and tile_pages == 4
+    if not 1 <= tokens <= 15:
+        raise ValueError("Expected 1..15 query tokens per request")
+    heads_per_request = tokens * 32
+    # A SIMD load reads 64 lanes, including the last 32-head query.
+    scale_slots = ((heads_per_request + 32 + 63) // 64) * 64
     width = tile_pages * 128
     half = width // 2
     pages = length // 128
@@ -40,26 +48,26 @@ def compile_nz(length, per_task, tile_pages):
 
     @T.prim_func
     def qli_scores_nz(
-        Q: T.Tensor((b * 160, 128), "float8_e4m3fn"),
+        Q: T.Tensor((b * heads_per_request, 128), "float8_e4m3fn"),
         K: T.Tensor((n * 128, 128), "float8_e4m3fn"),
-        QS: T.Tensor((b * 160,), "float32"),
-        W: T.Tensor((b * 160,), "float32"),
+        QS: T.Tensor((b * heads_per_request,), "float32"),
+        W: T.Tensor((b * heads_per_request,), "float32"),
         KS: T.Tensor((n, 128), "float32"),
         Table: T.Tensor((b, pages), "int32"),
-        Out: T.Tensor((b * 5, pitch), "float32"),
+        Out: T.Tensor((b * tokens, pitch), "float32"),
     ):
         T.func_attr({"qli_flip_fix": int(fix)})
         with T.MixedKernel(32, sids=2) as (task, sid):
-            q1 = T.alloc_l1((5, 32, 128), "float8_e4m3fn")
-            qa = T.alloc_l0b((5, 32, 128), "float8_e4m3fn")
+            q1 = T.alloc_l1((tokens, 32, 128), "float8_e4m3fn")
+            qa = T.alloc_l0b((tokens, 32, 128), "float8_e4m3fn")
             k1 = T.alloc_l1((width, 128), "float8_e4m3fn")
             kb = T.alloc_l0a((width, 128), "float8_e4m3fn")
             dot = T.alloc_l0c((width, 32), "float32")
             ds = T.alloc_shared((half + padrows, 32), "float32")
             raw = T.view(ds, ((half + padrows) * 32,), "float32")
-            w = T.alloc_shared((192,), "float32")
-            qs = T.alloc_shared((192,), "float32")
-            pairw = T.alloc_shared((5, 256), "float32")
+            w = T.alloc_shared((scale_slots,), "float32")
+            qs = T.alloc_shared((scale_slots,), "float32")
+            pairw = T.alloc_shared((tokens, 256), "float32")
             ks = T.alloc_shared((half + 64,), "float32")
             parts = T.alloc_shared((half // 2, 8), "float32")
             score = T.alloc_shared((half,), "float32")
@@ -70,15 +78,22 @@ def compile_nz(length, per_task, tile_pages):
                 req = linear // 32
                 page = (linear % 32) * 4
                 if (j == 0) | (page == 0):
-                    for t in T.unroll(5, explicit=True):
-                        T.copy(Q[req * 160 + 32 * t : req * 160 + 32 * t + 32, :], q1[t, :, :])
+                    for t in T.unroll(tokens, explicit=True):
+                        T.copy(
+                            Q[req * heads_per_request + 32 * t : req * heads_per_request + 32 * t + 32, :], q1[t, :, :]
+                        )
                         T.copy(q1[t, :, :], qa[t, :, :])
-                    T.copy(W[req * 160 : req * 160 + 160], w[:160])
-                    T.copy(QS[req * 160 : req * 160 + 160], qs[:160])
+                    T.copy(
+                        W[req * heads_per_request : req * heads_per_request + heads_per_request], w[:heads_per_request]
+                    )
+                    T.copy(
+                        QS[req * heads_per_request : req * heads_per_request + heads_per_request],
+                        qs[:heads_per_request],
+                    )
                     with T.SimdVF():
                         if prep:
                             duplicate = T.simd.vand(T.simd.vci(0, "int32"), T.simd.vdup(7 if eight else 15, "int32"))
-                            for tok in T.unroll(5, explicit=True):
+                            for tok in T.unroll(tokens, explicit=True):
                                 wf0 = T.simd.vmul(T.simd.vld(w[tok * 32]), T.simd.vld(qs[tok * 32]))
                                 for h in T.unroll(4 if eight else 2, explicit=True):
                                     T.simd.vsts(
@@ -86,7 +101,7 @@ def compile_nz(length, per_task, tile_pages):
                                         T.simd.vselr(wf0, T.simd.vadds(duplicate, h * (8 if eight else 16))),
                                     )
                         else:
-                            for vi in T.unroll(3):
+                            for vi in T.unroll(scale_slots // 64):
                                 T.simd.vsts(w[vi * 64], T.simd.vmul(T.simd.vld(w[vi * 64]), T.simd.vld(qs[vi * 64])))
                 for p in T.unroll(tile_pages, explicit=True):
                     phys = T.cast(Table[req, page + p], "int64")
@@ -102,7 +117,7 @@ def compile_nz(length, per_task, tile_pages):
                         loc = sid * half + v * 64
                         phys = T.cast(Table[req, page + loc // 128], "int64")
                         T.copy(KS[phys, loc % 128 : loc % 128 + 64], ks[v * 64 : v * 64 + 64])
-                for t in inner(5, **inner_kw):
+                for t in inner(tokens, **inner_kw):
                     T.gemm(kb, qa[t, :, :], dot, transpose_B=True, clear_accum=True)
                     T.dual_copy(dot, ds[:half, :])
                     with T.SimdVF():
@@ -147,7 +162,7 @@ def compile_nz(length, per_task, tile_pages):
                                     T.simd.vsts(score[v * 32], z, keep16)
                                 else:
                                     valid = T.simd.vcmps(
-                                        lanes, length - 4 + t - page * 128 - sid * half - v * 32, op="lt"
+                                        lanes, length - tokens + 1 + t - page * 128 - sid * half - v * 32, op="lt"
                                     )
                                     T.simd.vsts(
                                         score[v * 32],
@@ -156,7 +171,7 @@ def compile_nz(length, per_task, tile_pages):
                                     )
                     T.copy(
                         score,
-                        Out[req * 5 + t, page * 128 + sid * half : page * 128 + sid * half + half],
+                        Out[req * tokens + t, page * 128 + sid * half : page * 128 + sid * half + half],
                         l2_cache_ctrl=oc,
                     )
 

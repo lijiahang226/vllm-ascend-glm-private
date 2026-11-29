@@ -95,9 +95,9 @@ __aicore__ inline void sort_candidates(__ubuf__ float* a,__ubuf__ float* b,__ubu
 }
 __aicore__ inline void row_top(__ubuf__ float* s,__ubuf__ int* ids,__ubuf__ float* selected,
                                __ubuf__ float* a,__ubuf__ float* b,
-    __ubuf__ float* state,__ubuf__ uint32_t* count,int qpos) {
+    __ubuf__ float* state,__ubuf__ uint32_t* count,int masked_tail) {
     asc_sync();
-    for(int i=0;i<4-qpos;++i) s[16383-i]=-__builtin_inff();
+    for(int i=0;i<masked_tail;++i) s[16383-i]=-__builtin_inff();
     row_ids(ids,0,512);
     asc_sync();
     asc_bitsort(a,s,(__ubuf__ uint32_t*)ids,16);
@@ -138,7 +138,7 @@ __aicore__ inline void row_top(__ubuf__ float* s,__ubuf__ int* ids,__ubuf__ floa
 
 
 @lru_cache(None)
-def build_row():
+def build_row(tokens=5):
     rows = T.dynamic("rows")
 
     @T.prim_func
@@ -168,7 +168,7 @@ def build_row():
                     access_ptr(b, "rw"),
                     access_ptr(state, "rw"),
                     access_ptr(count, "rw"),
-                    r % 5,
+                    tokens - 1 - r % tokens,
                 )
             )
             with T.SimdVF():
@@ -186,7 +186,9 @@ class RowSelect:
         self.out = torch.empty((rows, 2048), dtype=torch.int32, device="npu")
         self.count = torch.empty((rows, 8), dtype=torch.uint32, device="npu")
 
-    def __call__(self, scores):
-        out = self.out[: scores.shape[0]]
-        self.kernel(scores, out, self.count[: scores.shape[0]])
+    def __call__(self, scores, tokens=5, out=None):
+        if out is None:
+            out = self.out[: scores.shape[0]]
+        kernel = self.kernel if tokens == 5 else build_row(tokens)
+        kernel(scores, out, self.count[: scores.shape[0]])
         return out.view(-1, 1, 2048)

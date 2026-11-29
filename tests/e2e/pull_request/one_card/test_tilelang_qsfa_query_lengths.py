@@ -1,0 +1,82 @@
+# SPDX-License-Identifier: Apache-2.0
+
+import pytest
+import torch
+
+
+@pytest.mark.parametrize(
+    ("counts", "wide_cache"),
+    [
+        ((1,), False),
+        ((15,), False),
+        ((1, 9, 3, 2), False),
+        ((15, 1, 4, 12, 7), False),
+        ((2,) * 51, False),
+        ((6,), True),
+        ((1, 15, 2, 15), True),
+    ],
+)
+def test_qsfa_query_lengths(counts, wide_cache):
+    pytest.importorskip("torch_npu")
+    if not torch.npu.is_available() or "950" not in torch.npu.get_device_name(0):
+        pytest.skip("Requires Ascend 950")
+    pytest.importorskip("tilelang.ascend.language")
+    from vllm_ascend.ops.tilelang.qsfa import QSFA
+
+    gen = torch.Generator().manual_seed(1139)
+    rows, pages = sum(counts), 32
+    q = torch.randn(rows, 64, 576, generator=gen).bfloat16()
+    # On these heads, unshifted exp(logit) is respectively infinity and zero.
+    # Finite FP32-reference outputs require the online-max repair.
+    q[0, :2] = 0
+    q[0, 0, 512] = 2048
+    q[0, 1, 512] = -2048
+    latent = torch.randn(pages, 128, 512, generator=gen).to(torch.float8_e4m3fn)
+    rope = torch.randn(pages, 128, 64, generator=gen).bfloat16()
+    rope[..., 0] = 1.0
+    scales = torch.rand(pages, 128, 4, generator=gen) + 0.5
+    packed = torch.cat([x.view(torch.uint8) for x in (latent, rope, scales)], dim=-1).unsqueeze(2)
+    table = torch.randint(pages, (len(counts), 1024), generator=gen, dtype=torch.int32)
+    lengths = torch.arange(len(counts), dtype=torch.int32) + 2100
+    # Repeated end-of-sequence keys expose even a one-query error in the causal
+    # boundary. Every request also has a distinct page mapping and final length.
+    req = torch.arange(len(counts)).repeat_interleave(torch.tensor(counts))
+    idx = torch.randint(2000, (rows, 2048), generator=gen, dtype=torch.int32)
+    idx[:, :256] = lengths[req, None] - 1
+    idx[:, 256:272] = -1
+    idx[:, 272:288] = lengths[req, None]
+    if wide_cache:
+        # Only two pages are live. Pairing positions 0–63 with 128–191
+        # forces a DMA gap above 2**32 even for a single six-token request.
+        n_pages = (1 << 32) // (128 * 656) + 2
+        cache = torch.empty((n_pages, 128, 1, 656), dtype=torch.uint8, device="npu")
+        cache[0].copy_(packed[0])
+        cache[-1].copy_(packed[1])
+        table.remainder_(2)
+        table[:, 0] = 0
+        table[:, 1] = 1
+        dev_table = (table * (n_pages - 1)).npu()
+        idx[:, :64] = torch.arange(64)
+        idx[:, 64:128] = 128 + torch.arange(64)
+    else:
+        cache, dev_table = packed.npu(), table.npu()
+    dev_q, dev_idx = q.npu(), idx[:, None].npu()
+    op = QSFA(dev_q, dev_idx, query_lengths=counts)
+    result = op(dev_q, cache, dev_idx, dev_table, lengths.npu())
+    assert result.shape == (rows, 64, 512)
+    v = (latent.float().reshape(pages, 128, 4, 128) * scales.unsqueeze(-1)).reshape(-1, 512).bfloat16().float()
+    k = torch.cat([v, rope.float().reshape(-1, 64)], dim=-1)
+    first = 0
+    for b, n in enumerate(counts):
+        if b in {0, 1, len(counts) - 1}:
+            for pos in {0, n - 1}:
+                t = first + pos
+                logical = idx[t].long()
+                valid = logical[(logical >= 0) & (logical < lengths[b] - n + pos + 1)]
+                physical = table[b, valid // 128].long() * 128 + valid % 128
+                ref = ((q[t].float() @ k[physical].T) * 0.0625).softmax(-1) @ v[physical]
+                error = result[t].cpu().float() - ref
+                assert error.norm() / ref.norm() < 0.008
+                if t == 0:
+                    assert (error[:2].norm(dim=-1) / ref[:2].norm(dim=-1)).max() < 0.008
+        first += n

@@ -3,24 +3,31 @@
 import tilelang.ascend.language as T
 from tilelang.layout.ascend import make_ascend_compact_nz_layout, make_ascend_major_k_layout
 
+from .query_layout import causal_offset, length_index, request_index
 
-def repair(k):
+
+def repair(k, query_tokens=6, stable_only=False):
+    # A standalone stable pass parallelizes the reductions across queries;
+    # the flag-driven repair scans larger groups to amortize its empty path.
+    rows_per_block = 1 if stable_only else 16
     b = T.dynamic("batch")
+    rows = b * query_tokens if query_tokens else T.dynamic("query_rows")
+    metadata_size = b if query_tokens else 2 * rows
     chunks = k // 128
     pages = T.dynamic("pages")
 
     @T.prim_func
     def repair_attention(
-        Q: T.Tensor((b * 6 * 64, 576), "bfloat16"),
+        Q: T.Tensor((rows * 64, 576), "bfloat16"),
         Packed: T.Tensor((pages, 164), "float32"),
         Table: T.Tensor((b, 1024), "int32"),
-        Idx: T.Tensor((b * 6, k), "int32"),
-        Lens: T.Tensor((b,), "int32"),
-        Output: T.Tensor((b * 6 * 64, 512), "bfloat16"),
-        Flag: T.Tensor((b * 6, 2), "int32"),
+        Idx: T.Tensor((rows, k), "int32"),
+        Lens: T.Tensor((metadata_size,), "int32"),
+        Output: T.Tensor((rows * 64, 512), "bfloat16"),
+        Flag: T.Tensor((rows, 2), "int32"),
     ):
-        with T.MixedKernel(T.ceildiv(b * 6, 16), sids=2) as (block, sid):
-            pair_flags = T.view(Flag, (b * 6,), "int64")
+        with T.MixedKernel(T.ceildiv(rows, rows_per_block), sids=2) as (block, sid):
+            pair_flags = T.view(Flag, (rows,), "int64")
             q = T.alloc_l1((64, 576), "bfloat16")
             qa = T.alloc_l0a((64, 96), "bfloat16")
             kb = T.alloc_l0b((128, 96), "bfloat16")
@@ -56,11 +63,11 @@ def repair(k):
             addend = T.alloc_shared((32, 128), "float32")
             alpha = T.alloc_shared((32,), "float32")
             out = T.alloc_shared((32, 512), "bfloat16")
-            for offset in T.Serial(16):
-                t = block * 16 + offset
-                if t < b * 6:
-                    if pair_flags[t] != 0:
-                        T.copy(Table[t // 6, 0:1024], page_map)
+            for offset in T.Serial(rows_per_block):
+                t = block * rows_per_block + offset
+                if t < rows:
+                    if stable_only or pair_flags[t] != 0:
+                        T.copy(Table[request_index(t, Lens, query_tokens), 0:1024], page_map)
                         T.copy(Q[t * 64 : (t + 1) * 64, 0:576], q)
                         with T.SimtVF(threads=256):
                             for h, d in T.Parallel(32, 512):
@@ -91,7 +98,9 @@ def repair(k):
                                 with T.SimtVF(threads=128):
                                     for j in T.Parallel(128):
                                         pos = ids[j]
-                                        limit = Lens[t // 6] - 5 + t % 6
+                                        limit = Lens[length_index(t, rows, query_tokens)] + causal_offset(
+                                            t, query_tokens
+                                        )
                                         valid = (pos >= 0) & (pos < limit) & (chunk * 128 + j < limit)
                                         safe = T.if_then_else(valid, pos, 0)
                                         slots[j] = T.if_then_else(valid, page_map[safe // 128] * 128 + safe % 128, -1)

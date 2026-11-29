@@ -1,43 +1,153 @@
 # SPDX-License-Identifier: Apache-2.0
 
+from collections import defaultdict
+from collections.abc import Sequence
+
 import torch
 
+from .qli_binned import BinnedQueries
 from .qli_longnz import compile_longnz
 from .qli_nz import compile_nz
 from .qli_pivot import PivotSelect
 from .qli_row import RowSelect
 from .qli_row_small import RowSelect as SingleRequestSelect
 
+# At the longer KV length this bounds the FP32 score matrix at 1.10 GiB,
+# the workspace used by the measured B64, five-token schedule.
+_MAX_SCORE_ROWS = 320
+# The short-context, 15-token schedule benefits from up to 80 MiB of score storage.
+_SHORT_15_SCORE_ROWS = 1280
+
+
+def _request_groups(batch, rows, lengths):
+    """Return (tokens, requests, row starts) groups without reading device metadata."""
+    if lengths is None:
+        tokens, tail = divmod(rows, batch)
+        if tail:
+            raise ValueError("Ragged query rows require query_lengths")
+        lengths = tokens
+    if type(lengths) is int:
+        if not 1 <= lengths <= 15 or rows != batch * lengths:
+            raise ValueError("Expected 1..15 query tokens per request and the matching total row count")
+        return [(lengths, range(batch), range(0, rows, lengths))]
+    if not isinstance(lengths, Sequence) or len(lengths) != batch:
+        raise ValueError("Expected one host query length per request")
+    groups = defaultdict(list)
+    offset = 0
+    for req, tokens in enumerate(lengths):
+        if type(tokens) is not int or not 1 <= tokens <= 15:
+            raise ValueError("Expected 1..15 query tokens per request")
+        groups[tokens].append((req, offset))
+        offset += tokens
+    if offset != rows:
+        raise ValueError("Query lengths must sum to the number of query rows")
+    return [(tokens, *zip(*members)) for tokens, members in groups.items()]
+
 
 class Indexer:
-    """Single-stream FP8 decode indexer. Returned indices alias the reusable output buffer."""
+    """Single-stream FP8 decode indexer with reusable, bounded score workspace."""
 
-    def __init__(self, batch, length):
-        if length not in (16384, 921600) or not 1 <= batch <= 64:
-            raise ValueError("Expected capacity 1..64 and KV length 16384 or 921600")
+    def __init__(self, batch, length, query_tokens=5):
+        if length not in (16384, 921600) or type(batch) is not int or not 1 <= batch <= 10000:
+            raise ValueError("Expected capacity 1..10000 and KV length 16384 or 921600")
+        if type(query_tokens) is not int or not 1 <= query_tokens <= 15:
+            raise ValueError("Expected 1..15 query tokens per request")
+        self.batch = batch
+        self.length = length
         self.per_task = 128 if length == 16384 else 240
-        self.scores = torch.empty((batch * 5, length), dtype=torch.float32, device="npu")
+        self._compile = compile_nz if length == 16384 else compile_longnz
+        self.kernel = self._compile(length, self.per_task, 4, query_tokens)
+        self._initial_tokens = query_tokens
+        self._output = None
+        self._geometry = None
+        self._ragged_indices = {}
+        self._reserve(min(batch * query_tokens, _MAX_SCORE_ROWS))
         if length == 16384:
-            self.kernel = compile_nz(length, self.per_task, 4)
-            self.select = RowSelect(batch * 5)
-            self.single = SingleRequestSelect(5)
-        else:
-            self.kernel = compile_longnz(length, self.per_task, 4)
-            self.select = PivotSelect(batch * 5)
+            self.single = SingleRequestSelect(15)
 
-    def __call__(self, q, k, qs, w, ks, table):
-        rows = q.shape[0]
-        batch, remainder = divmod(rows, 5)
-        if remainder or not 1 <= rows <= self.scores.shape[0] or q.shape[1:] != (32, 128):
-            raise ValueError("Expected five query tokens per request and 32 heads of dimension 128")
-        if table.shape != (batch, self.scores.shape[1] // 128) or k.shape[1:] != (128, 1, 128):
-            raise ValueError("Invalid page table or paged key dimensions")
+    def _reserve(self, rows):
+        self.scores = torch.empty((rows, self.length), dtype=torch.float32, device="npu")
+        self.select = RowSelect(rows) if self.length == 16384 else PivotSelect(rows)
+
+    def _score_select(self, q, k, qs, w, ks, table, tokens, out=None):
+        scores = self.scores[: q.shape[0]]
+        kernel = self.kernel if tokens == self._initial_tokens else self._compile(self.length, self.per_task, 4, tokens)
+        kernel(q.reshape(-1, 128), k, qs.reshape(-1), w.reshape(-1), ks, table, scores)
+        if self.length == 16384:
+            select = self.single if table.shape[0] == 1 else self.select
+            return select(scores, tokens, out)
+        return self.select(scores, out)
+
+    def __call__(self, q, k, qs, w, ks, table, *, query_lengths=None):
+        """Uniform batches infer the token count. Ragged batches supply host lengths in request order."""
+        if table.ndim != 2 or not 1 <= table.shape[0] <= self.batch or table.shape[1] != self.length // 128:
+            raise ValueError("Invalid request count or page table width")
+        if q.ndim != 3 or q.shape[1:] != (32, 128) or k.ndim != 4 or k.shape[1:] != (128, 1, 128):
+            raise ValueError("Expected [rows, 32, 128] queries and [pages, 128, 1, 128] keys")
         if qs.shape != q.shape[:2] or w.shape != qs.shape or ks.shape != k.shape[:-1]:
             raise ValueError("Invalid query scales, head weights or key scales")
-        scores = self.scores[:rows]
-        self.kernel(
-            q.reshape(-1, 128), k.reshape(-1, 128), qs.reshape(-1), w.reshape(-1), ks.reshape(-1, 128), table, scores
-        )
-        if batch == 1 and self.scores.shape[1] == 16384:
-            return self.single(scores)
-        return self.select(scores)
+        rows = q.shape[0]
+        if isinstance(query_lengths, Sequence):
+            query_lengths = tuple(query_lengths)
+        elif query_lengths is not None and type(query_lengths) is not int:
+            raise ValueError("Expected query_lengths to be an integer or a host sequence")
+        geometry = (table.shape[0], rows, query_lengths)
+        if geometry != self._geometry:
+            self._groups = _request_groups(table.shape[0], rows, query_lengths)
+            self._binned = None
+            if self.length == 16384:
+                self._binned = BinnedQueries.for_groups(self._groups, rows, _MAX_SCORE_ROWS, q.device)
+            self._ragged_indices.clear()
+            self._geometry = geometry
+        groups = self._groups
+        cap = _MAX_SCORE_ROWS
+        if self.length == 16384 and len(groups) == 1 and groups[0][0] == 15:
+            cap = _SHORT_15_SCORE_ROWS
+        needed = min(cap, max(tokens * len(requests) for tokens, requests, _ in groups))
+        if self._binned is not None:
+            needed = self._binned.score_rows
+        if needed > self.scores.shape[0]:
+            self._reserve(needed)
+        k = k.reshape(-1, 128)
+        ks = ks.reshape(-1, 128)
+        if len(groups) == 1 and rows <= needed:
+            return self._score_select(q, k, qs, w, ks, table, groups[0][0])
+
+        if self._output is None or self._output.shape[0] < rows:
+            self._output = torch.empty((rows, 2048), dtype=torch.int32, device=q.device)
+        out = self._output[:rows]
+        if self._binned is not None:
+            return self._binned.run(self, q, k, qs, w, ks, table, out)
+        for tokens, requests, starts in groups:
+            per_chunk = needed // tokens
+            for offset in range(0, len(requests), per_chunk):
+                reqs = requests[offset : offset + per_chunk]
+                positions = starts[offset : offset + per_chunk]
+                if reqs[-1] - reqs[0] == len(reqs) - 1:
+                    src = slice(positions[0], positions[-1] + tokens)
+                    self._score_select(q[src], k, qs[src], w[src], ks, table[reqs[0] : reqs[-1] + 1], tokens, out[src])
+                else:
+                    # Gather complete requests so the per-token causal boundary is local to each request.
+                    key = (tokens, offset)
+                    if key not in self._ragged_indices:
+                        self._ragged_indices[key] = (
+                            torch.tensor(reqs, dtype=torch.long, device=q.device),
+                            torch.tensor(
+                                [start + t for start in positions for t in range(tokens)],
+                                dtype=torch.long,
+                                device=q.device,
+                            ),
+                        )
+                    req_ids, row_ids = self._ragged_indices[key]
+                    query = q.view(torch.uint8).index_select(0, row_ids).view(q.dtype)
+                    selected = self._score_select(
+                        query,
+                        k,
+                        qs.index_select(0, row_ids),
+                        w.index_select(0, row_ids),
+                        ks,
+                        table.index_select(0, req_ids),
+                        tokens,
+                    )
+                    out.index_copy_(0, row_ids, selected.view(-1, 2048))
+        return out.view(-1, 1, 2048)
