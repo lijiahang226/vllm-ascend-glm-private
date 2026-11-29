@@ -71,6 +71,10 @@ def test_cann_window_uses_own_pages_and_masks_graph_padding(monkeypatch, packed)
 
 
 def test_later_slot_dispatches_with_source_bank_and_its_own_metadata(monkeypatch):
+    wait_window = Mock()
+    save_window = Mock()
+    monkeypatch.setattr(loop_module, "wait_for_kv_layer_from_connector", wait_window)
+    monkeypatch.setattr(loop_module, "maybe_save_kv_layer_to_connector", save_window)
     impl = AscendSFAImpl.__new__(AscendSFAImpl)
     impl._parallel_o_proj = None
     impl.pcp_enabled = False
@@ -121,6 +125,11 @@ def test_later_slot_dispatches_with_source_bank_and_its_own_metadata(monkeypatch
     assert attention.call_args.kwargs["local_block_table"] is window.block_table
     assert impl.preprocess_kv_reuse.call_args.kwargs["attn_metadata"] is window
     assert main.cos is None and main.sin is None
+    wait_window.assert_called_once_with(cache.layer_name)
+    save_window.assert_called_once()
+    saved_name, saved_cache = save_window.call_args.args
+    assert saved_name == cache.layer_name
+    assert saved_cache == list(cache.kv_cache)
     impl.kv_reuse_prolog_weight_uk = torch.empty(3)
     assert cache.impl.kv_reuse_prolog_weight_uk is impl.kv_reuse_prolog_weight_uk
 
