@@ -5,7 +5,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroupSpec, KVCacheTensor
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroupSpec, KVCacheTensor, UniformTypeKVCacheSpecs
 
 from vllm_ascend.distributed.kv_transfer.kv_p2p.hisparse_pd import (
     _HiSparsePDWorker,
@@ -14,6 +14,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.hisparse_pd import (
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import pull_worker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_worker import MooncakePullConnectorWorker
+from vllm_ascend.models.glm54.cache_config import Glm54WindowCacheSpec
 
 from .helpers import make_full_spec
 
@@ -236,6 +237,62 @@ def test_memfabric_layout_validation_distinguishes_p_and_d():
     cache.kv_cache_groups.pop()
     with pytest.raises(ValueError, match="transfer groups"):
         validate_hisparse_pd_config(NS(is_kv_consumer=True), cache)
+
+
+def test_memfabric_accepts_only_glm54_window_as_extra_transfer_group():
+    spec = Glm54WindowCacheSpec(block_size=2, num_kv_heads=1, head_size=3, dtype=torch.bfloat16, sliding_window=2)
+    window = KVCacheGroupSpec(["loop2"], UniformTypeKVCacheSpecs.from_specs({"loop2": spec}))
+    config = NS(
+        hisparse_host_num_blocks=32,
+        kv_cache_groups=[
+            NS(enable_kv_transfer=True, host_resident=True, role="hisparse_source"),
+            NS(enable_kv_transfer=True, host_resident=False, role="hisparse_indexer"),
+            window,
+        ],
+    )
+    consumer = NS(is_kv_consumer=True)
+    validate_hisparse_pd_config(consumer, config)
+    config.kv_cache_groups[-1] = KVCacheGroupSpec(["unrelated"], make_full_spec())
+    with pytest.raises(ValueError, match="transfer groups"):
+        validate_hisparse_pd_config(consumer, config)
+
+
+def test_pull_glm54_window_packs_split_pages_before_completing():
+    thread, remote = pull_layout()
+    backing = torch.full((4, 2, 1, 2, 3), -1.0, dtype=torch.bfloat16)
+    window = backing[:, 0]
+    nope = torch.arange(12, dtype=torch.bfloat16).view(3, 2, 1, 2)
+    rope = torch.arange(6, dtype=torch.bfloat16).view(3, 2, 1, 1) + 20
+    thread.model_config = NS(hf_text_config=NS(kv_lora_rank=2, qk_rope_head_dim=1))
+    thread.kv_cache_config.kv_cache_groups[0].host_resident = False
+    thread.kv_cache_specs = [
+        Glm54WindowCacheSpec(block_size=2, num_kv_heads=1, head_size=3, dtype=torch.bfloat16, sliding_window=2)
+    ]
+    thread.window_caches = {0: window}
+    thread.kv_caches_base_addr = [[window.data_ptr()]]
+    thread.block_lens = [[12]]
+    thread.block_strides = [[window.stride(0) * window.element_size()]]
+    thread.local_metadata = NS(local_ip="127.0.0.1")
+    thread.tp_rank = 0
+    remote.block_lens = [[8, 4]]
+    remote.block_strides = [[8, 4]]
+    remote.block_shapes = [[(2, 1, 2), (2, 1, 1)]]
+    peer = remote.metadata_by_pcp_rank[0].metadata_by_tp_rank[0]
+    peer.kv_caches_base_addr = [[nope.data_ptr(), rope.data_ptr()]]
+    peer.local_ip, peer.te_rpc_port = "127.0.0.1", 9000
+
+    def read(_session, local, remote_addrs, sizes):
+        assert sizes == [8, 4, 8, 4]
+        for dst, src, size in zip(local, remote_addrs, sizes, strict=True):
+            ctypes.memmove(dst, src, size)
+        return 0
+
+    thread.engine = NS(batch_transfer_sync_read=read)
+    thread._execute_tp_transfer_bucket(0, 0, 0, 1, 2, 1, remote, {0: {(0, 0): [("req", [0, 2, 3], [0, 1, 2])]}})
+    expected = torch.cat((nope[1:], rope[1:]), dim=-1).transpose(1, 2)
+    torch.testing.assert_close(window[2:], expected)
+    torch.testing.assert_close(window[:2], torch.full_like(window[:2], -1))
+    torch.testing.assert_close(backing[:, 1], torch.full_like(backing[:, 1], -1))
 
 
 @pytest.mark.parametrize(

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
-"""Pull P KV into HiSparse's Host Source and NPU Indexer groups."""
+"""Pull P KV into HiSparse Host Source and device transfer groups."""
 
 import ctypes
 import threading
@@ -11,7 +11,7 @@ from functools import partial
 import numpy as np
 import torch
 from vllm.config import VllmConfig
-from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.kv_cache_interface import KVCacheConfig, UniformTypeKVCacheSpecs
 
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.connector import MooncakePullConnector
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import MooncakeTransferMetadata
@@ -22,10 +22,13 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_worker import (
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     as_kv_cache_tensors,
 )
+from vllm_ascend.models.glm54.cache_config import Glm54WindowCacheSpec
 from vllm_ascend.utils import get_kv_cache_tensor_layers
 
 
 class _HiSparsePullThread(MooncakePullRecvingThread):
+    window_caches: dict[int, torch.Tensor]
+
     def _append_spec_transfer_addresses(
         self,
         spec_index,
@@ -42,6 +45,18 @@ class _HiSparsePullThread(MooncakePullRecvingThread):
     ) -> Callable[[], None] | None:
         if remote_tp_size != self.tp_size or self.pcp_size != 1 or remote_dcp_size != 1:
             raise ValueError("HiSparse Pull requires equal P/D TP, D PCP=1, and P DCP=1")
+        spec = self.kv_cache_specs[spec_index]
+        if isinstance(spec, Glm54WindowCacheSpec):
+            return self._append_window_reads(
+                spec,
+                remote_pcp_rank,
+                remote_tp_rank,
+                remote_metadata,
+                transfer_entries_by_layer,
+                src_list,
+                dst_list,
+                length_list,
+            )
         host_layers = {
             pair: entries
             for pair, entries in transfer_entries_by_layer.items()
@@ -66,7 +81,6 @@ class _HiSparsePullThread(MooncakePullRecvingThread):
             return None
 
         pages_to_reorder: dict[int, tuple[int, int, int]] = {}
-        spec = self.kv_cache_specs[spec_index]
         peer = remote_metadata.metadata_by_pcp_rank[remote_pcp_rank].metadata_by_tp_rank[remote_tp_rank]
         for (local_index, remote_index), entries in host_layers.items():
             self._append_host_layer_reads(
@@ -82,6 +96,76 @@ class _HiSparsePullThread(MooncakePullRecvingThread):
                 pages_to_reorder=pages_to_reorder,
             )
         return partial(self._reorder_host_pages, pages_to_reorder) if pages_to_reorder else None
+
+    def _append_window_reads(
+        self, spec, remote_pcp_rank, remote_tp_rank, remote_metadata, entries_by_layer, local_dsts, remote_srcs, lengths
+    ):
+        peer = remote_metadata.metadata_by_pcp_rank[remote_pcp_rank].metadata_by_tp_rank[remote_tp_rank]
+        pages: dict[int, dict[int, int]] = {}
+        hf = self.model_config.hf_text_config
+        latent_dim, rope_dim = hf.kv_lora_rank, hf.qk_rope_head_dim
+        for (local_index, remote_index), entries in entries_by_layer.items():
+            cache = self.window_caches[local_index]
+            if (
+                cache.dtype != torch.bfloat16
+                or cache.shape[1:] != (1, spec.block_size, latent_dim + rope_dim)
+                or not cache[0].is_contiguous()
+            ):
+                raise ValueError("HiSparse GLM-5.4 requires a packed BF16 window destination")
+            bases = peer.kv_caches_base_addr[remote_index]
+            if len(bases) != 2:
+                raise ValueError("HiSparse GLM-5.4 requires split NoPE and RoPE window pages on P")
+            row_bytes, components = self._host_pull_components(spec, local_index, remote_index, bases, remote_metadata)
+            if tuple(component[2] for component in components) != (
+                latent_dim * cache.element_size(),
+                rope_dim * cache.element_size(),
+            ):
+                raise ValueError("HiSparse GLM-5.4 window component widths differ from its model")
+
+            layer_pages = pages.setdefault(local_index, {})
+            for _, local_blocks, remote_blocks in entries:
+                for local_block, remote_block in zip(local_blocks, remote_blocks, strict=True):
+                    if local_block == 0:
+                        continue
+                    if not 0 < local_block < cache.shape[0] or remote_block <= 0:
+                        raise ValueError("HiSparse GLM-5.4 window transfer requires matching live pages")
+                    if local_block in layer_pages:
+                        if layer_pages[local_block] != remote_block:
+                            raise ValueError("HiSparse GLM-5.4 window page has conflicting P sources")
+                        continue
+                    layer_pages[local_block] = remote_block
+                    local_page = cache.data_ptr() + local_block * self.block_strides[local_index][0]
+                    self._append_host_page_reads(
+                        local_page,
+                        remote_block,
+                        components,
+                        spec.block_size,
+                        row_bytes,
+                        local_dsts,
+                        remote_srcs,
+                        lengths,
+                    )
+        if any(pages.values()):
+            return partial(self._pack_window_pages, pages, latent_dim)
+        return None
+
+    def _pack_window_pages(self, pages: dict[int, dict[int, int]], latent_dim: int) -> None:
+        first_cache = self.window_caches[next(index for index, blocks in pages.items() if blocks)]
+        tokens, width = first_cache.shape[-2:]
+        scratch = first_cache.new_empty(tokens * width)
+        # The two READs land in the final HBM page. Convert their planar
+        # payload before the connector publishes completion to the scheduler.
+        try:
+            for layer_index, blocks in pages.items():
+                cache = self.window_caches[layer_index]
+                for block_id in blocks:
+                    page = cache[block_id, 0]
+                    scratch.copy_(page.view(-1))
+                    page[:, :latent_dim].copy_(scratch[: tokens * latent_dim].view(tokens, latent_dim))
+                    page[:, latent_dim:].copy_(scratch[tokens * latent_dim :].view(tokens, width - latent_dim))
+        finally:
+            if first_cache.device.type == "npu":
+                torch.npu.current_stream(first_cache.device).synchronize()
 
     def _append_host_layer_reads(
         self,
@@ -276,7 +360,13 @@ class _HiSparsePDWorker(_MemFabricPullWorker):
                 parts = as_kv_cache_tensors(self.kv_caches[name])
                 scales[index] = [cache.shape[0] // host_blocks for cache in parts[: len(scales[index])]]
         self.xfer_handshake_metadata = replace(metadata, block_size_scales=scales)
-        return super()._create_recving_thread(ready_event)
+        thread = self._build_recving_thread(_HiSparsePullThread, ready_event)
+        thread.window_caches = {
+            index: as_kv_cache_tensors(self.kv_caches[name])[0]
+            for index, name in enumerate(metadata.layer_names)
+            if isinstance(self.kv_cache_specs[self.layer_name_to_spec_index[name]], Glm54WindowCacheSpec)
+        }
+        return thread
 
 
 def validate_hisparse_pd_config(transfer, kv_cache_config: KVCacheConfig) -> None:
@@ -285,8 +375,15 @@ def validate_hisparse_pd_config(transfer, kv_cache_config: KVCacheConfig) -> Non
         if kv_cache_config.hisparse_host_num_blocks is None:
             raise ValueError("Mooncake memfabric consumer requires HiSparse Host Source")
         transferable = [group for group in kv_cache_config.kv_cache_groups if group.enable_kv_transfer]
-        if len(transferable) != 2 or not transferable[0].host_resident or transferable[1].role != "hisparse_indexer":
+        if len(transferable) < 2 or not transferable[0].host_resident or transferable[1].role != "hisparse_indexer":
             raise ValueError("Mooncake memfabric requires Host Source and NPU Indexer transfer groups")
+        for group in transferable[2:]:
+            spec = group.kv_cache_spec
+            windows = spec.kv_cache_specs.values() if isinstance(spec, UniformTypeKVCacheSpecs) else (spec,)
+            if group.host_resident or not all(
+                isinstance(window, Glm54WindowCacheSpec) and window.dtype == torch.bfloat16 for window in windows
+            ):
+                raise ValueError("Mooncake memfabric supports only GLM-5.4 BF16 window transfer groups after Indexer")
     elif kv_cache_config.hisparse_host_num_blocks is not None:
         raise ValueError("Mooncake memfabric producer must use ordinary Prefill KV")
 
