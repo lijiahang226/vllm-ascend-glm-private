@@ -2878,7 +2878,9 @@ def sparse_flash_mla_quant_mode2_kernel(
         )
 
 
-def _run_quant_mode2(q, kv, indices, table, cu_q, q_lengths, kv_lengths, topk, sinks, scale, mask, want_lse):
+def _run_quant_mode2(
+    q, kv, indices, table, cu_q, q_lengths, kv_lengths, topk, sinks, scale, mask, want_lse, query_offsets_cpu=None
+):
     _check_tensor("q", q, torch.bfloat16, 3)
     if tuple(q.shape[1:]) != (Q_ROWS, _MODE2_QUERY_DIM):
         raise ValueError("quant_mode=2 requires BF16 q [T, 64, 576]")
@@ -2924,7 +2926,11 @@ def _run_quant_mode2(q, kv, indices, table, cu_q, q_lengths, kv_lengths, topk, s
         for tensor in (kv, indices, table, cu_q, q_lengths, kv_lengths, topk, sinks)
     ):
         raise ValueError("quant_mode=2 inputs must be on the same NPU device")
-    if cu_q is None:
+    if query_offsets_cpu is not None:
+        if cu_q is None or len(query_offsets_cpu) != batch + 1:
+            raise ValueError("query_offsets_cpu requires matching B+1 device offsets")
+        offsets = query_offsets_cpu
+    elif cu_q is None:
         cu_q, offsets = _build_cu_impl(None, q_lengths, batch, None, device)
     else:
         cu_q, offsets = _build_cu(cu_q, None, batch, None, device)
@@ -3048,6 +3054,8 @@ def run(
     layout_kv="BSND",
     topk_value_mode=1,
     return_softmax_lse=False,
+    *,
+    query_offsets_cpu: tuple[int, ...] | None = None,
 ):
     """Run quant_mode=2 on the current NPU stream.
 
@@ -3056,6 +3064,7 @@ def run(
     bytes, 64 BF16 RoPE values and four FP32 scales for 128 NoPE values each.
     Only the 512 NoPE values contribute to the output. The logical top-k
     indices may be padded with -1. TND query offsets include the initial zero.
+    Supplying their existing host copy as query_offsets_cpu avoids a device readback.
     """
     if int(quant_mode) == 2:
         if layout_q != "TND" or layout_kv not in ("PA_BBND", "PA_BSND"):
@@ -3094,6 +3103,7 @@ def run(
             softmax_scale,
             int(ori_mask_mode),
             bool(return_softmax_lse),
+            query_offsets_cpu,
         )
     raise NotImplementedError("this kernel implements quant_mode=2")
 
