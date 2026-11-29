@@ -1,0 +1,10 @@
+pr: 29
+entries:
+  - category: performance
+    text: >-
+      GLM-5.4 MTP decoding with prefill context parallelism on Ascend 950
+      can now replay its first draft model forward in an ACL graph when
+      FULL_DECODE_ONLY or FULL_AND_PIECEWISE is selected. PCP restoration
+      and sampling remain outside the graph; mixed prefill keeps its existing fallback.
+    model: glm-5.4
+    hardware: [A5]

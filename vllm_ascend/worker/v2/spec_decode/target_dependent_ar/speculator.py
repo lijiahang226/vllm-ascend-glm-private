@@ -501,6 +501,26 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
             num_speculative_steps,
         )
 
+    def _run_model(
+        self,
+        num_tokens: int,
+        attn_metadata: dict[str, Any] | None,
+        slot_mappings: dict[str, torch.Tensor] | None,
+        num_tokens_across_dp: torch.Tensor | None,
+        cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE,
+        mm_inputs: tuple[list[torch.Tensor], torch.Tensor] | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        manager = self.prefill_cudagraph_manager
+        if manager is not None and manager.model_replay_desc is not None:
+            # Stage PCP inputs and record their restoration state on every
+            # call. The graph only consumes the resulting persistent buffers.
+            assert self.pcp_manager is not None
+            self.pcp_manager.get_draft_input_buffers(self.input_buffers, num_tokens)
+            return manager.run_model_fullgraph(manager.model_replay_desc)
+        return super()._run_model(
+            num_tokens, attn_metadata, slot_mappings, num_tokens_across_dp, cudagraph_runtime_mode, mm_inputs
+        )
+
     def _prefill(
         self,
         num_reqs: int,

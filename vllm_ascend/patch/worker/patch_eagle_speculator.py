@@ -20,8 +20,12 @@
 from vllm.v1.worker.gpu.spec_decode.autoregressive import speculator as ar_speculator
 from vllm.v1.worker.gpu.spec_decode.target_dependent_ar import speculator as target_speculator
 
-from vllm_ascend.worker.v2.spec_decode.target_dependent_ar.aclgraph import AutoRegressiveAclGraphManager
+from vllm_ascend.worker.v2.spec_decode.target_dependent_ar.aclgraph import (
+    AutoRegressiveAclGraphManager,
+    dispatch_draft_prefill_cg_and_sync_dp,
+)
 
 # #60989 moved decode graph construction to the shared AR base class.
 target_speculator.SpeculatorCudaGraphManager = AutoRegressiveAclGraphManager
 ar_speculator.SpeculatorCudaGraphManager = AutoRegressiveAclGraphManager
+target_speculator.dispatch_cg_and_sync_dp = dispatch_draft_prefill_cg_and_sync_dp
