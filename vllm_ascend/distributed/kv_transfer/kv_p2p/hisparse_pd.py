@@ -7,6 +7,7 @@ import threading
 from collections.abc import Callable
 from dataclasses import replace
 from functools import partial
+from typing import cast
 
 import numpy as np
 import torch
@@ -342,9 +343,9 @@ class _HiSparsePDWorker(_MemFabricPullWorker):
             group = config.kv_cache_groups[group_id]
             if group.role == "hisparse_indexer":
                 for name in group.layer_names:
-                    layer = context[name]
-                    if getattr(layer, "hisparse_block_stride", 1) > 1:
-                        caches[name] = list(hisparse_indexer_transfer_views(as_kv_cache_tensors(caches[name]), layer))
+                    caches[name] = list(
+                        hisparse_indexer_transfer_views(as_kv_cache_tensors(caches[name]), context[name])
+                    )
 
     def _create_recving_thread(self, ready_event: threading.Event) -> MooncakePullRecvingThread:
         metadata = self.xfer_handshake_metadata
@@ -359,7 +360,7 @@ class _HiSparsePDWorker(_MemFabricPullWorker):
                 parts = as_kv_cache_tensors(self.kv_caches[name])
                 scales[index] = [cache.shape[0] // host_blocks for cache in parts[: len(scales[index])]]
         self.xfer_handshake_metadata = replace(metadata, block_size_scales=scales)
-        thread = self._build_recving_thread(_HiSparsePullThread, ready_event)
+        thread = cast(_HiSparsePullThread, super()._create_recving_thread(ready_event))
         thread.window_caches = {
             index: as_kv_cache_tensors(self.kv_caches[name])[0]
             for index, name in enumerate(metadata.layer_names)

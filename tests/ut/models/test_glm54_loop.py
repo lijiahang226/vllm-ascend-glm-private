@@ -91,8 +91,6 @@ def test_hisparse_loop_reuses_first_decode_bank_and_writes_only_window(monkeypat
     source_rows = torch.arange(12, dtype=torch.float32).view(2, 2, 3) / 10
     hot = source_rows.flip(0)
     staged = source_rows[1:].flip(1).contiguous()
-    impl.index_group = SimpleNamespace(physical_kv_cache=lambda layer: hot)
-    impl.index_group_index = 0
     impl._loop_decode_kv = (hot, torch.tensor([[3, 2]], dtype=torch.int32))
     impl.hisparse_cache = Mock()
     impl._stage_prefill_topk = Mock(return_value=(staged, torch.tensor([[1, -1]], dtype=torch.int32)))

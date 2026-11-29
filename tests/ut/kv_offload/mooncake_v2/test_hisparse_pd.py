@@ -66,7 +66,8 @@ def test_shared_host_is_imported_once_while_each_rank_keeps_indexer(monkeypatch,
     assert worker.kv_cache_config is config
 
 
-def test_hisparse_pd_worker_slices_indexer_and_keeps_host_address():
+@pytest.mark.parametrize("stride", [1, 2])
+def test_hisparse_pd_worker_slices_indexer_and_keeps_host_address(stride):
     worker = _HiSparsePDWorker.__new__(_HiSparsePDWorker)
     worker.kv_transfer_config = NS(is_kv_consumer=True)
     spec = make_full_spec()
@@ -79,13 +80,15 @@ def test_hisparse_pd_worker_slices_indexer_and_keeps_host_address():
             KVCacheGroupSpec(["indexer"], spec, role="hisparse_indexer"),
         ],
     )
-    worker.vllm_config = NS(compilation_config=NS(static_forward_context={"indexer": NS(hisparse_block_stride=2)}))
+    worker.vllm_config = NS(compilation_config=NS(static_forward_context={"indexer": NS(hisparse_block_stride=stride)}))
     indexer = torch.arange(16).reshape(4, 4)
     source_backing = torch.zeros(128, dtype=torch.uint8)
     source = source_backing[32:48].view(4, 4)
     with patch.object(MooncakePullConnectorWorker, "register_kv_caches") as register:
         worker.register_kv_caches({"source": source, "indexer": indexer})
-    assert torch.equal(register.call_args.args[0]["indexer"][0], indexer[::2])
+    transfer_indexer = register.call_args.args[0]["indexer"][0]
+    assert torch.equal(transfer_indexer, indexer[::stride])
+    assert transfer_indexer.data_ptr() == indexer.data_ptr()
     assert register.call_args.args[0]["source"].data_ptr() == source.data_ptr()
     assert worker._host_pool_regions == {source_backing.data_ptr(): source_backing.nbytes}
 
