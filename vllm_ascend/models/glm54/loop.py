@@ -65,7 +65,8 @@ def interleaved_rope(positions, inverse_frequency, axes, dtype):
     if positions.ndim == 1:
         positions = positions.expand(3, -1)
     phase = positions[axes].T.float() * inverse_frequency
-    return tuple(value.repeat_interleave(2, dim=-1).to(dtype)[:, None, None, :] for value in (phase.cos(), phase.sin()))
+    # Ascend MLA uses the same frequency vector in both real and imaginary halves.
+    return tuple(torch.cat((value, value), dim=-1).to(dtype)[:, None, None, :] for value in (phase.cos(), phase.sin()))
 
 
 def register_mrope(module, config, device):
