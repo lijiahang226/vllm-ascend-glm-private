@@ -9,6 +9,7 @@ from .two_bank_mla_config import (
     BF16_DMA_ALIGNMENT,
     COMPENSATED_GEOMETRY,
     COMPLETE_ROWS,
+    DIRECT_FP8_MIN_TOKENS,
     DIRECT_FP8_PAGE_SIZE,
     DIRECT_FP8_QUANT_BLOCK,
     DIRECT_FP8_ROW_BYTES,
@@ -184,7 +185,7 @@ def two_bank_mla_tilelang(
     positions = query_positions if explicit_positions else seq_lens[:1]
     position_dtype = str(positions.dtype).removeprefix("torch.")
     if (
-        tokens >= MAX_ACTIVE_BLOCKS
+        tokens >= DIRECT_FP8_MIN_TOKENS
         and heads == REUSE_HEAD_TILE
         and (latent_dim, rope_dim) == COMPENSATED_GEOMETRY
         and topk == DIRECT_FP8_TOPK
