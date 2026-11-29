@@ -21,11 +21,13 @@ output = attention(query, packed_kv, sparse_indices, block_table, kv_lengths)
 
 The TP1 Pass1 entry accepts 1–10,000 requests. Set `query_lengths` to a uniform count from 1 to 15, or to a CPU list
 or tuple of per-request counts. The default is six. Let T be the total number of query tokens. Six-token batches of
-up to 50 requests use the original tuned schedules.
+up to 50 requests use the original tuned schedules for sparse widths above 512.
 The BF16 query is shaped `[T, 64, 576]`. The INT32 sparse indices are shaped `[T, 1, K]` and identify
 logical token positions, with 1 to 2,048 indices per query. The INT32 page table has one row per request
 and 1 to 1,024 columns, with 128 tokens per page. The INT32 length vector is shaped `[B]`.
 Each row must cover the declared KV length for that request. The tuned workload uses 131,072 KV tokens per request.
+For up to 512 indices the operator rounds the sparse width up to a 128-token tile and runs a single stable
+softmax pass. This avoids loading and processing the remaining tiles of a 2,048-index row.
 
 The FP8 E4M3FN cache is shaped `[pages, 128, 1, 656]`. Each token stores 512 FP8 latent bytes, 64 BF16 rotary
 components, then four FP32 dequantization scales (one per 128 latent components). Attention uses a softmax scale
@@ -49,8 +51,10 @@ FP32 query scales and BF16 or FP32 head weights `[T, 32]`, FP32 key scales `[pag
 shaped `[T, 1, 2048]` with dtype INT32. Equal scores may produce different valid index orders.
 
 For 16,384 KV tokens and uniform 15-token requests, QLI processes up to 1,280 score rows at a time (80 MiB of
-FP32 scores). Other QLI workloads process up to 320 score rows per chunk. Small mixed batches at the shorter
-KV length can group requests into widths of 1, 4, 8, and 15. Left padding preserves the causal cutoff of each live
+FP32 scores). Other QLI workloads process up to 320 score rows per chunk. At 16K KV, mixed batches of up to
+640 query rows may combine different request lengths into a small number of scoring launches. The schedule
+accepts at most 50% extra rows for padding, saves at least three launches relative to grouping by exact length,
+and keeps each scoring chunk within the 320-row bound. Left padding preserves the causal cutoff of each live
 query. QSFA processes up to 4,096 query rows per launch. Its general streaming path chooses the number of rows
 per block independently for full chunks and the final chunk. The complete inputs, outputs and physical KV pool
 must fit on the device. Page tables may share physical pages across requests.

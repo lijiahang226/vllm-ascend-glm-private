@@ -86,14 +86,17 @@ class QSFA:
         self.topk = idx.shape[-1]
         if not 1 <= self.topk <= 2048:
             raise ValueError("Expected between 1 and 2048 sparse indices per query")
+        kernel_topk = (self.topk + 127) // 128 * 128 if self.topk <= 512 else 2048
         self.padded_indices = None
-        if self.topk < 2048:
+        if self.topk < kernel_topk:
             # All schedules mask negative indices. Preserve that sentinel between calls.
-            self.padded_indices = idx.new_full((self.rows, 1, 2048), -1)
+            self.padded_indices = idx.new_full((self.rows, 1, kernel_topk), -1)
             idx = self.padded_indices
         self.padded_table = None
         self.table_width = 0
-        if tokens == 6 and self.batch <= len(_SCHEDULES):
+        if self.topk <= 512:
+            self.op = GeneralQSFA(q, idx, tokens, counts, stable_only=True)
+        elif tokens == 6 and self.batch <= len(_SCHEDULES):
             self.op = _SCHEDULES[self.batch - 1](q, idx, stats)
         else:
             self.op = GeneralQSFA(q, idx, tokens, counts)

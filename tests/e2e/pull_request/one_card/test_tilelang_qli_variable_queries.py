@@ -77,15 +77,16 @@ def test_tilelang_qli_variable_queries(length, lengths, capacity, weight_dtype, 
 
 
 @pytest.mark.parametrize("native_version", ["v1", "v2"])
-def test_tilelang_qli_matches_ascend_c_with_bf16_weights(native_version):
+@pytest.mark.parametrize("counts", [(5, 5), tuple(range(1, 16)) * 4], ids=["uniform", "chunked-ragged"])
+def test_tilelang_qli_matches_ascend_c_with_bf16_weights(native_version, counts):
     torch_npu = _require_950()
     if native_version == "v2":
         ops = pytest.importorskip("cann_ops_transformer.ops")
     from vllm_ascend.ops.tilelang.qli import Indexer
 
-    length, topk, tokens = 16384, 2048, 5
+    length, topk = 16384, 2048
     pages = length // 128
-    rows = 2 * tokens
+    batch, rows = len(counts), sum(counts)
     q = torch.zeros(rows, 32, 128)
     q[:, :2, 0] = 1
     k = torch.zeros(pages, 128, 1, 128)
@@ -98,15 +99,16 @@ def test_tilelang_qli_matches_ascend_c_with_bf16_weights(native_version):
     ks = torch.full((length,), 3.0)
     ks[:topk] = 2
     ks[-topk:] = 4
-    table = torch.arange(pages, dtype=torch.int32)
-    table = torch.stack((table, table.flip(0)))
+    forward = torch.arange(pages, dtype=torch.int32)
+    reversed_pages = forward.flip(0)
+    table = torch.stack([reversed_pages if b % 2 else forward for b in range(batch)])
     device_table = table.npu()
     q, k = (x.to(torch.float8_e4m3fn).npu() for x in (q, k))
     qs, w, device_ks = (x.npu() for x in (qs, w, ks.view(pages, 128, 1)))
 
-    tile = Indexer(2, length)(q, k, qs, w, device_ks, device_table).cpu()
-    offsets = torch.tensor([0, tokens, rows], dtype=torch.int32, device=q.device)
-    lengths = torch.full((2,), length, dtype=torch.int32, device=q.device)
+    tile = Indexer(batch, length)(q, k, qs, w, device_ks, device_table, query_lengths=counts).cpu()
+    offsets = torch.tensor([0, *counts], dtype=torch.int32).cumsum(0, dtype=torch.int32).to(q.device)
+    lengths = torch.full((batch,), length, dtype=torch.int32, device=q.device)
     if native_version == "v1":
         native = torch_npu.npu_quant_lightning_indexer(
             q,
@@ -133,7 +135,7 @@ def test_tilelang_qli_matches_ascend_c_with_bf16_weights(native_version):
             quant_mode=1,
             cu_seqlens_q=offsets,
             seqused_k=lengths,
-            batch_size=2,
+            batch_size=batch,
             max_seqlen_q=-1,
             max_seqlen_k=-1,
             layout_q="TND",
@@ -162,14 +164,17 @@ def test_tilelang_qli_matches_ascend_c_with_bf16_weights(native_version):
         )[0]
     native = native.cpu()
     assert tile.shape == native.shape == (rows, 1, topk)
-    for row in range(rows):
-        request, position = divmod(row, tokens)
-        limit = length - tokens + position + 1
-        scores = ks.view(pages, 128)[table[request].long()].flatten()[:limit]
-        scores = -scores if row % 2 else scores
-        expected = scores.topk(topk).values
-        for indices in (tile[row, 0].long(), native[row, 0].long()):
-            assert indices.unique().numel() == topk
-            assert indices.min() >= 0 and indices.max() < limit
-            # The two implementations may choose different logical tokens inside a score tie.
-            assert torch.equal(scores[indices].sort(descending=True).values, expected)
+    row = 0
+    for request, tokens in enumerate(counts):
+        ordered = ks.view(pages, 128)[table[request].long()].flatten()
+        for position in range(tokens):
+            limit = length - tokens + position + 1
+            scores = ordered[:limit]
+            scores = -scores if row % 2 else scores
+            expected = scores.topk(topk).values
+            for indices in (tile[row, 0].long(), native[row, 0].long()):
+                assert indices.unique().numel() == topk
+                assert indices.min() >= 0 and indices.max() < limit
+                # The two implementations may choose different logical tokens inside a score tie.
+                assert torch.equal(scores[indices].sort(descending=True).values, expected)
+            row += 1

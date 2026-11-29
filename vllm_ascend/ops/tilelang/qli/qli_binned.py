@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Batch small, heterogeneous 16K decode requests into at most four launches of the score kernel."""
+"""Pack heterogeneous 16K decode requests into a bounded number of score launches."""
 
 import torch
 
@@ -7,19 +7,29 @@ import torch
 class BinnedQueries:
     @classmethod
     def for_groups(cls, groups, rows, capacity, device):
-        if rows > capacity or len(groups) < 6:
+        if rows > 2 * capacity or len(groups) < 6:
             return None
-        bins = {}
-        padded_rows = 0
-        for tokens, requests, starts in groups:
-            width = next(size for size in (1, 4, 8, 15) if size >= tokens)
-            bins.setdefault(width, []).extend(zip(requests, starts, [tokens] * len(requests)))
-            padded_rows += width * len(requests)
-        if padded_rows > capacity or 2 * padded_rows > 3 * rows or len(groups) - len(bins) < 3:
-            return None
-        return cls(bins, rows, device)
+        # For small groups, fewer launches outweigh modest left padding. Keep
+        # the finer bins as a fallback for workloads dominated by short requests.
+        layouts = [(1, 4, 8, 15)]
+        if rows <= capacity:
+            coarse = (8, 15) if rows <= 128 else (4, 10, 15)
+            layouts.insert(0, coarse)
+        for widths in layouts:
+            bins = {}
+            padded_rows = 0
+            for tokens, requests, starts in groups:
+                width = next(size for size in widths if size >= tokens)
+                bins.setdefault(width, []).extend(zip(requests, starts, [tokens] * len(requests)))
+                padded_rows += width * len(requests)
+            if max(bins) > capacity or 2 * padded_rows > 3 * rows or (rows <= capacity and padded_rows > capacity):
+                continue
+            launches = sum((len(group) - 1) // (capacity // width) + 1 for width, group in bins.items())
+            if len(groups) - launches >= 3:
+                return cls(bins, rows, device, capacity)
+        return None
 
-    def __init__(self, bins, rows, device):
+    def __init__(self, bins, rows, device, capacity):
         requests, inputs, outputs = [], [], [0] * rows
         self.runs = []
         for width, members in sorted(bins.items()):
@@ -30,7 +40,13 @@ class BinnedQueries:
                 inputs.extend([start] * (width - tokens))
                 outputs[start : start + tokens] = range(len(inputs), len(inputs) + tokens)
                 inputs.extend(range(start, start + tokens))
-            self.runs.append((width, slice(first_request, len(requests)), slice(first_row, len(inputs))))
+            # Split at request boundaries to preserve causal positions and the
+            # existing score-workspace bound, even with a larger packed input.
+            per_launch = capacity // width
+            for start in range(first_request, len(requests), per_launch):
+                stop = min(start + per_launch, len(requests))
+                row = first_row + (start - first_request) * width
+                self.runs.append((width, slice(start, stop), slice(row, row + (stop - start) * width)))
         self.request_ids = None
         if requests != list(range(len(requests))):
             self.request_ids = torch.tensor(requests, device=device, dtype=torch.long)

@@ -24,8 +24,8 @@ def _stream_kernel(tokens, group):
 
 
 @lru_cache(maxsize=16)
-def _repair_kernel(tokens, stable_only=False):
-    return tilelang.compile(repair.repair(2048, tokens, stable_only), target="ascend", execution_backend="cython")
+def _repair_kernel(tokens, stable_only=False, topk=2048):
+    return tilelang.compile(repair.repair(topk, tokens, stable_only), target="ascend", execution_backend="cython")
 
 
 class GeneralQSFA:
@@ -33,6 +33,7 @@ class GeneralQSFA:
         self.stable_only = stable_only
         rows = q.shape[0]
         self.tokens = tokens
+        self.topk = idx.shape[-1]
         self.out = q.new_empty((rows, 64, 512))
         self.chunk_rows = MAX_LAUNCH_ROWS // tokens * tokens if tokens else MAX_LAUNCH_ROWS
         self.metadata = []
@@ -54,7 +55,7 @@ class GeneralQSFA:
         # For narrow launches, divide the 16 sparse KV tiles per query across
         # cores. Divisor steps make the last block finish on a tile boundary.
         if stable_only:
-            self.main = _repair_kernel(tokens, True)
+            self.main = _repair_kernel(tokens, True, self.topk)
             self.flags = idx.new_empty((min(rows, self.chunk_rows), 2))
         elif rows < 32:
             self.steps = min(16, 1 << ((rows + 1) // 2 - 1).bit_length())
@@ -85,7 +86,7 @@ class GeneralQSFA:
                 torch.index_select(lens, 0, meta[:n], out=meta[n:])
                 meta[n:].add_(offset)
             out = self.out[first:end].view(-1, 512)
-            inputs = (q[first:end].view(-1, 576), packed, local_table, idx[first:end].view(n, 2048), meta)
+            inputs = (q[first:end].view(-1, 576), packed, local_table, idx[first:end].view(n, self.topk), meta)
             if self.stable_only:
                 self.main(*inputs, out, self.flags[:n])
             elif self.steps:

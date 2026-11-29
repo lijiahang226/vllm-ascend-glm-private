@@ -88,7 +88,10 @@ def test_qsfa_query_lengths(counts, wide_cache):
         first += n
 
 
-@pytest.mark.parametrize(("counts", "topk"), [((6,), 128), ((1, 3, 2), 257), ((1, 2, 1), 2048)])
+@pytest.mark.parametrize(
+    ("counts", "topk"),
+    [((1,), 1), ((6,), 128), ((2, 3), 129), ((1, 3, 2), 257), ((6,), 512), ((6,), 513), ((1, 2, 1), 2048)],
+)
 def test_qsfa_matches_ascend_c(counts, topk):
     torch_npu = pytest.importorskip("torch_npu")
     if not torch.npu.is_available() or "950" not in torch.npu.get_device_name(0):
