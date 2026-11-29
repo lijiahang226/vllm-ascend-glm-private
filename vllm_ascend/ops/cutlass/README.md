@@ -4,6 +4,10 @@ This package contains the Ascend CATLASS DSL implementation of the QSFA Pass1 de
 It targets Ascend 950DT (architecture 3510). Install `ascend-catlass-dsl==2.2.1` in the NPU environment to use it.
 The module compiles the kernel on its first invocation. Call it on the current NPU stream.
 
+For GLM-5.4 serving, pass `--enforce-eager --kv-cache-dtype fp8` and
+`--additional-config '{"ascend_fusion_config":{"fusion_ops_catlass_qsfa":true}}'`.
+The switch applies to Pass1 decode with TP1, PCP1 and DCP1.
+
 ```python
 from vllm_ascend.ops.cutlass.mixed_quant_sparse_flash_mla_quant_mode2 import run
 

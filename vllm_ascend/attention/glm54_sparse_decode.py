@@ -30,7 +30,7 @@ QLI_MAX_BATCH = 64
 QLI_KV_LENGTHS = (16384, 921600)
 
 
-def supports_tilelang_sparse_decode(vllm_config: "VllmConfig") -> bool:
+def supports_glm54_sparse_decode(vllm_config: "VllmConfig") -> bool:
     parallel = vllm_config.parallel_config
     return (
         getattr(vllm_config.model_config.hf_text_config, "model_type", None) == "glm_loop_text"
@@ -41,15 +41,23 @@ def supports_tilelang_sparse_decode(vllm_config: "VllmConfig") -> bool:
     )
 
 
+def _is_unpadded_causal_decode(metadata: "AscendCommonAttentionMetadata") -> bool:
+    batch = metadata.num_reqs
+    return (
+        batch > 0
+        and metadata.attn_state in (AscendAttentionState.DecodeOnly, AscendAttentionState.SpecDecoding)
+        and metadata.causal is True
+        and metadata.num_input_tokens == metadata.num_actual_tokens
+        and (metadata.is_prefilling is None or not metadata.is_prefilling[:batch].any())
+    )
+
+
 def is_uniform_decode(metadata: "AscendCommonAttentionMetadata", query_tokens: int, max_batch: int) -> bool:
     batch = metadata.num_reqs
     if (
-        not 1 <= batch <= max_batch
-        or metadata.attn_state not in (AscendAttentionState.DecodeOnly, AscendAttentionState.SpecDecoding)
-        or metadata.causal is not True
+        batch > max_batch
         or metadata.num_actual_tokens != batch * query_tokens
-        or metadata.num_input_tokens != metadata.num_actual_tokens
-        or (metadata.is_prefilling is not None and metadata.is_prefilling[:batch].any())
+        or not _is_unpadded_causal_decode(metadata)
     ):
         return False
     starts = metadata.query_start_loc_cpu[: batch + 1]
@@ -60,6 +68,23 @@ def qsfa_fits_page_table(metadata: "AscendCommonAttentionMetadata", table_width:
     lengths = metadata.seq_lens_cpu_upper_bound
     max_length = min(table_width, QSFA_TABLE_WIDTH) * PAGE_SIZE
     return lengths is not None and bool((lengths[: metadata.num_reqs] <= max_length).all())
+
+
+def get_catlass_qsfa_query_offsets(
+    metadata: "AscendCommonAttentionMetadata", table_width: int
+) -> tuple[int, ...] | None:
+    if not (table_width > 0 and _is_unpadded_causal_decode(metadata) and qsfa_fits_page_table(metadata, table_width)):
+        return None
+    num_offsets = metadata.num_reqs + 1
+    offsets = tuple(metadata.query_start_loc_cpu[:num_offsets].tolist())
+    if (
+        len(offsets) == num_offsets
+        and offsets[0] == 0
+        and offsets[-1] == metadata.num_actual_tokens
+        and all(start < end for start, end in zip(offsets, offsets[1:]))
+    ):
+        return offsets
+    return None
 
 
 def get_fixed_qli_length(metadata: "AscendCommonAttentionMetadata") -> int | None:
@@ -106,12 +131,15 @@ def try_qsfa(
     table: torch.Tensor,
     lengths: torch.Tensor,
     scale: float,
+    *,
+    use_tilelang: bool,
+    query_start_loc: torch.Tensor | None = None,
+    catlass_query_offsets: tuple[int, ...] | None = None,
 ) -> torch.Tensor | None:
     batch = table.shape[0]
-    rows = batch * QSFA_QUERY_TOKENS
+    rows = q_latent.shape[0]
     if (
-        scale != QSFA_SCALE
-        or q_latent.shape != (rows, 64, 512)
+        q_latent.shape != (rows, 64, 512)
         or q_latent.dtype != torch.bfloat16
         or q_rope is None
         or q_rope.shape != (rows, 64, 64)
@@ -126,6 +154,34 @@ def try_qsfa(
         or lengths.dtype != torch.int32
         or not _is_eager_npu(q_latent)
     ):
+        return None
+    if (
+        catlass_query_offsets is not None
+        and len(catlass_query_offsets) == batch + 1
+        and catlass_query_offsets[-1] == rows
+        and query_start_loc is not None
+        and query_start_loc.shape == (batch + 1,)
+        and query_start_loc.dtype == torch.int32
+        and query_start_loc.device == q_latent.device
+    ):
+        from vllm_ascend.ops.cutlass.mixed_quant_sparse_flash_mla_quant_mode2 import run
+
+        output, _ = run(
+            torch.cat((q_latent, q_rope), dim=-1),
+            2,
+            ori_kv=cache,
+            ori_sparse_indices=indices.contiguous(),
+            ori_block_table=table[:, :QSFA_TABLE_WIDTH].contiguous(),
+            cu_seqlens_q=query_start_loc.contiguous(),
+            seqused_ori_kv=lengths.contiguous(),
+            softmax_scale=scale,
+            ori_mask_mode=3,
+            layout_q="TND",
+            layout_kv="PA_BSND",
+            query_offsets_cpu=catlass_query_offsets,
+        )
+        return output
+    if not use_tilelang or rows != batch * QSFA_QUERY_TOKENS or scale != QSFA_SCALE:
         return None
     query = torch.cat((q_latent, q_rope), dim=-1)
     table = table[:, :QSFA_TABLE_WIDTH]

@@ -47,9 +47,9 @@ from vllm_ascend.attention.context_parallel.sfa_dcp_utils import (
     get_sfa_pcp_global_metadata,
 )
 from vllm_ascend.attention.context_parallel.sharded_indexer import use_local_topk_output
-from vllm_ascend.attention.tilelang_sparse_decode import (
+from vllm_ascend.attention.glm54_sparse_decode import (
     get_fixed_qli_length,
-    supports_tilelang_sparse_decode,
+    supports_glm54_sparse_decode,
     try_qli,
 )
 from vllm_ascend.attention.utils import (
@@ -1282,7 +1282,7 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
             get_ascend_config().ascend_fusion_config.fusion_ops_tilelang_qli is True
             and getattr(kv_cache_spec, "cache_sparse_li_c8", False)
             and kv_cache_spec.dtype == torch.float8_e4m3fn
-            and supports_tilelang_sparse_decode(vllm_config)
+            and supports_glm54_sparse_decode(vllm_config)
         )
         scheduler_config = vllm_config.scheduler_config
         self.decode_threshold = 1
