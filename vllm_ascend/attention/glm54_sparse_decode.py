@@ -4,7 +4,6 @@ from functools import lru_cache
 from typing import TYPE_CHECKING
 
 import torch
-import torch.nn.functional as F
 from vllm.config.compilation import CUDAGraphMode
 from vllm.forward_context import get_forward_context
 
@@ -118,7 +117,7 @@ def get_qli_decode_shape(metadata: "AscendCommonAttentionMetadata") -> tuple[int
 class _SparseDecodeWorkspace:
     def __init__(self) -> None:
         self.qsfa: QSFA | None = None
-        self.qsfa_shape: tuple[int, QueryLengths] | None = None
+        self.qsfa_shape: tuple[int, QueryLengths, int] | None = None
         self.qli: Indexer | None = None
 
 
@@ -150,7 +149,7 @@ def try_qsfa(
     query_start_loc: torch.Tensor | None = None,
     catlass_query_offsets: tuple[int, ...] | None = None,
 ) -> torch.Tensor | None:
-    if table.ndim != 2:
+    if table.ndim != 2 or table.shape[1] == 0:
         return None
     batch = table.shape[0]
     rows = q_latent.shape[0]
@@ -160,7 +159,9 @@ def try_qsfa(
         or q_rope is None
         or q_rope.shape != (rows, 64, 64)
         or q_rope.dtype != torch.bfloat16
-        or indices.shape != (rows, 1, TOPK)
+        or indices.ndim != 3
+        or indices.shape[:2] != (rows, 1)
+        or not 1 <= indices.shape[-1] <= TOPK
         or indices.dtype != torch.int32
         or cache.shape[1:] != (PAGE_SIZE, 1, 656)
         or cache.dtype != torch.float8_e4m3fn
@@ -172,7 +173,8 @@ def try_qsfa(
     ):
         return None
     if (
-        catlass_query_offsets is not None
+        indices.shape[-1] == TOPK
+        and catlass_query_offsets is not None
         and len(catlass_query_offsets) == batch + 1
         and catlass_query_offsets[-1] == rows
         and query_start_loc is not None
@@ -214,17 +216,15 @@ def try_qsfa(
         counts = query_lengths if isinstance(query_lengths, int) else query_lengths[first:last]
         end = start + ((last - first) * counts if isinstance(counts, int) else sum(counts))
         query = torch.cat((q_latent[start:end], q_rope[start:end]), dim=-1)
-        ids = indices[start:end].contiguous()
+        ids = indices[start:end]
         pages = table[first:last, :QSFA_TABLE_WIDTH]
-        if pages.shape[1] < QSFA_TABLE_WIDTH:
-            pages = F.pad(pages, (0, QSFA_TABLE_WIDTH - pages.shape[1]))
-        shape = (last - first, counts)
+        shape = (last - first, counts, ids.shape[-1])
         if workspace.qsfa is None or workspace.qsfa_shape != shape:
             from vllm_ascend.ops.tilelang.qsfa import QSFA
 
             workspace.qsfa = QSFA(query, ids, query_lengths=counts)
             workspace.qsfa_shape = shape
-        result = workspace.qsfa(query, cache, ids, pages.contiguous(), lengths[first:last].contiguous())
+        result = workspace.qsfa(query, cache, ids, pages, lengths[first:last])
         if output is None:
             return result
         output[start:end].copy_(result)

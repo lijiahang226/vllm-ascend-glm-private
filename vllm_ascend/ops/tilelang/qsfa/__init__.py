@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import torch
+
 from .cq_fine2 import QSFA as CqFine2
 from .general import GeneralQSFA
 from .nov_anchor_qpingtail import QSFA as NovAnchorQpingtail
@@ -76,18 +78,55 @@ class QSFA:
         self.batch, tokens, counts = normalize_layout(self.rows, query_lengths)
         if stats:
             raise ValueError("Pass1 only produces attention output")
-        if q.shape != (self.rows, 64, 576) or idx.shape != (self.rows, 1, 2048):
-            raise ValueError("Expected query [T, 64, 576] and indices [T, 1, 2048]")
+        if q.shape != (self.rows, 64, 576) or idx.ndim != 3 or idx.shape[:2] != (self.rows, 1):
+            raise ValueError("Expected query [T, 64, 576] and indices [T, 1, K]")
+        if q.dtype != torch.bfloat16 or idx.dtype != torch.int32 or idx.device != q.device:
+            raise ValueError("Expected a BF16 query and INT32 indices on the same device")
+        self.device = q.device
+        self.topk = idx.shape[-1]
+        if not 1 <= self.topk <= 2048:
+            raise ValueError("Expected between 1 and 2048 sparse indices per query")
+        self.padded_indices = None
+        if self.topk < 2048:
+            # All schedules mask negative indices. Preserve that sentinel between calls.
+            self.padded_indices = idx.new_full((self.rows, 1, 2048), -1)
+            idx = self.padded_indices
+        self.padded_table = None
+        self.table_width = 0
         if tokens == 6 and self.batch <= len(_SCHEDULES):
             self.op = _SCHEDULES[self.batch - 1](q, idx, stats)
         else:
             self.op = GeneralQSFA(q, idx, tokens, counts)
 
     def __call__(self, q, kv, idx, table, lens):
-        if q.shape != (self.rows, 64, 576) or idx.shape != (self.rows, 1, 2048):
+        if q.shape != (self.rows, 64, 576) or idx.shape != (self.rows, 1, self.topk):
             raise ValueError("The query and index shapes must match the initialized layout")
+        if q.dtype != torch.bfloat16 or any(x.dtype != torch.int32 for x in (idx, table, lens)):
+            raise ValueError("Expected a BF16 query and INT32 indices, page table and KV lengths")
+        if any(x.device != self.device for x in (q, kv, idx, table, lens)):
+            raise ValueError("All inputs must be on the workspace device")
         if kv.ndim != 4 or kv.shape[1:] != (128, 1, 656) or kv.element_size() != 1:
             raise ValueError("Expected a packed KV cache with shape [P, 128, 1, 656] and byte elements")
-        if table.shape != (self.batch, 1024) or lens.shape != (self.batch,):
-            raise ValueError("Expected page table [B, 1024] and KV lengths [B]")
-        return self.op(q, kv, idx, table, lens)
+        if not kv.is_contiguous():
+            raise ValueError("The packed KV cache must be contiguous")
+        if (
+            table.ndim != 2
+            or table.shape[0] != self.batch
+            or not 1 <= table.shape[1] <= 1024
+            or lens.shape != (self.batch,)
+        ):
+            raise ValueError("Expected a page table with 1–1024 columns per request and KV lengths [B]")
+        if self.padded_indices is not None:
+            self.padded_indices[:, :, : self.topk].copy_(idx)
+            idx = self.padded_indices
+        else:
+            idx = idx.contiguous()
+        if table.shape[1] < 1024:
+            if self.table_width != table.shape[1]:
+                self.padded_table = table.new_zeros((self.batch, 1024))
+                self.table_width = table.shape[1]
+            self.padded_table[:, : self.table_width].copy_(table)
+            table = self.padded_table
+        else:
+            table = table.contiguous()
+        return self.op(q.contiguous(), kv, idx, table, lens.contiguous())

@@ -11,6 +11,8 @@ owns its pages. --shared-pages fixes the physical pool size while maintaining a
 one-to-one logical-to-physical page mapping within each request. Compare results
 using the same pool configuration. Effective MBU uses logical bytes per request.
 P50 is the median sum of device kernel durations per call, excluding gaps and setup.
+Use the same seed, page pool and arguments for each backend. Use BF16 weights
+for QLI V1 comparisons. MBU estimates logical traffic, not hardware HBM counters.
 """
 
 import argparse
@@ -35,10 +37,8 @@ def make_page_table(rng, batch, logical_pages, pool):
     return table
 
 
-def qsfa_inputs(rng, counts, length, pages, table, query_lengths):
+def qsfa_inputs(rng, counts, length, pages, table, query_lengths, backend, topk):
     import torch
-
-    from vllm_ascend.ops.tilelang.qsfa import QSFA
 
     rows = sum(counts)
     query = torch.randn(rows, 64, 576, device="npu", dtype=torch.bfloat16)
@@ -49,32 +49,64 @@ def qsfa_inputs(rng, counts, length, pages, table, query_lengths):
         block[..., 512:640].copy_(torch.randn((*shape, 64)).bfloat16().view(torch.uint8))
         block[..., 640:].copy_((torch.rand((*shape, 4)) + 0.5).view(torch.uint8))
 
-    indices = torch.empty((rows, 1, 2048), device="npu", dtype=torch.int32)
+    indices = torch.empty((rows, 1, topk), device="npu", dtype=torch.int32)
     selected = row = 0
     # Stage each group of requests together, with fresh unique causal keys per query.
     for start in range(0, len(counts), 64):
         group = counts[start : start + 64]
-        buffer = np.empty((sum(group), 2048), dtype=np.int32)
+        buffer = np.empty((sum(group), topk), dtype=np.int32)
         offset = 0
         for tokens in group:
             for pos in range(tokens):
-                buffer[offset + pos] = rng.choice(length - tokens + pos + 1, 2048, replace=False)
+                buffer[offset + pos] = rng.choice(length - tokens + pos + 1, topk, replace=False)
             selected += np.unique(buffer[offset : offset + tokens]).size
             offset += tokens
         indices[row : row + offset, 0].copy_(torch.from_numpy(buffer))
         row += offset
     lengths = torch.full((len(counts),), length, device="npu", dtype=torch.int32)
     packed = cache.view(torch.float8_e4m3fn)
-    op = QSFA(query, indices, query_lengths=query_lengths)
-    useful_flops = rows * 2 * 2048 * 64 * (576 + 512)
-    logical_bytes = selected * 656 + rows * (64 * 2 * (576 + 512) + 2048 * 4)
-    return lambda: op(query, packed, indices, table, lengths), useful_flops, logical_bytes
+    if backend == "tilelang":
+        from vllm_ascend.ops.tilelang.qsfa import QSFA
+
+        op = QSFA(query, indices, query_lengths=query_lengths)
+
+        def run():
+            return op(query, packed, indices, table, lengths)
+    else:
+        import torch_npu
+
+        ends = torch.tensor(np.cumsum(counts), dtype=torch.int32, device="npu")
+
+        def run():
+            out = torch_npu.npu_kv_quant_sparse_flash_attention(
+                query=query,
+                key=packed,
+                value=packed,
+                sparse_indices=indices,
+                block_table=table,
+                actual_seq_lengths_query=ends,
+                actual_seq_lengths_kv=lengths,
+                layout_query="TND",
+                layout_kv="PA_BSND",
+                scale_value=0.0625,
+                sparse_block_size=1,
+                sparse_mode=3,
+                attention_mode=2,
+                quant_scale_repo_mode=1,
+                tile_size=128,
+                key_quant_mode=2,
+                value_quant_mode=2,
+                rope_head_dim=64,
+            )
+            return out[0] if isinstance(out, (list, tuple)) else out
+
+    useful_flops = rows * 2 * topk * 64 * (576 + 512)
+    logical_bytes = selected * 656 + rows * (64 * 2 * (576 + 512) + topk * 4)
+    return run, useful_flops, logical_bytes
 
 
-def qli_inputs(counts, length, pages, table, query_lengths):
+def qli_inputs(counts, length, pages, table, query_lengths, backend, weight_dtype):
     import torch
-
-    from vllm_ascend.ops.tilelang.qli import Indexer
 
     rows = sum(counts)
     query = torch.randn(rows, 32, 128, device="npu").to(torch.float8_e4m3fn)
@@ -82,14 +114,83 @@ def qli_inputs(counts, length, pages, table, query_lengths):
     for block in keys.split(1024):
         block.copy_(torch.randn(block.shape, device="npu").to(keys.dtype))
     query_scales = torch.rand(query.shape[:2], device="npu") + 0.01
-    weights = torch.rand_like(query_scales)
+    weights = torch.rand_like(query_scales).to(getattr(torch, weight_dtype))
     key_scales = torch.rand(keys.shape[:3], device="npu") + 0.01
-    op = Indexer(len(counts), length, query_tokens=counts[0])
     pairs = sum(n * (2 * length - n + 1) // 2 for n in counts)
-    logical_bytes = len(counts) * length * 132 + rows * (32 * (128 + 4 + 4) + 2048 * 4)
+    logical_bytes = len(counts) * length * 132 + rows * (32 * (128 + 4 + weights.element_size()) + 2048 * 4)
 
-    def run():
-        return op(query, keys, query_scales, weights, key_scales, table, query_lengths=query_lengths)
+    if backend == "tilelang":
+        from vllm_ascend.ops.tilelang.qli import Indexer
+
+        op = Indexer(len(counts), length, query_tokens=counts[0])
+
+        def run():
+            return op(query, keys, query_scales, weights, key_scales, table, query_lengths=query_lengths)
+    else:
+        offsets = torch.tensor(np.cumsum((0, *counts)), dtype=torch.int32, device="npu")
+        lengths = torch.full((len(counts),), length, dtype=torch.int32, device="npu")
+        if backend == "ascend-c-v1":
+            import torch_npu
+
+            def run():
+                out = torch_npu.npu_quant_lightning_indexer(
+                    query,
+                    keys,
+                    weights,
+                    query_scales,
+                    key_scales,
+                    0,
+                    0,
+                    actual_seq_lengths_query=offsets[1:],
+                    actual_seq_lengths_key=lengths,
+                    block_table=table,
+                    layout_query="TND",
+                    layout_key="PA_BSND",
+                    sparse_count=2048,
+                    sparse_mode=3,
+                )
+                return out[0] if isinstance(out, (list, tuple)) else out
+        else:
+            from cann_ops_transformer import ops
+
+            metadata = ops.quant_lightning_indexer_metadata(
+                num_heads_q=32,
+                num_heads_k=1,
+                head_dim=128,
+                topk=2048,
+                quant_mode=1,
+                cu_seqlens_q=offsets,
+                seqused_k=lengths,
+                batch_size=len(counts),
+                max_seqlen_q=-1,
+                max_seqlen_k=-1,
+                layout_q="TND",
+                layout_k="PA_BBND",
+                mask_mode=3,
+                cmp_ratio=1,
+            )
+            native_weights = weights.float()
+
+            def run():
+                return ops.quant_lightning_indexer(
+                    query=query,
+                    key=keys,
+                    weights=native_weights,
+                    query_dequant_scale=query_scales,
+                    key_dequant_scale=key_scales,
+                    topk=2048,
+                    quant_mode=1,
+                    cu_seqlens_q=offsets,
+                    seqused_k=lengths,
+                    block_table=table,
+                    metadata=metadata,
+                    max_seqlen_q=-1,
+                    layout_q="TND",
+                    layout_k="PA_BBND",
+                    mask_mode=3,
+                    cmp_ratio=1,
+                    return_value=0,
+                )[0]
 
     return run, pairs * 2 * 32 * 128, logical_bytes
 
@@ -120,12 +221,21 @@ def main():
     parser.add_argument("--shared-pages", type=int)
     parser.add_argument("--samples", type=int, default=25)
     parser.add_argument("--seed", type=int, default=147)
+    parser.add_argument("--backend", choices=("tilelang", "ascend-c-v1", "ascend-c-v2"), default="tilelang")
+    parser.add_argument("--topk", type=int, default=2048)
+    parser.add_argument("--weight-dtype", choices=("bfloat16", "float32"), default="float32", help="QLI head weights")
     args = parser.parse_args()
     if not 1 <= args.batch <= 10000 or args.samples < 1 or args.seed < 0:
         parser.error("Expected batch 1..10000, positive sample count and nonnegative seed")
     lengths = (131072,) if args.op == "qsfa" else (16384, 921600)
     if args.kv not in lengths:
         parser.error(f"Supported KV lengths for {args.op}: {lengths}")
+    if not 1 <= args.topk <= 2048 or (args.op == "qli" and args.topk != 2048):
+        parser.error("QSFA supports 1..2048 sparse indices, QLI selects 2048")
+    if args.op == "qsfa" and args.backend == "ascend-c-v2":
+        parser.error("Use ascend-c-v1 for the native QSFA operator")
+    if args.op == "qli" and args.backend == "ascend-c-v1" and args.weight_dtype != "bfloat16":
+        parser.error("The native QLI V1 comparison needs --weight-dtype bfloat16")
     logical_pages = args.kv // 128
     if args.shared_pages is not None and not logical_pages <= args.shared_pages <= 2**31 - 1:
         parser.error(f"Expected an INT32 physical pool with at least {logical_pages} pages")
@@ -146,10 +256,10 @@ def main():
     table = torch.from_numpy(make_page_table(rng, args.batch, logical_pages, args.shared_pages)).npu()
     inputs = (counts, args.kv, pages, table, query_lengths)
     if args.op == "qsfa":
-        run, flops, nbytes = qsfa_inputs(rng, *inputs)
+        run, flops, nbytes = qsfa_inputs(rng, *inputs, args.backend, args.topk)
         peak_flops_per_us = 432e6
     else:
-        run, flops, nbytes = qli_inputs(*inputs)
+        run, flops, nbytes = qli_inputs(*inputs, args.backend, args.weight_dtype)
         peak_flops_per_us = 865e6
     for _ in range(3):
         result = run()
@@ -175,6 +285,9 @@ def main():
     budget = max(compute_us, bandwidth_us) / 0.75
     record = {
         "op": args.op,
+        "backend": args.backend,
+        "topk": args.topk,
+        "weight_dtype": args.weight_dtype if args.op == "qli" else None,
         "batch": args.batch,
         "tokens": "mixed_1_to_15" if args.tokens == "mixed" else counts[0],
         "kv": args.kv,
@@ -187,6 +300,9 @@ def main():
         "useful_flops": flops,
         "logical_bytes": nbytes,
         "budget75_us": budget,
+        "ideal_compute_us": compute_us,
+        "ideal_bandwidth_us": bandwidth_us,
+        "roofline100_us": max(compute_us, bandwidth_us),
         "samples": len(samples),
         "kernels": len(names),
         "meets75": us <= budget,

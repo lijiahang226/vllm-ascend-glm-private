@@ -44,6 +44,25 @@ def _request_groups(batch, rows, lengths):
     return [(tokens, *zip(*members)) for tokens, members in groups.items()]
 
 
+def _request_chunks(groups, capacity, device):
+    """Build request and query-row indices once for each score launch."""
+    for tokens, requests, starts in groups:
+        per_chunk = capacity // tokens
+        for offset in range(0, len(requests), per_chunk):
+            reqs = requests[offset : offset + per_chunk]
+            positions = starts[offset : offset + per_chunk]
+            if reqs[-1] - reqs[0] == len(reqs) - 1:
+                yield tokens, slice(reqs[0], reqs[-1] + 1), slice(positions[0], positions[-1] + tokens)
+            else:
+                # Gather complete requests so each token keeps its original causal boundary.
+                row_ids = [start + t for start in positions for t in range(tokens)]
+                yield (
+                    tokens,
+                    torch.tensor(reqs, dtype=torch.long, device=device),
+                    torch.tensor(row_ids, dtype=torch.long, device=device),
+                )
+
+
 class Indexer:
     """Single-stream FP8 decode indexer with reusable, bounded score workspace."""
 
@@ -60,7 +79,6 @@ class Indexer:
         self._initial_tokens = query_tokens
         self._output = None
         self._geometry = None
-        self._ragged_indices = {}
         self._reserve(min(batch * query_tokens, _MAX_SCORE_ROWS))
         if length == 16384:
             self.single = SingleRequestSelect(15)
@@ -79,7 +97,10 @@ class Indexer:
         return self.select(scores, out)
 
     def __call__(self, q, k, qs, w, ks, table, *, query_lengths=None):
-        """Uniform batches infer the token count. Ragged batches supply host lengths in request order."""
+        """Index FP8 keys with FP32 scales and floating-point head weights.
+
+        Uniform batches infer the token count. Ragged batches supply host lengths in request order.
+        """
         if table.ndim != 2 or not 1 <= table.shape[0] <= self.batch or table.shape[1] != self.length // 128:
             raise ValueError("Invalid request count or page table width")
         if q.ndim != 3 or q.shape[1:] != (32, 128) or k.ndim != 4 or k.shape[1:] != (128, 1, 128):
@@ -97,7 +118,7 @@ class Indexer:
             self._binned = None
             if self.length == 16384:
                 self._binned = BinnedQueries.for_groups(self._groups, rows, _MAX_SCORE_ROWS, q.device)
-            self._ragged_indices.clear()
+            self._chunks = None
             self._geometry = geometry
         groups = self._groups
         cap = _MAX_SCORE_ROWS
@@ -108,6 +129,8 @@ class Indexer:
             needed = self._binned.score_rows
         if needed > self.scores.shape[0]:
             self._reserve(needed)
+        # The V1 API accepts BF16 head weights. Widen once before gathering or chunking.
+        w = w.float().contiguous()
         k = k.reshape(-1, 128)
         ks = ks.reshape(-1, 128)
         if len(groups) == 1 and rows <= needed:
@@ -118,36 +141,21 @@ class Indexer:
         out = self._output[:rows]
         if self._binned is not None:
             return self._binned.run(self, q, k, qs, w, ks, table, out)
-        for tokens, requests, starts in groups:
-            per_chunk = needed // tokens
-            for offset in range(0, len(requests), per_chunk):
-                reqs = requests[offset : offset + per_chunk]
-                positions = starts[offset : offset + per_chunk]
-                if reqs[-1] - reqs[0] == len(reqs) - 1:
-                    src = slice(positions[0], positions[-1] + tokens)
-                    self._score_select(q[src], k, qs[src], w[src], ks, table[reqs[0] : reqs[-1] + 1], tokens, out[src])
-                else:
-                    # Gather complete requests so the per-token causal boundary is local to each request.
-                    key = (tokens, offset)
-                    if key not in self._ragged_indices:
-                        self._ragged_indices[key] = (
-                            torch.tensor(reqs, dtype=torch.long, device=q.device),
-                            torch.tensor(
-                                [start + t for start in positions for t in range(tokens)],
-                                dtype=torch.long,
-                                device=q.device,
-                            ),
-                        )
-                    req_ids, row_ids = self._ragged_indices[key]
-                    query = q.view(torch.uint8).index_select(0, row_ids).view(q.dtype)
-                    selected = self._score_select(
-                        query,
-                        k,
-                        qs.index_select(0, row_ids),
-                        w.index_select(0, row_ids),
-                        ks,
-                        table.index_select(0, req_ids),
-                        tokens,
-                    )
-                    out.index_copy_(0, row_ids, selected.view(-1, 2048))
+        if self._chunks is None:
+            self._chunks = tuple(_request_chunks(groups, needed, q.device))
+        for tokens, req_ids, row_ids in self._chunks:
+            if isinstance(req_ids, slice):
+                self._score_select(q[row_ids], k, qs[row_ids], w[row_ids], ks, table[req_ids], tokens, out[row_ids])
+            else:
+                query = q.view(torch.uint8).index_select(0, row_ids).view(q.dtype)
+                selected = self._score_select(
+                    query,
+                    k,
+                    qs.index_select(0, row_ids),
+                    w.index_select(0, row_ids),
+                    ks,
+                    table.index_select(0, req_ids),
+                    tokens,
+                )
+                out.index_copy_(0, row_ids, selected.view(-1, 2048))
         return out.view(-1, 1, 2048)

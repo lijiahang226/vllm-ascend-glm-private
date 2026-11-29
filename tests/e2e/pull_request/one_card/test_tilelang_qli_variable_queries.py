@@ -4,15 +4,24 @@ import pytest
 import torch
 
 
-@pytest.mark.parametrize(
-    ("length", "lengths", "capacity"),
-    [(16384, (1, 15, 1, 3), 15), (921600, (15, 1), 15), (16384, (1, 4, 8, 2, 15, 3, 9, 5, 14, 11), 320)],
-)
-def test_tilelang_qli_variable_queries(length, lengths, capacity, monkeypatch):
-    pytest.importorskip("torch_npu")
+def _require_950():
+    torch_npu = pytest.importorskip("torch_npu")
     if not torch.npu.is_available() or "950" not in torch.npu.get_device_name(0):
         pytest.skip("Requires Ascend 950")
     pytest.importorskip("tilelang.ascend.language")
+    return torch_npu
+
+
+@pytest.mark.parametrize(
+    ("length", "lengths", "capacity", "weight_dtype"),
+    [
+        (16384, (1, 15, 1, 3), 15, torch.float32),
+        (921600, (15, 1), 15, torch.bfloat16),
+        (16384, (1, 4, 8, 2, 15, 3, 9, 5, 14, 11), 320, torch.bfloat16),
+    ],
+)
+def test_tilelang_qli_variable_queries(length, lengths, capacity, weight_dtype, monkeypatch):
+    _require_950()
     from vllm_ascend.ops.tilelang.qli import qli_tile
 
     # Exercise the chunk boundary without allocating the maximum-sized output.
@@ -22,12 +31,18 @@ def test_tilelang_qli_variable_queries(length, lengths, capacity, monkeypatch):
     q = torch.randn(rows, 32, 128, generator=rng).to(torch.float8_e4m3fn)
     k = torch.randn(19, 128, 1, 128, generator=rng).to(torch.float8_e4m3fn)
     qs = torch.rand(rows, 32, generator=rng)
-    w = torch.rand(rows, 32, generator=rng)
+    w = torch.randn(rows, 32, generator=rng).to(weight_dtype)
     ks = torch.rand(19, 128, 1, generator=rng)
     table = torch.randint(19, (len(lengths), length // 128), generator=rng, dtype=torch.int32)
     operator = qli_tile.Indexer(10000, length)
     inputs = [x.npu() for x in (q, k, qs, w, ks, table)]
+    check_reuse = length == 16384 and capacity == 15
+    if check_reuse:
+        operator(*inputs[:-1], inputs[-1].flip((1,)), query_lengths=lengths)
+        mixed_chunks = operator._chunks
     result = operator(*inputs, query_lengths=lengths).cpu()
+    if check_reuse:
+        assert mixed_chunks is not None and operator._chunks is mixed_chunks
     assert result.shape == (rows, 1, 2048) and result.dtype == torch.int32
     assert operator.scores.shape == (capacity, length)
     if capacity == 320:
@@ -41,20 +56,120 @@ def test_tilelang_qli_variable_queries(length, lengths, capacity, monkeypatch):
             assert selected.unique().numel() == 2048
             assert selected.min() >= 0 and selected.max() < limit
             dots = q[row].float() @ k.float().reshape(-1, 128).T
-            values = (dots.relu() * (w[row] * qs[row])[:, None]).sum(0) * ks.flatten()
+            values = (dots.relu() * (w[row].float() * qs[row])[:, None]).sum(0) * ks.flatten()
             reference = values.view(-1, 128)[table[request].long()].flatten()[:limit]
             torch.testing.assert_close(reference[selected], reference.topk(2048).values, atol=3e-4, rtol=3e-5)
         start += count
 
     # A uniform group spanning more than one chunk writes to disjoint output rows.
-    if length == 16384 and capacity == 15:
+    if check_reuse:
         same = (1,) * 16
         repeated = [inputs[0][:16], inputs[1], inputs[2][:16], inputs[3][:16], inputs[4], inputs[5][:1].repeat(16, 1)]
         whole = operator(*repeated, query_lengths=same).clone()
+        assert operator._chunks is not mixed_chunks
         for row in range(16):
             dots = q[row].float() @ k.float().reshape(-1, 128).T
-            physical = (dots.relu() * (w[row] * qs[row])[:, None]).sum(0) * ks.flatten()
+            physical = (dots.relu() * (w[row].float() * qs[row])[:, None]).sum(0) * ks.flatten()
             reference = physical.view(-1, 128)[table[0].long()].flatten()
             indices = whole[row, 0].cpu().long()
             assert indices.unique().numel() == 2048
             torch.testing.assert_close(reference[indices], reference.topk(2048).values, atol=3e-4, rtol=3e-5)
+
+
+@pytest.mark.parametrize("native_version", ["v1", "v2"])
+def test_tilelang_qli_matches_ascend_c_with_bf16_weights(native_version):
+    torch_npu = _require_950()
+    if native_version == "v2":
+        ops = pytest.importorskip("cann_ops_transformer.ops")
+    from vllm_ascend.ops.tilelang.qli import Indexer
+
+    length, topk, tokens = 16384, 2048, 5
+    pages = length // 128
+    rows = 2 * tokens
+    q = torch.zeros(rows, 32, 128)
+    q[:, :2, 0] = 1
+    k = torch.zeros(pages, 128, 1, 128)
+    k[..., 0] = 1
+    qs = torch.ones(rows, 32)
+    w = torch.zeros(rows, 32, dtype=torch.bfloat16)
+    w[:, 0] = 1.5
+    w[:, 1] = -0.5
+    w[1::2, 1] = -2.5
+    ks = torch.full((length,), 3.0)
+    ks[:topk] = 2
+    ks[-topk:] = 4
+    table = torch.arange(pages, dtype=torch.int32)
+    table = torch.stack((table, table.flip(0)))
+    device_table = table.npu()
+    q, k = (x.to(torch.float8_e4m3fn).npu() for x in (q, k))
+    qs, w, device_ks = (x.npu() for x in (qs, w, ks.view(pages, 128, 1)))
+
+    tile = Indexer(2, length)(q, k, qs, w, device_ks, device_table).cpu()
+    offsets = torch.tensor([0, tokens, rows], dtype=torch.int32, device=q.device)
+    lengths = torch.full((2,), length, dtype=torch.int32, device=q.device)
+    if native_version == "v1":
+        native = torch_npu.npu_quant_lightning_indexer(
+            q,
+            k,
+            w,
+            qs,
+            device_ks,
+            0,
+            0,
+            actual_seq_lengths_query=offsets[1:],
+            actual_seq_lengths_key=lengths,
+            block_table=device_table,
+            layout_query="TND",
+            layout_key="PA_BSND",
+            sparse_count=topk,
+            sparse_mode=3,
+        )
+    else:
+        metadata = ops.quant_lightning_indexer_metadata(
+            num_heads_q=32,
+            num_heads_k=1,
+            head_dim=128,
+            topk=topk,
+            quant_mode=1,
+            cu_seqlens_q=offsets,
+            seqused_k=lengths,
+            batch_size=2,
+            max_seqlen_q=-1,
+            max_seqlen_k=-1,
+            layout_q="TND",
+            layout_k="PA_BBND",
+            mask_mode=3,
+            cmp_ratio=1,
+        )
+        native = ops.quant_lightning_indexer(
+            query=q,
+            key=k,
+            weights=w.float(),
+            query_dequant_scale=qs,
+            key_dequant_scale=device_ks,
+            topk=topk,
+            quant_mode=1,
+            cu_seqlens_q=offsets,
+            seqused_k=lengths,
+            block_table=device_table,
+            metadata=metadata,
+            max_seqlen_q=-1,
+            layout_q="TND",
+            layout_k="PA_BBND",
+            mask_mode=3,
+            cmp_ratio=1,
+            return_value=0,
+        )[0]
+    native = native.cpu()
+    assert tile.shape == native.shape == (rows, 1, topk)
+    for row in range(rows):
+        request, position = divmod(row, tokens)
+        limit = length - tokens + position + 1
+        scores = ks.view(pages, 128)[table[request].long()].flatten()[:limit]
+        scores = -scores if row % 2 else scores
+        expected = scores.topk(topk).values
+        for indices in (tile[row, 0].long(), native[row, 0].long()):
+            assert indices.unique().numel() == topk
+            assert indices.min() >= 0 and indices.max() < limit
+            # The two implementations may choose different logical tokens inside a score tie.
+            assert torch.equal(scores[indices].sort(descending=True).values, expected)

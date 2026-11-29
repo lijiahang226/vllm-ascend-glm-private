@@ -100,8 +100,11 @@ def test_catlass_qsfa_uses_unpadded_host_offsets_for_decode():
         assert get_catlass_qsfa_query_offsets(replace(ragged, **changes), 1024) is None
 
 
-@pytest.mark.parametrize(("eager", "padded_offsets"), [(True, False), (False, False), (True, True)])
-def test_pass1_routes_qsfa_backends(monkeypatch, eager, padded_offsets):
+@pytest.mark.parametrize(
+    ("eager", "padded_offsets", "topk"),
+    [(True, False, 2048), (False, False, 2048), (True, True, 2048), (True, False, 127), (True, False, 2049)],
+)
+def test_pass1_routes_qsfa_backends(monkeypatch, eager, padded_offsets, topk):
     monkeypatch.setattr(dispatch, "_is_eager_npu", lambda _: eager)
     output = torch.empty(3, 64, 512, dtype=torch.bfloat16)
     module_name = "vllm_ascend.ops.cutlass.mixed_quant_sparse_flash_mla_quant_mode2"
@@ -120,7 +123,7 @@ def test_pass1_routes_qsfa_backends(monkeypatch, eager, padded_offsets):
     q_latent = torch.randn_like(output)
     q_rope = torch.randn(3, 64, 64, dtype=torch.bfloat16)
     cache = torch.empty(2, 128, 1, 656, dtype=torch.float8_e4m3fn)
-    indices = torch.zeros(3, 1, 2048, dtype=torch.int32)
+    indices = torch.zeros(3, 1, topk, dtype=torch.int32)
     lengths = torch.tensor([128, 256], dtype=torch.int32)
     offsets = (0, 1, 3)
     metadata = SimpleNamespace(
@@ -135,7 +138,7 @@ def test_pass1_routes_qsfa_backends(monkeypatch, eager, padded_offsets):
     )
 
     assert result is output
-    if eager and not padded_offsets:
+    if eager and not padded_offsets and topk == 2048:
         kernel.run.assert_called_once()
         args, kwargs = kernel.run.call_args
         torch.testing.assert_close(args[0], torch.cat((q_latent, q_rope), dim=-1))
@@ -148,7 +151,7 @@ def test_pass1_routes_qsfa_backends(monkeypatch, eager, padded_offsets):
         assert kwargs["ori_mask_mode"] == 3
         tilelang.assert_not_called()
         fallback.assert_not_called()
-    elif eager:
+    elif eager and topk <= 2048:
         kernel.run.assert_not_called()
         tilelang.assert_called_once()
         assert tilelang.call_args.kwargs["query_lengths"] == (1, 2)
@@ -188,7 +191,7 @@ def test_qsfa_chunks_preserve_row_and_request_order(monkeypatch):
 
         def __call__(self, query, kv, ids, pages, lengths):
             assert torch.equal(query[:, 0, 0].float(), ids[:, 0, 0].float())
-            assert pages.shape == (2, 1024)
+            assert pages.shape == (2, 1)
             observed.append((self.counts, pages[:, 0].tolist(), lengths.tolist()))
             return self.buf.copy_(query[..., :512])
 
