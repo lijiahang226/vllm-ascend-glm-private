@@ -160,7 +160,7 @@ def test_short_prefill_ragged_host_bounds():
 
 
 @pytest.mark.parametrize("batch", [9, 63, 10000])
-def test_large_short_prefill_requires_one_query_per_request(batch):
+def test_large_single_row_short_prefill_checks_every_request(batch):
     source = replace(
         _metadata(1, 64, batch=batch),
         attn_state=AscendAttentionState.ChunkedPrefill,
@@ -178,6 +178,69 @@ def test_large_short_prefill_requires_one_query_per_request(batch):
         {"seq_lens_cpu": torch.where(torch.arange(batch) == batch - 1, 2048, source.seq_lens_cpu)},
     ):
         assert dispatch.get_short_qli_prefill_shape(replace(source, **changes)) is None
+
+
+@pytest.mark.parametrize("batch", [9, 33, 257, 10000])
+def test_large_ragged_short_prefill_bounds_and_dispatch(monkeypatch, batch):
+    capacity = max(1024, 1 << batch.bit_length())
+    counts = torch.full((batch,), (capacity - 1) // batch, dtype=torch.int32)
+    counts[: (capacity - 1) % batch] += 1
+    offsets = torch.cat((counts.new_zeros(1), counts.cumsum(0, dtype=torch.int32)))
+    rows = int(offsets[-1])
+    limits = counts + 128
+    source = replace(
+        _metadata(1, 8192, batch=batch),
+        attn_state=AscendAttentionState.ChunkedPrefill,
+        is_prefilling=torch.ones(batch, dtype=torch.bool),
+        num_actual_tokens=rows,
+        num_input_tokens=rows,
+        query_start_loc_cpu=offsets,
+        seq_lens_cpu_is_exact=False,
+        seq_lens_cpu_upper_bound=limits,
+    )
+    shape = dispatch.get_short_qli_prefill_shape(source)
+    assert shape == (rows, dispatch.PackedPrefillBounds(batch, int(limits.max())))
+    assert isinstance(shape[1], dispatch.PackedPrefillBounds)
+    assert dispatch.get_short_qli_prefill_shape(replace(source, seq_lens_cpu_is_exact=True)) is None
+    empty = offsets.clone()
+    empty[2] = empty[1]
+    assert dispatch.get_short_qli_prefill_shape(replace(source, query_start_loc_cpu=empty)) is None
+    for bad in (0, 2048):
+        invalid = limits.clone()
+        invalid[-1] = bad
+        assert dispatch.get_short_qli_prefill_shape(replace(source, seq_lens_cpu_upper_bound=invalid)) is None
+
+    kernel = Mock()
+    monkeypatch.setitem(
+        sys.modules, "vllm_ascend.ops.tilelang.qli.short_prefill", SimpleNamespace(short_prefill_indices=kernel)
+    )
+    monkeypatch.setattr(dispatch, "_is_eager_npu", lambda _: True)
+    hidden = torch.empty(rows, 1)
+    table = torch.zeros(batch, 2, dtype=torch.int32)
+    assert dispatch.try_short_qli_prefill(hidden, limits, table, shape, offsets) is kernel.return_value
+    kernel.assert_called_once_with(limits, rows, offsets)
+    assert dispatch.try_short_qli_prefill(hidden, limits, table[:, :1], shape, offsets) is None
+    assert dispatch.try_short_qli_prefill(hidden, limits, table, shape, offsets.long()) is None
+
+
+@pytest.mark.parametrize(
+    "rows,accepted",
+    [(991, False), (992, True), (1023, True), (1024, True), (1025, False), (1063, False), (2015, False), (2016, True)],
+)
+def test_grouped_short_prefill_capacity_gate(rows, accepted):
+    batch = 33
+    counts = torch.ones(batch, dtype=torch.int32)
+    counts[0] = rows - batch + 1
+    offsets = torch.cat((counts.new_zeros(1), counts.cumsum(0, dtype=torch.int32)))
+    source = replace(
+        _metadata(1, 2047, batch=batch),
+        attn_state=AscendAttentionState.ChunkedPrefill,
+        is_prefilling=torch.ones(batch, dtype=torch.bool),
+        num_actual_tokens=rows,
+        num_input_tokens=rows,
+        query_start_loc_cpu=offsets,
+    )
+    assert (dispatch.get_short_qli_prefill_shape(source) is not None) == accepted
 
 
 def test_short_prefill_ragged_device_offsets(monkeypatch):

@@ -245,7 +245,12 @@ def test_tilelang_short_qli_prefill_updates_device_length(rows, native_version):
 @pytest.mark.parametrize(
     "counts",
     [(511, 513), (257, 508), (33, 109, 371, 511), (1, 2, 3, 5), (1, 7, 248)]
-    + [tuple(range(1, batch + 1)) for batch in range(5, 9)],
+    + [tuple(range(1, batch + 1)) for batch in range(5, 9)]
+    + [
+        pytest.param((1,) * 31 + (975, 17), id="cross-chunk-tail"),
+        pytest.param(tuple(1 + i % 7 for i in range(257)), id="near-1024-rows"),
+        pytest.param((1,) * 8 + (1800, 153) + (1,) * 55, id="skewed-chunks"),
+    ],
 )
 @pytest.mark.parametrize("native_version", ["v1", "v2"])
 def test_tilelang_short_qli_prefill_ragged_batch(counts, native_version):
@@ -297,14 +302,45 @@ def test_tilelang_short_qli_prefill_ragged_batch(counts, native_version):
             prefixes = [(31 * request + 67 * run) % 129 for request in range(batch)]
             lengths.copy_(torch.tensor([n + p for n, p in zip(packed_counts, prefixes)], dtype=torch.int32))
             shape = get_short_qli_prefill_shape(common)
-            assert shape == (rows, tuple(bounds))
+            expected_bounds = (batch, max(bounds)) if batch > 8 else tuple(bounds)
+            assert shape == (rows, expected_bounds)
             out = try_short_qli_prefill(q, lengths, table, shape, offsets)
             assert out is not None and out.shape == (rows, 1, topk) and out.dtype == torch.int32
+            if batch > 8:
+                capacity = 1 << (rows - 1).bit_length()
+                assert 0 <= capacity - rows <= 32
+                assert out.untyped_storage().nbytes() == capacity * topk * out.element_size()
             ref = _raw_qli_reference(torch_npu, ops, q, k, w, qs, ks, offsets, lengths, table, topk)
             torch.testing.assert_close(out, ref, atol=0, rtol=0)
             visible = torch.cat([torch.arange(n, dtype=torch.int32) + p + 1 for n, p in zip(packed_counts, prefixes)])
             expected = torch.where(col[None, :] < visible[:, None], col, -1)
             torch.testing.assert_close(out[:, 0].cpu(), expected, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("batch,rows", [(33, 992), (257, 2043), (10000, 16383)])
+def test_tilelang_grouped_short_qli_store_bounds(batch, rows):
+    _require_950()
+    from vllm_ascend.ops.tilelang.qli.short_prefill import _compile_ragged_indices
+
+    counts = torch.full((batch,), rows // batch, dtype=torch.int32)
+    counts[: rows % batch] += 1
+    ends = counts.cumsum(0, dtype=torch.int32)
+    offsets = torch.cat((counts.new_zeros(1), ends)).npu()
+    prefixes = torch.arange(batch, dtype=torch.int32) % 128
+    lengths = (prefixes + counts).npu()
+    capacity = 1 << (rows - 1).bit_length()
+    guard = torch.full((capacity + 2, 1, 2048), -91, dtype=torch.int32, device=lengths.device)
+    _compile_ragged_indices(None, None, grouped=True)(offsets, lengths, guard[1:-1], batch, capacity)
+    assert (guard[0] == -91).all().item()
+    assert (guard[rows + 1:] == -91).all().item()
+    owners = torch.repeat_interleave(torch.arange(batch), counts.long(), output_size=rows)
+    limits = torch.arange(1, rows + 1, dtype=torch.int32) + (counts + prefixes - ends)[owners]
+    columns = torch.arange(2048, dtype=torch.int32)
+    for start in range(0, rows, 256):
+        visible = limits[start:start + 256, None]
+        expected = torch.where(columns < visible, columns, -1)
+        actual = guard[1 + start:1 + start + visible.shape[0], 0].cpu()
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
 
 @pytest.mark.parametrize("batch", [9, 1024, 10000])

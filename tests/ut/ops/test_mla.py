@@ -9,7 +9,7 @@ from vllm.model_executor.layers.mla import MLAModules
 from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
 from tests.ut.base import TestBase
-from vllm_ascend.attention.glm54_sparse_decode import SingleRowPrefillShape
+from vllm_ascend.attention.glm54_sparse_decode import PackedPrefillBounds, SingleRowPrefillShape
 from vllm_ascend.attention.indexer import (
     AscendSFAIndexerBackend,
     AscendSFAIndexerMetadata,
@@ -254,14 +254,17 @@ class TestAscendSFAIndexerBackend(TestBase):
         indexer.enable_sparse_li_c8 = True
         indexer.c8_k_cache_dtype = torch.float8_e4m3fn
         indexer.n_head = 32
-        for counts in ((2, 3), (2, 1, 3), (1, 1, 2, 3, 1, 1, 4, 1), (1,) * 9):
+        for counts in ((2, 3), (2, 1, 3), (1, 1, 2, 3, 1, 1, 4, 1), (1,) * 9, (30, 32) + (31,) * 31):
             with self.subTest(batch=len(counts)):
                 rows, batch = sum(counts), len(counts)
                 metadata = self._make_indexer_metadata()
                 metadata.num_actual_tokens = rows
-                metadata.short_qli_prefill_shape = (
-                    SingleRowPrefillShape(rows, 128) if batch > 8 else (rows, (128,) * batch)
-                )
+                if batch <= 8:
+                    metadata.short_qli_prefill_shape = (rows, (128,) * batch)
+                elif rows == batch:
+                    metadata.short_qli_prefill_shape = SingleRowPrefillShape(rows, 128)
+                else:
+                    metadata.short_qli_prefill_shape = (rows, PackedPrefillBounds(batch, 128))
                 metadata.query_start_loc = torch.tensor((0, *counts)).cumsum(0, dtype=torch.int32)
                 metadata.actual_seq_lengths_key = torch.full((batch,), 100, dtype=torch.int32)
                 metadata.block_table = torch.zeros(batch, 1, dtype=torch.int32)

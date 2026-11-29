@@ -8,6 +8,7 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.forward_context import get_forward_context
 
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
+from vllm_ascend.attention.short_qli_prefill_geometry import grouped_short_prefill_capacity
 from vllm_ascend.device.device_config import is_950
 
 if TYPE_CHECKING:
@@ -22,7 +23,7 @@ PAGE_SIZE = 128
 TOPK = 2048
 MAX_QUERY_TOKENS = 15
 MAX_BATCH = 10000
-MAX_RAGGED_PREFILL_BATCH = 8
+SMALL_PREFILL_BATCH = 8
 QSFA_CHUNK_ROWS = 4096
 QSFA_TABLE_WIDTH = 1024
 QSFA_SCALE = 0.0625
@@ -158,13 +159,21 @@ class SingleRowPrefillShape(NamedTuple):
     max_length: int
 
 
+class PackedPrefillBounds(NamedTuple):
+    """Host-validated KV bound for a batch of packed, variable-length requests."""
+
+    batch: int
+    max_length: int
+
+
 def get_short_qli_prefill_shape(metadata: "AscendCommonAttentionMetadata") -> tuple[int, QueryLengths] | None:
     """Prove the packed geometry and KV bounds once when building metadata."""
     batch = metadata.num_reqs
     rows = metadata.num_actual_tokens
     if (
         not 1 <= batch <= MAX_BATCH
-        or (batch > MAX_RAGGED_PREFILL_BATCH and rows != batch)
+        or rows < batch
+        or (batch > SMALL_PREFILL_BATCH and rows > batch and grouped_short_prefill_capacity(rows) is None)
         or metadata.attn_state
         not in (
             AscendAttentionState.PrefillNoCache,
@@ -198,12 +207,15 @@ def get_short_qli_prefill_shape(metadata: "AscendCommonAttentionMetadata") -> tu
         return (rows, length_bound) if 0 < rows <= length_bound < TOPK else None
     limits = bound[:batch]
     counts = starts.diff()
-    valid_counts = counts == 1 if batch > MAX_RAGGED_PREFILL_BATCH else counts > 0
+    valid_counts = counts == 1 if batch > SMALL_PREFILL_BATCH and rows == batch else counts > 0
     if not bool((valid_counts & (counts <= limits) & (limits < TOPK)).all()):
         return None
-    if batch > MAX_RAGGED_PREFILL_BATCH:
+    if batch > SMALL_PREFILL_BATCH:
         # All layers share this proof; no layer scans a tuple of per-request bounds.
-        return SingleRowPrefillShape(rows, int(limits.max()))
+        max_length = int(limits.max())
+        if rows == batch:
+            return SingleRowPrefillShape(rows, max_length)
+        return rows, PackedPrefillBounds(batch, max_length)
     return rows, tuple(limits.tolist())
 
 
@@ -220,9 +232,17 @@ def try_short_qli_prefill(
         length_bound = shape.max_length
         if not 1 < batch <= MAX_BATCH or length_bound < 1:
             return None
+    elif isinstance(bounds, PackedPrefillBounds):
+        batch, length_bound = bounds
+        if (
+            not SMALL_PREFILL_BATCH < batch <= MAX_BATCH
+            or not batch < rows <= batch * length_bound
+            or grouped_short_prefill_capacity(rows) is None
+        ):
+            return None
     elif isinstance(bounds, tuple):
         batch = len(bounds)
-        if not 2 <= batch <= MAX_RAGGED_PREFILL_BATCH or not batch <= rows <= sum(bounds) or min(bounds) < 1:
+        if not 2 <= batch <= SMALL_PREFILL_BATCH or not batch <= rows <= sum(bounds) or min(bounds) < 1:
             return None
         length_bound = max(bounds)
     else:

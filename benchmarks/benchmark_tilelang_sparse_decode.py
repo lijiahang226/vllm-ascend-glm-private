@@ -5,6 +5,7 @@ Run from the repository root with a fresh output directory, for example:
 
     python benchmarks/benchmark_tilelang_sparse_decode.py qsfa 10000 mixed 131072 run_qsfa --shared-pages 2048
     python benchmarks/benchmark_tilelang_sparse_decode.py qli 10000 15 16384 run_qli
+    python benchmarks/benchmark_tilelang_sparse_decode.py qli 257 mixed 512 run_short --phase prefill
 
 `mixed` cycles 1 through 15 query tokens in request order. Each request normally
 owns its pages. --shared-pages fixes the physical pool size while maintaining a
@@ -22,6 +23,8 @@ from pathlib import Path
 from statistics import median
 
 import numpy as np
+
+from vllm_ascend.attention.short_qli_prefill_geometry import grouped_short_prefill_capacity
 
 
 def make_page_table(rng, batch, logical_pages, pool):
@@ -230,11 +233,11 @@ def device_samples(path, repetitions):
     return samples, names
 
 
-def main():
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("op", choices=("qsfa", "qli"))
     parser.add_argument("batch", type=int)
-    parser.add_argument("tokens", help="Query tokens per request, or 'mixed' for 1–15-token decode.")
+    parser.add_argument("tokens", help="Query tokens per request, or 'mixed' to cycle through 1–15.")
     parser.add_argument("kv", type=int, help="Total KV length per request, including the new query tokens.")
     parser.add_argument("out", type=Path)
     parser.add_argument("--shared-pages", type=int)
@@ -244,31 +247,39 @@ def main():
     parser.add_argument("--backend", choices=("tilelang", "ascend-c-v1", "ascend-c-v2"), default="tilelang")
     parser.add_argument("--topk", type=int, default=2048)
     parser.add_argument("--weight-dtype", choices=("bfloat16", "float32"), default="float32", help="QLI head weights")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if not 1 <= args.batch <= 10000 or args.samples < 1 or args.seed < 0:
         parser.error("Expected batch 1..10000, positive sample count and nonnegative seed")
     prefill = args.phase == "prefill"
     if args.tokens == "mixed":
-        if prefill:
-            parser.error("Prefill requires a uniform query length")
+        if prefill and args.op == "qsfa":
+            parser.error("QSFA prefill requires a uniform query length")
     elif (
         not args.tokens.isascii()
         or not args.tokens.isdecimal()
         or not 1 <= int(args.tokens) <= (4096 if prefill else 15)
     ):
         parser.error("Use 1..15 query tokens for decode or 1..4096 for prefill")
+    if args.tokens == "mixed":
+        args.query_counts = tuple(1 + i % 15 for i in range(args.batch))
+    else:
+        args.query_counts = (int(args.tokens),) * args.batch
+    max_tokens = max(args.query_counts)
     if args.op == "qsfa":
         if not 1 <= args.kv <= 131072:
             parser.error("QSFA supports up to 131072 KV tokens")
-        max_tokens = min(args.batch, 15) if args.tokens == "mixed" else int(args.tokens)
         if args.kv < max_tokens:
             parser.error("The KV length must cover every query in the request")
     elif prefill:
-        tokens = int(args.tokens)
-        if not tokens <= args.kv < 2048:
+        if not max_tokens <= args.kv < 2048:
             parser.error("Short QLI prefill requires query_tokens <= KV length < 2048")
-        if args.batch > 8 and tokens != 1:
-            parser.error("Short QLI prefill with more than eight requests requires one query token per request")
+        if (
+            args.backend == "tilelang"
+            and args.batch > 8
+            and max_tokens > 1
+            and grouped_short_prefill_capacity(sum(args.query_counts)) is None
+        ):
+            parser.error("Grouped TileLang prefill requires at most 32 rows below a power of two of at least 1024")
     elif args.kv not in (16384, 921600):
         parser.error("QLI supports 16384 or 921600 KV tokens")
     if not 1 <= args.topk <= 2048 or (args.op == "qli" and args.topk != 2048):
@@ -282,16 +293,20 @@ def main():
         parser.error(f"Expected an INT32 physical pool with at least {logical_pages} pages")
     if args.out.exists():
         parser.error("Use a fresh output directory")
+    return args
+
+
+def main():
+    args = parse_args()
 
     import torch
     from torch_npu import profiler
 
+    prefill = args.phase == "prefill"
+    logical_pages = (args.kv + 127) // 128
     rng = np.random.default_rng(args.seed)
     torch.manual_seed(args.seed)
-    if args.tokens == "mixed":
-        counts = tuple(1 + i % 15 for i in range(args.batch))
-    else:
-        counts = (int(args.tokens),) * args.batch
+    counts = args.query_counts
     query_lengths = counts if args.tokens == "mixed" else counts[0]
     pages = args.shared_pages or args.batch * logical_pages
     table = torch.from_numpy(make_page_table(rng, args.batch, logical_pages, args.shared_pages)).npu()
