@@ -363,6 +363,12 @@ class TestAscendFp8BlockFusedMoEMethod(TestBase):
                 self.assertTrue(hasattr(layer, "w2_weight_scale_inv"))
 
     def test_eplb_migrates_the_mxfp8_weights_and_scales_used_by_forward(self):
+        self._check_eplb_expert_views(use_mega=False)
+
+    def test_mega_eplb_migrates_nd_weights_and_scales_used_by_forward(self):
+        self._check_eplb_expert_views(use_mega=True)
+
+    def _check_eplb_expert_views(self, use_mega):
         config = create_mock_vllm_config(parallel_config=SimpleNamespace(enable_eplb=True))
         layer = self._make_moe_layer(intermediate=64, hidden=64)
         layer.local_num_experts = layer.w13_weight.shape[0]
@@ -376,7 +382,7 @@ class TestAscendFp8BlockFusedMoEMethod(TestBase):
             patch(f"{MODULE}.get_current_hardware_profile"),
             patch(f"{MX_MODULE}.require_mx_weight_format"),
             patch(f"{MX_MODULE}.get_current_vllm_config", return_value=config),
-            patch(f"{MX_MODULE}.use_cann_megamoe", return_value=False),
+            patch(f"{MX_MODULE}.use_cann_megamoe", return_value=use_mega),
             patch(f"{MODULE}._mx_quantize", side_effect=quantize),
         ):
             scheme = AscendFp8BlockFusedMoEMethod((4, 32), MagicMock())
@@ -391,7 +397,15 @@ class TestAscendFp8BlockFusedMoEMethod(TestBase):
         self.assertEqual(len(registered), 4)
         for group, weights in enumerate(registered):
             self.assertEqual(len(weights), layer.local_num_experts)
-            for index, weight in enumerate(weights.view(torch.uint8)):
+            byte_view = weights.view(torch.uint8)
+            # Upstream allocates Gloo receive buffers from the registered byte views.
+            spec = torch.empty_like(byte_view).nz_cast_spec
+            if not use_mega and group < 2:  # w13 and w2 only; scales are ND.
+                self.assertIsNotNone(spec)
+                self.assertEqual(spec.cast_kwargs(), {"customize_dtype": torch.float8_e4m3fn})
+            else:
+                self.assertIsNone(spec)
+            for index, weight in enumerate(byte_view):
                 weight.fill_(10 * (group + 1) + index)
 
         x = torch.ones(2, 64, dtype=torch.bfloat16)

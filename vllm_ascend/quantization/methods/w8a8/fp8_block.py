@@ -48,6 +48,8 @@ from vllm.model_executor.utils import replace_parameter
 from vllm.utils.math_utils import cdiv
 
 from vllm_ascend.device.hardware_profile import WeightFormat, get_current_hardware_profile
+from vllm_ascend.ops.fused_moe.routed_experts import EplbExpertTensorList
+from vllm_ascend.quantization.nz import mxfp8_nz
 from vllm_ascend.quantization.utils import get_dynamic_mx_quant_scale_alg
 from vllm_ascend.utils import FP8_METHOD, maybe_trans_nz
 
@@ -480,9 +482,19 @@ class AscendFp8BlockFusedMoEMethod(AscendMoEScheme):
             mx_scale[expert].copy_(expert_scale.view(torch.uint8).reshape(mx_scale[expert].shape))
         return mx_scale
 
-    def get_eplb_weight_views(self, layer: torch.nn.Module) -> list[torch.Tensor]:
-        active = self.mxfp8_method if self.use_mxfp8 else self.bf16_method
-        return active.get_eplb_weight_views(layer)
+    def get_eplb_weight_views(self, layer: torch.nn.Module) -> list:
+        if not self.use_mxfp8:
+            return self.bf16_method.get_eplb_weight_views(layer)
+
+        views = self.mxfp8_method.get_eplb_weight_views(layer)
+        if hasattr(layer, "cann_mega_moe_w13_weight_list") or not hasattr(layer, "w13_weight_list"):
+            return views
+
+        # Only the non-Mega expert weights were cast with mxfp8_nz(). Gloo
+        # needs the same recipe even after EPLB registers them as byte views.
+        w13, w2, *scales = views
+        spec = mxfp8_nz()
+        return [EplbExpertTensorList(w13, spec), EplbExpertTensorList(w2, spec), *scales]
 
     def apply(
         self,
