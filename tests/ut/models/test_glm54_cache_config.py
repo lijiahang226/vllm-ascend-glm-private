@@ -109,7 +109,6 @@ def test_hisparse_groups_keep_loop_windows_on_device(monkeypatch):
     assert host.role is KVCacheGroupRole.HISPARSE_SOURCE and host.host_resident
     assert host.layer_names == ["model.layers.0.attn"]
     assert indexer.role is KVCacheGroupRole.HISPARSE_INDEXER
-    assert indexer.kv_cache_spec.first_spec == specs["model.layers.0.indexer"]
     assert isinstance(resident.kv_cache_spec, HiSparseResidentSpec)
     assert isinstance(hot.kv_cache_spec, HiSparseHotSpec)
     assert window.layer_names == ["model.layers.1.attn"] and not window.host_resident

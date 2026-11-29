@@ -26,7 +26,6 @@ from vllm.v1.core.kv_cache_planning import get_kv_cache_config_from_groups as _u
 from vllm.v1.kv_cache_interface import (
     FullAttentionSpec,
     KVCacheConfig,
-    KVCacheGroupRole,
     KVCacheGroupSpec,
     KVCacheSpec,
     KVCacheSpecKind,
@@ -105,16 +104,7 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         if is_glm54_model(vllm_config):
             attention_config = getattr(vllm_config, "attention_config", None)
             if getattr(attention_config, "hisparse_config", None) is not None:
-                groups = super().get_kv_cache_groups(vllm_config, kv_cache_spec)
-                for i, group in enumerate(groups):
-                    if group.role is KVCacheGroupRole.HISPARSE_INDEXER:
-                        # Ascend's dense Indexer slot mapping assumes one kernel page per manager block.
-                        spec = UniformTypeKVCacheSpecs.from_specs(
-                            {name: kv_cache_spec[name] for name in group.layer_names}
-                        )
-                        assert spec is not None
-                        groups[i] = replace(group, kv_cache_spec=spec)
-                return groups
+                return super().get_kv_cache_groups(vllm_config, kv_cache_spec)
             return glm54_cache_groups(vllm_config, kv_cache_spec)
         if vllm_config.model_config.hf_config.model_type == "kimi_k31":
             return paired_sfa_cache_groups(vllm_config, kv_cache_spec)

@@ -132,7 +132,13 @@ def hisparse_indexer_transfer_views(caches: Sequence[torch.Tensor], layer: Any) 
     stride = getattr(layer, "hisparse_block_stride", 1)
     if stride > 1:
         (dense_cache,) = caches
-        return (dense_cache[::stride],)
+        manager_size = getattr(layer, "hisparse_manager_block_size", dense_cache.shape[1])
+        return (
+            dense_cache.as_strided(
+                ((dense_cache.shape[0] - 1) // stride + 1, manager_size, *dense_cache.shape[2:]),
+                (dense_cache.stride(0) * stride, *dense_cache.stride()[1:]),
+            ),
+        )
     return tuple(caches)
 
 
@@ -224,6 +230,9 @@ def write_hisparse_indexer_c8(key, scale, values, scales, slots) -> None:
 def _bind_indexer_views(
     kv_caches: dict[str, Any], indexer_specs: dict[str, AscendSFAIndexerCacheSpec], forward_context: dict[str, Any]
 ) -> None:
+    from vllm_ascend.attention.indexer import AscendHiSparseIndexerBackend
+
+    (kernel_block_size,) = AscendHiSparseIndexerBackend.get_supported_kernel_block_sizes()
     block_strides = []
     for name, spec in indexer_specs.items():
         cache = kv_caches[name]
@@ -231,22 +240,24 @@ def _bind_indexer_views(
         # shared slab and let the layer scale its block IDs and write slots.
         if cache.ndim != 4 or cache.shape[1] != spec.num_kv_heads:
             raise ValueError(f"Unexpected HiSparse indexer cache shape for {name}: {tuple(cache.shape)}")
+        manager_size = cache.shape[2]
         if spec.cache_sparse_li_c8:
             kv_caches[name] = _quantized_indexer_views(cache, spec)
-            block_strides.append((forward_context[name], 1))
+            block_strides.append((forward_context[name], manager_size, 1))
             continue
-        block_size = cache.shape[2]
+        block_size = min(kernel_block_size, manager_size)
         page_elements = block_size * spec.num_kv_heads * spec.head_size
-        if cache.stride(0) % page_elements:
+        if manager_size % block_size or cache.stride(0) % page_elements:
             raise ValueError("HiSparse indexer slab stride must be a whole number of indexer pages.")
         block_stride = cache.stride(0) // page_elements
-        physical_blocks = (cache.shape[0] - 1) * block_stride + 1
+        physical_blocks = (cache.shape[0] - 1) * block_stride + manager_size // block_size
         indexer_cache = torch.as_strided(
             cache,
             size=(physical_blocks, block_size, spec.num_kv_heads, spec.head_size),
             stride=(page_elements, spec.num_kv_heads * spec.head_size, spec.head_size, 1),
         )
-        block_strides.append((forward_context[name], block_stride))
+        block_strides.append((forward_context[name], manager_size, block_stride))
         kv_caches[name] = (indexer_cache,)
-    for layer, block_stride in block_strides:
+    for layer, manager_size, block_stride in block_strides:
+        layer.hisparse_manager_block_size = manager_size
         layer.hisparse_block_stride = block_stride

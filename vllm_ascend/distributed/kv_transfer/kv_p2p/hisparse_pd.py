@@ -22,6 +22,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_worker import (
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     as_kv_cache_tensors,
 )
+from vllm_ascend.hisparse.binding import hisparse_indexer_transfer_views
 from vllm_ascend.models.glm54.cache_config import Glm54WindowCacheSpec
 from vllm_ascend.utils import get_kv_cache_tensor_layers
 
@@ -341,9 +342,9 @@ class _HiSparsePDWorker(_MemFabricPullWorker):
             group = config.kv_cache_groups[group_id]
             if group.role == "hisparse_indexer":
                 for name in group.layer_names:
-                    stride = getattr(context[name], "hisparse_block_stride", 1)
-                    if stride > 1:
-                        caches[name] = [cache[::stride] for cache in as_kv_cache_tensors(caches[name])]
+                    layer = context[name]
+                    if getattr(layer, "hisparse_block_stride", 1) > 1:
+                        caches[name] = list(hisparse_indexer_transfer_views(as_kv_cache_tensors(caches[name]), layer))
 
     def _create_recving_thread(self, ready_event: threading.Event) -> MooncakePullRecvingThread:
         metadata = self.xfer_handshake_metadata
