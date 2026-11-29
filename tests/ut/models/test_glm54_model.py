@@ -56,7 +56,7 @@ def config():
     )
 
 
-@pytest.mark.parametrize("field", ["enforce_eager", "pp", "tp_heads", "quant", "mtp", "pd", "dtype", "cache", "dbo"])
+@pytest.mark.parametrize("field", ["enforce_eager", "pp", "tp_heads", "quant", "mtp", "dtype", "cache", "dbo"])
 def test_unsupported_execution_is_rejected(field):
     value = config()
     if field == "enforce_eager":
@@ -69,8 +69,6 @@ def test_unsupported_execution_is_rejected(field):
         value.quant_config = object()
     elif field == "mtp":
         value.speculative_config = object()
-    elif field == "pd":
-        value.kv_transfer_config = object()
     elif field == "cache":
         value.cache_config.cache_dtype = "turboquant_4bit_nc"
     elif field == "dbo":
@@ -92,6 +90,35 @@ def test_supported_config(tp_size, dp_size, enable_eplb):
     value.cache_config.enable_prefix_caching = True
     value.quant_config = SimpleNamespace(get_name=lambda: "fp8")
     assert validate_glm54_config(value) == LoopConfig(2, 4, 128)
+
+
+@pytest.mark.parametrize("connector", ["MooncakeConnectorV2", "MooncakePullConnector"])
+def test_pd_mooncake_config_is_supported(connector):
+    value = config()
+    value.parallel_config.prefill_context_parallel_size = 8
+    value.parallel_config.enable_expert_parallel = True
+    value.quant_config = SimpleNamespace(get_name=lambda: "ascend")
+    value.kv_transfer_config = SimpleNamespace(
+        kv_connector=connector,
+        is_kv_producer=True,
+        is_kv_consumer=False,
+    )
+    assert validate_glm54_config(value) == LoopConfig(2, 4, 128)
+
+
+@pytest.mark.parametrize(
+    "transfer",
+    [
+        SimpleNamespace(kv_connector="MooncakeConnectorV2", is_kv_producer=True, is_kv_consumer=True),
+        SimpleNamespace(kv_connector="MooncakeConnectorV2", is_kv_producer=False, is_kv_consumer=False),
+        SimpleNamespace(kv_connector="OtherConnector", is_kv_producer=True, is_kv_consumer=False),
+    ],
+)
+def test_pd_requires_one_mooncake_role(transfer):
+    value = config()
+    value.kv_transfer_config = transfer
+    with pytest.raises(ValueError, match="PD requires"):
+        validate_glm54_config(value)
 
 
 @pytest.mark.parametrize("dp_size", [1, 2])

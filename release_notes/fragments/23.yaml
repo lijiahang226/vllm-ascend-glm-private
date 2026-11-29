@@ -1,0 +1,6 @@
+pr: 23
+entries:
+  - category: feature
+    text: GLM-5.4 now supports prefill/decode disaggregation with MooncakeConnectorV2 or MooncakePullConnector, including transfer of the independent Loop2 window KV cache.
+    model: GLM-5.4
+    hardware: [A3]
