@@ -41,6 +41,14 @@ from vllm_ascend.attention.sparse_flash_mla import (
     quant_sparse_flash_mla_metadata,
     sparse_flash_mla_metadata,
 )
+from vllm_ascend.attention.tilelang_sparse_decode import (
+    QSFA_MAX_BATCH,
+    QSFA_QUERY_TOKENS,
+    is_uniform_decode,
+    qsfa_fits_page_table,
+    supports_tilelang_sparse_decode,
+    try_qsfa,
+)
 from vllm_ascend.attention.utils import (
     MLAPO_MAX_SUPPORTED_TOKENS,
     SFA_QSFA_TILE_SIZE,
@@ -558,6 +566,7 @@ class AscendSFAMetadata:
     smla_topk_length: torch.Tensor | None = None
     smla_valid_mask: torch.Tensor | None = None
     smla_sinks: torch.Tensor | None = None
+    use_tilelang_qsfa: bool = False
 
 
 M = TypeVar("M", bound=AscendSFAMetadata)
@@ -629,6 +638,12 @@ class AscendSFAMetadataBuilder(MLACommonMetadataBuilder[AscendSFAMetadata]):
         self.nope = layer.qk_rope_head_dim == 0
         text_config = vllm_config.model_config.hf_text_config
         self.use_rope = not (getattr(text_config, "mla_use_nope", False) or sfa_uses_model_rope(text_config))
+        self._use_tilelang_qsfa = (
+            get_ascend_config().ascend_fusion_config.fusion_ops_tilelang_qsfa is True
+            and getattr(kv_cache_spec, "uses_packed_sfa_main_cache", False)
+            and kv_cache_spec.dtype == torch.float8_e4m3fn
+            and supports_tilelang_sparse_decode(vllm_config)
+        )
         self.nope_states: dict[int | None, SparseMLAMetadataState] = {}
 
         self.use_pcp = vllm_config.parallel_config.prefill_context_parallel_size > 1
@@ -789,6 +804,11 @@ class AscendSFAMetadataBuilder(MLACommonMetadataBuilder[AscendSFAMetadata]):
             max_query_len=common_attn_metadata.max_query_len,
             max_seq_len=common_attn_metadata.max_seq_len,
             block_size=block_size,
+            use_tilelang_qsfa=(
+                getattr(self, "_use_tilelang_qsfa", False)
+                and is_uniform_decode(common_attn_metadata, QSFA_QUERY_TOKENS, QSFA_MAX_BATCH)
+                and qsfa_fits_page_table(common_attn_metadata, block_table.shape[1])
+            ),
         )
         (
             metadata.num_decodes,
@@ -2074,6 +2094,18 @@ class AscendSFAImpl(MLAAttentionImpl):
             # Present packed NoPE cache with the logical page size used by its metadata.
             cache = kv_cache[0]
             kv_cache = (cache.view(-1, attn_metadata.block_size, *cache.shape[2:]), *kv_cache[1:])
+        if getattr(attn_metadata, "use_tilelang_qsfa", False) is True and block_table is None:
+            output = try_qsfa(
+                ql_nope,
+                q_pe,
+                kv_cache[0],
+                topk_indices,
+                attn_metadata.block_table,
+                actual_seq_lengths_key,
+                self.scale,
+            )
+            if output is not None:
+                return output
         output = DeviceOperator.execute_sparse_flash_attention_process(
             self,
             ql_nope,

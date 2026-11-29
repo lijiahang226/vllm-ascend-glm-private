@@ -1,0 +1,188 @@
+# SPDX-License-Identifier: Apache-2.0
+
+from functools import lru_cache
+from typing import TYPE_CHECKING
+
+import torch
+import torch.nn.functional as F
+from vllm.config.compilation import CUDAGraphMode
+from vllm.forward_context import get_forward_context
+
+from vllm_ascend.attention.attention_v1 import AscendAttentionState
+from vllm_ascend.device.device_config import is_950
+
+if TYPE_CHECKING:
+    from vllm.config import VllmConfig
+
+    from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
+    from vllm_ascend.ops.tilelang.qli import Indexer
+    from vllm_ascend.ops.tilelang.qsfa import QSFA
+
+
+PAGE_SIZE = 128
+TOPK = 2048
+QSFA_QUERY_TOKENS = 6
+QSFA_MAX_BATCH = 50
+QSFA_TABLE_WIDTH = 1024
+QSFA_SCALE = 0.0625
+QLI_QUERY_TOKENS = 5
+QLI_MAX_BATCH = 64
+QLI_KV_LENGTHS = (16384, 921600)
+
+
+def supports_tilelang_sparse_decode(vllm_config: "VllmConfig") -> bool:
+    parallel = vllm_config.parallel_config
+    return (
+        getattr(vllm_config.model_config.hf_text_config, "model_type", None) == "glm_loop_text"
+        and parallel.tensor_parallel_size == 1
+        and parallel.prefill_context_parallel_size == 1
+        and parallel.decode_context_parallel_size == 1
+        and is_950()
+    )
+
+
+def is_uniform_decode(metadata: "AscendCommonAttentionMetadata", query_tokens: int, max_batch: int) -> bool:
+    batch = metadata.num_reqs
+    if (
+        not 1 <= batch <= max_batch
+        or metadata.attn_state not in (AscendAttentionState.DecodeOnly, AscendAttentionState.SpecDecoding)
+        or metadata.causal is not True
+        or metadata.num_actual_tokens != batch * query_tokens
+        or metadata.num_input_tokens != metadata.num_actual_tokens
+        or (metadata.is_prefilling is not None and metadata.is_prefilling[:batch].any())
+    ):
+        return False
+    starts = metadata.query_start_loc_cpu[: batch + 1]
+    return bool((starts.diff() == query_tokens).all())
+
+
+def qsfa_fits_page_table(metadata: "AscendCommonAttentionMetadata", table_width: int) -> bool:
+    lengths = metadata.seq_lens_cpu_upper_bound
+    max_length = min(table_width, QSFA_TABLE_WIDTH) * PAGE_SIZE
+    return lengths is not None and bool((lengths[: metadata.num_reqs] <= max_length).all())
+
+
+def get_fixed_qli_length(metadata: "AscendCommonAttentionMetadata") -> int | None:
+    if not (
+        metadata.seq_lens_cpu_is_exact
+        and metadata.seq_lens_cpu is not None
+        and is_uniform_decode(metadata, QLI_QUERY_TOKENS, QLI_MAX_BATCH)
+    ):
+        return None
+    lengths = metadata.seq_lens_cpu[: metadata.num_reqs]
+    length = int(lengths[0])
+    if length in QLI_KV_LENGTHS and bool((lengths == length).all()):
+        return length
+    return None
+
+
+class _SparseDecodeWorkspace:
+    def __init__(self) -> None:
+        self.qsfa: QSFA | None = None
+        self.qli: Indexer | None = None
+        self.qli_shape: tuple[int, int] | None = None
+
+
+@lru_cache(maxsize=1)
+def _workspace(stream: torch.npu.Stream) -> _SparseDecodeWorkspace:
+    # Sequential layers on a worker stream reuse one workspace per operator.
+    # Each call site consumes its result on that stream before reuse.
+    return _SparseDecodeWorkspace()
+
+
+def _is_eager_npu(query: torch.Tensor) -> bool:
+    return (
+        query.device.type == "npu"
+        and get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.NONE
+        and not torch.npu.is_current_stream_capturing()
+    )
+
+
+def try_qsfa(
+    q_latent: torch.Tensor,
+    q_rope: torch.Tensor | None,
+    cache: torch.Tensor,
+    indices: torch.Tensor,
+    table: torch.Tensor,
+    lengths: torch.Tensor,
+    scale: float,
+) -> torch.Tensor | None:
+    batch = table.shape[0]
+    rows = batch * QSFA_QUERY_TOKENS
+    if (
+        scale != QSFA_SCALE
+        or q_latent.shape != (rows, 64, 512)
+        or q_latent.dtype != torch.bfloat16
+        or q_rope is None
+        or q_rope.shape != (rows, 64, 64)
+        or q_rope.dtype != torch.bfloat16
+        or indices.shape != (rows, 1, TOPK)
+        or indices.dtype != torch.int32
+        or cache.shape[1:] != (PAGE_SIZE, 1, 656)
+        or cache.dtype != torch.float8_e4m3fn
+        or not cache.is_contiguous()
+        or table.dtype != torch.int32
+        or lengths.shape != (batch,)
+        or lengths.dtype != torch.int32
+        or not _is_eager_npu(q_latent)
+    ):
+        return None
+    query = torch.cat((q_latent, q_rope), dim=-1)
+    table = table[:, :QSFA_TABLE_WIDTH]
+    if table.shape[1] < QSFA_TABLE_WIDTH:
+        table = F.pad(table, (0, QSFA_TABLE_WIDTH - table.shape[1]))
+    workspace = _workspace(torch.npu.current_stream(query.device))
+    if workspace.qsfa is None or workspace.qsfa.batch != batch:
+        from vllm_ascend.ops.tilelang.qsfa import QSFA
+
+        workspace.qsfa = QSFA(query, indices)
+    return workspace.qsfa(query, cache, indices.contiguous(), table.contiguous(), lengths.contiguous())
+
+
+def try_qli(
+    query: torch.Tensor,
+    query_scale: torch.Tensor | None,
+    query_shape: torch.Size | tuple[int, ...] | None,
+    weights: torch.Tensor,
+    key: torch.Tensor,
+    key_scale: torch.Tensor,
+    table: torch.Tensor,
+    length: int,
+    topk: int,
+) -> torch.Tensor | None:
+    batch = table.shape[0]
+    rows = batch * QLI_QUERY_TOKENS
+    width = length // PAGE_SIZE
+    if (
+        topk != TOPK
+        or query_shape != (rows, 32, 128)
+        or query.dtype != torch.float8_e4m3fn
+        or query_scale is None
+        or query_scale.dtype != torch.float32
+        or weights.shape != (rows, 32)
+        or key.shape[1:] != (PAGE_SIZE, 1, 128)
+        or key.dtype != torch.float8_e4m3fn
+        or not key.is_contiguous()
+        or key_scale.shape != (*key.shape[:-1], 1)
+        or key_scale.dtype != torch.float32
+        or not key_scale.is_contiguous()
+        or table.shape[1] < width
+        or table.dtype != torch.int32
+        or not _is_eager_npu(query)
+    ):
+        return None
+    workspace = _workspace(torch.npu.current_stream(query.device))
+    if workspace.qli is None or workspace.qli_shape != (batch, length):
+        from vllm_ascend.ops.tilelang.qli import Indexer
+
+        workspace.qli = None
+        workspace.qli = Indexer(batch, length)
+        workspace.qli_shape = (batch, length)
+    return workspace.qli(
+        query.reshape(rows, 32, 128).contiguous(),
+        key,
+        query_scale.reshape(rows, 32).contiguous(),
+        weights.to(torch.float32).contiguous(),
+        key_scale.squeeze(-1),
+        table[:, :width].contiguous(),
+    )

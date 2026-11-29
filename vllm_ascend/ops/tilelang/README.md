@@ -4,6 +4,12 @@ These optional Python entry points target a single Ascend 950DT with the Ascend 
 Construct one instance per execution stream on the current NPU. Both operators reuse their output buffers.
 Clone the result to retain it across calls. Pass contiguous NPU tensors on the same device.
 
+GLM-5.4 can opt into each operator through `--additional-config`. For example,
+`--additional-config '{"ascend_fusion_config":{"fusion_ops_tilelang_qsfa":true}}'`
+enables QSFA and `fusion_ops_tilelang_qli` enables QLI. Use `--enforce-eager` to
+exercise these paths. The switches have separate decode shape and cache dtype
+requirements. See [Additional Configuration](../../../docs/source/user_guide/configuration/additional_config.md).
+
 ## Quantized sparse flash attention (QSFA)
 
 ```python
