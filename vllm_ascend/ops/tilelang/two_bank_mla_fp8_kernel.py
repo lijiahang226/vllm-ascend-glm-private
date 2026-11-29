@@ -16,6 +16,7 @@ def two_bank_mla_fp8_kernel(topk, window, scale):
     qt, qh, rt, rh = [T.dynamic(name, "int64") for name in ("qt", "qh", "rt", "rh")]
     key_tile, rows, kr = 64, 32, 32
     head_stats_size = 64
+    gather_unroll = 4
     global_length = tilelang.math.cdiv(topk, key_tile) * key_tile
     length = global_length + tilelang.math.cdiv(window, key_tile) * key_tile
 
@@ -28,9 +29,11 @@ def two_bank_mla_fp8_kernel(topk, window, scale):
                 S.vsts(raw[row, 0], zero, valid, "NORM_B8")
                 S.vsts(raw[row, 256], zero, valid, "NORM_B8")
                 S.vsts(raw[row, 384], zero, valid, "NORM_B8")
-        for row in T.serial(kr):
-            if slots[sid * kr + row] >= 0:
-                T.copy(Cache[slots[sid * kr + row], :640], raw[row, :])
+        for block in T.serial(kr // gather_unroll):
+            for lane in T.unroll(gather_unroll):
+                row = block * gather_unroll + lane
+                if slots[sid * kr + row] >= 0:
+                    T.copy(Cache[slots[sid * kr + row], :640], raw[row, :])
 
     @T.macro
     def pack_payload(raw, panel, packed):
