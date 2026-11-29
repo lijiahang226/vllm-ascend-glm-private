@@ -72,6 +72,20 @@ def test_nonempty_components_and_exclusions_are_preserved(zeroer_factory):
         assert call.kwargs["static_forward_context"]["live"].kv_cache is tensor
 
 
+def test_hisparse_indexer_zeroes_only_its_manager_pages(zeroer_factory):
+    cls, parent = zeroer_factory
+    dense = torch.ones(9, 128, 1, 2, dtype=torch.bfloat16)
+    layer = SimpleNamespace(kv_cache=(dense,), hisparse_block_stride=7, hisparse_manager_block_size=256)
+    cls(torch.device("cpu"), [_group(["indexer"])], [128], {"indexer": layer}, 2)
+
+    view = parent.call_args.kwargs["static_forward_context"]["indexer"].kv_cache
+    assert view.shape == (2, 256, 1, 2)
+    assert view.stride(0) == 7 * dense.stride(0)
+    view[1].zero_()
+    assert torch.all(dense[:7] == 1)
+    assert torch.all(dense[7:] == 0)
+
+
 @pytest.mark.parametrize("container", [tuple, list])
 @pytest.mark.parametrize("keep_device_kv", [False, True])
 def test_topk_exclusion_preserves_paged_components(monkeypatch, container, keep_device_kv):

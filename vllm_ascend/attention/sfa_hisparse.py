@@ -25,6 +25,7 @@ from vllm_ascend.attention.sfa_v1 import (
     AscendSFAMetadataBuilder,
     needs_pcp_kv_gather,
 )
+from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.hisparse import cache_ops
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
@@ -33,6 +34,12 @@ from vllm_ascend.ops.triton.hisparse import _TRITON_SCATTER_MIN_REPRESENTATIVES,
 
 # Bound the temporary D2D packing workspace independently of prefill length.
 _ATTENTION_CHUNK_ROWS = 32
+
+
+def _c8_output_logsumexp(result):
+    output, maximum, total = result
+    lse = (maximum + total.log()).masked_fill(total <= 0, -torch.inf)
+    return output, lse.squeeze(0)
 
 
 def finish_hisparse_kv_update(cache, metadata) -> None:
@@ -518,7 +525,9 @@ class AscendHiSparseImpl(AscendSFAImpl):
         # which would duplicate the write and can overwrite unrelated slab rows.
         return
 
-    def _c8_physical_attention(self, query, query_rope, cache, indices, *, indices_are_mapped=False, lengths=None):
+    def _c8_physical_attention(
+        self, query, query_rope, cache, indices, *, indices_are_mapped=False, lengths=None, return_lse=False
+    ):
         """Adapt native packed rows to the existing quantized SFA operation.
 
         Keep compaction stable, including duplicates. Decode lengths describe
@@ -572,8 +581,10 @@ class AscendHiSparseImpl(AscendSFAImpl):
             key_quant_mode=2,
             value_quant_mode=2,
             rope_head_dim=64,
-            return_softmax_lse=False,
+            return_softmax_lse=return_lse,
         )
+        if return_lse:
+            return _c8_output_logsumexp(result)
         if isinstance(result, tuple):
             result = result[0]
         # Native C8 clears empty query/head ranges, including graph padding.
@@ -643,7 +654,9 @@ class AscendHiSparseImpl(AscendSFAImpl):
             outputs.append(result)
         return torch.cat(outputs, dim=0) if len(outputs) > 1 else outputs[0]
 
-    def _try_c8_resident_prefill(self, query, query_rope, logical_topk, metadata, query_ends, key_lengths):
+    def _try_c8_resident_prefill(
+        self, query, query_rope, logical_topk, metadata, query_ends, key_lengths, *, return_lse=False
+    ):
         num_decodes = metadata.num_decodes
         num_decode_tokens = metadata.num_decode_tokens
         num_prefill_tokens = metadata.num_actual_tokens - num_decode_tokens
@@ -694,7 +707,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
         if num_decodes:
             query_ends = query_ends[num_decodes:] - num_decode_tokens
             key_lengths = key_lengths[num_decodes:]
-        output = super()._execute_sparse_flash_attention_process(
+        args = (
             query,
             query_rope,
             (storage.unsqueeze(2),),
@@ -702,8 +715,13 @@ class AscendHiSparseImpl(AscendSFAImpl):
             metadata,
             query_ends,
             key_lengths,
-            block_table=table,
         )
+        if return_lse:
+            output = _c8_output_logsumexp(
+                DeviceOperator.execute_sparse_flash_attention_process(self, *args, block_table=table, return_lse=True)
+            )
+        else:
+            output = super()._execute_sparse_flash_attention_process(*args, block_table=table)
         logger.info_once("[hisparse] Resident paged Prefill active: mixed=%s", bool(num_decodes), scope="process")
         return output
 

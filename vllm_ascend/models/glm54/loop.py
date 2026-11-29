@@ -21,6 +21,7 @@ from vllm_ascend.attention.sfa_v1 import (
 )
 from vllm_ascend.attention.utils import merge_prefill_chunks
 from vllm_ascend.hisparse import cache_ops
+from vllm_ascend.hisparse.c8 import C8_ROW_BYTES, pack_c8_components
 from vllm_ascend.models.glm54.cache_config import Glm54WindowCacheSpec
 
 
@@ -150,6 +151,50 @@ def _hisparse_bank_state(impl, q_latent, q_rope, logical, metadata):
         staged, physical = impl._stage_prefill_topk(logical[num_decode:], metadata)
         compute(staged, physical, num_decode)
     return main, main_lse
+
+
+def _c8_hisparse_loop_attention(impl, q_latent, q_rope, logical, metadata, window_cache, window_table, window):
+    states = []
+    num_tokens = q_latent.shape[0]
+    num_decode = min(metadata.num_decode_tokens, num_tokens)
+    if num_decode:
+        first_decode = impl._loop_decode_kv
+        if first_decode is None:
+            raise RuntimeError("GLM-5.4 Loop2 requires Loop1's physical decode rows")
+        impl._loop_decode_kv = None
+        packed, physical = first_decode
+        states.append(
+            impl._c8_physical_attention(
+                q_latent[:num_decode],
+                q_rope[:num_decode],
+                packed,
+                physical[:num_decode],
+                indices_are_mapped=impl.hisparse_cache.runtime.cache_ops.attention_capacity > 0,
+                return_lse=True,
+            )
+        )
+    if num_decode < num_tokens:
+        query, rope, topk = q_latent[num_decode:], q_rope[num_decode:], logical[num_decode:]
+        state = impl._try_c8_resident_prefill(
+            query, rope, topk, metadata, metadata.cum_query_lens, metadata.seq_lens, return_lse=True
+        )
+        if state is None:
+            staged, physical = impl._stage_prefill_topk(topk, metadata)
+            state = impl._c8_physical_attention(query, rope, staged, physical, return_lse=True)
+        states.append(state)
+    main, main_lse = states[0] if len(states) == 1 else tuple(torch.cat(parts) for parts in zip(*states, strict=True))
+
+    requests = metadata.req_id_per_token[:num_tokens].long()
+    positions = metadata.seq_lens[requests] - metadata.query_start_loc[requests + 1]
+    positions = positions + torch.arange(num_tokens, device=q_latent.device)
+    ages = torch.arange((window + 127) // 128 * 128, device=q_latent.device)
+    positions = positions[:, None] - ages
+    safe = positions.clamp_min(0)
+    block = window_cache.shape[1]
+    pages = window_table[requests[:, None], safe // block]
+    physical = (pages * block + safe % block).int().masked_fill((positions < 0) | (ages >= window), -1)
+    local, local_lse = impl._c8_physical_attention(q_latent, q_rope, window_cache, physical, return_lse=True)
+    return _merge_bank_lse(main, main_lse, local, local_lse)
 
 
 def two_bank_mla(
@@ -319,9 +364,9 @@ class LoopKVCache(AscendMLAAttention):
         self.kv_cache = torch.tensor([])
         self.hisparse_cache = None
         if isinstance(source.impl, AscendHiSparseImpl) and (
-            source.impl.enable_sparse_sfa_c8 or source.impl.pcp_enabled or not vllm_config.model_config.enforce_eager
+            source.impl.pcp_enabled or not vllm_config.model_config.enforce_eager
         ):
-            raise ValueError("GLM-5.4 HiSparse loop attention requires BF16 KV, PCP=1 and eager execution")
+            raise ValueError("GLM-5.4 HiSparse loop attention requires PCP=1 and eager execution")
         source.impl.has_kv_reuse_cache = True
         self.impl = LoopAttentionImpl(self)
         self.window = window
@@ -346,16 +391,19 @@ class LoopKVCache(AscendMLAAttention):
         return source.get_attn_backend()
 
     def get_kv_cache_spec(self, vllm_config):
-        source = self._source_ref().get_kv_cache_spec(vllm_config)
+        layer = self._source_ref()
+        source = layer.get_kv_cache_spec(vllm_config)
+        hisparse_c8 = isinstance(layer.impl, AscendHiSparseImpl) and layer.impl.enable_sparse_sfa_c8
         return Glm54WindowCacheSpec(
             block_size=source.block_size,
             num_kv_heads=source.num_kv_heads,
-            head_size=source.head_size,
-            dtype=source.dtype,
+            head_size=C8_ROW_BYTES if hisparse_c8 else source.head_size,
+            dtype=layer.impl.c8_cache_dtype if hisparse_c8 else source.dtype,
             cache_dtype_str=source.cache_dtype_str,
             sliding_window=self.window,
-            uses_packed_sfa_main_cache=getattr(source, "uses_packed_sfa_main_cache", False),
-            source_layer_index=extract_layer_index(self._source_ref().layer_name),
+            uses_packed_sfa_main_cache=hisparse_c8 or getattr(source, "uses_packed_sfa_main_cache", False),
+            block_stride_alignment=C8_ROW_BYTES if hisparse_c8 else None,
+            source_layer_index=extract_layer_index(layer.layer_name),
         )
 
     def process_weights_after_loading(self, act_dtype=None):
@@ -383,6 +431,7 @@ class LoopKVCache(AscendMLAAttention):
         impl = self.impl
         source_impl = self._source_ref().impl
         hisparse = isinstance(source_impl, AscendHiSparseImpl)
+        hisparse_c8 = hisparse and source_impl.enable_sparse_sfa_c8
         num_tokens = metadata.num_actual_tokens
         gather_kv = impl.pcp_enabled and needs_pcp_kv_gather(metadata, impl.is_pcp_decode_sharded)
         input_tokens = metadata.num_input_tokens if gather_kv else num_tokens
@@ -400,10 +449,19 @@ class LoopKVCache(AscendMLAAttention):
             packed_window = local_cache.squeeze(1) if local_cache.ndim == 4 else local_cache
             local_cache = (packed_window,)
             q_c, kv = source_impl._project_native_qkv(hidden_states[:input_tokens])
-            latent, rope = source_impl._prepare_bf16_kv(kv, cos, sin, local_metadata)
-            cache_ops.scatter_packed_kv(latent, rope, packed_window, slots)
+            if hisparse_c8:
+                rope, latent, scales = AscendSFAImpl._exec_kv_local(
+                    source_impl, kv, cos, sin, local_cache, slots, local_metadata
+                )
+                payload = pack_c8_components(latent.contiguous(), rope.contiguous(), scales.contiguous())
+                cache_ops.scatter_packed_kv(payload, payload[:, :0], packed_window.view(torch.uint8), slots)
+                kv_outputs = (rope, latent, scales)
+            else:
+                latent, rope = source_impl._prepare_bf16_kv(kv, cos, sin, local_metadata)
+                cache_ops.scatter_packed_kv(latent, rope, packed_window, slots)
+                kv_outputs = (rope, latent)
             q_latent, q_rope = source_impl._finish_native_qkv(
-                q_c, (rope, latent), cos, sin, local_cache, slots, local_metadata, notify_hooks=False
+                q_c, kv_outputs, cos, sin, local_cache, slots, local_metadata, notify_hooks=False
             )
         else:
             q_latent, q_rope = impl.preprocess_kv_reuse(
@@ -425,7 +483,18 @@ class LoopKVCache(AscendMLAAttention):
         q_latent, q_rope = q_latent[:num_tokens], q_rope[:num_tokens]
         first_indices = indices[:num_tokens]
         quant_block_size = impl.sfa_qsfa_tile_size if impl.uses_packed_sfa_main_cache else None
-        if not hisparse and self._use_fused_attention(metadata, q_latent, q_rope):
+        if hisparse_c8:
+            latent_output = _c8_hisparse_loop_attention(
+                source_impl,
+                q_latent,
+                q_rope,
+                first_indices,
+                metadata,
+                packed_window,
+                local_metadata.block_table,
+                self.window,
+            )
+        elif not hisparse and self._use_fused_attention(metadata, q_latent, q_rope):
             from vllm_ascend.ops.tilelang.two_bank_mla import two_bank_mla_tilelang
 
             latent_output = two_bank_mla_tilelang(

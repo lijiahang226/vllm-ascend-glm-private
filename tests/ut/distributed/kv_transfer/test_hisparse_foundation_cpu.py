@@ -46,6 +46,7 @@ from vllm_ascend.hisparse.binding import (
     _bind_indexer_views,
     align_hisparse_indexer_specs,
     hisparse_indexer_transfer_views,
+    hisparse_indexer_zero_views,
 )
 from vllm_ascend.hisparse.c8 import (
     c8_storage_view,
@@ -1041,4 +1042,40 @@ def test_c8_indexer_views_and_writes_preserve_neighboring_slab_bytes(
         expected[start : start + scale_size] = scale_bytes[i]
     scatter_indices = torch.stack((slots // spec.block_size, slots % spec.block_size), dim=-1)
     writer.write_cache(values, scales, slots, scatter_indices)
+    torch.testing.assert_close(raw, expected, rtol=0, atol=0)
+
+
+def test_c8_indexer_binds_multiple_kernel_pages_per_manager_page(indexer_spec):
+    spec = replace(
+        indexer_spec,
+        block_size=256,
+        head_size=128,
+        dtype=torch.float8_e4m3fn,
+        scale_dim=1,
+        scale_dtype=torch.float32,
+        cache_sparse_li_c8=True,
+    )
+    page_bytes = 128 * (128 + 4)
+    stride = 5 * page_bytes
+    raw = torch.full((stride + 3 * page_bytes,), 165, dtype=torch.uint8)
+    cache = raw.view(spec.dtype).as_strided((2, 1, 256, 132), (stride, 256 * 132, 132, 1))
+    layer = NS()
+    caches = {"indexer": cache}
+    _bind_indexer_views(caches, {"indexer": spec}, {"indexer": layer})
+
+    key, scale = caches["indexer"]
+    assert (layer.hisparse_manager_block_size, layer.hisparse_block_stride) == (256, 5)
+    assert key.shape == (7, 128, 1, 128)
+    assert scale.shape == (7, 128, 1, 1)
+    key.view(torch.uint8)[6, 0, 0].fill_(7)
+    scale[6, 0, 0].fill_(2.0)
+    expected = torch.full_like(raw, 165)
+    expected[6 * page_bytes : 6 * page_bytes + 128] = 7
+    scale_offset = 6 * page_bytes + 128 * 128
+    expected[scale_offset : scale_offset + 4] = torch.tensor([2.0]).view(torch.uint8)
+    torch.testing.assert_close(raw, expected, rtol=0, atol=0)
+
+    (zero_view,) = hisparse_indexer_zero_views(caches["indexer"], layer)
+    zero_view[1].zero_()
+    expected[stride : stride + 2 * page_bytes] = 0
     torch.testing.assert_close(raw, expected, rtol=0, atol=0)
