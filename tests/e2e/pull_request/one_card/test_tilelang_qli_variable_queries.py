@@ -240,3 +240,64 @@ def test_tilelang_short_qli_prefill_updates_device_length(rows, native_version):
             visible = torch.arange(rows, dtype=torch.int32) + actual - rows + 1
             expected = torch.where(col[None, :] < visible[:, None], col, -1)
             torch.testing.assert_close(out[:, 0].cpu(), expected, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("counts", [(511, 513), (33, 109, 371, 511), (1, 2, 3, 5)])
+@pytest.mark.parametrize("native_version", ["v1", "v2"])
+def test_tilelang_short_qli_prefill_ragged_batch(counts, native_version):
+    torch_npu = _require_950()
+    ops = pytest.importorskip("cann_ops_transformer.ops") if native_version == "v2" else None
+    from vllm.forward_context import ForwardContext, override_forward_context
+
+    from vllm_ascend.attention.attention_v1 import AscendAttentionState
+    from vllm_ascend.attention.glm54_sparse_decode import get_short_qli_prefill_shape, try_short_qli_prefill
+    from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
+
+    batch, rows, topk = len(counts), sum(counts), 2048
+    bounds = [max(left, right) + 128 for left, right in zip(counts, reversed(counts))]
+    pages = (max(bounds) + 127) // 128
+    rng = torch.Generator().manual_seed(731)
+    q = torch.randn(rows, 32, 128, generator=rng).to(torch.float8_e4m3fn).npu()
+    k = torch.randn(batch * pages, 128, 1, 128, generator=rng).to(q.dtype).npu()
+    w = torch.randn(rows, 32, generator=rng).bfloat16().npu()
+    qs = (0.1 + torch.rand(rows, 32, generator=rng)).npu()
+    ks = (0.1 + torch.rand(batch * pages, 128, 1, generator=rng)).npu()
+    table = torch.randperm(batch * pages, generator=rng).int().view(batch, pages).npu()
+    offsets_cpu = torch.zeros(batch + 1, dtype=torch.int32)
+    offsets = offsets_cpu.npu()
+    lengths = torch.empty(batch, dtype=torch.int32, device=q.device)
+    common = AscendCommonAttentionMetadata(
+        query_start_loc=offsets,
+        query_start_loc_cpu=offsets_cpu,
+        seq_lens=lengths,
+        seq_lens_cpu=None,
+        seq_lens_cpu_is_exact=False,
+        seq_lens_cpu_upper_bound=torch.tensor(bounds, dtype=torch.int32),
+        num_reqs=batch,
+        num_actual_tokens=rows,
+        num_input_tokens=rows,
+        max_query_len=max(counts),
+        max_seq_len=max(bounds),
+        block_table_tensor=table,
+        slot_mapping=torch.arange(rows, device=q.device, dtype=torch.int64),
+        is_prefilling=torch.ones(batch, dtype=torch.bool),
+        causal=True,
+        attn_state=AscendAttentionState.ChunkedPrefill,
+    )
+    col = torch.arange(topk, dtype=torch.int32)
+    context = ForwardContext(no_compile_layers={}, attn_metadata={}, slot_mapping={}, additional_kwargs={})
+    with override_forward_context(context):
+        for run, packed_counts in enumerate((counts, counts[::-1])):
+            offsets_cpu[1:] = torch.tensor(packed_counts, dtype=torch.int32).cumsum(0)
+            offsets.copy_(offsets_cpu)
+            prefixes = [(31 * request + 67 * run) % 129 for request in range(batch)]
+            lengths.copy_(torch.tensor([n + p for n, p in zip(packed_counts, prefixes)], dtype=torch.int32))
+            shape = get_short_qli_prefill_shape(common)
+            assert shape == (rows, tuple(bounds))
+            out = try_short_qli_prefill(q, lengths, table, shape, offsets)
+            assert out is not None and out.shape == (rows, 1, topk) and out.dtype == torch.int32
+            ref = _raw_qli_reference(torch_npu, ops, q, k, w, qs, ks, offsets, lengths, table, topk)
+            torch.testing.assert_close(out, ref, atol=0, rtol=0)
+            visible = torch.cat([torch.arange(n, dtype=torch.int32) + p + 1 for n, p in zip(packed_counts, prefixes)])
+            expected = torch.where(col[None, :] < visible[:, None], col, -1)
+            torch.testing.assert_close(out[:, 0].cpu(), expected, atol=0, rtol=0)

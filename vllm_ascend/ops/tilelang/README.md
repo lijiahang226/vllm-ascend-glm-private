@@ -66,10 +66,10 @@ or 512 new tokens. The scheduler checks the cached prefix on the host. The kerne
 to compute each query's causal boundary. With speculation enabled the route requires exact host lengths.
 QSFA uses the existing backend selection for initial prompts, mixed prefill/decode batches, graph execution and other layouts.
 
-The QLI switch also handles pure causal prefill for one request when the host can establish that the final KV length
-is below 2,048. Every visible key fits in the output. The kernel reads the current device length and writes the
-ascending logical indices followed by -1. The indexer still updates its K cache. Longer prompts use the existing
-selection backend.
+The QLI switch also handles pure causal prefill for batches of one, two, or four requests when the host can
+establish that each final KV length is below 2,048. Every visible key fits in the output. The kernel reads the
+live device lengths and packed request offsets, then writes the ascending logical indices followed by -1.
+The indexer still updates its K cache. Longer prompts use the existing selection backend.
 The standalone QSFA constructor accepts `prefill=True` for uniform chunks of up to 4,096 new tokens.
 
 ## Compare with Ascend C

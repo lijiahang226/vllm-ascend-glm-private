@@ -132,6 +132,54 @@ def test_short_prefill_reads_updated_device_length_at_same_address(monkeypatch):
     assert kernel.call_count == 2
 
 
+def test_short_prefill_ragged_host_bounds():
+    for batch in (2, 4):
+        limits = torch.arange(batch, dtype=torch.int32) + 64
+        source = replace(
+            _metadata(4, 8192, batch=batch),
+            attn_state=AscendAttentionState.ChunkedPrefill,
+            is_prefilling=torch.ones(batch, dtype=torch.bool),
+            seq_lens_cpu_is_exact=False,
+            seq_lens_cpu_upper_bound=limits,
+        )
+        assert dispatch.get_short_qli_prefill_shape(source) == (4 * batch, tuple(limits.tolist()))
+        assert dispatch.get_short_qli_prefill_shape(replace(source, seq_lens_cpu_is_exact=True)) is None
+        empty_last = source.query_start_loc_cpu.clone()
+        empty_last[-2] = empty_last[-1]
+        for changes in (
+            {"num_reqs": 3},
+            {"is_prefilling": torch.arange(batch) != 1},
+            {"num_input_tokens": 4 * batch + 1},
+            {"seq_lens_cpu_upper_bound": limits[:-1]},
+            {"seq_lens_cpu_upper_bound": torch.where(torch.arange(batch) == 1, 2048, limits)},
+            {"seq_lens_cpu_upper_bound": torch.where(torch.arange(batch) == 1, 3, limits)},
+            {"query_start_loc_cpu": source.query_start_loc_cpu.clamp(min=4) - 4},
+            {"query_start_loc_cpu": empty_last},
+        ):
+            assert dispatch.get_short_qli_prefill_shape(replace(source, **changes)) is None
+
+
+def test_short_prefill_ragged_device_offsets(monkeypatch):
+    kernel = Mock(return_value=torch.empty(5, 1, 2048, dtype=torch.int32))
+    monkeypatch.setitem(
+        sys.modules, "vllm_ascend.ops.tilelang.qli.short_prefill", SimpleNamespace(short_prefill_indices=kernel)
+    )
+    monkeypatch.setattr(dispatch, "_is_eager_npu", lambda _: True)
+    hidden = torch.empty(5, 16)
+    offsets = torch.tensor([0, 1, 5], dtype=torch.int32)
+    lengths = torch.tensor([13, 46], dtype=torch.int32)
+    table = torch.zeros(2, 1, dtype=torch.int32)
+    shape = (5, (32, 64))
+    assert dispatch.try_short_qli_prefill(hidden, lengths, table, shape, offsets) is kernel.return_value
+    kernel.assert_called_once_with(lengths, 5, offsets)
+    for bad_offsets in (None, offsets.long(), offsets[1:], torch.empty(6, dtype=torch.int32)[::2]):
+        assert dispatch.try_short_qli_prefill(hidden, lengths, table, shape, bad_offsets) is None
+    assert dispatch.try_short_qli_prefill(hidden, lengths, table[:1], shape, offsets) is None
+    assert dispatch.try_short_qli_prefill(hidden, lengths, table, (5, (32, 129)), offsets) is None
+    assert dispatch.try_short_qli_prefill(hidden, lengths[:1], table, shape, offsets) is None
+    assert kernel.call_count == 1
+
+
 def test_qsfa_rejects_page_table_overflow():
     metadata = _metadata(6, 131072)
     assert qsfa_fits_page_table(metadata, table_width=1024)

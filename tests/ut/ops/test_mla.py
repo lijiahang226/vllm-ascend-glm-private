@@ -248,6 +248,35 @@ class TestAscendSFAIndexerBackend(TestBase):
         indexer._forward_qk.assert_not_called()
         select.assert_not_called()
 
+    def test_ragged_short_prefill_forwards_packed_query_offsets(self):
+        indexer = self._make_forward_indexer()
+        indexer.enable_sparse_li_c8 = True
+        indexer.c8_k_cache_dtype = torch.float8_e4m3fn
+        indexer.n_head = 32
+        metadata = self._make_indexer_metadata()
+        metadata.num_actual_tokens = 5
+        metadata.short_qli_prefill_shape = (5, (64, 128))
+        metadata.query_start_loc = torch.tensor([0, 2, 5], dtype=torch.int32)
+        metadata.actual_seq_lengths_key = torch.tensor([34, 102], dtype=torch.int32)
+        metadata.block_table = torch.tensor([[0], [1]], dtype=torch.int32)
+        hidden = torch.zeros(5, 32)
+        indexer.forward_k = MagicMock(return_value=(torch.zeros(5, 128), None, None))
+        indexer.write_cache = MagicMock()
+        with (
+            patch("vllm_ascend.attention.indexer.try_short_qli_prefill") as short,
+            patch.object(indexer, "_can_fuse_k_cache", return_value=False),
+        ):
+            result = indexer.forward(hidden, None, hidden, metadata)
+        self.assertIs(result, short.return_value)
+        short.assert_called_once_with(
+            hidden,
+            metadata.actual_seq_lengths_key,
+            metadata.block_table,
+            metadata.short_qli_prefill_shape,
+            metadata.query_start_loc,
+        )
+        indexer.write_cache.assert_called_once()
+
     def test_forward_skip_topk_still_persists_cache(self):
         # compute_topk=False (SFA layers sharing top-k indices): k path and
         # the cache write still run; the selection stage is skipped.

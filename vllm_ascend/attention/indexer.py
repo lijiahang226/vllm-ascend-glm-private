@@ -250,7 +250,7 @@ class AscendSFAIndexerMetadata:
     qli_metadata_group_id: int | None = None
     qli_inputs: QLIMetadata | None = None
     tilelang_qli_shape: tuple[int, QueryLengths] | None = None
-    short_qli_prefill_shape: tuple[int, int] | None = None
+    short_qli_prefill_shape: tuple[int, QueryLengths] | None = None
     # Temporary full-history read addresses; persistent cache writes stay sharded.
     kv_gather_block_ids: torch.Tensor | None = None
 
@@ -1048,7 +1048,11 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
             and indexer_metadata.topk_selector is None
         ):
             short_indices = try_short_qli_prefill(
-                hidden_states, indexer_metadata.actual_seq_lengths_key, indexer_metadata.block_table, short_shape
+                hidden_states,
+                indexer_metadata.actual_seq_lengths_key,
+                indexer_metadata.block_table,
+                short_shape,
+                indexer_metadata.query_start_loc,
             )
         q_stream, fuse_cache, fuse_store = self._select_execution_paths(
             k_hidden_states, indexer_metadata, compute_topk and short_indices is None

@@ -150,10 +150,11 @@ def get_qli_decode_shape(metadata: "AscendCommonAttentionMetadata") -> tuple[int
     return None
 
 
-def get_short_qli_prefill_shape(metadata: "AscendCommonAttentionMetadata") -> tuple[int, int] | None:
-    """Return the request's row count and a host-proven upper bound on its KV length."""
+def get_short_qli_prefill_shape(metadata: "AscendCommonAttentionMetadata") -> tuple[int, QueryLengths] | None:
+    """Return the packed row count and host-proven KV bounds for every request."""
+    batch = metadata.num_reqs
     if (
-        metadata.num_reqs != 1
+        batch not in (1, 2, 4)
         or metadata.attn_state
         not in (
             AscendAttentionState.PrefillNoCache,
@@ -167,41 +168,69 @@ def get_short_qli_prefill_shape(metadata: "AscendCommonAttentionMetadata") -> tu
     if (
         metadata.is_prefilling is None
         or metadata.is_prefilling.device.type != "cpu"
-        or metadata.is_prefilling.numel() == 0
-        or not bool(metadata.is_prefilling[0])
+        or metadata.is_prefilling.ndim != 1
+        or metadata.is_prefilling[:batch].shape != (batch,)
+        or not bool(metadata.is_prefilling[:batch].all())
     ):
         return None
     rows = metadata.num_actual_tokens
-    starts = metadata.query_start_loc_cpu[:2]
-    if starts.device.type != "cpu" or starts.shape != (2,) or int(starts[0]) != 0 or int(starts[1]) != rows:
+    starts = metadata.query_start_loc_cpu[: batch + 1]
+    if starts.device.type != "cpu" or starts.shape != (batch + 1,) or int(starts[0]) != 0 or int(starts[-1]) != rows:
         return None
     bound = (
         metadata.seq_lens_cpu
         if metadata.seq_lens_cpu_is_exact and metadata.seq_lens_cpu is not None
         else metadata.seq_lens_cpu_upper_bound
     )
-    if bound is None or bound.device.type != "cpu" or bound.ndim != 1 or not bound.numel():
+    if bound is None or bound.device.type != "cpu" or bound.ndim != 1 or bound.numel() < batch:
         return None
-    length_bound = int(bound[0])
-    return (rows, length_bound) if 0 < rows <= length_bound < TOPK else None
+    if batch == 1:
+        length_bound = int(bound[0])
+        return (rows, length_bound) if 0 < rows <= length_bound < TOPK else None
+    limits = bound[:batch]
+    counts = starts.diff()
+    if not bool(((counts > 0) & (counts <= limits) & (limits < TOPK)).all()):
+        return None
+    return rows, tuple(limits.tolist())
 
 
 def try_short_qli_prefill(
     hidden: torch.Tensor,
     sequence_length: torch.Tensor | None,
     page_table: torch.Tensor,
-    shape: tuple[int, int],
+    shape: tuple[int, QueryLengths],
+    query_start_loc: torch.Tensor | None = None,
 ) -> torch.Tensor | None:
-    rows, length_bound = shape
+    rows, bounds = shape
+    if isinstance(bounds, tuple):
+        batch = len(bounds)
+        if (
+            batch not in (2, 4)
+            or not batch <= rows <= sum(bounds)
+            or min(bounds) < 1
+            or query_start_loc is None
+            or query_start_loc.shape != (batch + 1,)
+            or query_start_loc.dtype != torch.int32
+            or query_start_loc.device != hidden.device
+            or not query_start_loc.is_contiguous()
+        ):
+            return None
+        length_bound = max(bounds)
+    else:
+        batch = 1
+        length_bound = bounds
+        if not 0 < rows <= length_bound:
+            return None
     if (
-        not 0 < rows <= length_bound < TOPK
+        length_bound >= TOPK
         or hidden.shape[0] != rows
         or sequence_length is None
-        or sequence_length.shape != (1,)
+        or sequence_length.shape != (batch,)
         or sequence_length.dtype != torch.int32
         or sequence_length.device != hidden.device
         or page_table.ndim != 2
-        or page_table.shape[0] != 1
+        or not sequence_length.is_contiguous()
+        or page_table.shape[0] != batch
         or page_table.shape[1] * PAGE_SIZE < length_bound
         or page_table.dtype != torch.int32
         or page_table.device != hidden.device
@@ -211,6 +240,8 @@ def try_short_qli_prefill(
     from vllm_ascend.ops.tilelang.qli.short_prefill import short_prefill_indices
 
     # The length buffer can be refilled in place with the same host bound.
+    if batch > 1:
+        return short_prefill_indices(sequence_length, rows, query_start_loc)
     return short_prefill_indices(sequence_length, rows)
 
 
