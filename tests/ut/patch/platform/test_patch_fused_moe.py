@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 
+from inspect import signature
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -12,6 +13,8 @@ from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 from vllm_ascend.distributed.eplb.eplb_state import AscendEplbLayerState
 from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts
 from vllm_ascend.patch.platform import patch_fused_moe
+
+_NATIVE_FACTORY_HAS_SCALE_MODE = "routed_scale_mode" in signature(patch_fused_moe._original_FusedMoE).parameters
 
 
 class _Router:
@@ -55,11 +58,14 @@ def test_factory_adapts_only_the_returned_router():
     assert getattr(untouched_router._apply_eplb_mapping, "__func__", None) is _Router._apply_eplb_mapping
 
 
-def test_adapted_router_uses_ascend_mapping_operation():
+@pytest.mark.parametrize("allgather", [False, True])
+def test_adapted_router_uses_ascend_mapping_operation(monkeypatch, allgather):
     router = _Router()
     patch_fused_moe._adapt_eplb_router(router, enable_eplb=True)
     assert isinstance(router.eplb_state, AscendEplbLayerState)
     router.eplb_state.expert_replica_routing_table = torch.tensor([[0, 1]], dtype=torch.int32)
+    router.eplb_state.allgather_expert_replica_routing_table = torch.tensor([[1, 0]], dtype=torch.int32)
+    monkeypatch.setattr(patch_fused_moe, "use_allgather_eplb", lambda: allgather)
     router.eplb_state.expert_load_view = torch.zeros(2, dtype=torch.int32)
     router.eplb_state.should_record_tensor = torch.tensor(True)
     router.eplb_state.num_unpadded_tokens_tensors = [torch.tensor(1, dtype=torch.int32)]
@@ -76,7 +82,9 @@ def test_adapted_router_uses_ascend_mapping_operation():
     assert result is physical_ids
     mapping_op.assert_called_once_with(
         topk_ids,
-        router.eplb_state.expert_replica_routing_table,
+        router.eplb_state.allgather_expert_replica_routing_table
+        if allgather
+        else router.eplb_state.expert_replica_routing_table,
     )
 
 
@@ -177,7 +185,7 @@ def test_factory_maps_legacy_scaling_to_the_active_native_contract(scale_output,
             divide_shared_output_in_fp16=guard_shared,
         )
     kwargs = original_factory.call_args.kwargs
-    if patch_fused_moe.vllm_version_is("0.34.0"):
+    if not _NATIVE_FACTORY_HAS_SCALE_MODE:
         assert kwargs["apply_routed_scale_to_output"] is scale_output
         assert "routed_scale_mode" not in kwargs
         assert "divide_shared_output_in_fp16" not in kwargs
@@ -198,7 +206,7 @@ def test_factory_preserves_native_scaling_modes(mode_name):
     router = _Router()
     router_factory = MagicMock(return_value=router)
     original_factory = MagicMock(return_value=SimpleNamespace(router=router))
-    main = not patch_fused_moe.vllm_version_is("0.34.0")
+    main = _NATIVE_FACTORY_HAS_SCALE_MODE
     scaling: dict[str, Any] = {}
     if main:
         from vllm.model_executor.layers.fused_moe.config import RoutedScaleMode
@@ -219,6 +227,41 @@ def test_factory_preserves_native_scaling_modes(mode_name):
         assert kwargs["apply_routed_scale_to_output"] is scaling["apply_routed_scale_to_output"]
         assert "routed_scale_mode" not in kwargs
     assert router_factory.call_args.kwargs["routed_scaling_factor"] == (2.0 if mode_name == "ROUTER" else 1.0)
+
+
+@pytest.mark.parametrize("scales_output", [False, True])
+def test_legacy_factory_receives_supported_keyword_and_scales_once(monkeypatch, scales_output):
+    router = _Router()
+    router_factory = MagicMock(return_value=router)
+    calls = []
+
+    def boolean_factory(*, apply_routed_scale_to_output, routed_scaling_factor, **kwargs):
+        assert "routed_scale_mode" not in kwargs
+        calls.append((apply_routed_scale_to_output, routed_scaling_factor))
+        return SimpleNamespace(router=router)
+
+    monkeypatch.setattr(
+        patch_fused_moe, "_SCALING_PARAMETER", patch_fused_moe._native_scaling_parameter(boolean_factory)
+    )
+    monkeypatch.setattr(patch_fused_moe, "_original_FusedMoE", boolean_factory)
+    monkeypatch.setattr(patch_fused_moe, "create_ascend_fused_moe_router", router_factory)
+    patch_fused_moe._ascend_FusedMoE(
+        num_experts=8,
+        top_k=2,
+        routed_scaling_factor=2.5,
+        routed_scale_mode=SimpleNamespace(scales_output=scales_output),
+    )
+    assert calls == [(scales_output, 2.5)]
+    assert router_factory.call_args.kwargs["routed_scaling_factor"] == (1.0 if scales_output else 2.5)
+
+
+def test_unknown_factory_scaling_signature_fails_before_routing():
+    class UnsupportedFactory:
+        def __init__(self, *, num_experts):
+            raise AssertionError("The unsupported factory must not run.")
+
+    with pytest.raises(RuntimeError, match="routed scaling signature"):
+        patch_fused_moe._native_scaling_parameter(UnsupportedFactory)
 
 
 def test_ling_routed_experts_use_swiglustep_only_for_a_configured_limit():

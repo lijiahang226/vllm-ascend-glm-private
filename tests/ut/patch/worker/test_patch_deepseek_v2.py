@@ -16,7 +16,6 @@ from vllm_ascend.patch.worker.patch_deepseek_v2 import (
     _patched_forward,
     _should_skip_indexer_init,
 )
-from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.pp_transport import (
     PPTransportDataType,
     add_pp_transport_tensors,
@@ -37,20 +36,17 @@ def test_native_causal_lm_factory_uses_registered_decoder():
     from vllm.model_executor.models.interfaces import EagleModelMixin
 
     assert native.DeepseekV2ForCausalLM.model_cls is native.DeepseekV2Model
-    if not vllm_version_is("0.34.0"):
+    if hasattr(PPHandler, "add_upstream_aux_hidden_states"):
         assert issubclass(native.DeepseekV2ForCausalLM.model_cls, EagleModelMixin)
 
 
-def _aux_handler_fixture(model, last_rank):
-    if vllm_version_is("0.34.0"):
+def _aux_handler_fixture(model):
+    if not hasattr(PPHandler, "add_upstream_aux_hidden_states"):
         return SimpleNamespace(
             aux_hidden_state_relay_keys=[f"aux_hidden_states_{i}" for i in range(model._aux_slot_base_cached)]
         )
     handler = SimpleNamespace()
     PPHandler.configure_aux_hidden_state_relay(handler, SimpleNamespace(model=model))
-    # Keep the existing count assertion as an alias of main's actual receive
-    # keys. This diagnostic exists only on the test instance, not production.
-    model._aux_upstream_total_cached = len(handler.upstream_aux_keys) if last_rank else 0
     return handler
 
 
@@ -190,12 +186,16 @@ def test_aux_relay_matches_unpartitioned_forward(monkeypatch, with_topk, boundar
             monkeypatch.setattr(parallel_state, "model_parallel_is_initialized", lambda: True)
             monkeypatch.setattr(parallel_state, "get_pp_group", lambda group=group: group)
             DeepseekV2ForCausalLM.set_aux_hidden_state_layers(SimpleNamespace(model=model), aux_layers)
-            handler = _aux_handler_fixture(model, last)
+            handler = _aux_handler_fixture(model)
             # IDs are boundaries after a target layer. The state at a
             # PP cut belongs to the upstream stage, including boundary38.
             expected_incoming = 0 if first else sum(idx <= start for idx in aux_layers)
             assert model._aux_slot_base_cached == expected_incoming
-            assert model._aux_upstream_total_cached == (expected_incoming if last else 0)
+            if hasattr(PPHandler, "add_upstream_aux_hidden_states"):
+                assert len(handler.upstream_aux_keys) == expected_incoming
+                assert model._aux_first_local_layer == (0 if first else start + 1)
+            else:
+                assert model._aux_upstream_total_cached == (expected_incoming if last else 0)
             output = patch_deepseek_v2._patched_forward(model, ids if first else None, ids, incoming)
             if not last:
                 # Use the actual upstream relay, without creating streams or process groups.
@@ -210,7 +210,7 @@ def test_aux_relay_matches_unpartitioned_forward(monkeypatch, with_topk, boundar
                     torch.testing.assert_close(transported[0], expected_topk)
                     assert transported[0].data_ptr() == model.topk_indices_buffer.data_ptr()
                 assert set(output.tensors) == expected_keys
-            elif not vllm_version_is("0.34.0"):
+            elif hasattr(PPHandler, "add_upstream_aux_hidden_states"):
                 output = PPHandler.add_upstream_aux_hidden_states(handler, incoming, output)
             elif not isinstance(output, tuple):
                 # v0.34.0 returns a bare tensor when no aux slots were captured.

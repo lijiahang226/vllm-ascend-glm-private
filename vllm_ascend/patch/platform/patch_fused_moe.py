@@ -41,12 +41,23 @@ from vllm.model_executor.layers.fused_moe.router.fused_moe_router import FusedMo
 from vllm_ascend.distributed.eplb.eplb_state import AscendEplbLayerState
 from vllm_ascend.ops.fused_moe.eplb import use_allgather_eplb
 from vllm_ascend.ops.fused_moe.router.router_factory import create_ascend_fused_moe_router
-from vllm_ascend.utils import vllm_version_is
 
 _EPLB_ROUTER_ADAPTED = "_vllm_ascend_eplb_router_adapted"
 
 # Capture the real original before fused_moe.py's module-level code runs.
 _original_FusedMoE = _fused_moe_layer.FusedMoEFactory
+
+
+def _native_scaling_parameter(factory: Callable) -> str:
+    parameters = signature(factory).parameters
+    for field in ("routed_scale_mode", "apply_routed_scale_to_output"):
+        if field in parameters:
+            return field
+    raise RuntimeError("Unsupported vLLM FusedMoEFactory routed scaling signature.")
+
+
+# Vendor builds can backport the enum without changing the package version.
+_SCALING_PARAMETER = _native_scaling_parameter(_original_FusedMoE)
 
 
 @cache
@@ -142,7 +153,9 @@ def _ascend_FusedMoE(
     # callers pass the enum introduced by vLLM #66859. Normalize before
     # constructing either the router or the native factory to scale once.
     scaling_kwargs: dict[str, Any]
-    if vllm_version_is("0.34.0"):
+    if _SCALING_PARAMETER == "apply_routed_scale_to_output":
+        if routed_scale_mode is not None:
+            apply_routed_scale_to_output = routed_scale_mode.scales_output
         scaling_kwargs = {"apply_routed_scale_to_output": apply_routed_scale_to_output}
     else:
         from vllm.model_executor.layers.fused_moe.config import RoutedScaleMode

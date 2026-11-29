@@ -3,6 +3,7 @@ import ast
 import weakref
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
+from inspect import signature
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, get_args
@@ -50,7 +51,8 @@ from vllm_ascend.ops.fused_moe.shared_experts import (
 from vllm_ascend.quantization.methods.base import PreparedLinearInput
 from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8DynamicLinearMethod
 from vllm_ascend.quantization.quant_type import QuantType
-from vllm_ascend.utils import vllm_version_is
+
+_NATIVE_RUNNER_HAS_SCALE_MODE = "routed_scale_mode" in signature(fused_moe_module.MoERunner.__init__).parameters
 
 
 def test_prepared_linear_input_import_does_not_cycle_through_moe():
@@ -3087,13 +3089,13 @@ def _stub_moe_runner_init(
 def test_runner_preserves_native_shared_scaling(monkeypatch, divide_shared, dtype, with_shared):
     runner = _stub_moe_runner_init(monkeypatch, divide_shared_output_in_fp16=divide_shared)
     runner.routed_scaling_factor = 2.0
-    if not vllm_version_is("0.34.0"):
+    if _NATIVE_RUNNER_HAS_SCALE_MODE:
         assert runner.divide_shared_output_in_fp16 is divide_shared
     shared = torch.full((2, 4), 2.0, dtype=dtype) if with_shared else None
     fused = torch.full((2, 4), 3.0, dtype=dtype)
     shared, fused = runner._maybe_apply_routed_scale_to_output(shared, fused)
-    # v0.34.0's runner has no per-layer guard and always divides fp16 shared output.
-    divides = with_shared and dtype == torch.float16 and (divide_shared or vllm_version_is("0.34.0"))
+    # The legacy runner always divides FP16 shared output.
+    divides = with_shared and dtype == torch.float16 and (divide_shared or not _NATIVE_RUNNER_HAS_SCALE_MODE)
     torch.testing.assert_close(fused, torch.full_like(fused, 3.0 if divides else 6.0), rtol=0, atol=0)
     if shared is not None:
         torch.testing.assert_close(shared, torch.full_like(shared, 1.0 if divides else 2.0), rtol=0, atol=0)
@@ -3358,7 +3360,7 @@ def test_maybe_all_reduce_graph_replay_preserves_shared_and_routed_outputs(
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("with_shared", [False, True])
 def test_runner_preserves_native_routed_scale_mode(monkeypatch, mode_name, dtype, with_shared):
-    main = not vllm_version_is("0.34.0")
+    main = _NATIVE_RUNNER_HAS_SCALE_MODE
     mode = None
     if main:
         from vllm.model_executor.layers.fused_moe.config import RoutedScaleMode

@@ -16,6 +16,8 @@
 #
 from __future__ import annotations
 
+from inspect import signature
+
 import torch
 import torch.nn.functional as F
 from vllm.distributed import (
@@ -42,7 +44,8 @@ from vllm_ascend.ops.fused_moe.shared_experts import (
     SharedExpertParallelMode,
     SubmittedSharedExpertGateUp,
 )
-from vllm_ascend.utils import vllm_version_is
+
+_RUNNER_HAS_ROUTED_SCALE_MODE = "routed_scale_mode" in signature(MoERunner.__init__).parameters
 
 
 def _ascend_moe_forward_shared_sp_fake(
@@ -131,7 +134,7 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         routed_scale_mode=None,
     ):
         scaling_kwargs = {}
-        if not vllm_version_is("0.34.0"):
+        if _RUNNER_HAS_ROUTED_SCALE_MODE:
             from vllm.model_executor.layers.fused_moe.config import RoutedScaleMode
 
             if routed_scale_mode is None:
