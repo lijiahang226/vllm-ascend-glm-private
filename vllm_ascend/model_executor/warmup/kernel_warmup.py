@@ -74,6 +74,10 @@ def _register_dspark_swa_indices_warmup(worker: NPUWorker) -> int:
     if not hasattr(runner, "jit_warmup_registry"):
         return 0
 
+    draft_groups = list(_iter_dspark_draft_groups(runner))
+    if not draft_groups:
+        return 0
+
     from vllm_ascend.attention.dsa_v1 import AscendDSAMetadataBuilder
     from vllm_ascend.ops.triton.dspark_swa_indices import (
         register_dspark_swa_indices_warmup,
@@ -81,7 +85,7 @@ def _register_dspark_swa_indices_warmup(worker: NPUWorker) -> int:
 
     registered = 0
     with runner.jit_warmup_registry.activate():
-        for adapter, attn_group in _iter_dspark_draft_groups(runner):
+        for adapter, attn_group in draft_groups:
             builder = attn_group.get_metadata_builder()
             if not isinstance(builder, AscendDSAMetadataBuilder):
                 continue
