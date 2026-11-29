@@ -24,18 +24,19 @@ TOPK = 2048
 QSFA_QUERY_TOKENS = 6
 QSFA_MAX_BATCH = 50
 QSFA_TABLE_WIDTH = 1024
+CATLASS_QSFA_TABLE_WIDTH = 1280
 QSFA_SCALE = 0.0625
 QLI_QUERY_TOKENS = 5
 QLI_MAX_BATCH = 64
 QLI_KV_LENGTHS = (16384, 921600)
 
 
-def supports_glm54_sparse_decode(vllm_config: "VllmConfig") -> bool:
+def supports_glm54_sparse_decode(vllm_config: "VllmConfig", *, allow_pcp: bool = False) -> bool:
     parallel = vllm_config.parallel_config
     return (
         getattr(vllm_config.model_config.hf_text_config, "model_type", None) == "glm_loop_text"
         and parallel.tensor_parallel_size == 1
-        and parallel.prefill_context_parallel_size == 1
+        and (allow_pcp or parallel.prefill_context_parallel_size == 1)
         and parallel.decode_context_parallel_size == 1
         and is_950()
     )
@@ -64,16 +65,22 @@ def is_uniform_decode(metadata: "AscendCommonAttentionMetadata", query_tokens: i
     return bool((starts.diff() == query_tokens).all())
 
 
-def qsfa_fits_page_table(metadata: "AscendCommonAttentionMetadata", table_width: int) -> bool:
+def qsfa_fits_page_table(
+    metadata: "AscendCommonAttentionMetadata", table_width: int, *, max_table_width: int = QSFA_TABLE_WIDTH
+) -> bool:
     lengths = metadata.seq_lens_cpu_upper_bound
-    max_length = min(table_width, QSFA_TABLE_WIDTH) * PAGE_SIZE
+    max_length = min(table_width, max_table_width) * PAGE_SIZE
     return lengths is not None and bool((lengths[: metadata.num_reqs] <= max_length).all())
 
 
 def get_catlass_qsfa_query_offsets(
     metadata: "AscendCommonAttentionMetadata", table_width: int
 ) -> tuple[int, ...] | None:
-    if not (table_width > 0 and _is_unpadded_causal_decode(metadata) and qsfa_fits_page_table(metadata, table_width)):
+    if not (
+        table_width > 0
+        and _is_unpadded_causal_decode(metadata)
+        and qsfa_fits_page_table(metadata, table_width, max_table_width=CATLASS_QSFA_TABLE_WIDTH)
+    ):
         return None
     num_offsets = metadata.num_reqs + 1
     offsets = tuple(metadata.query_start_loc_cpu[:num_offsets].tolist())
@@ -115,9 +122,13 @@ def _workspace(stream: torch.npu.Stream) -> _SparseDecodeWorkspace:
     return _SparseDecodeWorkspace()
 
 
+def _is_npu(query: torch.Tensor) -> bool:
+    return query.device.type == "npu"
+
+
 def _is_eager_npu(query: torch.Tensor) -> bool:
     return (
-        query.device.type == "npu"
+        _is_npu(query)
         and get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.NONE
         and not torch.npu.is_current_stream_capturing()
     )
@@ -152,7 +163,7 @@ def try_qsfa(
         or table.dtype != torch.int32
         or lengths.shape != (batch,)
         or lengths.dtype != torch.int32
-        or not _is_eager_npu(q_latent)
+        or not _is_npu(q_latent)
     ):
         return None
     if (
@@ -171,7 +182,7 @@ def try_qsfa(
             2,
             ori_kv=cache,
             ori_sparse_indices=indices.contiguous(),
-            ori_block_table=table[:, :QSFA_TABLE_WIDTH].contiguous(),
+            ori_block_table=table[:, :CATLASS_QSFA_TABLE_WIDTH].contiguous(),
             cu_seqlens_q=query_start_loc.contiguous(),
             seqused_ori_kv=lengths.contiguous(),
             softmax_scale=scale,
@@ -181,7 +192,7 @@ def try_qsfa(
             query_offsets_cpu=catlass_query_offsets,
         )
         return output
-    if not use_tilelang or rows != batch * QSFA_QUERY_TOKENS or scale != QSFA_SCALE:
+    if not use_tilelang or not _is_eager_npu(q_latent) or rows != batch * QSFA_QUERY_TOKENS or scale != QSFA_SCALE:
         return None
     query = torch.cat((q_latent, q_rope), dim=-1)
     table = table[:, :QSFA_TABLE_WIDTH]
