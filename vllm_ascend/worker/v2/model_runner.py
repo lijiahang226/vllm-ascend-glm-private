@@ -109,6 +109,7 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
 from vllm_ascend.hisparse.host_mirror import HostMirrorConnector, overlap_target_host_mirror
 from vllm_ascend.kv_trace.kv_trace_runner import install_trace
 from vllm_ascend.model_executor.offloader import create_offloader
+from vllm_ascend.models.glm_loop.mtp_contract import DRAFT_MODEL_TYPE
 from vllm_ascend.models.host_offload import track_host_offload_owners
 from vllm_ascend.observability.runtime_guard.hooks import (
     runtime_guard_sample_tokens,
@@ -356,6 +357,20 @@ class NPUModelRunner(GPUModelRunner):
             with track_host_offload_owners() as owners:
                 try:
                     super().load_model(load_dummy_weights, *args, **kwargs)
+                    spec = self.vllm_config.speculative_config
+                    draft = None if spec is None else spec.draft_model_config
+                    if draft is not None and draft.hf_text_config.model_type == DRAFT_MODEL_TYPE:
+                        from vllm_ascend.models.glm_loop.mtp import GlmLoopMTP
+
+                        # Profiling can propose before draft attention initialization.
+                        rope_state = getattr(self.model_state, "rope_state", None)
+                        if (
+                            not isinstance(self.speculator, DraftModelSpeculator)
+                            or not isinstance(self.speculator.model, GlmLoopMTP)
+                            or rope_state is None
+                        ):
+                            raise RuntimeError("GLM loop MTP requires the v2 draft speculator and target MRoPE state")
+                        self.speculator.model.bind_target(self.model, rope_state.positions)
                 except BaseException:
                     # self.model may not exist yet. Close every recorded owner
                     # without collectives and retain failures for shutdown retry.

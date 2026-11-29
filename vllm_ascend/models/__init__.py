@@ -143,6 +143,10 @@ def register_model():
         "vllm_ascend.models.glm_loop.multimodal:GlmLoopForConditionalGeneration",
     )
     ModelRegistry.register_model(
+        "GlmLoopMTPModel",
+        "vllm_ascend.models.glm_loop.mtp:GlmLoopMTP",
+    )
+    ModelRegistry.register_model(
         "LlamaForCausalLMEagle3", "vllm_ascend.models.llama_eagle3:AscendEagle3LlamaForCausalLM"
     )
     # Ascend Step5: MRV2 port reusing the vLLM 0.33 upstream skeleton (ring +

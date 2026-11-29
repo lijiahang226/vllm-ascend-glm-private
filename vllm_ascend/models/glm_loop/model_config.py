@@ -5,6 +5,7 @@ from vllm.distributed.utils import get_pp_indices
 from vllm.model_executor.models.config import MODELS_CONFIG_MAP, VerifyAndUpdateConfig
 
 from .layout import GlmLoopLayout, expand_glm_loop_config
+from .mtp_contract import validate_native_mtp
 
 
 class GlmLoopModelConfig(VerifyAndUpdateConfig):
@@ -25,7 +26,7 @@ class GlmLoopModelConfig(VerifyAndUpdateConfig):
         if vllm_config.kv_transfer_config is not None:
             raise ValueError("GLM loop cannot transport recurrent KV banks to a separate decode instance")
         if vllm_config.speculative_config is not None:
-            raise ValueError("The GLM loop base model requires a separately implemented draft model for speculation")
+            validate_native_mtp(vllm_config, layout.physical_layers)
         if text.num_attention_heads % parallel.tensor_parallel_size:
             raise ValueError("GLM loop attention head count must be divisible by tensor parallel size")
         size = parallel.pipeline_parallel_size
