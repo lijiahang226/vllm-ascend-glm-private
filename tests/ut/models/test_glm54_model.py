@@ -7,7 +7,7 @@ import pytest
 import torch
 from torch import nn
 from vllm.compilation.wrapper import TorchCompileWithNoGuardsWrapper
-from vllm.config import CUDAGraphMode
+from vllm.config import CUDAGraphMode, KVTransferConfig
 from vllm.config.compilation import CompilationMode
 from vllm.distributed import parallel_state
 from vllm.model_executor import offloader
@@ -56,7 +56,7 @@ def config():
     )
 
 
-@pytest.mark.parametrize("field", ["enforce_eager", "pp", "dcp", "tp_heads", "quant", "mtp", "pd", "dtype"])
+@pytest.mark.parametrize("field", ["enforce_eager", "pp", "dcp", "tp_heads", "quant", "mtp", "dtype"])
 def test_unsupported_execution_is_rejected(field):
     value = config()
     if field == "enforce_eager":
@@ -71,12 +71,17 @@ def test_unsupported_execution_is_rejected(field):
         value.quant_config = object()
     elif field == "mtp":
         value.speculative_config = object()
-    elif field == "pd":
-        value.kv_transfer_config = object()
     else:
         value.model_config.dtype = torch.float16
     with pytest.raises(ValueError):
         validate_glm54_config(value)
+
+
+@pytest.mark.parametrize("role", ["kv_producer", "kv_consumer"])
+def test_glm54_config_accepts_kv_transfer(role):
+    value = config()
+    value.kv_transfer_config = KVTransferConfig(kv_connector="MooncakeConnectorV2", kv_role=role)
+    assert validate_glm54_config(value) == LoopConfig(2, 4, 128)
 
 
 @pytest.mark.parametrize(("tp_size", "dp_size"), [(1, 1), (8, 1), (4, 2), (8, 2)])
