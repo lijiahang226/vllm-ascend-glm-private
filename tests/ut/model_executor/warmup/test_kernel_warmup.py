@@ -2,11 +2,13 @@
 """Unit tests for ``kernel_warmup`` orchestration."""
 
 import ast
+import builtins
 import importlib
 import inspect
+import sys
 from collections import defaultdict
-from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from types import ModuleType, SimpleNamespace
+from unittest.mock import MagicMock, call, patch
 
 import pytest
 import torch
@@ -24,6 +26,9 @@ from vllm_ascend.ops.triton.dcp.dcp_jit import DcpJitKernel
 # The package __init__ re-exports the function of the same name, so resolve
 # the module explicitly.
 kw = importlib.import_module("vllm_ascend.model_executor.warmup.kernel_warmup")
+
+DSA_MODULE = "vllm_ascend.attention.dsa_v1"
+DSPARK_KERNEL_MODULE = "vllm_ascend.ops.triton.dspark_swa_indices"
 
 
 def _make_worker(*, enable_jit_warmup=True, speculative_config=None):
@@ -106,55 +111,204 @@ def test_prunes_non_ascend_registrations_and_warms():
     registry.warmup.assert_called_once()
 
 
-def _make_dspark_builder(*, device_metadata=True):
-    """A (group, builder) pair shaped like the DSA draft groups."""
-    from vllm_ascend.attention.dsa_v1 import AscendDSAMetadataBuilder
+@pytest.fixture
+def worker_warmup_entry(monkeypatch):
+    from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
+    from vllm_ascend.ops.triton import indexer_quant_cache_int8 as int8_ops
+    from vllm_ascend.worker import worker as worker_module
 
-    builder = MagicMock()
-    builder.__class__ = AscendDSAMetadataBuilder  # isinstance() passes
-    builder._device_metadata_enabled = device_metadata
+    worker, registry = _make_worker()
+    events = []
+    indexer_kernel = int8_ops._INDEXER_QUANT_CACHE_INT8_KERNEL
+
+    def register_indexer():
+        events.append("register")
+        indexer_kernel.register_warmup(
+            num_slots=1024,
+            page_size=128,
+            key_page_stride=16384,
+            scale_page_stride=128,
+        )
+
+    def warmup():
+        assert indexer_kernel in registry._registrations
+        events.append("warmup")
+
+    def capture():
+        events.append("capture")
+        return 0
+
+    indexer = MagicMock(spec=AscendSFAIndexerBackend)
+    indexer.register_k_cache_warmup.side_effect = register_indexer
+    compilation = worker.vllm_config.compilation_config
+    compilation.static_forward_context["attention"] = SimpleNamespace(impl=SimpleNamespace(indexer=indexer))
+    compilation.compile_sizes = []
+    compilation.cudagraph_capture_sizes = [1]
+    compilation.cudagraph_mode = worker_module.CUDAGraphMode.FULL_DECODE_ONLY
+    compilation.get_compile_ranges = lambda: []
+    compilation.compilation_time = 0.0
+    worker.model_config = SimpleNamespace(enforce_eager=False, seed=42)
+    worker.cache_config = SimpleNamespace(kv_cache_memory_bytes=1024)
+    worker.model_runner.capture_model = capture
+    monkeypatch.setattr(registry, "warmup", warmup)
+    monkeypatch.setattr(kw, "HAS_TRITON", True)
+    profile = SimpleNamespace(supports=lambda _: False)
+    monkeypatch.setattr(worker_module, "get_current_hardware_profile", lambda: profile)
+    monkeypatch.setattr(worker_module, "get_ascend_config", lambda: SimpleNamespace(enable_cpu_binding=False))
+    monkeypatch.setattr(worker_module, "set_random_seed", lambda _: None)
+    return worker_module.NPUWorker.compile_or_warm_up_model, worker, events
+
+
+@pytest.fixture
+def unavailable_dspark_imports(monkeypatch):
+    original_import = builtins.__import__
+    attempts = []
+
+    def count_dspark_import(name, *args, **kwargs):
+        # A cached module still counts as a dependency request.
+        if name in (DSA_MODULE, DSPARK_KERNEL_MODULE):
+            attempts.append(name)
+            raise ImportError(f"DSpark dependency unavailable: {name}")
+        return original_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", count_dspark_import)
+    return attempts
+
+
+@pytest.mark.parametrize("eager", [False, True], ids=["graph", "eager"])
+@pytest.mark.parametrize("draft_layout", ["absent", "v1-empty", "v2-nested-empty"])
+def test_worker_warmup_without_dspark_imports(worker_warmup_entry, unavailable_dspark_imports, eager, draft_layout):
+    compile_or_warm_up_model, worker, events = worker_warmup_entry
+    worker.model_config.enforce_eager = eager
+    if draft_layout == "v1-empty":
+        worker.model_runner.drafter = SimpleNamespace(draft_attn_groups=[])
+    elif draft_layout == "v2-nested-empty":
+        worker.model_runner.speculator = SimpleNamespace(attn_groups=[[], ()])
+
+    compile_or_warm_up_model(worker)
+
+    assert unavailable_dspark_imports == []
+    assert events == (["register", "warmup"] if eager else ["register", "warmup", "capture"])
+
+
+def test_worker_warmup_propagates_dspark_import_error_for_draft_group(worker_warmup_entry, unavailable_dspark_imports):
+    compile_or_warm_up_model, worker, events = worker_warmup_entry
+    worker.model_runner.drafter = SimpleNamespace(draft_attn_groups=[object()])
+
+    with pytest.raises(ImportError, match="DSpark dependency unavailable"):
+        compile_or_warm_up_model(worker)
+
+    assert unavailable_dspark_imports == [DSA_MODULE]
+    assert events == ["register"]
+
+
+@pytest.fixture
+def dspark_builder_type(monkeypatch):
+    try:
+        return importlib.import_module(DSA_MODULE).AscendDSAMetadataBuilder
+    except ImportError as error:
+        if error.name != "vllm_ascend.core.kv_cache_interface" or "AscendSlidingWindowMLASpec" not in str(error):
+            raise
+
+    # The modern KV configuration does not expose the legacy DSA spec. Use a
+    # distinct DSA type to exercise registration without importing that spec.
+    class AscendDSAMetadataBuilder:
+        pass
+
+    module = ModuleType(DSA_MODULE)
+    module.AscendDSAMetadataBuilder = AscendDSAMetadataBuilder
+    monkeypatch.setitem(sys.modules, DSA_MODULE, module)
+    return AscendDSAMetadataBuilder
+
+
+def _make_dspark_builder(builder_type):
+    """A (group, builder) pair shaped like the DSA draft groups."""
+    builder = MagicMock(spec=builder_type)
+    builder._device_metadata_enabled = True
     builder._dspark_index_width = 4608
     builder.storage_block_size = 128
-    builder.model_config.hf_config.sliding_window = 4096
-    builder.speculative_config.num_speculative_tokens = 3
+    builder.model_config = SimpleNamespace(hf_config=SimpleNamespace(sliding_window=4096))
+    builder.speculative_config = SimpleNamespace(num_speculative_tokens=3)
     group = MagicMock()
     group.get_metadata_builder.return_value = builder
     group.kv_cache_group_id = 0
     return group, builder
 
 
-@patch(
-    "vllm_ascend.ops.triton.dspark_swa_indices.register_dspark_swa_indices_warmup",
-    return_value=True,
-)
-@patch.object(kw, "HAS_TRITON", True)
-def test_dspark_walker_v2_speculator_path_registers_nested_groups(mock_register):
+def _dspark_registration(table_width):
+    return call(
+        window_size=4096,
+        block_size=128,
+        index_width=4608,
+        block_table_width=table_width,
+        num_speculative_tokens=3,
+    )
+
+
+@pytest.fixture
+def dspark_registration(monkeypatch):
+    module = importlib.import_module(DSPARK_KERNEL_MODULE)
+    register = MagicMock(return_value=True)
+    monkeypatch.setattr(module, "register_dspark_swa_indices_warmup", register)
+    return register
+
+
+def test_dspark_walker_v1_uses_adapter_and_takes_priority(dspark_builder_type, dspark_registration):
+    worker, registry = _make_worker()
+    group, _ = _make_dspark_builder(dspark_builder_type)
+    ignored_group = MagicMock()
+    worker.model_runner.drafter = SimpleNamespace(
+        draft_attn_groups=[group],
+        sliding_window=SimpleNamespace(max_window_blocks=40),
+    )
+    worker.model_runner.speculator = SimpleNamespace(attn_groups=[ignored_group])
+
+    def register(**_):
+        assert registry._active.get() is registry
+        return True
+
+    dspark_registration.side_effect = register
+    assert kw._register_dspark_swa_indices_warmup(worker) == 1
+    assert dspark_registration.call_args_list == [_dspark_registration(40)]
+    ignored_group.get_metadata_builder.assert_not_called()
+
+
+def test_dspark_walker_v2_speculator_path_registers_nested_groups(dspark_builder_type, dspark_registration):
     """The v2 runner keeps draft groups on the speculator (possibly nested);
     the walker must find them and register one key per DSA group."""
-    worker, _ = _make_worker()
-    group, _ = _make_dspark_builder()
-    nested_group, _ = _make_dspark_builder()
-    worker.model_runner.speculator = SimpleNamespace(attn_groups=[[group], nested_group])
-    block_table = MagicMock()
-    block_table.get_device_tensor.return_value.shape = [0, 1024]
-    worker.model_runner.input_batch = SimpleNamespace(block_table=[block_table])
+    worker, registry = _make_worker()
+    group, _ = _make_dspark_builder(dspark_builder_type)
+    nested_group, _ = _make_dspark_builder(dspark_builder_type)
+    nested_group.kv_cache_group_id = 1
+    worker.model_runner.speculator = SimpleNamespace(attn_groups=[[group], ([], nested_group)])
+    first_table, second_table = MagicMock(), MagicMock()
+    first_table.get_device_tensor.return_value.shape = [1, 1024]
+    second_table.get_device_tensor.return_value.shape = [1, 2048]
+    worker.model_runner.input_batch = SimpleNamespace(block_table=[first_table, second_table])
 
+    def register(**_):
+        assert registry._active.get() is registry
+        return True
+
+    dspark_registration.side_effect = register
     assert kw._register_dspark_swa_indices_warmup(worker) == 2
-    assert mock_register.call_count == 2
-    assert mock_register.call_args_list[0].kwargs["block_table_width"] == 1024
-    assert mock_register.call_args_list[0].kwargs["index_width"] == 4608
+    assert dspark_registration.call_args_list == [_dspark_registration(1024), _dspark_registration(2048)]
 
 
-@patch("vllm_ascend.ops.triton.dspark_swa_indices.register_dspark_swa_indices_warmup")
-@patch.object(kw, "HAS_TRITON", True)
-def test_dspark_walker_skips_eager_builders(mock_register):
-    """Eager-path builders compile lazily at first call; no pre-capture key."""
+@pytest.mark.parametrize("unsupported_builder", ["non-dsa", "eager", "missing-index-width"])
+def test_dspark_walker_skips_unsupported_builders(dspark_builder_type, dspark_registration, unsupported_builder):
     worker, _ = _make_worker()
-    group, _ = _make_dspark_builder(device_metadata=False)
+    group, builder = _make_dspark_builder(dspark_builder_type)
+    if unsupported_builder == "non-dsa":
+        group.get_metadata_builder.return_value = object()
+    elif unsupported_builder == "eager":
+        builder._device_metadata_enabled = False
+    else:
+        builder._dspark_index_width = None
     worker.model_runner.speculator = SimpleNamespace(attn_groups=[group])
 
     assert kw._register_dspark_swa_indices_warmup(worker) == 0
-    mock_register.assert_not_called()
+    dspark_registration.assert_not_called()
 
 
 def test_v2_initialize_kv_cache_upstream_holds_registry_window():
@@ -310,7 +464,11 @@ def test_finite_warmup_covers_every_token_count(
     assert dict(exhaustive) == registered
 
 
-def test_registration_is_scoped_deduplicated_and_allocates_nothing():
+def test_registration_is_scoped_deduplicated_and_allocates_nothing(monkeypatch):
+    device_type = AscendDeviceType.A5
+    monkeypatch.setattr(dcp_a2a, "get_current_hardware_profile", lambda: get_hardware_profile(device_type))
+    monkeypatch.setattr(dcp_a2a, "get_ascend_device_type", lambda: device_type)
+    monkeypatch.setattr(dcp_a2a, "is_950", lambda: True)
     kwargs = dict(
         dtype=torch.bfloat16,
         local_heads=8,
@@ -335,7 +493,6 @@ def test_registration_is_scoped_deduplicated_and_allocates_nothing():
             dcp_warmup.register_dcp_warmup(**kwargs)
     expected = {owner.kernel for owner in dcp_warmup._DCP_KERNELS} - {
         dcp_a2a._fused_dcp_lse_combine_kernel,
-        dcp_a2a._fused_dcp_lse_combine_rank_tiled_kernel,
         dcp_a2a._fused_dcp_lse_combine_rank_tiled_static_kernel,
     }
     assert {owner.kernel for owner in registry._registrations} == expected
