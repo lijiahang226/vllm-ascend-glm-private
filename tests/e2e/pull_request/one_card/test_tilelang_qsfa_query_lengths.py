@@ -5,18 +5,20 @@ import torch
 
 
 @pytest.mark.parametrize(
-    ("counts", "wide_cache"),
+    ("counts", "wide_cache", "topk"),
     [
-        ((1,), False),
-        ((15,), False),
-        ((1, 9, 3, 2), False),
-        ((15, 1, 4, 12, 7), False),
-        ((2,) * 51, False),
-        ((6,), True),
-        ((1, 15, 2, 15), True),
+        ((1,), False, 2048),
+        ((15,), False, 2048),
+        ((1, 9, 3, 2), False, 2048),
+        ((15, 1, 4, 12, 7), False, 2048),
+        ((2,) * 51, False, 2048),
+        ((6,), True, 2048),
+        ((1, 15, 2, 15), True, 2048),
+        ((1, 6, 2), True, 128),
+        ((1, 6, 2), True, 511),
     ],
 )
-def test_qsfa_query_lengths(counts, wide_cache):
+def test_qsfa_query_lengths(counts, wide_cache, topk):
     pytest.importorskip("torch_npu")
     if not torch.npu.is_available() or "950" not in torch.npu.get_device_name(0):
         pytest.skip("Requires Ascend 950")
@@ -60,6 +62,7 @@ def test_qsfa_query_lengths(counts, wide_cache):
         idx[:, 64:128] = 128 + torch.arange(64)
     else:
         cache, dev_table = packed.npu(), table.npu()
+    idx = idx[:, :topk]
     if rows > 1:
         idx[-1].fill_(-1)
     dev_q, dev_idx = q.npu(), idx[:, None].npu()

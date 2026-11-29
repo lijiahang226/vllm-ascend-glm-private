@@ -19,8 +19,8 @@ def _split_kernels(tokens, steps):
 
 
 @lru_cache(maxsize=64)
-def _stream_kernel(tokens, group):
-    return tilelang.compile(stream.program(2048, group, tokens), target="ascend", execution_backend="cython")
+def _stream_kernel(tokens, group, topk):
+    return tilelang.compile(stream.program(topk, group, tokens), target="ascend", execution_backend="cython")
 
 
 @lru_cache(maxsize=16)
@@ -30,10 +30,10 @@ def _repair_kernel(tokens, stable_only=False, topk=2048):
 
 class GeneralQSFA:
     def __init__(self, q, idx, tokens, counts, *, stable_only=False):
-        self.stable_only = stable_only
         rows = q.shape[0]
         self.tokens = tokens
         self.topk = idx.shape[-1]
+        self.stable_only = stable_only
         self.out = q.new_empty((rows, 64, 512))
         self.chunk_rows = MAX_LAUNCH_ROWS // tokens * tokens if tokens else MAX_LAUNCH_ROWS
         self.metadata = []
@@ -54,10 +54,10 @@ class GeneralQSFA:
 
         # For narrow launches, divide the 16 sparse KV tiles per query across
         # cores. Divisor steps make the last block finish on a tile boundary.
-        if stable_only:
+        if self.stable_only:
             self.main = _repair_kernel(tokens, True, self.topk)
             self.flags = idx.new_empty((min(rows, self.chunk_rows), 2))
-        elif rows < 32:
+        elif rows < 32 and self.topk == 2048:
             self.steps = min(16, 1 << ((rows + 1) // 2 - 1).bit_length())
             splits = 16 // self.steps
             self.main, self.merge = _split_kernels(tokens, self.steps)
@@ -68,8 +68,10 @@ class GeneralQSFA:
             self.steps = 0
             full_rows = min(rows, self.chunk_rows)
             tail_rows = rows % self.chunk_rows or full_rows
-            self.stream_kernels = {n: _stream_kernel(tokens, stream_group(n)) for n in (full_rows, tail_rows)}
-            self.merge = _repair_kernel(tokens)
+            self.stream_kernels = {
+                n: _stream_kernel(tokens, stream_group(n), self.topk) for n in (full_rows, tail_rows)
+            }
+            self.merge = None if self.topk == 128 else _repair_kernel(tokens, topk=self.topk)
             self.flags = idx.new_empty((min(rows, self.chunk_rows), 2))
 
     def __call__(self, q, kv, idx, table, lens):
@@ -95,5 +97,6 @@ class GeneralQSFA:
             else:
                 flags = self.flags[:n]
                 self.stream_kernels[n](*inputs, out, flags)
-                self.merge(*inputs, out, flags)
+                if self.merge is not None:
+                    self.merge(*inputs, out, flags)
         return self.out

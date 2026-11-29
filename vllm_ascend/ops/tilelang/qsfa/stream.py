@@ -359,6 +359,13 @@ def program(k, group, query_tokens=6):
                         for h in T.Serial(32):
                             x = T.simd.vsel(T.simd.vmuls(T.simd.vld(scores[h, 0]), 0.0625), masked, valid_lo)
                             y = T.simd.vsel(T.simd.vmuls(T.simd.vld(scores[h, 64]), 0.0625), masked, valid_hi)
+                            if chunks == 1:
+                                # A single tile contains the complete softmax row. A finite
+                                # shift also keeps fully masked rows at zero probability.
+                                peak = T.simd.vdupv(T.simd.vcmax(T.simd.vmax(x, y)))
+                                peak = T.simd.vmax(peak, T.simd.vdup(-3.4e38, "float32"))
+                                x = T.simd.vsub(x, peak)
+                                y = T.simd.vsub(y, peak)
                             px = T.simd.vexp(x)
                             py = T.simd.vexp(y)
                             mass = T.simd.vadd(T.simd.vld(partial_mass[h, 0]), T.simd.vadd(px, py))
@@ -427,20 +434,21 @@ def program(k, group, query_tokens=6):
                                     z = T.simd.vmul(T.simd.vld(addend[h, v * 64]), inv)
                                     T.simd.vsts(out[h, v * 64], T.simd.vcvt(z, "bfloat16", mask), mask, dist="PK_B32")
                         T.copy(out, Output[t3 * 64 + sid * 32 : t3 * 64 + (sid + 1) * 32, 384:512])
-                        with T.SimdVF():
-                            heads = T.simd.pset(32, "PAT_VL32")
-                            first_lane = T.simd.pset(32, "PAT_VL1")
-                            mass = T.simd.vld(sm[0])
-                            above_min = T.simd.vcmps(mass, 1.0e-10, heads, op="gt")
-                            below_max = T.simd.vcmps(mass, 1.0e12, heads, op="lt")
-                            zeros = T.simd.vdup(0, "int32")
-                            ones = T.simd.vdup(1, "int32")
-                            low_bad = T.simd.vsel(zeros, ones, above_min)
-                            bad = T.simd.vsel(low_bad, ones, below_max)
-                            T.simd.vsts(
-                                repair_flag[0], T.simd.vcmax(bad, heads), first_lane, dist="ONEPT_B32", extent=1
-                            )
-                        Flag[t3, sid] = repair_flag[0]
+                        if chunks > 1:
+                            with T.SimdVF():
+                                heads = T.simd.pset(32, "PAT_VL32")
+                                first_lane = T.simd.pset(32, "PAT_VL1")
+                                mass = T.simd.vld(sm[0])
+                                above_min = T.simd.vcmps(mass, 1.0e-10, heads, op="gt")
+                                below_max = T.simd.vcmps(mass, 1.0e12, heads, op="lt")
+                                zeros = T.simd.vdup(0, "int32")
+                                ones = T.simd.vdup(1, "int32")
+                                low_bad = T.simd.vsel(zeros, ones, above_min)
+                                bad = T.simd.vsel(low_bad, ones, below_max)
+                                T.simd.vsts(
+                                    repair_flag[0], T.simd.vcmax(bad, heads), first_lane, dist="ONEPT_B32", extent=1
+                                )
+                            Flag[t3, sid] = repair_flag[0]
 
     return short_attention
 

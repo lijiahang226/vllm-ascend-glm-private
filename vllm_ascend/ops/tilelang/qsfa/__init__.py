@@ -106,7 +106,7 @@ class QSFA:
         self.padded_table = None
         self.table_width = 0
         if self.topk <= 512:
-            self.op = GeneralQSFA(q, idx, tokens, counts, stable_only=True)
+            self.op = GeneralQSFA(q, idx, tokens, counts, stable_only=kernel_topk not in (128, 512))
         elif not prefill and tokens == 6 and self.batch <= len(_SCHEDULES):
             self.op = _SCHEDULES[self.batch - 1](q, idx, stats)
         else:
