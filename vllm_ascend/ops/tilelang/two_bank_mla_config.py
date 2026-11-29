@@ -42,6 +42,7 @@ def select_split_count(tokens: int, heads: int, topk: int, window: int, packed: 
 
 
 DIRECT_FP8_PAGE_SIZE = 128
+DIRECT_FP8_MIN_TOKENS = 2
 DIRECT_FP8_QUANT_BLOCK = 128
 DIRECT_FP8_ROW_BYTES = 656
 DIRECT_FP8_TOPK = 2048

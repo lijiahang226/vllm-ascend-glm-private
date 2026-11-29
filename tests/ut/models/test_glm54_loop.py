@@ -692,13 +692,14 @@ def test_tilelang_empty_input_requires_no_compiler_or_device():
 
 
 @pytest.mark.parametrize("padding_request", [False, True])
+@pytest.mark.parametrize("tokens", [2, 31, 32])
 @pytest.mark.parametrize("heads,storage_dtype", [(64, torch.float8_e4m3fn), (8, torch.float8_e4m3fn), (64, torch.int8)])
-def test_tilelang_masks_pcp_graph_padding_with_zero_positions(padding_request, heads, storage_dtype):
+def test_tilelang_masks_pcp_graph_padding_with_zero_positions(padding_request, tokens, heads, storage_dtype):
     pytest.importorskip("torch_npu")
     if not torch.npu.is_available():
         pytest.skip("requires an Ascend NPU")
     pytest.importorskip("tilelang")
-    query = torch.zeros(32, heads, 512, device="npu", dtype=torch.bfloat16)
+    query = torch.zeros(tokens, heads, 512, device="npu", dtype=torch.bfloat16)
     rope = query[:, :, :64].contiguous()
     scales = torch.ones(1, 128, 1, 4, device="npu", dtype=torch.float32)
     key_rope = torch.zeros(1, 128, 1, 64, device="npu", dtype=torch.bfloat16)
@@ -712,11 +713,11 @@ def test_tilelang_masks_pcp_graph_padding_with_zero_positions(padding_request, h
         )
 
     global_cache, local_cache = bank(1), bank(2)
-    indices = torch.zeros(32, 1, 2048, device="npu", dtype=torch.int32)
-    starts = torch.tensor([0, 1, 32] if padding_request else [0, 1], device="npu", dtype=torch.int32)
+    indices = torch.zeros(tokens, 1, 2048, device="npu", dtype=torch.int32)
+    starts = torch.tensor([0, 1, tokens] if padding_request else [0, 1], device="npu", dtype=torch.int32)
     lengths = torch.tensor([1, 0] if padding_request else [1], device="npu", dtype=torch.int32)
     table = torch.zeros(lengths.numel(), 1, device="npu", dtype=torch.int32)
-    positions = torch.zeros(32, device="npu", dtype=torch.int64)
+    positions = torch.zeros(tokens, device="npu", dtype=torch.int64)
 
     def attend():
         return two_bank_mla_tilelang(
@@ -741,8 +742,8 @@ def test_tilelang_masks_pcp_graph_padding_with_zero_positions(padding_request, h
     with torch.npu.graph(graph):
         output = attend()
     if padding_request:
-        lengths[1] = 31
-        positions[1:] = torch.arange(31, device="npu")
+        lengths[1] = tokens - 1
+        positions[1:] = torch.arange(tokens - 1, device="npu")
         window_count = (positions.float() + 1)[:, None, None]
         expected = ((2048 + 2 * window_count) / (2048 + window_count)).to(query.dtype).expand_as(query)
         graph.replay()
