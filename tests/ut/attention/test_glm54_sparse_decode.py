@@ -77,6 +77,61 @@ def test_decode_shape_checks_ragged_offsets():
     assert get_decode_query_lengths(replace(ragged, num_input_tokens=32)) is None
 
 
+def test_short_prefill_requires_pure_causal_geometry_and_safe_host_bound():
+    source = replace(
+        _metadata(1024, 1536, batch=1),
+        attn_state=AscendAttentionState.ChunkedPrefill,
+        is_prefilling=torch.tensor([True]),
+    )
+    assert dispatch.get_short_qli_prefill_shape(source) == (1024, 1536)
+    assert dispatch.get_short_qli_prefill_shape(
+        replace(source, attn_state=AscendAttentionState.PrefillNoCache, seq_lens_cpu=torch.tensor([1024]))
+    ) == (1024, 1024)
+    optimistic = replace(source, seq_lens_cpu_is_exact=False, seq_lens_cpu=torch.tensor([8192]))
+    assert dispatch.get_short_qli_prefill_shape(optimistic) == (1024, 1536)
+    assert dispatch.get_short_qli_prefill_shape(replace(optimistic, seq_lens_cpu=None)) == (1024, 1536)
+    for upper in (None, torch.tensor([2048]), torch.tensor([1023])):
+        assert dispatch.get_short_qli_prefill_shape(replace(optimistic, seq_lens_cpu_upper_bound=upper)) is None
+    for changes in (
+        {"attn_state": AscendAttentionState.DecodeOnly},
+        {"is_prefilling": torch.tensor([False])},
+        {"is_prefilling": None},
+        {"seq_lens_cpu": torch.tensor([1023])},
+        {"seq_lens_cpu": torch.tensor([2048])},
+        {"num_input_tokens": 1025},
+        {"num_reqs": 2},
+        {"query_start_loc_cpu": torch.tensor([1, 1024])},
+        {"causal": False},
+    ):
+        assert dispatch.get_short_qli_prefill_shape(replace(source, **changes)) is None
+
+
+def test_short_prefill_reads_updated_device_length_at_same_address(monkeypatch):
+    def materialize(length, rows):
+        positions = torch.arange(2048).expand(rows, -1)
+        valid = positions < (length[0] - rows + 1 + torch.arange(rows))[:, None]
+        return torch.where(valid, positions, -1).to(torch.int32).unsqueeze(1)
+
+    kernel = Mock(side_effect=materialize)
+    module = ModuleType("short_prefill")
+    module.short_prefill_indices = kernel
+    monkeypatch.setitem(sys.modules, "vllm_ascend.ops.tilelang.qli.short_prefill", module)
+    monkeypatch.setattr(dispatch, "_is_eager_npu", lambda unused: True)
+    hidden = torch.empty((4, 16))
+    length = torch.tensor([7], dtype=torch.int32)
+    table = torch.zeros((1, 1), dtype=torch.int32)
+    first = dispatch.try_short_qli_prefill(hidden, length, table, (4, 9))
+    length.fill_(8)
+    second = dispatch.try_short_qli_prefill(hidden, length.view(1), table, (4, 9))
+    assert first[0, 0, 4] == -1 and second[0, 0, 4] == 4
+    assert dispatch.try_short_qli_prefill(hidden, length, table, (4, 129)) is None
+    assert dispatch.try_short_qli_prefill(hidden, length.long(), table, (4, 9)) is None
+    assert dispatch.try_short_qli_prefill(hidden, length, table, (4, 2048)) is None
+    monkeypatch.setattr(dispatch, "_is_eager_npu", lambda unused: False)
+    assert dispatch.try_short_qli_prefill(hidden, length, table, (4, 9)) is None
+    assert kernel.call_count == 2
+
+
 def test_qsfa_rejects_page_table_overflow():
     metadata = _metadata(6, 131072)
     assert qsfa_fits_page_table(metadata, table_width=1024)

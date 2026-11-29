@@ -50,8 +50,10 @@ from vllm_ascend.attention.context_parallel.sharded_indexer import use_local_top
 from vllm_ascend.attention.glm54_sparse_decode import (
     QueryLengths,
     get_qli_decode_shape,
+    get_short_qli_prefill_shape,
     supports_glm54_sparse_decode,
     try_qli,
+    try_short_qli_prefill,
 )
 from vllm_ascend.attention.utils import (
     has_requests_to_run_as_prefill,
@@ -248,6 +250,7 @@ class AscendSFAIndexerMetadata:
     qli_metadata_group_id: int | None = None
     qli_inputs: QLIMetadata | None = None
     tilelang_qli_shape: tuple[int, QueryLengths] | None = None
+    short_qli_prefill_shape: tuple[int, int] | None = None
     # Temporary full-history read addresses; persistent cache writes stay sharded.
     kv_gather_block_ids: torch.Tensor | None = None
 
@@ -1030,7 +1033,26 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         inputs."""
         cos = indexer_metadata.cos
         sin = indexer_metadata.sin
-        q_stream, fuse_cache, fuse_store = self._select_execution_paths(k_hidden_states, indexer_metadata, compute_topk)
+        short_indices = None
+        short_shape = getattr(indexer_metadata, "short_qli_prefill_shape", None)
+        if (
+            compute_topk
+            and isinstance(short_shape, tuple)
+            and self.enable_sparse_li_c8
+            and not self.enable_sparse_li_c4
+            and self.c8_k_cache_dtype == torch.float8_e4m3fn
+            and self.n_head == 32
+            and self.head_dim == 128
+            and self.topk_tokens == 2048
+            and indexer_metadata.kv_gather_block_ids is None
+            and indexer_metadata.topk_selector is None
+        ):
+            short_indices = try_short_qli_prefill(
+                hidden_states, indexer_metadata.actual_seq_lengths_key, indexer_metadata.block_table, short_shape
+            )
+        q_stream, fuse_cache, fuse_store = self._select_execution_paths(
+            k_hidden_states, indexer_metadata, compute_topk and short_indices is None
+        )
         q_result = None
         if q_stream is not None:
             q_result, k_li, k_li_scale, indexer_weights = self._forward_qk(
@@ -1066,8 +1088,8 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
             )
         else:
             self.write_cache(k_li, k_li_scale, slot_mapping, indexer_metadata.cache_scatter_indices)
-        if not compute_topk:
-            return None
+        if not compute_topk or short_indices is not None:
+            return short_indices
 
         kv_cache = self.k_cache.kv_cache
         handles = []
@@ -1908,6 +1930,9 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
             qli_dcp_args=qli_dcp_args,
             query_start_loc=query_start_loc,
             kv_gather_block_ids=kv_gather_block_ids,
+            short_qli_prefill_shape=(
+                get_short_qli_prefill_shape(common_attn_metadata) if getattr(self, "_use_tilelang_qli", False) else None
+            ),
             tilelang_qli_shape=(
                 get_qli_decode_shape(common_attn_metadata) if getattr(self, "_use_tilelang_qli", False) else None
             ),

@@ -150,6 +150,70 @@ def get_qli_decode_shape(metadata: "AscendCommonAttentionMetadata") -> tuple[int
     return None
 
 
+def get_short_qli_prefill_shape(metadata: "AscendCommonAttentionMetadata") -> tuple[int, int] | None:
+    """Return the request's row count and a host-proven upper bound on its KV length."""
+    if (
+        metadata.num_reqs != 1
+        or metadata.attn_state
+        not in (
+            AscendAttentionState.PrefillNoCache,
+            AscendAttentionState.PrefillCacheHit,
+            AscendAttentionState.ChunkedPrefill,
+        )
+        or metadata.causal is not True
+        or metadata.num_input_tokens != metadata.num_actual_tokens
+    ):
+        return None
+    if (
+        metadata.is_prefilling is None
+        or metadata.is_prefilling.device.type != "cpu"
+        or metadata.is_prefilling.numel() == 0
+        or not bool(metadata.is_prefilling[0])
+    ):
+        return None
+    rows = metadata.num_actual_tokens
+    starts = metadata.query_start_loc_cpu[:2]
+    if starts.device.type != "cpu" or starts.shape != (2,) or int(starts[0]) != 0 or int(starts[1]) != rows:
+        return None
+    bound = (
+        metadata.seq_lens_cpu
+        if metadata.seq_lens_cpu_is_exact and metadata.seq_lens_cpu is not None
+        else metadata.seq_lens_cpu_upper_bound
+    )
+    if bound is None or bound.device.type != "cpu" or bound.ndim != 1 or not bound.numel():
+        return None
+    length_bound = int(bound[0])
+    return (rows, length_bound) if 0 < rows <= length_bound < TOPK else None
+
+
+def try_short_qli_prefill(
+    hidden: torch.Tensor,
+    sequence_length: torch.Tensor | None,
+    page_table: torch.Tensor,
+    shape: tuple[int, int],
+) -> torch.Tensor | None:
+    rows, length_bound = shape
+    if (
+        not 0 < rows <= length_bound < TOPK
+        or hidden.shape[0] != rows
+        or sequence_length is None
+        or sequence_length.shape != (1,)
+        or sequence_length.dtype != torch.int32
+        or sequence_length.device != hidden.device
+        or page_table.ndim != 2
+        or page_table.shape[0] != 1
+        or page_table.shape[1] * PAGE_SIZE < length_bound
+        or page_table.dtype != torch.int32
+        or page_table.device != hidden.device
+        or not _is_eager_npu(hidden)
+    ):
+        return None
+    from vllm_ascend.ops.tilelang.qli.short_prefill import short_prefill_indices
+
+    # The length buffer can be refilled in place with the same host bound.
+    return short_prefill_indices(sequence_length, rows)
+
+
 class _SparseDecodeWorkspace:
     def __init__(self) -> None:
         self.qsfa: QSFA | None = None

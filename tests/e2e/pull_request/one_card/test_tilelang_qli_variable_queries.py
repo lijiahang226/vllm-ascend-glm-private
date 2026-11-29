@@ -80,8 +80,7 @@ def test_tilelang_qli_variable_queries(length, lengths, capacity, weight_dtype, 
 @pytest.mark.parametrize("counts", [(5, 5), tuple(range(1, 16)) * 4], ids=["uniform", "chunked-ragged"])
 def test_tilelang_qli_matches_ascend_c_with_bf16_weights(native_version, counts):
     torch_npu = _require_950()
-    if native_version == "v2":
-        ops = pytest.importorskip("cann_ops_transformer.ops")
+    ops = pytest.importorskip("cann_ops_transformer.ops") if native_version == "v2" else None
     from vllm_ascend.ops.tilelang.qli import Indexer
 
     length, topk = 16384, 2048
@@ -109,7 +108,27 @@ def test_tilelang_qli_matches_ascend_c_with_bf16_weights(native_version, counts)
     tile = Indexer(batch, length)(q, k, qs, w, device_ks, device_table, query_lengths=counts).cpu()
     offsets = torch.tensor([0, *counts], dtype=torch.int32).cumsum(0, dtype=torch.int32).to(q.device)
     lengths = torch.full((batch,), length, dtype=torch.int32, device=q.device)
-    if native_version == "v1":
+    native = _raw_qli_reference(torch_npu, ops, q, k, w, qs, device_ks, offsets, lengths, device_table, topk)
+    native = native.cpu()
+    assert tile.shape == native.shape == (rows, 1, topk)
+    row = 0
+    for request, tokens in enumerate(counts):
+        ordered = ks.view(pages, 128)[table[request].long()].flatten()
+        for position in range(tokens):
+            limit = length - tokens + position + 1
+            scores = ordered[:limit]
+            scores = -scores if row % 2 else scores
+            expected = scores.topk(topk).values
+            for indices in (tile[row, 0].long(), native[row, 0].long()):
+                assert indices.unique().numel() == topk
+                assert indices.min() >= 0 and indices.max() < limit
+                # The two implementations may choose different logical tokens inside a score tie.
+                assert torch.equal(scores[indices].sort(descending=True).values, expected)
+            row += 1
+
+
+def _raw_qli_reference(torch_npu, ops, q, k, w, qs, device_ks, offsets, lengths, device_table, topk):
+    if ops is None:
         native = torch_npu.npu_quant_lightning_indexer(
             q,
             k,
@@ -135,7 +154,7 @@ def test_tilelang_qli_matches_ascend_c_with_bf16_weights(native_version, counts)
             quant_mode=1,
             cu_seqlens_q=offsets,
             seqused_k=lengths,
-            batch_size=batch,
+            batch_size=lengths.numel(),
             max_seqlen_q=-1,
             max_seqlen_k=-1,
             layout_q="TND",
@@ -162,19 +181,61 @@ def test_tilelang_qli_matches_ascend_c_with_bf16_weights(native_version, counts)
             cmp_ratio=1,
             return_value=0,
         )[0]
-    native = native.cpu()
-    assert tile.shape == native.shape == (rows, 1, topk)
-    row = 0
-    for request, tokens in enumerate(counts):
-        ordered = ks.view(pages, 128)[table[request].long()].flatten()
-        for position in range(tokens):
-            limit = length - tokens + position + 1
-            scores = ordered[:limit]
-            scores = -scores if row % 2 else scores
-            expected = scores.topk(topk).values
-            for indices in (tile[row, 0].long(), native[row, 0].long()):
-                assert indices.unique().numel() == topk
-                assert indices.min() >= 0 and indices.max() < limit
-                # The two implementations may choose different logical tokens inside a score tie.
-                assert torch.equal(scores[indices].sort(descending=True).values, expected)
-            row += 1
+    return native[0] if isinstance(native, (tuple, list)) else native
+
+
+@pytest.mark.parametrize("rows", [6, 512, 1024])
+@pytest.mark.parametrize("native_version", ["v1", "v2"])
+def test_tilelang_short_qli_prefill_updates_device_length(rows, native_version):
+    torch_npu = _require_950()
+    ops = pytest.importorskip("cann_ops_transformer.ops") if native_version == "v2" else None
+    from vllm.forward_context import ForwardContext, override_forward_context
+
+    from vllm_ascend.attention.attention_v1 import AscendAttentionState
+    from vllm_ascend.attention.glm54_sparse_decode import get_short_qli_prefill_shape, try_short_qli_prefill
+    from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
+
+    upper, topk = rows + 128, 2048
+    pages = (upper + 127) // 128
+    rng = torch.Generator().manual_seed(193)
+    q = torch.randn(rows, 32, 128, generator=rng).to(torch.float8_e4m3fn).npu()
+    k = torch.randn(pages, 128, 1, 128, generator=rng).to(q.dtype).npu()
+    w = torch.randn(rows, 32, generator=rng).bfloat16().npu()
+    qs = (0.1 + torch.rand(rows, 32, generator=rng)).npu()
+    ks = (0.1 + torch.rand(pages, 128, 1, generator=rng)).npu()
+    offsets_cpu = torch.tensor([0, rows], dtype=torch.int32)
+    offsets = offsets_cpu.npu()
+    table = torch.randperm(pages, generator=rng).int().view(1, -1).npu()
+    length = torch.empty((1,), dtype=torch.int32, device=q.device)
+    common = AscendCommonAttentionMetadata(
+        query_start_loc=offsets,
+        query_start_loc_cpu=offsets_cpu,
+        seq_lens=length,
+        seq_lens_cpu=None,
+        seq_lens_cpu_is_exact=False,
+        seq_lens_cpu_upper_bound=torch.tensor([upper], dtype=torch.int32),
+        num_reqs=1,
+        num_actual_tokens=rows,
+        num_input_tokens=rows,
+        max_query_len=rows,
+        max_seq_len=upper,
+        block_table_tensor=table,
+        slot_mapping=torch.arange(rows, device=q.device, dtype=torch.int64),
+        is_prefilling=torch.tensor([True]),
+        causal=True,
+        attn_state=AscendAttentionState.ChunkedPrefill,
+    )
+    shape = get_short_qli_prefill_shape(common)
+    assert shape == (rows, upper)
+    context = ForwardContext(no_compile_layers={}, attn_metadata={}, slot_mapping={}, additional_kwargs={})
+    with override_forward_context(context):
+        for actual in (rows + 125, rows):
+            length.fill_(actual)
+            out = try_short_qli_prefill(q, length, table, shape)
+            assert out is not None and out.shape == (rows, 1, topk) and out.dtype == torch.int32
+            ref = _raw_qli_reference(torch_npu, ops, q, k, w, qs, ks, offsets, length, table, topk)
+            torch.testing.assert_close(out, ref, atol=0, rtol=0)
+            col = torch.arange(topk, dtype=torch.int32)
+            visible = torch.arange(rows, dtype=torch.int32) + actual - rows + 1
+            expected = torch.where(col[None, :] < visible[:, None], col, -1)
+            torch.testing.assert_close(out[:, 0].cpu(), expected, atol=0, rtol=0)

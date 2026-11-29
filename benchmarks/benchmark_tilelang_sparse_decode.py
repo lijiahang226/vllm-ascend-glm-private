@@ -110,7 +110,7 @@ def qsfa_inputs(rng, counts, length, pages, table, query_lengths, backend, topk,
     return run, useful_flops, logical_bytes
 
 
-def qli_inputs(counts, length, pages, table, query_lengths, backend, weight_dtype):
+def qli_inputs(counts, length, pages, table, query_lengths, backend, weight_dtype, *, prefill=False):
     import torch
 
     rows = sum(counts)
@@ -124,7 +124,14 @@ def qli_inputs(counts, length, pages, table, query_lengths, backend, weight_dtyp
     pairs = sum(n * (2 * length - n + 1) // 2 for n in counts)
     logical_bytes = len(counts) * length * 132 + rows * (32 * (128 + 4 + weights.element_size()) + 2048 * 4)
 
-    if backend == "tilelang":
+    if prefill and backend == "tilelang":
+        from vllm_ascend.ops.tilelang.qli.short_prefill import short_prefill_indices
+
+        lengths = torch.tensor([length], device=query.device, dtype=torch.int32)
+
+        def run():
+            return short_prefill_indices(lengths, rows)
+    elif backend == "tilelang":
         from vllm_ascend.ops.tilelang.qli import Indexer
 
         op = Indexer(len(counts), length, query_tokens=counts[0])
@@ -197,6 +204,10 @@ def qli_inputs(counts, length, pages, table, query_lengths, backend, weight_dtyp
                     return_value=0,
                 )[0]
 
+    if prefill:
+        # Every causal key fits. The logical work is to materialize the INT32
+        # result. Use the same output-only byte count for all three backends.
+        return run, 0, rows * 2048 * 4
     return run, pairs * 2 * 32 * 128, logical_bytes
 
 
@@ -234,8 +245,6 @@ def main():
     if not 1 <= args.batch <= 10000 or args.samples < 1 or args.seed < 0:
         parser.error("Expected batch 1..10000, positive sample count and nonnegative seed")
     prefill = args.phase == "prefill"
-    if prefill and args.op != "qsfa":
-        parser.error("This benchmark supports prefill for QSFA")
     if args.tokens == "mixed":
         if prefill:
             parser.error("Prefill requires a uniform query length")
@@ -251,6 +260,9 @@ def main():
         max_tokens = min(args.batch, 15) if args.tokens == "mixed" else int(args.tokens)
         if args.kv < max_tokens:
             parser.error("The KV length must cover every query in the request")
+    elif prefill:
+        if args.batch != 1 or not int(args.tokens) <= args.kv < 2048:
+            parser.error("Short QLI prefill requires one request and query_tokens <= KV length < 2048")
     elif args.kv not in (16384, 921600):
         parser.error("QLI supports 16384 or 921600 KV tokens")
     if not 1 <= args.topk <= 2048 or (args.op == "qli" and args.topk != 2048):
@@ -282,11 +294,16 @@ def main():
         run, flops, nbytes = qsfa_inputs(rng, *inputs, args.backend, args.topk, prefill=prefill)
         peak_flops_per_us = 432e6
     else:
-        run, flops, nbytes = qli_inputs(*inputs, args.backend, args.weight_dtype)
+        run, flops, nbytes = qli_inputs(*inputs, args.backend, args.weight_dtype, prefill=prefill)
         peak_flops_per_us = 865e6
     for _ in range(3):
         result = run()
-    if args.op == "qli":
+    if args.op == "qli" and prefill:
+        ids = torch.arange(2048)
+        limits = torch.arange(args.kv - counts[0] + 1, args.kv + 1)
+        reference = torch.where(ids < limits[:, None], ids, -1).int()
+        torch.testing.assert_close(result.cpu(), reference[:, None, :], rtol=0, atol=0)
+    elif args.op == "qli":
         first = result[0, 0].cpu()
         assert first.unique().numel() == 2048 and first.min() >= 0 and first.max() < args.kv - counts[0] + 1
     else:

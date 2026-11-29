@@ -26,8 +26,9 @@ The BF16 query is shaped `[T, 64, 576]`. The INT32 sparse indices are shaped `[T
 logical token positions, with 1 to 2,048 indices per query. The INT32 page table has one row per request
 and 1 to 1,024 columns, with 128 tokens per page. The INT32 length vector is shaped `[B]`.
 Each row must cover the declared KV length for that request. The tuned workload uses 131,072 KV tokens per request.
-For up to 512 indices the operator rounds the sparse width up to a 128-token tile and runs a single stable
-softmax pass. This avoids loading and processing the remaining tiles of a 2,048-index row.
+For up to 512 indices the operator rounds the width up to a multiple of 128. A 128-slot tile computes
+the per-head maximum and completes softmax in one kernel. A 512-slot row streams four tiles and checks for
+heads that need stable recomputation. The 256- and 384-slot paths retain the stable-softmax schedule.
 
 The FP8 E4M3FN cache is shaped `[pages, 128, 1, 656]`. Each token stores 512 FP8 latent bytes, 64 BF16 rotary
 components, then four FP32 dequantization scales (one per 128 latent components). Attention uses a softmax scale
@@ -64,6 +65,11 @@ chunks with at least 2,048 cached tokens per request, physical K=2,048, and a un
 or 512 new tokens. The scheduler checks the cached prefix on the host. The kernel uses the live device KV lengths
 to compute each query's causal boundary. With speculation enabled the route requires exact host lengths.
 QSFA uses the existing backend selection for initial prompts, mixed prefill/decode batches, graph execution and other layouts.
+
+The QLI switch also handles pure causal prefill for one request when the host can establish that the final KV length
+is below 2,048. Every visible key fits in the output. The kernel reads the current device length and writes the
+ascending logical indices followed by -1. The indexer still updates its K cache. Longer prompts use the existing
+selection backend.
 The standalone QSFA constructor accepts `prefill=True` for uniform chunks of up to 4,096 new tokens.
 
 ## Compare with Ascend C
@@ -76,6 +82,7 @@ python benchmarks/benchmark_tilelang_sparse_decode.py qli 15 mixed 16384 out_v1 
 python benchmarks/benchmark_tilelang_sparse_decode.py qli 15 mixed 16384 out_v2 --weight-dtype bfloat16 --backend ascend-c-v2
 python benchmarks/benchmark_tilelang_sparse_decode.py qsfa 1 256 4352 out_chunk --phase prefill
 python benchmarks/benchmark_tilelang_sparse_decode.py qsfa 1 256 4352 out_chunk_native --phase prefill --backend ascend-c-v1
+python benchmarks/benchmark_tilelang_sparse_decode.py qli 1 1024 1024 out_prompt --phase prefill --weight-dtype bfloat16
 ```
 
 For QSFA, specify the total KV length including new tokens, up to 131,072, and either `tilelang` or `ascend-c-v1`.
