@@ -110,6 +110,20 @@ def test_decode_graph_with_mtp_and_c8_cache_is_accepted(dp_size, cache_dtype, en
     assert validate_glm54_config(value) == LoopConfig(2, 4, 128)
 
 
+@pytest.mark.parametrize("breakable", [True, False])
+def test_full_and_piecewise_requires_breakable_graphs(breakable):
+    value = config()
+    value.model_config.enforce_eager = False
+    value.compilation_config.cudagraph_mode = CUDAGraphMode.FULL_AND_PIECEWISE
+    value.compilation_config.use_breakable_cudagraph = breakable
+
+    if breakable:
+        assert validate_glm54_config(value) == LoopConfig(2, 4, 128)
+    else:
+        with pytest.raises(ValueError, match="Breakable FULL_AND_PIECEWISE"):
+            validate_glm54_config(value)
+
+
 def test_moe_dispatcher_tracks_invocations_without_duplicating_physical_layers():
     names = [f"model.layers.{index}.mlp.experts" for index in range(1, 6)]
     compilation = SimpleNamespace(static_all_moe_layers=["other.model.layers.0.mlp.experts", *names])

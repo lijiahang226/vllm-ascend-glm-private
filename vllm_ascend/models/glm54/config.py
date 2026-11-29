@@ -5,6 +5,7 @@ from dataclasses import dataclass
 
 import torch
 from transformers import PretrainedConfig
+from vllm.compilation.breakable_cudagraph import is_breakable_cudagraph_enabled
 from vllm.config import CUDAGraphMode
 from vllm.model_executor.models.config import VerifyAndUpdateConfig
 from vllm.transformers_utils.model_arch_config_convertor import ModelArchConfigConvertorBase
@@ -163,8 +164,12 @@ def validate_glm54_config(vllm_config):
         raise ValueError("GLM-5.4 currently requires DCP=1 with PCP")
     if config.num_attention_heads % parallel.tensor_parallel_size:
         raise ValueError("GLM-5.4 attention heads must be divisible by TP size")
-    if not model.enforce_eager and vllm_config.compilation_config.cudagraph_mode != CUDAGraphMode.FULL_DECODE_ONLY:
-        raise ValueError("GLM-5.4 supports eager and FULL_DECODE_ONLY execution")
+    compilation = vllm_config.compilation_config
+    if not model.enforce_eager and compilation.cudagraph_mode != CUDAGraphMode.FULL_DECODE_ONLY:
+        if compilation.cudagraph_mode != CUDAGraphMode.FULL_AND_PIECEWISE or not is_breakable_cudagraph_enabled(
+            compilation
+        ):
+            raise ValueError("GLM-5.4 supports eager, FULL_DECODE_ONLY, and Breakable FULL_AND_PIECEWISE")
     quant = vllm_config.quant_config
     if quant is not None and getattr(quant, "get_name", lambda: "")() not in ("fp8", "ascend"):
         raise ValueError("GLM-5.4 supports native FP8 or Ascend quantization")

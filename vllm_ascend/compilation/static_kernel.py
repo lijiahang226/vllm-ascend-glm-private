@@ -25,6 +25,7 @@ STATIC_KERNEL_BLACKLIST = (
     "TransposeQuantBatchMatMul",  # dsv4 950
     "QuantLightningIndexer",  # glm5.2 950
     "PoolKeyIndexer",  # glm5.3-flash
+    "RepeatInterleave",  # GLM-5.4 on Ascend 950: CANN tiling description collection crashes
 )
 
 

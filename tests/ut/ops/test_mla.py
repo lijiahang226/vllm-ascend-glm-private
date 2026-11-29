@@ -14,7 +14,7 @@ from vllm_ascend.attention.indexer import (
     AscendSFAIndexerMetadata,
 )
 from vllm_ascend.attention.sfa_v1 import PreprocessType
-from vllm_ascend.ops.mla import AscendMultiHeadLatentAttention, IndexerWrapper
+from vllm_ascend.ops.mla import AscendMultiHeadLatentAttention, IndexerWrapper, mla_forward
 
 
 class TestAscendSFAIndexerBackend(TestBase):
@@ -595,6 +595,35 @@ class TestAscendMultiHeadLatentAttention(TestBase):
         attn.compact_lim_topk_metadata(indices)
 
         mock_impl.compact_lim_topk_metadata.assert_called_once_with(indices)
+
+    def test_deferred_mla_forward_uses_explicit_position_rope(self):
+        attn = AscendMultiHeadLatentAttention.__new__(AscendMultiHeadLatentAttention)
+        nn.Module.__init__(attn)
+        attn.hidden_size = 4
+        attn.output_token_shard_size = 1
+        attn.prefix = "mla"
+        cos = torch.rand(2, 4)
+        sin = torch.rand(2, 4)
+        impl = SimpleNamespace(position_rope=(cos, sin))
+        attn.mla_attn = SimpleNamespace(impl=impl, layer_name="attention", kv_cache=None)
+        hidden = torch.rand(2, 4)
+        context = SimpleNamespace(no_compile_layers={attn.prefix: attn}, attn_metadata={"attention": object()})
+
+        def forward(layer_name, hidden_states, kv_cache, attn_metadata, out):
+            self.assertIs(impl.position_rope[0], cos)
+            self.assertIs(impl.position_rope[1], sin)
+            out.copy_(hidden_states)
+
+        impl.forward = forward
+        with patch("torch.ops.vllm.mla_forward") as custom_op:
+            out = attn(torch.arange(2), hidden)
+
+        impl.position_rope = None
+        with patch("vllm_ascend.ops.mla.get_forward_context", return_value=context):
+            mla_forward(*custom_op.call_args.args)
+
+        torch.testing.assert_close(out, hidden)
+        self.assertIsNone(impl.position_rope)
 
     @patch("vllm_ascend.ops.mla.get_current_vllm_config")
     @patch("vllm_ascend.ops.mla.get_tensor_model_parallel_world_size")

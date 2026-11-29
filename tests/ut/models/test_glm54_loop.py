@@ -70,6 +70,25 @@ def test_cann_window_uses_own_pages_and_masks_graph_padding(monkeypatch, packed)
     assert torch.isneginf(lse[3]).all()
 
 
+def test_two_bank_mla_skips_empty_requests_between_live_queries():
+    query = torch.zeros(3, 1, 2)
+    latent = torch.tensor([2.0, 99.0, 7.0]).view(3, 1, 1, 1).expand(3, 4, 1, 2)
+    cache = (latent, torch.zeros_like(latent))
+    output = two_bank_mla(
+        query,
+        query,
+        cache,
+        cache,
+        torch.full((3, 1), -1, dtype=torch.int32),
+        torch.arange(3, dtype=torch.int32).view(3, 1),
+        torch.tensor([0, 2, 2, 3], dtype=torch.int32),
+        torch.tensor([2, 0, 3], dtype=torch.int32),
+        2,
+        1.0,
+    )
+    torch.testing.assert_close(output[:, 0, 0], torch.tensor([2.0, 2.0, 7.0]))
+
+
 def test_later_slot_dispatches_with_source_bank_and_its_own_metadata(monkeypatch):
     impl = AscendSFAImpl.__new__(AscendSFAImpl)
     impl._parallel_o_proj = None

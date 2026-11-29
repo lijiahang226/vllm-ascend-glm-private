@@ -298,7 +298,12 @@ class AscendMultiHeadLatentAttention(MultiHeadLatentAttentionWrapper):
         num_output_tokens = (hidden_states.shape[0] + self.output_token_shard_size - 1) // self.output_token_shard_size
         output = torch.empty((num_output_tokens, hidden_dim), dtype=hidden_states.dtype, device=hidden_states.device)
 
-        torch.ops.vllm.mla_forward(hidden_states, output, self.prefix)
+        position_rope = getattr(self.mla_attn.impl, "position_rope", None)
+        if position_rope is None:
+            torch.ops.vllm.mla_forward(hidden_states, output, self.prefix)
+        else:
+            # A Breakable eager segment runs after the model has cleared its RoPE state.
+            torch.ops.vllm.mla_forward(hidden_states, output, self.prefix, *position_rope)
         output = output.view(-1, hidden_dim)
         return output
 
@@ -308,6 +313,8 @@ def mla_forward(
     hidden_states: torch.Tensor,
     output: torch.Tensor,
     layer_name: str,
+    rope_cos: torch.Tensor | None = None,
+    rope_sin: torch.Tensor | None = None,
 ) -> None:
     forward_context: ForwardContext = get_forward_context()
     self = forward_context.no_compile_layers[layer_name]
@@ -316,14 +323,26 @@ def mla_forward(
     else:
         attn_metadata = forward_context.attn_metadata
     kv_cache = self.mla_attn.kv_cache
-    self.mla_attn.impl.forward(self.mla_attn.layer_name, hidden_states, kv_cache, attn_metadata, output)
-    return
+    impl = self.mla_attn.impl
+    if rope_cos is None:
+        impl.forward(self.mla_attn.layer_name, hidden_states, kv_cache, attn_metadata, output)
+        return
+
+    assert rope_sin is not None
+    previous_rope = impl.position_rope
+    impl.position_rope = (rope_cos, rope_sin)
+    try:
+        impl.forward(self.mla_attn.layer_name, hidden_states, kv_cache, attn_metadata, output)
+    finally:
+        impl.position_rope = previous_rope
 
 
 def mla_forward_fake(
     hidden_states: torch.Tensor,
     output: torch.Tensor,
     layer_name: str,
+    rope_cos: torch.Tensor | None = None,
+    rope_sin: torch.Tensor | None = None,
 ) -> None:
     return
 

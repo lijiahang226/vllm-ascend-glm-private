@@ -194,16 +194,12 @@ def two_bank_mla(
     num_tokens = q_latent.shape[0]
     if num_tokens == 0:
         return torch.empty_like(q_latent)
-    query_lens = query_start_loc[1:] - query_start_loc[:-1]
-    request_ids = torch.repeat_interleave(
-        torch.arange(query_lens.numel(), device=q_latent.device), query_lens, output_size=num_tokens
-    )
-    query_positions = (
-        seq_lens[request_ids]
-        - query_lens[request_ids]
-        + torch.arange(num_tokens, device=q_latent.device)
-        - query_start_loc[request_ids]
-    )
+    query_ends = query_start_loc[1:]
+    token_ids = torch.arange(num_tokens, device=q_latent.device)
+    # CANN tiling description collection cannot handle tensor RepeatInterleave.
+    # Using the upper bound also skips empty requests with duplicate offsets.
+    request_ids = torch.searchsorted(query_ends, token_ids, right=True)
+    query_positions = seq_lens[request_ids] - query_ends[request_ids] + token_ids
     sparse_positions = first_indices.reshape(num_tokens, -1).long()
     sparse_mask = (sparse_positions >= 0) & (sparse_positions <= query_positions[:, None])
     page_size = first_cache[0].shape[1]
@@ -237,7 +233,7 @@ def two_bank_mla(
             q_rope,
             local_cache,
             local_block_table,
-            query_start_loc[1:],
+            query_ends,
             seq_lens,
             query_positions,
             window_sinks,
