@@ -15,7 +15,7 @@ def _compile_indices(group: int):
     @T.prim_func
     def causal_short_indices(
         Length: T.Tensor((1,), "int32"),
-        Out: T.Tensor((rows, 2048), "int32"),
+        Out: T.Tensor((rows, 1, 2048), "int32"),
     ):
         with T.Kernel(T.ceildiv(rows, group)) as block:
             length = T.alloc_shared((8,), "int32")
@@ -34,11 +34,11 @@ def _compile_indices(group: int):
                         valid = T.simd.vcmp(index, limit, op="lt")
                         T.simd.vsts(indices[row, 64 * tile], T.simd.vsel(index, invalid, valid))
             if (block + 1) * group <= rows:
-                T.copy(indices, Out[block * group:(block + 1) * group, :])
+                T.copy(indices, Out[block * group:(block + 1) * group, 0, :])
             else:
                 for row in T.serial(group):
                     if block * group + row < rows:
-                        T.copy(indices[row, :], Out[block * group + row, :])
+                        T.copy(indices[row, :], Out[block * group + row, 0, :])
 
     return tilelang.compile(causal_short_indices, target="ascend", execution_backend="cython")
 
@@ -66,16 +66,16 @@ def _compile_ragged_indices(batch: int | None, static_rows: int | None = None, g
                     keep = T.simd.vcmp(index, T.simd.vld(limits[local], dist="BRC_B32"), op="lt")
                     T.simd.vsts(indices[local, 64 * tile], T.simd.vsel(index, invalid, keep))
         if begin + group <= rows:
-            T.copy(indices, Out[begin:begin + group, :])
+            T.copy(indices, Out[begin:begin + group, 0, :])
         else:
             for local in T.serial(group):
                 if begin + local < rows:
-                    T.copy(indices[local, :], Out[begin + local, :])
+                    T.copy(indices[local, :], Out[begin + local, 0, :])
 
     if batch is None:
         # With one packed query per request, its KV length is already the causal limit.
         @T.prim_func
-        def single_row_indices(Length: T.Tensor((rows,), "int32"), Out: T.Tensor((rows, 2048), "int32")):
+        def single_row_indices(Length: T.Tensor((rows,), "int32"), Out: T.Tensor((rows, 1, 2048), "int32")):
             with T.Kernel(T.ceildiv(rows, group)) as block:
                 begin = block * group
                 active = T.min(group, rows - begin)
@@ -96,7 +96,7 @@ def _compile_ragged_indices(batch: int | None, static_rows: int | None = None, g
     def packed_causal_short_indices(
         QStart: T.Tensor((batch + 1,), "int32"),
         Length: T.Tensor((batch,), "int32"),
-        Out: T.Tensor((rows, 2048), "int32"),
+        Out: T.Tensor((rows, 1, 2048), "int32"),
     ):
         with T.Kernel(T.ceildiv(rows, group)) as block:
             starts = T.alloc_shared((metadata_width,), "int32")
@@ -147,7 +147,7 @@ def _compile_ragged_indices(batch: int | None, static_rows: int | None = None, g
 def short_prefill_indices(
     sequence_length: torch.Tensor, rows: int, query_start_loc: torch.Tensor | None = None
 ) -> torch.Tensor:
-    out = torch.empty((rows, 2048), dtype=torch.int32, device=sequence_length.device)
+    out = torch.empty((rows, 1, 2048), dtype=torch.int32, device=sequence_length.device)
     if query_start_loc is None:
         _compile_indices(_row_group(rows))(sequence_length, out)
     else:
@@ -159,4 +159,4 @@ def short_prefill_indices(
             _compile_ragged_indices(None, static_rows, 16 if rows >= 1024 else 8)(sequence_length, out)
         else:
             _compile_ragged_indices(batch, static_rows)(query_start_loc, sequence_length, out)
-    return out.view(rows, 1, 2048)
+    return out
