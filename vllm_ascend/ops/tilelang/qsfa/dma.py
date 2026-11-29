@@ -5,6 +5,7 @@ from tilelang.language.builtin import access_ptr
 from tilelang.layout.ascend import make_ascend_compact_nz_layout, make_ascend_major_k_layout
 from tvm import tirx
 
+from .query_layout import causal_offset, length_index, request_index
 from .repair import needs_repair, sum_masses, sum_partials
 
 
@@ -26,31 +27,33 @@ def dma_rows(dst, src, count, length, src_pitch, dst_pitch):
     )
 
 
-def repair_merge(k, splits, groups, steps):
+def repair_merge(k, splits, groups, steps, query_tokens=6):
     counts = [((i + 1) * 16 - 1) // steps - (i * 16) // steps + 1 for i in range(2 * steps)]
     low_count, high_count = min(counts), max(counts)
     assert high_count - low_count <= 1
     width = min(32 // splits, 32 // groups)
     b = T.dynamic("batch")
+    rows = b * query_tokens if query_tokens else T.dynamic("query_rows")
+    metadata_size = b if query_tokens else 2 * rows
     chunks = k // 128
     pages = T.dynamic("pages")
 
     @T.prim_func
     def repair_attention(
-        Q: T.Tensor((b * 6 * 64, 576), "bfloat16"),
+        Q: T.Tensor((rows * 64, 576), "bfloat16"),
         Packed: T.Tensor((pages, 164), "float32"),
         Table: T.Tensor((b, 1024), "int32"),
-        Idx: T.Tensor((b * 6, k), "int32"),
-        Lens: T.Tensor((b,), "int32"),
-        Output: T.Tensor((b * 6 * 64, 512), "bfloat16"),
-        Parts: T.Tensor((b * 6 * splits * 64, 512), "float32"),
-        Mass: T.Tensor((b * 6 * splits, 64), "float32"),
-        Flag: T.Tensor((b * 6 * splits, 2), "int32"),
+        Idx: T.Tensor((rows, k), "int32"),
+        Lens: T.Tensor((metadata_size,), "int32"),
+        Output: T.Tensor((rows * 64, 512), "bfloat16"),
+        Parts: T.Tensor((rows * splits * 64, 512), "float32"),
+        Mass: T.Tensor((rows * splits, 64), "float32"),
+        Flag: T.Tensor((rows * splits, 2), "int32"),
     ):
-        with T.MixedKernel(b * 6 * groups, sids=2) as (task, sid):
+        with T.MixedKernel(rows * groups, sids=2) as (task, sid):
             t = task // groups
             head_group = task % groups
-            pair_flags = T.view(Flag, (b * 6 * splits,), "int64")
+            pair_flags = T.view(Flag, (rows * splits,), "int64")
             q = T.alloc_l1((64, 576), "bfloat16")
             qa = T.alloc_l0a((64, 96), "bfloat16")
             kb = T.alloc_l0b((128, 96), "bfloat16")
@@ -88,7 +91,7 @@ def repair_merge(k, splits, groups, steps):
             out = T.alloc_shared((32, 512), "bfloat16")
             if needs_repair(pair_flags, t, splits):
                 if head_group == 0:
-                    T.copy(Table[t // 6, 0:1024], page_map)
+                    T.copy(Table[request_index(t, Lens, query_tokens), 0:1024], page_map)
                     T.copy(Q[t * 64 : (t + 1) * 64, 0:576], q)
                     with T.SimtVF(threads=256):
                         for h, d in T.Parallel(32, 512):
@@ -119,7 +122,7 @@ def repair_merge(k, splits, groups, steps):
                             with T.SimtVF(threads=128):
                                 for j in T.Parallel(128):
                                     pos = ids[j]
-                                    limit = Lens[t // 6] - 5 + t % 6
+                                    limit = Lens[length_index(t, rows, query_tokens)] + causal_offset(t, query_tokens)
                                     valid = (pos >= 0) & (pos < limit) & (chunk * 128 + j < limit)
                                     safe = T.if_then_else(valid, pos, 0)
                                     slots[j] = T.if_then_else(valid, page_map[safe // 128] * 128 + safe % 128, -1)

@@ -48,9 +48,12 @@ from vllm_ascend.attention.context_parallel.sfa_dcp_utils import (
 )
 from vllm_ascend.attention.context_parallel.sharded_indexer import use_local_topk_output
 from vllm_ascend.attention.glm54_sparse_decode import (
-    get_fixed_qli_length,
+    QueryLengths,
+    get_qli_decode_shape,
+    get_short_qli_prefill_shape,
     supports_glm54_sparse_decode,
     try_qli,
+    try_short_qli_prefill,
 )
 from vllm_ascend.attention.utils import (
     has_requests_to_run_as_prefill,
@@ -246,7 +249,8 @@ class AscendSFAIndexerMetadata:
     qli_metadata: torch.Tensor | None = None
     qli_metadata_group_id: int | None = None
     qli_inputs: QLIMetadata | None = None
-    tilelang_qli_kv_length: int | None = None
+    tilelang_qli_shape: tuple[int, QueryLengths] | None = None
+    short_qli_prefill_shape: tuple[int, int] | None = None
     # Temporary full-history read addresses; persistent cache writes stay sharded.
     kv_gather_block_ids: torch.Tensor | None = None
 
@@ -1029,7 +1033,26 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         inputs."""
         cos = indexer_metadata.cos
         sin = indexer_metadata.sin
-        q_stream, fuse_cache, fuse_store = self._select_execution_paths(k_hidden_states, indexer_metadata, compute_topk)
+        short_indices = None
+        short_shape = getattr(indexer_metadata, "short_qli_prefill_shape", None)
+        if (
+            compute_topk
+            and isinstance(short_shape, tuple)
+            and self.enable_sparse_li_c8
+            and not self.enable_sparse_li_c4
+            and self.c8_k_cache_dtype == torch.float8_e4m3fn
+            and self.n_head == 32
+            and self.head_dim == 128
+            and self.topk_tokens == 2048
+            and indexer_metadata.kv_gather_block_ids is None
+            and indexer_metadata.topk_selector is None
+        ):
+            short_indices = try_short_qli_prefill(
+                hidden_states, indexer_metadata.actual_seq_lengths_key, indexer_metadata.block_table, short_shape
+            )
+        q_stream, fuse_cache, fuse_store = self._select_execution_paths(
+            k_hidden_states, indexer_metadata, compute_topk and short_indices is None
+        )
         q_result = None
         if q_stream is not None:
             q_result, k_li, k_li_scale, indexer_weights = self._forward_qk(
@@ -1065,8 +1088,8 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
             )
         else:
             self.write_cache(k_li, k_li_scale, slot_mapping, indexer_metadata.cache_scatter_indices)
-        if not compute_topk:
-            return None
+        if not compute_topk or short_indices is not None:
+            return short_indices
 
         kv_cache = self.k_cache.kv_cache
         handles = []
@@ -1110,8 +1133,8 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         topk_selector = getattr(indexer_metadata, "topk_selector", None)
         if topk_selector is not None:
             return topk_selector(q_li, weights, self, indexer_metadata, q_li_scale)
-        tilelang_kv_length = getattr(indexer_metadata, "tilelang_qli_kv_length", None)
-        if tilelang_kv_length is not None and self.enable_sparse_li_c8:
+        tilelang_shape = getattr(indexer_metadata, "tilelang_qli_shape", None)
+        if isinstance(tilelang_shape, tuple) and self.enable_sparse_li_c8:
             topk_indices = try_qli(
                 q_li,
                 q_li_scale,
@@ -1120,8 +1143,9 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
                 kv_cache[INDEXER_K_CACHE_SLOT],
                 kv_cache[INDEXER_SCALE_CACHE_SLOT],
                 indexer_metadata.block_table,
-                tilelang_kv_length,
+                tilelang_shape[0],
                 self.topk_tokens,
+                tilelang_shape[1],
             )
             if topk_indices is not None:
                 return topk_indices
@@ -1640,7 +1664,7 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
         **kwargs,
     ) -> AscendSFAIndexerMetadata:
         # common_prefix_len / fast_build are unused; kept for API compatibility.
-        metadata = self._build(
+        return self._build(
             common_attn_metadata,
             buffer_key=self._metadata_buffer_key(common_attn_metadata),
             use_cached_rope=True,
@@ -1651,9 +1675,6 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
             pcp_cache_group_idx=common_attn_metadata.pcp_cache_group_idx,
             **kwargs,
         )
-        if getattr(self, "_use_tilelang_qli", False):
-            metadata.tilelang_qli_kv_length = get_fixed_qli_length(common_attn_metadata)
-        return metadata
 
     def build_for_drafting(
         self,
@@ -1909,6 +1930,12 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
             qli_dcp_args=qli_dcp_args,
             query_start_loc=query_start_loc,
             kv_gather_block_ids=kv_gather_block_ids,
+            short_qli_prefill_shape=(
+                get_short_qli_prefill_shape(common_attn_metadata) if getattr(self, "_use_tilelang_qli", False) else None
+            ),
+            tilelang_qli_shape=(
+                get_qli_decode_shape(common_attn_metadata) if getattr(self, "_use_tilelang_qli", False) else None
+            ),
         )
         if self._qli_metadata_buffers is not None and num_reqs:
             # All layers in this group consume the same lengths and CANN

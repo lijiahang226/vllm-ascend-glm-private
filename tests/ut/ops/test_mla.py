@@ -132,6 +132,7 @@ class TestAscendSFAIndexerBackend(TestBase):
 
     def _make_forward_indexer(self):
         indexer = AscendSFAIndexerBackend.__new__(AscendSFAIndexerBackend)
+        nn.Module.__init__(indexer)
         indexer.topk_tokens = 2048
         indexer.head_dim = 128
         indexer.n_head = 2
@@ -220,15 +221,50 @@ class TestAscendSFAIndexerBackend(TestBase):
             indexer_metadata.cache_scatter_indices,
         )
 
+    def test_short_prefill_writes_k_and_skips_query_and_selection(self):
+        indexer = self._make_forward_indexer()
+        indexer.enable_sparse_li_c8 = True
+        indexer.c8_k_cache_dtype = torch.float8_e4m3fn
+        indexer.n_head = 32
+        metadata = self._make_indexer_metadata()
+        metadata.short_qli_prefill_shape = (2, 2)
+        k = torch.zeros(2, 128)
+        hidden = torch.zeros(2, 32)
+        expected = torch.zeros(2, 1, 2048, dtype=torch.int32)
+        indexer.forward_k = MagicMock(return_value=(k, None, None))
+        indexer.write_cache = MagicMock()
+        indexer._forward_q = MagicMock()
+        indexer._forward_qk = MagicMock()
+        with (
+            patch("vllm_ascend.attention.indexer.try_short_qli_prefill", return_value=expected),
+            patch.object(indexer, "_can_fuse_k_cache", return_value=False),
+            patch("vllm_ascend.device.device_op.DeviceOperator.indexer_select_post_process") as select,
+        ):
+            result = indexer.forward(hidden, None, hidden, metadata)
+        self.assertIs(result, expected)
+        indexer.forward_k.assert_called_once()
+        indexer.write_cache.assert_called_once_with(k, None, metadata.slot_mapping, metadata.cache_scatter_indices)
+        indexer._forward_q.assert_not_called()
+        indexer._forward_qk.assert_not_called()
+        select.assert_not_called()
+
     def test_forward_skip_topk_still_persists_cache(self):
         # compute_topk=False (SFA layers sharing top-k indices): k path and
         # the cache write still run; the selection stage is skipped.
         indexer = self._make_forward_indexer()
+        indexer.enable_sparse_li_c8 = True
+        indexer.c8_k_cache_dtype = torch.float8_e4m3fn
+        indexer.n_head = 32
         indexer_metadata = self._make_indexer_metadata()
+        indexer_metadata.short_qli_prefill_shape = (2, 2)
         indexer.forward_k = MagicMock(return_value=(torch.zeros(2, 128), None, None))
         indexer.write_cache = MagicMock()
 
-        with patch("vllm_ascend.device.device_op.DeviceOperator.indexer_select_post_process") as select:
+        with (
+            patch("vllm_ascend.attention.indexer.try_short_qli_prefill") as short,
+            patch.object(indexer, "_can_fuse_k_cache", return_value=False),
+            patch("vllm_ascend.device.device_op.DeviceOperator.indexer_select_post_process") as select,
+        ):
             result = indexer.forward(
                 torch.zeros(2, 32),
                 None,
@@ -240,7 +276,31 @@ class TestAscendSFAIndexerBackend(TestBase):
         self.assertIsNone(result)
         indexer.forward_k.assert_called_once()
         indexer.write_cache.assert_called_once()
+        short.assert_not_called()
         select.assert_not_called()
+
+    def test_short_prefill_falls_back_to_selector_when_dispatch_declines(self):
+        indexer = self._make_forward_indexer()
+        indexer.enable_sparse_li_c8 = True
+        indexer.c8_k_cache_dtype = torch.float8_e4m3fn
+        indexer.n_head = 32
+        metadata = self._make_indexer_metadata()
+        metadata.short_qli_prefill_shape = (2, 2)
+        hidden = torch.zeros(2, 32)
+        indexer.forward_k = MagicMock(return_value=(torch.zeros(2, 128), None, torch.ones(2, 32)))
+        indexer.write_cache = MagicMock()
+        indexer._forward_q = MagicMock(return_value=(torch.zeros(2, 32, 128), None, (2, 32, 128)))
+        with (
+            patch("vllm_ascend.attention.indexer.try_short_qli_prefill", return_value=None) as short,
+            patch.object(indexer, "_can_fuse_k_cache", return_value=False),
+            patch("vllm_ascend.device.device_op.DeviceOperator.indexer_select_post_process") as select,
+        ):
+            result = indexer.forward(hidden, None, hidden, metadata)
+        self.assertIs(result, select.return_value)
+        short.assert_called_once()
+        indexer.write_cache.assert_called_once()
+        indexer._forward_q.assert_called_once()
+        select.assert_called_once()
 
     def test_gather_cache_inputs_identity_in_base_layout(self):
         indexer = self._make_forward_indexer()

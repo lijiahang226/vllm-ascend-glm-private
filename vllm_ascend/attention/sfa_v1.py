@@ -33,10 +33,9 @@ from vllm_ascend.attention.context_parallel.common_cp import (
 )
 from vllm_ascend.attention.dsa_attn_kv_plan import write_dsa_cache
 from vllm_ascend.attention.glm54_sparse_decode import (
-    QSFA_MAX_BATCH,
-    QSFA_QUERY_TOKENS,
+    QueryLengths,
     get_catlass_qsfa_query_offsets,
-    is_uniform_decode,
+    get_qsfa_query_lengths,
     qsfa_fits_page_table,
     supports_glm54_sparse_decode,
     try_qsfa,
@@ -567,7 +566,7 @@ class AscendSFAMetadata:
     smla_topk_length: torch.Tensor | None = None
     smla_valid_mask: torch.Tensor | None = None
     smla_sinks: torch.Tensor | None = None
-    use_tilelang_qsfa: bool = False
+    tilelang_qsfa_query_lengths: QueryLengths | None = None
     catlass_qsfa_query_offsets: tuple[int, ...] | None = None
 
 
@@ -651,6 +650,9 @@ class AscendSFAMetadataBuilder(MLACommonMetadataBuilder[AscendSFAMetadata]):
         )
         self._use_catlass_qsfa = enable_catlass_qsfa and supports_qsfa
         self._use_tilelang_qsfa = enable_tilelang_qsfa and supports_qsfa
+        self._qsfa_no_speculation = (
+            vllm_config.speculative_config is None and vllm_config.parallel_config.pipeline_parallel_size == 1
+        )
         self.nope_states: dict[int | None, SparseMLAMetadataState] = {}
 
         self.use_pcp = vllm_config.parallel_config.prefill_context_parallel_size > 1
@@ -811,10 +813,13 @@ class AscendSFAMetadataBuilder(MLACommonMetadataBuilder[AscendSFAMetadata]):
             max_query_len=common_attn_metadata.max_query_len,
             max_seq_len=common_attn_metadata.max_seq_len,
             block_size=block_size,
-            use_tilelang_qsfa=(
-                getattr(self, "_use_tilelang_qsfa", False)
-                and is_uniform_decode(common_attn_metadata, QSFA_QUERY_TOKENS, QSFA_MAX_BATCH)
+            tilelang_qsfa_query_lengths=(
+                get_qsfa_query_lengths(
+                    common_attn_metadata, no_speculation=getattr(self, "_qsfa_no_speculation", False)
+                )
+                if getattr(self, "_use_tilelang_qsfa", False)
                 and qsfa_fits_page_table(common_attn_metadata, block_table.shape[1])
+                else None
             ),
             catlass_qsfa_query_offsets=(
                 get_catlass_qsfa_query_offsets(common_attn_metadata, block_table.shape[1])
@@ -2106,9 +2111,11 @@ class AscendSFAImpl(MLAAttentionImpl):
             # Present packed NoPE cache with the logical page size used by its metadata.
             cache = kv_cache[0]
             kv_cache = (cache.view(-1, attn_metadata.block_size, *cache.shape[2:]), *kv_cache[1:])
-        use_tilelang = getattr(attn_metadata, "use_tilelang_qsfa", False) is True
+        tilelang_lengths = getattr(attn_metadata, "tilelang_qsfa_query_lengths", None)
         catlass_query_offsets = getattr(attn_metadata, "catlass_qsfa_query_offsets", None)
-        if block_table is None and (use_tilelang or catlass_query_offsets is not None):
+        if block_table is None and (
+            isinstance(tilelang_lengths, (int, tuple)) or isinstance(catlass_query_offsets, tuple)
+        ):
             output = try_qsfa(
                 ql_nope,
                 q_pe,
@@ -2117,7 +2124,7 @@ class AscendSFAImpl(MLAAttentionImpl):
                 attn_metadata.block_table,
                 actual_seq_lengths_key,
                 self.scale,
-                use_tilelang=use_tilelang,
+                query_lengths=tilelang_lengths,
                 query_start_loc=attn_metadata.query_start_loc,
                 catlass_query_offsets=catlass_query_offsets,
             )
