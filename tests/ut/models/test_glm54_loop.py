@@ -882,3 +882,70 @@ def test_pipelined_c8_requires_aligned_query_dma(heads, latent_dim, rope_dim, dt
     assert not _use_pipelined_c8(q, qr, 16, 2, ("fp8", "int8"), (True, True), 128)
     assert not _use_pipelined_c8(q, qr, 32, 1, ("fp8", "c16"), (True, True), 128)
     assert not _use_pipelined_c8(q, qr, 32, 1, ("fp8", "int8"), (True, False), 128)
+
+
+@pytest.mark.parametrize("tokens", [33, 65])
+def test_tilelang_fp8_multiple_queries_per_worker_graph(tokens):
+    pytest.importorskip("torch_npu")
+    if not torch.npu.is_available() or not torch.npu.get_device_name(0).startswith("Ascend950"):
+        pytest.skip("requires an Ascend 950 NPU")
+    pytest.importorskip("tilelang")
+    heads, latent_dim, page_size, topk = 64, 512, 128, 2048
+    query = torch.zeros(tokens, heads, latent_dim, device="npu", dtype=torch.bfloat16)
+    rope = query[:, :, :64].contiguous()
+    key_rope = torch.zeros(1, page_size, 1, 64, device="npu", dtype=query.dtype)
+    scales = torch.ones(1, page_size, 1, latent_dim // page_size, device="npu", dtype=torch.float32)
+
+    def bank(value):
+        payload = torch.full((1, page_size, 1, latent_dim), value, device="npu", dtype=query.dtype).to(
+            torch.float8_e4m3fn
+        )
+        return (
+            torch.cat((payload.view(torch.uint8), key_rope.view(torch.uint8), scales.view(torch.uint8)), -1).view(
+                torch.float8_e4m3fn
+            ),
+        )
+
+    global_cache, local_cache = bank(1), bank(2)
+    indices = torch.zeros(tokens, 1, topk, device="npu", dtype=torch.int32)
+    starts = torch.arange(tokens + 1, device="npu", dtype=torch.int32)
+    lengths = torch.full((tokens,), page_size, device="npu", dtype=torch.int32)
+    table = torch.zeros(tokens, 1, device="npu", dtype=torch.int32)
+    position_storage = torch.zeros(tokens * 2, device="npu", dtype=torch.int64)
+    positions = position_storage[::2]
+
+    def attend():
+        return two_bank_mla_tilelang(
+            query,
+            rope,
+            global_cache,
+            local_cache,
+            indices,
+            table,
+            starts,
+            lengths,
+            page_size,
+            0.0625,
+            quant_block_size=page_size,
+            query_positions=positions,
+        )
+
+    def expected(global_value):
+        local_count = positions.float() + 1
+        value = (topk * global_value + 2 * local_count) / (topk + local_count)
+        return value[:, None, None].to(query.dtype).expand_as(query)
+
+    torch.testing.assert_close(attend(), expected(1), rtol=0, atol=0)
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        output = attend()
+    positions.copy_(torch.arange(tokens, device="npu"))
+    graph.replay()
+    torch.npu.synchronize()
+    torch.testing.assert_close(output, expected(1), rtol=0, atol=0)
+    global_cache[0].view(torch.uint8).view(torch.float32)[..., -scales.shape[-1] :].fill_(0.5)
+    positions.copy_(positions.flip(0))
+    graph.replay()
+    torch.npu.synchronize()
+    torch.testing.assert_close(output, expected(0.5), rtol=0, atol=0)
+    torch.testing.assert_close(output, attend(), rtol=0, atol=0)

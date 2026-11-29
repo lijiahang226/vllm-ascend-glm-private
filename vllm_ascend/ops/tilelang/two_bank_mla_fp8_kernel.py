@@ -127,6 +127,8 @@ def two_bank_mla_fp8_kernel(topk, window, scale):
             maximum = T.alloc_shared((head_stats_size,), "float32")
             mass = T.alloc_shared((head_stats_size,), "float32")
             alpha = T.alloc_shared((head_stats_size,), "float32")
+            # Forward packing keeps stores behind the unread FP32 elements.
+            output_bf16 = T.view(numerator, (rows, numerator.shape[1] * 2), "bfloat16")
             T.annotate_layout(
                 {
                     packed: make_ascend_compact_nz_layout(packed),
@@ -372,11 +374,22 @@ def two_bank_mla_fp8_kernel(topk, window, scale):
                                         S.vsts(
                                             numerator[row, (1 * 2 + value_group) * 128 + col], updated, full, "NORM_B32"
                                         )
-                with T.SimtVF(threads=128):
-                    for row, col in T.Parallel(rows, 512):
-                        Out[token, sid * rows + row, col] = numerator[row, col] / T.if_then_else(
-                            mass[row] > 0, mass[row], 1
-                        )
+                with T.SimdVF():
+                    full = S.pset(32, "PAT_ALL")
+                    half_mask = S.pset(16, "PAT_VL64")
+                    ones = S.vdup(T.float32(1), "float32", full)
+                    for row in range(rows):
+                        denominator = S.vld(mass[row], "BRC_B32")
+                        positive = S.vcmps(denominator, T.float32(0), full, op="gt")
+                        safe_denominator = S.vsel(denominator, ones, positive)
+                        for col in range(0, 512, 64):
+                            normalized = S.vdiv(S.vld(numerator[row, col], "NORM"), safe_denominator, full)
+                            converted = S.vcvt(normalized, "bfloat16", full, part=0)
+                            dense = T.reinterpret(
+                                S.vpack(T.reinterpret(converted, "uint32x64"), part=0), "bfloat16x128"
+                            )
+                            S.vsts(output_bf16[row, col], dense, half_mask, "NORM_B16")
+                T.copy(output_bf16[:, :512], Out[token, sid * rows : (sid + 1) * rows, :])
 
     return main
 
