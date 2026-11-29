@@ -181,6 +181,8 @@ class AscendFusionConfig:
 
     fusion_ops_gmmswigluquant: bool = True
     fusion_ops_two_bank_mla: bool = False
+    fusion_ops_tilelang_qsfa: bool = False
+    fusion_ops_tilelang_qli: bool = False
 
 
 @config(config=ConfigDict(frozen=True))
