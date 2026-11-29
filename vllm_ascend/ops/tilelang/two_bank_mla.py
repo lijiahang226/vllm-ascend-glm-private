@@ -13,9 +13,12 @@ from .two_bank_mla_config import (
     MAX_ACTIVE_BLOCKS,
     MAX_PACKED_DMA_BYTES,
     MAX_TRIM_TOPK,
+    MIN_TP1_COMPENSATED_TOKENS,
+    MIN_TP1_COMPENSATED_TOPK,
     MIN_TRIM_TOPK,
     PARTIAL_ROWS,
     PIPELINE_CHANNEL_TILE,
+    QUANT_KEY_TILE,
     REUSE_HEAD_TILE,
     ROPE_DIM_LIMIT,
     WIDE_HEAD_TILE,
@@ -164,6 +167,15 @@ def two_bank_mla_tilelang(
     if topk == 0:
         indices = torch.empty((1, 1), dtype=first_indices.dtype, device=q_latent.device).expand(tokens, 1)
     splits = select_split_count(tokens, heads, topk, window, packed)
+    small_tp1_compensated = (
+        MIN_TP1_COMPENSATED_TOKENS <= tokens < MAX_ACTIVE_BLOCKS
+        and heads == REUSE_HEAD_TILE
+        and (latent_dim, rope_dim) == COMPENSATED_GEOMETRY
+        and topk >= MIN_TP1_COMPENSATED_TOPK
+        and _use_pipelined_c8(q_latent, q_rope, WIDE_HEAD_TILE, 1, formats, use_dma, quant_block_size)
+    )
+    if small_tp1_compensated:
+        splits = 1
     state = torch.empty(
         (tokens, splits, heads, latent_dim + 2) if splits > 1 else (1, 1, 1, 1),
         dtype=torch.float32,
@@ -174,8 +186,10 @@ def two_bank_mla_tilelang(
     from .two_bank_mla_kernel import index_limits, merge_parts, two_bank_mla_kernel
 
     head_tile = select_head_tile(tokens, heads, all(fmt != "c16" for fmt in formats))
-    pipelined = _use_pipelined_c8(q_latent, q_rope, head_tile, splits, formats, use_dma, quant_block_size)
-    compensated = (
+    pipelined = small_tp1_compensated or _use_pipelined_c8(
+        q_latent, q_rope, head_tile, splits, formats, use_dma, quant_block_size
+    )
+    compensated = small_tp1_compensated or (
         pipelined
         and (latent_dim, rope_dim) == COMPENSATED_GEOMETRY
         and tokens >= MAX_ACTIVE_BLOCKS
@@ -183,6 +197,31 @@ def two_bank_mla_tilelang(
     )
     if compensated:
         head_tile = REUSE_HEAD_TILE
+    extra_metadata = ()
+    if (
+        compensated
+        and heads == REUSE_HEAD_TILE
+        and tokens >= MAX_ACTIVE_BLOCKS
+        and topk >= MIN_TRIM_TOPK
+        and all(f == "int8" for f in formats)
+    ):
+        from .two_bank_mla_kernel import prepare_metadata
+
+        metadata_width = (math.ceil(topk / QUANT_KEY_TILE) + math.ceil(window / QUANT_KEY_TILE)) * QUANT_KEY_TILE
+        prepared_pages = torch.empty((tokens, metadata_width), dtype=torch.int64, device=q_latent.device)
+        prepared_offsets = torch.empty((tokens, metadata_width), dtype=torch.int32, device=q_latent.device)
+        prepared_mask = torch.empty_like(prepared_offsets)
+        prepare_metadata(topk, window, page_size, index_dtypes, banks[0][0].shape[0], banks[1][0].shape[0])(
+            indices,
+            block_table,
+            local_block_table,
+            query_start_loc,
+            seq_lens,
+            prepared_pages,
+            prepared_offsets,
+            prepared_mask,
+        )
+        extra_metadata = (prepared_pages, prepared_offsets, prepared_mask)
     trim_keys = pipelined and tokens >= MAX_ACTIVE_BLOCKS and MIN_TRIM_TOPK <= topk <= MAX_TRIM_TOPK
     if trim_keys:
         limits = torch.empty((tokens,), dtype=torch.int32, device=q_latent.device)
@@ -209,6 +248,7 @@ def two_bank_mla_tilelang(
             pipelined,
             trim_mode,
             compensated,
+            prepared_metadata=bool(extra_metadata),
         )
         kernel(
             q_latent,
@@ -223,6 +263,7 @@ def two_bank_mla_tilelang(
             limits,
             state,
             output,
+            *extra_metadata,
         )
     if splits > 1:
         merge_parts(heads, latent_dim, splits, dtype)(state, output)

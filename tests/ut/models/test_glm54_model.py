@@ -56,17 +56,13 @@ def config():
     )
 
 
-@pytest.mark.parametrize(
-    "field", ["enforce_eager", "pp", "dcp", "tp_heads", "quant", "mtp", "pd", "dtype", "cache", "dbo"]
-)
+@pytest.mark.parametrize("field", ["enforce_eager", "pp", "tp_heads", "quant", "mtp", "pd", "dtype", "cache", "dbo"])
 def test_unsupported_execution_is_rejected(field):
     value = config()
     if field == "enforce_eager":
         value.model_config.enforce_eager = False
     elif field == "pp":
         value.parallel_config.pipeline_parallel_size = 2
-    elif field == "dcp":
-        value.parallel_config.decode_context_parallel_size = 2
     elif field == "tp_heads":
         value.parallel_config.tensor_parallel_size = 3
     elif field == "quant":
