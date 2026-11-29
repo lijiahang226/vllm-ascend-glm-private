@@ -520,34 +520,6 @@ class TestAscendSFAKVQuantSparseAttention(TestBase):
         self.assertEqual(mock_block_quant.call_args.kwargs["row_block_size"], 1)
         self.assertEqual(mock_block_quant.call_args.kwargs["col_block_size"], 128)
 
-    @patch("vllm_ascend.attention.sfa_v1.get_ascend_device_type")
-    @patch("vllm_ascend.attention.sfa_v1.torch_npu.npu_dynamic_block_quant", create=True)
-    @patch("vllm_ascend.attention.sfa_v1.torch_npu.npu_rms_norm", create=True)
-    def test_fp8_quantization_uses_a3_int8_operator(self, mock_rms_norm, mock_block_quant, mock_device_type):
-        from vllm_ascend.device.device_config import AscendDeviceType
-
-        kv = torch.randn(2, 1, 1, 272, dtype=torch.bfloat16)
-        mock_device_type.return_value = AscendDeviceType.A3
-        mock_rms_norm.return_value = kv[..., :256].contiguous(), None
-        mock_block_quant.return_value = (
-            torch.zeros(2, 1, 256, dtype=torch.int8),
-            torch.ones(2, 1, 2),
-        )
-
-        _, nope, _ = custom_kv_rmsnorm_rope(
-            kv,
-            torch.ones(256),
-            None,
-            None,
-            256,
-            16,
-            dst_type=torch.float8_e4m3fn,
-            use_rope=False,
-        )
-
-        self.assertEqual(mock_block_quant.call_args.kwargs["dst_type"], torch.int8)
-        self.assertEqual(nope.dtype, torch.float8_e4m3fn)
-
     def test_execute_kv_quant_sparse_flash_attention_vllm(self):
         impl = AscendSFAImpl.__new__(AscendSFAImpl)
         impl.is_kimi_k31 = False

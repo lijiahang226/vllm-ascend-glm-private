@@ -73,7 +73,6 @@ from vllm_ascend.attention.utils import (
 )
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.device.device_op import DeviceOperator
-from vllm_ascend.device.device_config import AscendDeviceType, get_ascend_device_type
 from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import (
     attention_transfer_window,
@@ -2713,20 +2712,12 @@ def custom_kv_rmsnorm_rope(
     prefix_shape = k_nope.shape[:-1]
     # npu_rms_norm returns a contiguous tensor, so the explicit
     # .contiguous() copy before the view is redundant.
-    quant_dtype = dst_type
-    quantize_int8_for_fp8 = dst_type == torch.float8_e4m3fn and get_ascend_device_type() == AscendDeviceType.A3
-    if quantize_int8_for_fp8:
-        # A3's DynamicBlockQuantV2 only emits INT8. INT8 codes are exact in
-        # E4M3, so cast the quantized values before storing the FP8 C8 cache.
-        quant_dtype = torch.int8
     k_nope, knope_scale = torch_npu.npu_dynamic_block_quant(
         k_nope.view(-1, 1, kv_lora_rank),
-        dst_type=quant_dtype,
+        dst_type=dst_type,
         row_block_size=1,
         col_block_size=tile_size,
     )
-    if quantize_int8_for_fp8:
-        k_nope = k_nope.to(torch.float8_e4m3fn)
     if dst_type == torch.int8:
         # Return byte views so the caller can concatenate all three components.
         return (

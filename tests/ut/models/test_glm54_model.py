@@ -15,9 +15,10 @@ from vllm.model_executor.models import deepseek_v2
 
 from vllm_ascend.attention.sfa_v1 import AscendSFAImpl
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
+from vllm_ascend.device.device_config import AscendDeviceType
 from vllm_ascend.models.glm54 import model as glm54_model
 from vllm_ascend.models.glm54.cache_config import Glm54WindowCacheSpec
-from vllm_ascend.models.glm54.config import LoopConfig, validate_glm54_config
+from vllm_ascend.models.glm54.config import Glm54ModelConfig, LoopConfig, validate_glm54_config
 from vllm_ascend.models.glm54.layout import Glm54Layout
 from vllm_ascend.models.glm54.loop import DampGate, LoopKVCache
 from vllm_ascend.models.glm54.model import Glm54DummyModel, expand_loop_moe_calls
@@ -170,6 +171,25 @@ def test_pd_rejects_ambiguous_transfer_role(producer, consumer):
 
     with pytest.raises(ValueError, match="exactly one KV transfer role"):
         validate_glm54_config(value)
+
+
+@pytest.mark.parametrize(
+    ("device_type", "expected"),
+    [(AscendDeviceType.A3, "int8"), (AscendDeviceType.A5, "fp8")],
+)
+def test_fp8_cache_uses_native_a3_c8_layout(monkeypatch, device_type, expected):
+    value = config()
+    value.cache_config.cache_dtype = "fp8"
+    value.attention_config = SimpleNamespace(indexer_kv_dtype="fp8")
+    monkeypatch.setattr(
+        "vllm_ascend.models.glm54.config.get_ascend_device_type",
+        lambda: device_type,
+    )
+
+    Glm54ModelConfig.verify_and_update_config(value)
+
+    assert value.cache_config.cache_dtype == expected
+    assert value.attention_config.indexer_kv_dtype == expected
 
 
 def test_moe_dispatcher_tracks_invocations_without_duplicating_physical_layers():
