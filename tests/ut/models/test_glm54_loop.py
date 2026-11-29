@@ -71,7 +71,10 @@ def test_hisparse_fp8_loop_window_uses_packed_c8_spec():
 
 
 @pytest.mark.parametrize("resident_prefill", [False, True])
-def test_hisparse_fp8_loop_uses_resolved_history_and_its_own_window(monkeypatch, attention_update, resident_prefill):
+@pytest.mark.parametrize("kernel_view", [False, True])
+def test_hisparse_fp8_loop_uses_resolved_history_and_its_own_window(
+    monkeypatch, attention_update, resident_prefill, kernel_view
+):
     impl = AscendHiSparseImpl.__new__(AscendHiSparseImpl)
     impl.pcp_enabled = False
     impl.enable_sparse_sfa_c8 = True
@@ -106,7 +109,8 @@ def test_hisparse_fp8_loop_uses_resolved_history_and_its_own_window(monkeypatch,
     )
     cache = loop_module.LoopKVCache(source, "loop", 128, config)
     window = torch.zeros_like(history.view(torch.uint8)).view(torch.float8_e4m3fn)
-    cache.kv_cache = window.unsqueeze(1)
+    cache.kv_cache = window if kernel_view else window.unsqueeze(1)
+    assert cache.get_attn_backend().get_builder_cls() is loop_module.AscendSFAMetadataBuilder
     table = torch.tensor([[0], [1]], dtype=torch.int32)
     local = SimpleNamespace(slot_mapping=torch.tensor([1, 130]), block_table=table)
     monkeypatch.setattr(loop_module, "get_forward_context", lambda: SimpleNamespace(attn_metadata={"loop": local}))
@@ -175,87 +179,18 @@ def test_hisparse_loop1_retains_exact_decode_view_and_indices():
     assert retained_cache is cache and retained_indices is physical
 
 
-@pytest.mark.parametrize("kernel_view", [False, True])
-def test_hisparse_loop_reuses_first_decode_bank_and_writes_only_window(monkeypatch, attention_update, kernel_view):
+def test_hisparse_loop_requires_c8_kv():
     impl = AscendHiSparseImpl.__new__(AscendHiSparseImpl)
     impl.pcp_enabled = False
     impl.enable_sparse_sfa_c8 = False
-    impl.enable_sparse_sfa_turboquant = False
-    impl.kv_lora_rank = 2
-    impl.scale = 0.5
-    impl.topk_indices_buffer = torch.tensor([[1, 0], [0, 3]], dtype=torch.int32)
-    q_latent = torch.tensor([[[1.0, 2.0]], [[2.0, -1.0]]])
-    q_rope = torch.ones(2, 1, 1)
-    source_rows = torch.arange(12, dtype=torch.float32).view(2, 2, 3) / 10
-    hot = source_rows.flip(0)
-    staged = source_rows[1:].flip(1).contiguous()
-    impl._loop_decode_kv = (hot, torch.tensor([[3, 2]], dtype=torch.int32))
-    impl.hisparse_cache = Mock()
-    impl._stage_prefill_topk = Mock(return_value=(staged, torch.tensor([[1, -1]], dtype=torch.int32)))
-    impl._workspace = Mock(return_value=(torch.empty(1, 2, 1, 2), torch.empty(1, 2, 1, 1)))
-    impl._project_native_qkv = Mock(return_value=(None, None))
-    latent, rope = torch.tensor([[1.4, 1.5], [1.8, 1.9]]), torch.tensor([[1.6], [2.0]])
-    impl._prepare_bf16_kv = Mock(return_value=(latent, rope))
-    impl._finish_native_qkv = Mock(return_value=(q_latent, q_rope))
-    impl.preprocess_kv_reuse = Mock(side_effect=AssertionError("source cache write"))
-    impl._start_o_proj_weight_gather = Mock()
-    impl._v_up_proj = lambda value: value.squeeze(1)
-    impl._finalize_o_proj = lambda value, out: out.copy_(value)
     source = Mock(impl=impl)
     config = SimpleNamespace(
         compilation_config=SimpleNamespace(static_forward_context={}),
         model_config=SimpleNamespace(enforce_eager=True),
     )
-    cache = loop_module.LoopKVCache(source, "loop", 2, config)
-    assert cache.get_attn_backend().get_builder_cls() is loop_module.AscendSFAMetadataBuilder
-    window_rows = torch.zeros(2, 2, 3)
-    cache.kv_cache = window_rows if kernel_view else window_rows.unsqueeze(1)
-    metadata = SimpleNamespace(
-        num_actual_tokens=2,
-        num_decode_tokens=1,
-        query_start_loc=torch.tensor([0, 1, 2]),
-        seq_lens=torch.tensor([2, 2]),
-        req_id_per_token=torch.tensor([0, 1]),
-        block_table=torch.tensor([[0], [1]]),
-        cos=torch.ones(2, 1, 1, 1),
-        sin=torch.zeros(2, 1, 1, 1),
-    )
-    local_metadata = SimpleNamespace(slot_mapping=torch.tensor([1, 3]), block_table=metadata.block_table)
-    monkeypatch.setattr(
-        loop_module, "get_forward_context", lambda: SimpleNamespace(attn_metadata={"loop": local_metadata})
-    )
 
-    def scatter(kv, rotary, packed, slots):
-        assert packed.data_ptr() == cache.kv_cache.data_ptr()
-        packed.view(-1, 3)[slots] = torch.cat((kv, rotary), dim=-1)
-
-    def pack(packed, indices, latent_out, rope_out, latent_dim):
-        rows = packed.view(-1, 3)[indices.clamp_min(0)]
-        latent_out[:, :, 0] = rows[..., :latent_dim]
-        rope_out[:, :, 0] = rows[..., latent_dim:]
-
-    monkeypatch.setattr(loop_module.cache_ops, "scatter_packed_kv", scatter)
-    monkeypatch.setattr(loop_module.cache_ops, "pack_attention_rows", pack)
-    output = torch.empty(2, 2)
-    cache.attend(torch.ones(2, 4), None, metadata, output)
-    impl.hisparse_cache.swap_in.assert_not_called()
-    assert impl._loop_decode_kv is None
-    torch.testing.assert_close(impl._stage_prefill_topk.call_args.args[0], torch.tensor([[0, -1]], dtype=torch.int32))
-    impl.preprocess_kv_reuse.assert_not_called()
-    expected = two_bank_mla(
-        q_latent,
-        q_rope,
-        source_rows.unsqueeze(2).split((2, 1), dim=-1),
-        window_rows.unsqueeze(2).split((2, 1), dim=-1),
-        impl.topk_indices_buffer,
-        metadata.block_table,
-        metadata.query_start_loc,
-        metadata.seq_lens,
-        cache.window,
-        impl.scale,
-    )
-    torch.testing.assert_close(output, expected.squeeze(1))
-    torch.testing.assert_close(window_rows[:, 0], torch.zeros(2, 3))
+    with pytest.raises(ValueError, match="requires C8 KV"):
+        loop_module.LoopKVCache(source, "layers.0.loop", 128, config)
 
 
 def test_later_slot_dispatches_with_source_bank_and_its_own_metadata(monkeypatch):

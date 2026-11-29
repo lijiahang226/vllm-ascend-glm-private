@@ -16,8 +16,11 @@ from vllm.v1.kv_cache_interface import (
     UniformTypeKVCacheSpecs,
 )
 
-from vllm_ascend.core.kv_cache_interface import AlignedKVCacheTensor, AscendSFAIndexerCacheSpec
-from vllm_ascend.models.glm54.cache_config import Glm54WindowCacheSpec
+from vllm_ascend.core.kv_cache_interface import (
+    AlignedKVCacheTensor,
+    AscendSFAIndexerCacheSpec,
+    AscendSlidingWindowMLASpec,
+)
 
 
 def _align_hisparse_slab_views(kv_cache_config: KVCacheConfig, kv_caches: dict[str, Any]) -> list[AlignedKVCacheTensor]:
@@ -109,7 +112,11 @@ def align_hisparse_indexer_specs(
             # Core derives these synthetic specs without the source row alignment.
             # Declare it before shared-slab sizing, never round runtime addresses.
             alignment = math.lcm(alignment, packed_row_bytes)
-        elif packed_row_bytes is not None and isinstance(spec, Glm54WindowCacheSpec):
+        elif (
+            packed_row_bytes is not None
+            and isinstance(spec, AscendSlidingWindowMLASpec)
+            and getattr(spec, "uses_packed_sfa_main_cache", False)
+        ):
             # Core may spread the Indexer over a window-sized slab and replace
             # the Indexer's alignment. Keep whole kernel pages addressable.
             alignment = math.lcm(alignment, indexer_page_alignment)

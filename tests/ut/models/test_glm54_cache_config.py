@@ -2,11 +2,13 @@
 
 from dataclasses import replace
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
 from vllm.config import KVTransferConfig
 from vllm.config.attention import HiSparseConfig
+from vllm.model_executor.layers.attention.mla_attention import MLAAttention
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_planning import _pool_bytes_per_block_from_builder
 from vllm.v1.core.single_type_kv_cache_manager import (
@@ -19,6 +21,7 @@ from vllm.v1.kv_cache_interface import (
     HiSparseResidentSpec,
     KVCacheGroupRole,
     MLAAttentionSpec,
+    SlidingWindowMLASpec,
     SlidingWindowSpec,
     SparseCacheRole,
 )
@@ -145,6 +148,31 @@ def test_hisparse_groups_keep_loop_windows_on_device(monkeypatch, use_ascend_sto
     assert sizes == {32 * _pool_bytes_per_block_from_builder(builder, config, groups)}
 
 
+def test_hisparse_spec_collection_uses_layer_cache_ownership(monkeypatch):
+    source = Mock(spec=MLAAttention, is_draft_layer=False, kv_sharing_target_layer_name=None)
+    source.impl = SimpleNamespace(enable_sparse_sfa_c8=True, c8_cache_dtype=torch.float8_e4m3fn)
+    source.hisparse_cache = SimpleNamespace(runtime=SimpleNamespace(is_group_leader=True))
+    source.get_kv_cache_spec.return_value = MLAAttentionSpec(
+        block_size=128, num_kv_heads=1, head_size=576, dtype=torch.bfloat16
+    )
+    window = Mock(spec=MLAAttention, is_draft_layer=False, kv_sharing_target_layer_name=None, hisparse_cache=None)
+    window.impl = SimpleNamespace(enable_sparse_sfa_c8=False)
+    window.get_kv_cache_spec.return_value = SlidingWindowMLASpec(
+        block_size=128, num_kv_heads=1, head_size=576, dtype=torch.bfloat16, sliding_window=128
+    )
+    config = SimpleNamespace(attention_config=SimpleNamespace(hisparse_config=HiSparseConfig()))
+    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_: {"source": source, "window": window})
+    monkeypatch.setattr(attn_utils, "customize_attention_spec", lambda _, spec: spec)
+    monkeypatch.setattr(attn_utils, "get_ascend_config", lambda: SimpleNamespace(enable_sparse_sfa_c8=True))
+    monkeypatch.setattr("vllm.v1.hisparse.binding.resolve_hisparse_specs", lambda _, specs, __: specs)
+
+    specs = attn_utils.get_kv_cache_spec(config)
+
+    assert specs["source"].is_index_group_leader
+    assert (specs["source"].head_size, specs["source"].dtype) == (656, torch.float8_e4m3fn)
+    assert specs["window"] is window.get_kv_cache_spec.return_value
+
+
 @pytest.mark.parametrize("fp8_indexer", [False, True])
 def test_c8_hisparse_slab_preserves_whole_indexer_pages(monkeypatch, fp8_indexer):
     register_all_kvcache_specs(None)
@@ -181,6 +209,7 @@ def test_c8_hisparse_slab_preserves_whole_indexer_pages(monkeypatch, fp8_indexer
                 dtype=torch.float8_e4m3fn,
                 sliding_window=128,
                 block_stride_alignment=656,
+                uses_packed_sfa_main_cache=True,
             )
     config = make_config(specs)
     config.attention_config = SimpleNamespace(hisparse_config=HiSparseConfig())

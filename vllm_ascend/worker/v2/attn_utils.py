@@ -226,8 +226,8 @@ def get_kv_cache_spec(vllm_config: VllmConfig) -> dict[str, KVCacheSpec]:
 
         if (
             isinstance(attn_module, MLAAttention)
-            and not isinstance(spec, Glm54WindowCacheSpec)
             and vllm_config.attention_config.hisparse_config is not None
+            and (hisparse_cache := getattr(attn_module, "hisparse_cache", None)) is not None
         ):
             # Keep Core's row-packed source spec and actual index-group ownership.
             source_layout: dict[str, Any] = {}
@@ -236,7 +236,7 @@ def get_kv_cache_spec(vllm_config: VllmConfig) -> dict[str, KVCacheSpec]:
 
                 source_layout.update(head_size=C8_ROW_BYTES, dtype=attn_module.impl.c8_cache_dtype)
             kv_cache_spec[layer_name] = replace(
-                spec, is_index_group_leader=attn_module.hisparse_cache.runtime.is_group_leader, **source_layout
+                spec, is_index_group_leader=hisparse_cache.runtime.is_group_leader, **source_layout
             )
             continue
         if isinstance(spec, AttentionSpec):

@@ -114,55 +114,15 @@ def _torch_bank_state(q_latent, q_rope, latent, rope, mask, scale):
     return output.to(q_latent.dtype), scores.logsumexp(dim=-1).masked_fill(empty.squeeze(-1), -torch.inf)
 
 
-def _hisparse_bank_state(impl, q_latent, q_rope, logical, metadata):
-    assert metadata.req_id_per_token is not None
-    requests = metadata.req_id_per_token[: logical.shape[0]].long()
-    positions = (
-        metadata.seq_lens[requests]
-        - metadata.query_start_loc[requests + 1]
-        + torch.arange(logical.shape[0], device=logical.device)
-    )
-    logical = logical.masked_fill(logical > positions[:, None], -1)
-    main = torch.empty_like(q_latent)
-    main_lse = main.new_empty(main.shape[:2], dtype=torch.float32)
-    latent, rope, *_ = impl._workspace(q_latent.dtype)
-    num_decode = min(metadata.num_decode_tokens, logical.shape[0])
-
-    def compute(packed, physical, offset):
-        for start in range(0, physical.shape[0], latent.shape[0]):
-            rows = physical[start : start + latent.shape[0]]
-            count = rows.shape[0]
-            cache_ops.pack_attention_rows(packed, rows, latent[:count], rope[:count], impl.kv_lora_rank)
-            tile = slice(offset + start, offset + start + count)
-            main[tile], main_lse[tile] = _torch_bank_state(
-                q_latent[tile], q_rope[tile], latent[:count, :, 0], rope[:count, :, 0], rows >= 0, impl.scale
-            )
-
-    if num_decode:
-        first_decode = impl._loop_decode_kv
-        if first_decode is None:
-            raise RuntimeError("GLM-5.4 Loop2 requires Loop1's physical decode rows")
-        impl._loop_decode_kv = None
-        packed, physical = first_decode
-        # The retained group indices and KV view belong to this step. Only
-        # mask invalid logical positions for the two-bank reference.
-        compute(packed, physical[:num_decode].masked_fill(logical[:num_decode] < 0, -1), 0)
-    if num_decode < logical.shape[0]:
-        staged, physical = impl._stage_prefill_topk(logical[num_decode:], metadata)
-        compute(staged, physical, num_decode)
-    return main, main_lse
-
-
 def _c8_hisparse_loop_attention(impl, q_latent, q_rope, logical, metadata, window_cache, window_table, window):
     states = []
     num_tokens = q_latent.shape[0]
     num_decode = min(metadata.num_decode_tokens, num_tokens)
     if num_decode:
-        first_decode = impl._loop_decode_kv
-        if first_decode is None:
+        if impl._loop_decode_kv is None:
             raise RuntimeError("GLM-5.4 Loop2 requires Loop1's physical decode rows")
+        packed, physical = impl._loop_decode_kv
         impl._loop_decode_kv = None
-        packed, physical = first_decode
         states.append(
             impl._c8_physical_attention(
                 q_latent[:num_decode],
@@ -184,9 +144,10 @@ def _c8_hisparse_loop_attention(impl, q_latent, q_rope, logical, metadata, windo
         states.append(state)
     main, main_lse = states[0] if len(states) == 1 else tuple(torch.cat(parts) for parts in zip(*states, strict=True))
 
+    assert metadata.req_id_per_token is not None
     requests = metadata.req_id_per_token[:num_tokens].long()
-    positions = metadata.seq_lens[requests] - metadata.query_start_loc[requests + 1]
-    positions = positions + torch.arange(num_tokens, device=q_latent.device)
+    query_ends = metadata.query_start_loc[requests + 1]
+    positions = metadata.seq_lens[requests] - query_ends + torch.arange(num_tokens, device=q_latent.device)
     ages = torch.arange((window + 127) // 128 * 128, device=q_latent.device)
     positions = positions[:, None] - ages
     safe = positions.clamp_min(0)
@@ -212,7 +173,6 @@ def two_bank_mla(
     *,
     quant_block_size: int | None = None,
     separate_banks: bool = False,
-    first_bank_state: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> torch.Tensor:
     """Torch MLA over indexed first-pass KV and causal second-pass KV.
 
@@ -234,17 +194,14 @@ def two_bank_mla(
         - query_start_loc[request_ids]
     )
     sparse_positions = first_indices.reshape(num_tokens, -1).long()
-    local_positions = query_positions[:, None] - torch.arange(window - 1, -1, -1, device=q_latent.device)
     sparse_mask = (sparse_positions >= 0) & (sparse_positions <= query_positions[:, None])
+    local_positions = query_positions[:, None] - torch.arange(window - 1, -1, -1, device=q_latent.device)
     local_mask = local_positions >= 0
 
     def gather(cache, positions, table, valid, requests):
         page_size = cache[0].shape[1]
         safe_positions = torch.where(valid, positions, 0).clamp(0, table.shape[1] * page_size - 1)
         pages = table[requests[:, None], safe_positions // page_size].long()
-        if first_bank_state is not None:
-            rows = cache[0][pages, safe_positions % page_size]
-            return rows.split((q_latent.shape[-1], q_rope.shape[-1]), dim=-1)
         slots = pages * page_size + safe_positions % page_size
         if quant_block_size is not None and len(cache) == 1:
             (packed,) = cache
@@ -269,20 +226,16 @@ def two_bank_mla(
     for start in range(0, num_tokens, _REFERENCE_QUERY_TILE):
         tile = slice(start, start + _REFERENCE_QUERY_TILE)
         requests = request_ids[tile]
-        if first_bank_state is None:
-            sparse_latent, sparse_rope = gather(
-                first_cache, sparse_positions[tile], block_table, sparse_mask[tile], requests
-            )
+        sparse_latent, sparse_rope = gather(
+            first_cache, sparse_positions[tile], block_table, sparse_mask[tile], requests
+        )
         local_latent, local_rope = gather(
             local_cache, local_positions[tile], local_block_table, local_mask[tile], requests
         )
-        if separate_banks or first_bank_state is not None:
-            if first_bank_state is None:
-                main, main_lse = _torch_bank_state(
-                    q_latent[tile], q_rope[tile], sparse_latent, sparse_rope, sparse_mask[tile], scale
-                )
-            else:
-                main, main_lse = first_bank_state[0][tile], first_bank_state[1][tile]
+        if separate_banks:
+            main, main_lse = _torch_bank_state(
+                q_latent[tile], q_rope[tile], sparse_latent, sparse_rope, sparse_mask[tile], scale
+            )
             local, local_lse = _torch_bank_state(
                 q_latent[tile], q_rope[tile], local_latent, local_rope, local_mask[tile], scale
             )
@@ -364,9 +317,11 @@ class LoopKVCache(AscendMLAAttention):
         self.kv_cache = torch.tensor([])
         self.hisparse_cache = None
         if isinstance(source.impl, AscendHiSparseImpl) and (
-            source.impl.pcp_enabled or not vllm_config.model_config.enforce_eager
+            not source.impl.enable_sparse_sfa_c8
+            or source.impl.pcp_enabled
+            or not vllm_config.model_config.enforce_eager
         ):
-            raise ValueError("GLM-5.4 HiSparse loop attention requires PCP=1 and eager execution")
+            raise ValueError("GLM-5.4 HiSparse loop attention requires C8 KV, PCP=1 and eager execution")
         source.impl.has_kv_reuse_cache = True
         self.impl = LoopAttentionImpl(self)
         self.window = window
@@ -393,16 +348,16 @@ class LoopKVCache(AscendMLAAttention):
     def get_kv_cache_spec(self, vllm_config):
         layer = self._source_ref()
         source = layer.get_kv_cache_spec(vllm_config)
-        hisparse_c8 = isinstance(layer.impl, AscendHiSparseImpl) and layer.impl.enable_sparse_sfa_c8
+        hisparse = isinstance(layer.impl, AscendHiSparseImpl)
         return Glm54WindowCacheSpec(
             block_size=source.block_size,
             num_kv_heads=source.num_kv_heads,
-            head_size=C8_ROW_BYTES if hisparse_c8 else source.head_size,
-            dtype=layer.impl.c8_cache_dtype if hisparse_c8 else source.dtype,
+            head_size=C8_ROW_BYTES if hisparse else source.head_size,
+            dtype=layer.impl.c8_cache_dtype if hisparse else source.dtype,
             cache_dtype_str=source.cache_dtype_str,
             sliding_window=self.window,
-            uses_packed_sfa_main_cache=hisparse_c8 or getattr(source, "uses_packed_sfa_main_cache", False),
-            block_stride_alignment=C8_ROW_BYTES if hisparse_c8 else None,
+            uses_packed_sfa_main_cache=hisparse or getattr(source, "uses_packed_sfa_main_cache", False),
+            block_stride_alignment=C8_ROW_BYTES if hisparse else None,
             source_layer_index=extract_layer_index(layer.layer_name),
         )
 
@@ -431,7 +386,6 @@ class LoopKVCache(AscendMLAAttention):
         impl = self.impl
         source_impl = self._source_ref().impl
         hisparse = isinstance(source_impl, AscendHiSparseImpl)
-        hisparse_c8 = hisparse and source_impl.enable_sparse_sfa_c8
         num_tokens = metadata.num_actual_tokens
         gather_kv = impl.pcp_enabled and needs_pcp_kv_gather(metadata, impl.is_pcp_decode_sharded)
         input_tokens = metadata.num_input_tokens if gather_kv else num_tokens
@@ -449,19 +403,13 @@ class LoopKVCache(AscendMLAAttention):
             packed_window = local_cache.squeeze(1) if local_cache.ndim == 4 else local_cache
             local_cache = (packed_window,)
             q_c, kv = source_impl._project_native_qkv(hidden_states[:input_tokens])
-            if hisparse_c8:
-                rope, latent, scales = AscendSFAImpl._exec_kv_local(
-                    source_impl, kv, cos, sin, local_cache, slots, local_metadata
-                )
-                payload = pack_c8_components(latent.contiguous(), rope.contiguous(), scales.contiguous())
-                cache_ops.scatter_packed_kv(payload, payload[:, :0], packed_window.view(torch.uint8), slots)
-                kv_outputs = (rope, latent, scales)
-            else:
-                latent, rope = source_impl._prepare_bf16_kv(kv, cos, sin, local_metadata)
-                cache_ops.scatter_packed_kv(latent, rope, packed_window, slots)
-                kv_outputs = (rope, latent)
+            rope, latent, scales = AscendSFAImpl._exec_kv_local(
+                source_impl, kv, cos, sin, local_cache, slots, local_metadata
+            )
+            payload = pack_c8_components(latent.contiguous(), rope.contiguous(), scales.contiguous())
+            cache_ops.scatter_packed_kv(payload, payload[:, :0], packed_window.view(torch.uint8), slots)
             q_latent, q_rope = source_impl._finish_native_qkv(
-                q_c, kv_outputs, cos, sin, local_cache, slots, local_metadata, notify_hooks=False
+                q_c, (rope, latent, scales), cos, sin, local_cache, slots, local_metadata, notify_hooks=False
             )
         else:
             q_latent, q_rope = impl.preprocess_kv_reuse(
@@ -483,18 +431,18 @@ class LoopKVCache(AscendMLAAttention):
         q_latent, q_rope = q_latent[:num_tokens], q_rope[:num_tokens]
         first_indices = indices[:num_tokens]
         quant_block_size = impl.sfa_qsfa_tile_size if impl.uses_packed_sfa_main_cache else None
-        if hisparse_c8:
+        if hisparse:
             latent_output = _c8_hisparse_loop_attention(
                 source_impl,
                 q_latent,
                 q_rope,
                 first_indices,
                 metadata,
-                packed_window,
+                local_cache[0],
                 local_metadata.block_table,
                 self.window,
             )
-        elif not hisparse and self._use_fused_attention(metadata, q_latent, q_rope):
+        elif self._use_fused_attention(metadata, q_latent, q_rope):
             from vllm_ascend.ops.tilelang.two_bank_mla import two_bank_mla_tilelang
 
             latent_output = two_bank_mla_tilelang(
@@ -512,9 +460,6 @@ class LoopKVCache(AscendMLAAttention):
                 quant_block_size=quant_block_size,
             )
         else:
-            first_bank_state = None
-            if hisparse:
-                first_bank_state = _hisparse_bank_state(source_impl, q_latent, q_rope, first_indices, metadata)
             latent_output = two_bank_mla(
                 q_latent,
                 q_rope,
@@ -529,7 +474,6 @@ class LoopKVCache(AscendMLAAttention):
                 local_block_table=local_metadata.block_table,
                 quant_block_size=quant_block_size,
                 separate_banks=True,
-                first_bank_state=first_bank_state,
             )
         if input_tokens > num_tokens:
             latent_output = torch.nn.functional.pad(latent_output, (0, 0, 0, 0, 0, input_tokens - num_tokens))

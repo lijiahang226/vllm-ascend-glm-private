@@ -486,19 +486,6 @@ class AscendHiSparseImpl(AscendSFAImpl):
             packed = pack_c8_components(latent.contiguous(), rope.contiguous(), scales.contiguous())
             self._scatter_c8_kv(packed, slots.numel(), attn_metadata)
             return rope, latent, scales
-        latent, rope = self._prepare_bf16_kv(kv_no_split, cos, sin, attn_metadata)
-        num_tokens = latent.shape[0]
-        cache = self.hisparse_cache
-        destination, mapping, num_rows = hisparse_write_target(cache, attn_metadata, num_tokens, slots.numel())
-        num_valid_rows = getattr(attn_metadata, "hisparse_num_valid_write_rows", attn_metadata.query_start_loc[-1:])
-        scatter_packed_kv(latent[:num_rows], rope[:num_rows], destination, mapping, num_valid_rows)
-        # The common connector mirrors resident rows after this write. Draft
-        # rows are deferred until the next step, and FULL graphs are mirrored
-        # by finish_forward after replay.
-        finish_hisparse_kv_update(cache, attn_metadata)
-        return rope, latent
-
-    def _prepare_bf16_kv(self, kv_no_split, cos, sin, attn_metadata):
         values = kv_no_split.reshape(-1, self.kv_lora_rank + self.qk_rope_head_dim)
         num_tokens = values.shape[0]
         if self.qk_rope_head_dim:
@@ -517,7 +504,15 @@ class AscendHiSparseImpl(AscendSFAImpl):
             # The native NoPE path uses the layer's normalization implementation.
             latent = self.kv_a_layernorm(values)
             rope = values[:, self.kv_lora_rank :]
-        return latent, rope
+        cache = self.hisparse_cache
+        destination, mapping, num_rows = hisparse_write_target(cache, attn_metadata, num_tokens, slots.numel())
+        num_valid_rows = getattr(attn_metadata, "hisparse_num_valid_write_rows", attn_metadata.query_start_loc[-1:])
+        scatter_packed_kv(latent[:num_rows], rope[:num_rows], destination, mapping, num_valid_rows)
+        # The common connector mirrors resident rows after this write. Draft
+        # rows are deferred until the next step, and FULL graphs are mirrored
+        # by finish_forward after replay.
+        finish_hisparse_kv_update(cache, attn_metadata)
+        return rope, latent
 
     def _store_packed_kv_cache(self, k_pe, k_nope, knope_scale, kv_cache, slot_mapping_sfa, attn_metadata) -> None:
         # exec_kv has already written through the current HiSparse destination
