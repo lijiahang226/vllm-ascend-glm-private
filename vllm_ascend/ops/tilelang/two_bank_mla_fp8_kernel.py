@@ -99,11 +99,15 @@ def two_bank_mla_fp8_kernel(topk, window, scale):
             query_rope = T.alloc_l1((64, 64), "bfloat16")
             kv = T.alloc_l1((key_tile, 512), "bfloat16")
             rope = T.alloc_l1((key_tile, 64), "bfloat16")
-            qa = T.alloc_l0a((64, 128), "bfloat16")
-            kb = T.alloc_l0b((key_tile, 128), "bfloat16")
+            qa0 = T.alloc_l0a((64, 128), "bfloat16")
+            qa1 = T.alloc_l0a((64, 128), "bfloat16")
+            kb0 = T.alloc_l0b((key_tile, 128), "bfloat16")
+            kb1 = T.alloc_l0b((key_tile, 128), "bfloat16")
             ra = T.alloc_l0a((64, 64), "bfloat16")
             rb = T.alloc_l0b((key_tile, 64), "bfloat16")
-            result = T.alloc_l0c((64, key_tile), "float32")
+            result0 = T.alloc_l0c((64, key_tile), "float32")
+            result1 = T.alloc_l0c((64, key_tile), "float32")
+            rope_result = T.alloc_l0c((64, key_tile), "float32")
             raw = T.alloc_shared((kr, 640), "uint8")
             packed = T.alloc_shared((kr + 1, 256), "bfloat16")
             slots = T.alloc_shared((key_tile,), "int32")
@@ -142,11 +146,15 @@ def two_bank_mla_fp8_kernel(topk, window, scale):
                     query_rope: 1,
                     kv: 3,
                     rope: 2,
-                    qa: 2,
-                    kb: 1,
+                    qa0: 1,
+                    qa1: 1,
+                    kb0: 1,
+                    kb1: 1,
                     ra: 1,
                     rb: 1,
-                    result: 2,
+                    result0: 1,
+                    result1: 1,
+                    rope_result: 1,
                     raw: 2,
                     packed: 1,
                     slots: 2,
@@ -223,26 +231,26 @@ def two_bank_mla_fp8_kernel(topk, window, scale):
                             )
                         )
                     with T.Stage(2):
-                        T.copy(query[:, 0 * 128 : (0 + 1) * 128], qa)
-                        T.copy(kv[:, 0 * 128 : (0 + 1) * 128], kb)
-                        T.gemm(qa, kb, result, transpose_B=True, clear_accum=True)
-                        T.dual_copy(result, partial0[:, :key_tile])
-                        T.copy(query[:, 1 * 128 : (1 + 1) * 128], qa)
-                        T.copy(kv[:, 1 * 128 : (1 + 1) * 128], kb)
-                        T.gemm(qa, kb, result, transpose_B=True, clear_accum=True)
-                        T.dual_copy(result, partial1[:, :key_tile])
-                        T.copy(query[:, 2 * 128 : (2 + 1) * 128], qa)
-                        T.copy(kv[:, 2 * 128 : (2 + 1) * 128], kb)
-                        T.gemm(qa, kb, result, transpose_B=True, clear_accum=True)
-                        T.dual_copy(result, partial2[:, :key_tile])
-                        T.copy(query[:, 3 * 128 : (3 + 1) * 128], qa)
-                        T.copy(kv[:, 3 * 128 : (3 + 1) * 128], kb)
-                        T.gemm(qa, kb, result, transpose_B=True, clear_accum=True)
-                        T.dual_copy(result, partial3[:, :key_tile])
+                        T.copy(query[:, 0 * 128 : (0 + 1) * 128], qa0)
+                        T.copy(kv[:, 0 * 128 : (0 + 1) * 128], kb0)
+                        T.gemm(qa0, kb0, result0, transpose_B=True, clear_accum=True)
+                        T.dual_copy(result0, partial0[:, :key_tile])
+                        T.copy(query[:, 1 * 128 : (1 + 1) * 128], qa1)
+                        T.copy(kv[:, 1 * 128 : (1 + 1) * 128], kb1)
+                        T.gemm(qa1, kb1, result1, transpose_B=True, clear_accum=True)
+                        T.dual_copy(result1, partial1[:, :key_tile])
+                        T.copy(query[:, 2 * 128 : (2 + 1) * 128], qa0)
+                        T.copy(kv[:, 2 * 128 : (2 + 1) * 128], kb0)
+                        T.gemm(qa0, kb0, result0, transpose_B=True, clear_accum=True)
+                        T.dual_copy(result0, partial2[:, :key_tile])
+                        T.copy(query[:, 3 * 128 : (3 + 1) * 128], qa1)
+                        T.copy(kv[:, 3 * 128 : (3 + 1) * 128], kb1)
+                        T.gemm(qa1, kb1, result1, transpose_B=True, clear_accum=True)
+                        T.dual_copy(result1, partial3[:, :key_tile])
                         T.copy(query_rope, ra)
                         T.copy(rope, rb)
-                        T.gemm(ra, rb, result, transpose_B=True, clear_accum=True)
-                        T.dual_copy(result, probability)
+                        T.gemm(ra, rb, rope_result, transpose_B=True, clear_accum=True)
+                        T.dual_copy(rope_result, probability)
                         with T.SimdVF():
                             full = S.pset(32, "PAT_ALL")
                             one = S.pset(32, "PAT_VL1")
