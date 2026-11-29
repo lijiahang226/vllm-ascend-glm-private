@@ -143,6 +143,35 @@ def test_decode_graph_with_mtp_and_c8_cache_is_accepted(dp_size, cache_dtype, en
     assert validate_glm54_config(value) == LoopConfig(2, 4, 128)
 
 
+@pytest.mark.parametrize("connector", ["MooncakePullConnector", "MooncakeConnectorV2"])
+@pytest.mark.parametrize("cache_dtype", ["auto", "bfloat16", "fp8", "int8"])
+@pytest.mark.parametrize(("producer", "consumer"), [(True, False), (False, True)])
+def test_pd_accepts_mooncake_and_c8_cache_dtypes(connector, cache_dtype, producer, consumer):
+    value = config()
+    value.cache_config.cache_dtype = cache_dtype
+    value.kv_transfer_config = SimpleNamespace(
+        kv_connector=connector,
+        is_kv_producer=producer,
+        is_kv_consumer=consumer,
+    )
+
+    assert validate_glm54_config(value) == LoopConfig(2, 4, 128)
+
+
+@pytest.mark.parametrize(("producer", "consumer"), [(True, True), (False, False)])
+def test_pd_rejects_ambiguous_transfer_role(producer, consumer):
+    value = config()
+    value.cache_config.cache_dtype = "fp8"
+    value.kv_transfer_config = SimpleNamespace(
+        kv_connector="MooncakeConnectorV2",
+        is_kv_producer=producer,
+        is_kv_consumer=consumer,
+    )
+
+    with pytest.raises(ValueError, match="exactly one KV transfer role"):
+        validate_glm54_config(value)
+
+
 def test_moe_dispatcher_tracks_invocations_without_duplicating_physical_layers():
     names = [f"model.layers.{index}.mlp.experts" for index in range(1, 6)]
     compilation = SimpleNamespace(static_all_moe_layers=["other.model.layers.0.mlp.experts", *names])
