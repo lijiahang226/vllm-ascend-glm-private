@@ -103,6 +103,55 @@ class TestProbe(unittest.TestCase):
         self.cli("evidence", log, rc=1)
         self.cli("evidence", "--log-model", "GLM", log)
 
+    def test_pd_same_model_needs_a_transfer_in_each_role(self):
+        producer, consumer = self.root / "producer-rank0.log", self.root / "consumer-rank0.log"
+        model = "/models/GLM-5.4"
+        moved = COMMIT + model + FULL
+        no_commit = f"Starting model={model}\nSTAIR no change, skipped"
+        args = ("evidence", "--log-model", model, "--producer-log", producer, "--consumer-log", consumer)
+        for positive, negative, missing_role in ((producer, consumer, "consumer"), (consumer, producer, "producer")):
+            positive.write_text(moved, encoding="utf-8")
+            negative.write_text(no_commit, encoding="utf-8")
+            report = self.cli(*args, rc=1)
+            self.assertFalse(report["passed"])
+            self.assertFalse(report["roles"][missing_role]["passed"])
+            self.assertEqual(report["roles"][missing_role]["matched_lines"], {"skip_hint": 1})
+        producer.write_text(COMMIT + model + " rank_transfers=2", encoding="utf-8")
+        self.assertEqual(self.cli(*args)["scope"], "producer_consumer")
+        self.assertFalse(self.cli(*args, "--require-cross-node", rc=1)["roles"]["producer"]["passed"])
+        # Legacy positionals still accept the other ranks' logs from the *same* instance group.
+        other_rank = self.root / "producer-rank1.log"
+        other_rank.write_text("worker ready", encoding="utf-8")
+        self.assertEqual(self.cli("evidence", producer, other_rank)["scope"], "single_group")
+
+    def test_pd_log_groups_must_be_explicit_and_disjoint(self):
+        log = self.root / "worker.log"
+        log.write_text(COMMIT + "GLM" + FULL, encoding="utf-8")
+        for args in (("--producer-log", log), (log, "--producer-log", log, "--consumer-log", log)):
+            self.assertIn("both --producer-log and --consumer-log", self.cli("evidence", *args, rc=2))
+        self.assertIn("must not share", self.cli("evidence", "--producer-log", log, "--consumer-log", log, rc=2))
+
+    def test_json_message_is_the_only_evidence_in_a_record(self):
+        log = self.root / "worker.jsonl"
+        model = "/models/GLM 5.4"
+        message = COMMIT.split("] ")[1] + model + FULL
+        records = [
+            {"message": "worker ready", "example": message},
+            {"message": {"message": message}},
+            {"message": message + "\nnot a commit record"},
+            {"message": COMMIT + model + " changed_layers=no rank_transfers=2"},
+        ]
+        log.write_text("\n".join(map(json.dumps, records)) + "\n", encoding="utf-8")
+        self.cli("evidence", log, rc=1)
+        with log.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps({"levelname": "INFO", "message": message}))
+        report = self.cli("evidence", "--require-cross-node", "--log-model", model, log)
+        self.assertEqual(report["models"], [model])
+        self.assertEqual(report["first_example"]["committed_cross_node"]["line"], len(records) + 1)
+        self.cli("evidence", "--log-model", "/models/GLM", log, rc=1)
+        log.write_text(COMMIT + model + " rank_transfers=2", encoding="utf-8")
+        self.assertEqual(self.cli("evidence", "--log-model", model, log)["models"], [model])
+
     def test_malformed_and_unrelated_messages(self):
         log = self.root / "worker.log"
         log.write_text(

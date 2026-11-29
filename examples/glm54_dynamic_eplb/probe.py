@@ -34,7 +34,8 @@ COMMIT = "Ascend async EPLB cycle committed: model="
 # Exact baseline formats (patch_eplb._wrap_async_worker). A planner or HIXL
 # timing line is never a commit. Do not infer rank transfers from changed layers.
 COMMIT_FIELDS = re.compile(
-    r"(?P<model>\S+)"
+    # A model path may contain spaces; never swallow a malformed key=value statistic as part of it.
+    r"(?P<model>\S+(?: +(?!\w+=)\S+)*)"
     r"(?: mean=\S+ p95=\S+ changed_layers=(?P<layers>\d+))?"
     r"(?: rank_transfers=(?P<ranks>\d+))?(?: cross_node_transfers=(?P<nodes>\d+))?"
 )
@@ -182,6 +183,14 @@ def compare(args):
 
 
 def classify_line(line, log_model):
+    if line.startswith("{"):
+        try:
+            line = json.loads(line).get("message")
+        except json.JSONDecodeError:
+            return None, None
+        if not isinstance(line, str) or len(line.splitlines()) != 1:
+            return None, None
+        line = ANSI.sub("", line).strip()
     prefix, marker, fields = line.partition(COMMIT)
     if marker:
         match = COMMIT_FIELDS.fullmatch(fields)
@@ -210,31 +219,48 @@ def classify_line(line, log_model):
     return None, None
 
 
-def evidence(args):
+def group_evidence(logs, log_model, require_cross_node):
     counts = Counter()
     examples = {}
     models = set()
-    for path in args.logs:
+    for path in logs:
         with path.open(encoding="utf-8", errors="replace") as lines:
             for number, raw in enumerate(lines, 1):
                 line = ANSI.sub("", raw).strip()
-                kind, model = classify_line(line, args.log_model)
+                kind, model = classify_line(line, log_model)
                 if kind is None:
                     continue
                 if model is not None:
                     models.add(model)
                 counts[kind] += 1
                 examples.setdefault(kind, {"file": str(path), "line": number, "message": line[:1000]})
-    verified = counts["committed_cross_node"] or (not args.require_cross_node and counts["committed_cross_rank"])
+    verified = counts["committed_cross_node"] or (not require_cross_node and counts["committed_cross_rank"])
     return {
         "passed": bool(verified) and len(models) == 1,
-        "require_cross_node": args.require_cross_node,
+        "logs": [str(path) for path in logs],
+        "require_cross_node": require_cross_node,
         "models": sorted(models),
         "matched_lines": dict(counts),
         "first_example": examples,
         "criterion": "Fresh ON worker log: one model, acknowledged commit and positive rank transfers; "
         "cross-node checks additionally require positive cross_node_transfers on the same line.",
     }
+
+
+def evidence(args):
+    if args.logs and not (args.producer_log or args.consumer_log):
+        return {"scope": "single_group", **group_evidence(args.logs, args.log_model, args.require_cross_node)}
+    if args.logs or not (args.producer_log and args.consumer_log):
+        raise ValueError(
+            "use positional logs for ONE group, or both --producer-log and --consumer-log without positionals"
+        )
+    if any(p.samefile(d) for p in args.producer_log for d in args.consumer_log):
+        raise ValueError("producer and consumer must not share a log file")
+    roles = {
+        role: group_evidence(logs, args.log_model, args.require_cross_node)
+        for role, logs in (("producer", args.producer_log), ("consumer", args.consumer_log))
+    }
+    return {"scope": "producer_consumer", "passed": all(group["passed"] for group in roles.values()), "roles": roles}
 
 
 def positive_int(value):
@@ -263,7 +289,16 @@ def main(argv=None):
     cmp.add_argument("--on", type=Path, required=True)
     cmp.add_argument("--atol", type=float, required=True, help="pre-agreed absolute logprob tolerance")
     ev = subs.add_parser("evidence", help="check THIS ON run's worker logs, never old or concatenated runs")
-    ev.add_argument("logs", type=Path, nargs="+")
+    ev.add_argument("logs", type=Path, nargs="*", help="single instance group only; not proof for both P and D")
+    for role in ("producer", "consumer"):
+        ev.add_argument(
+            f"--{role}-log",
+            type=Path,
+            nargs="+",
+            action="extend",
+            metavar="LOG",
+            help=f"fresh {role}-only logs; supply both role options for P/D evidence",
+        )
     ev.add_argument("--require-cross-node", action="store_true")
     ev.add_argument("--log-model", help="exact logged model= value (not necessarily the HTTP alias)")
     args = parser.parse_args(argv)
