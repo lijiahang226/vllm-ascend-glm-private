@@ -9,6 +9,7 @@ from vllm.model_executor.layers.mla import MLAModules
 from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
 from tests.ut.base import TestBase
+from vllm_ascend.attention.glm54_sparse_decode import SingleRowPrefillShape
 from vllm_ascend.attention.indexer import (
     AscendSFAIndexerBackend,
     AscendSFAIndexerMetadata,
@@ -253,29 +254,33 @@ class TestAscendSFAIndexerBackend(TestBase):
         indexer.enable_sparse_li_c8 = True
         indexer.c8_k_cache_dtype = torch.float8_e4m3fn
         indexer.n_head = 32
-        metadata = self._make_indexer_metadata()
-        metadata.num_actual_tokens = 5
-        metadata.short_qli_prefill_shape = (5, (64, 128))
-        metadata.query_start_loc = torch.tensor([0, 2, 5], dtype=torch.int32)
-        metadata.actual_seq_lengths_key = torch.tensor([34, 102], dtype=torch.int32)
-        metadata.block_table = torch.tensor([[0], [1]], dtype=torch.int32)
-        hidden = torch.zeros(5, 32)
-        indexer.forward_k = MagicMock(return_value=(torch.zeros(5, 128), None, None))
-        indexer.write_cache = MagicMock()
-        with (
-            patch("vllm_ascend.attention.indexer.try_short_qli_prefill") as short,
-            patch.object(indexer, "_can_fuse_k_cache", return_value=False),
-        ):
-            result = indexer.forward(hidden, None, hidden, metadata)
-        self.assertIs(result, short.return_value)
-        short.assert_called_once_with(
-            hidden,
-            metadata.actual_seq_lengths_key,
-            metadata.block_table,
-            metadata.short_qli_prefill_shape,
-            metadata.query_start_loc,
-        )
-        indexer.write_cache.assert_called_once()
+        for counts in ((2, 3), (2, 1, 3), (1, 1, 2, 3, 1, 1, 4, 1), (1,) * 9):
+            with self.subTest(batch=len(counts)):
+                rows, batch = sum(counts), len(counts)
+                metadata = self._make_indexer_metadata()
+                metadata.num_actual_tokens = rows
+                metadata.short_qli_prefill_shape = (
+                    SingleRowPrefillShape(rows, 128) if batch > 8 else (rows, (128,) * batch)
+                )
+                metadata.query_start_loc = torch.tensor((0, *counts)).cumsum(0, dtype=torch.int32)
+                metadata.actual_seq_lengths_key = torch.full((batch,), 100, dtype=torch.int32)
+                metadata.block_table = torch.zeros(batch, 1, dtype=torch.int32)
+                hidden = torch.zeros(rows, 32)
+                indexer.forward_k = MagicMock(return_value=(torch.zeros(rows, 128), None, None))
+                indexer.write_cache = MagicMock()
+                kernel = MagicMock(return_value=torch.zeros(rows, 1, 2048, dtype=torch.int32))
+                with (
+                    patch("vllm_ascend.attention.glm54_sparse_decode._is_eager_npu", return_value=True),
+                    patch.dict(
+                        "sys.modules",
+                        {"vllm_ascend.ops.tilelang.qli.short_prefill": SimpleNamespace(short_prefill_indices=kernel)},
+                    ),
+                    patch.object(indexer, "_can_fuse_k_cache", return_value=False),
+                ):
+                    result = indexer.forward(hidden, None, hidden, metadata)
+                self.assertIs(result, kernel.return_value)
+                kernel.assert_called_once_with(metadata.actual_seq_lengths_key, rows, metadata.query_start_loc)
+                indexer.write_cache.assert_called_once()
 
     def test_forward_skip_topk_still_persists_cache(self):
         # compute_topk=False (SFA layers sharing top-k indices): k path and

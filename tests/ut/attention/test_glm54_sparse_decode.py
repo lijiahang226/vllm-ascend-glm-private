@@ -133,7 +133,7 @@ def test_short_prefill_reads_updated_device_length_at_same_address(monkeypatch):
 
 
 def test_short_prefill_ragged_host_bounds():
-    for batch in (2, 4):
+    for batch in range(2, 9):
         limits = torch.arange(batch, dtype=torch.int32) + 64
         source = replace(
             _metadata(4, 8192, batch=batch),
@@ -147,7 +147,7 @@ def test_short_prefill_ragged_host_bounds():
         empty_last = source.query_start_loc_cpu.clone()
         empty_last[-2] = empty_last[-1]
         for changes in (
-            {"num_reqs": 3},
+            {"num_reqs": batch + 1},
             {"is_prefilling": torch.arange(batch) != 1},
             {"num_input_tokens": 4 * batch + 1},
             {"seq_lens_cpu_upper_bound": limits[:-1]},
@@ -157,6 +157,27 @@ def test_short_prefill_ragged_host_bounds():
             {"query_start_loc_cpu": empty_last},
         ):
             assert dispatch.get_short_qli_prefill_shape(replace(source, **changes)) is None
+
+
+@pytest.mark.parametrize("batch", [9, 63, 10000])
+def test_large_short_prefill_requires_one_query_per_request(batch):
+    source = replace(
+        _metadata(1, 64, batch=batch),
+        attn_state=AscendAttentionState.ChunkedPrefill,
+        is_prefilling=torch.ones(batch, dtype=torch.bool),
+    )
+    source.seq_lens_cpu[-1] = 127
+    shape = dispatch.get_short_qli_prefill_shape(source)
+    assert isinstance(shape, dispatch.SingleRowPrefillShape) and shape == (batch, 127)
+    empty_last = source.query_start_loc_cpu.clone()
+    empty_last[-2] = batch
+    for changes in (
+        {"query_start_loc_cpu": empty_last},
+        {"num_actual_tokens": batch + 1, "num_input_tokens": batch + 1},
+        {"num_reqs": 10001},
+        {"seq_lens_cpu": torch.where(torch.arange(batch) == batch - 1, 2048, source.seq_lens_cpu)},
+    ):
+        assert dispatch.get_short_qli_prefill_shape(replace(source, **changes)) is None
 
 
 def test_short_prefill_ragged_device_offsets(monkeypatch):

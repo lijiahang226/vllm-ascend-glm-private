@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from functools import lru_cache
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 import torch
 from vllm.config.compilation import CUDAGraphMode
@@ -22,6 +22,7 @@ PAGE_SIZE = 128
 TOPK = 2048
 MAX_QUERY_TOKENS = 15
 MAX_BATCH = 10000
+MAX_RAGGED_PREFILL_BATCH = 8
 QSFA_CHUNK_ROWS = 4096
 QSFA_TABLE_WIDTH = 1024
 QSFA_SCALE = 0.0625
@@ -150,11 +151,20 @@ def get_qli_decode_shape(metadata: "AscendCommonAttentionMetadata") -> tuple[int
     return None
 
 
+class SingleRowPrefillShape(NamedTuple):
+    """Every request has exactly one row and its KV length is at most max_length."""
+
+    rows: int
+    max_length: int
+
+
 def get_short_qli_prefill_shape(metadata: "AscendCommonAttentionMetadata") -> tuple[int, QueryLengths] | None:
-    """Return the packed row count and host-proven KV bounds for every request."""
+    """Prove the packed geometry and KV bounds once when building metadata."""
     batch = metadata.num_reqs
+    rows = metadata.num_actual_tokens
     if (
-        batch not in (1, 2, 4)
+        not 1 <= batch <= MAX_BATCH
+        or (batch > MAX_RAGGED_PREFILL_BATCH and rows != batch)
         or metadata.attn_state
         not in (
             AscendAttentionState.PrefillNoCache,
@@ -173,7 +183,6 @@ def get_short_qli_prefill_shape(metadata: "AscendCommonAttentionMetadata") -> tu
         or not bool(metadata.is_prefilling[:batch].all())
     ):
         return None
-    rows = metadata.num_actual_tokens
     starts = metadata.query_start_loc_cpu[: batch + 1]
     if starts.device.type != "cpu" or starts.shape != (batch + 1,) or int(starts[0]) != 0 or int(starts[-1]) != rows:
         return None
@@ -189,8 +198,12 @@ def get_short_qli_prefill_shape(metadata: "AscendCommonAttentionMetadata") -> tu
         return (rows, length_bound) if 0 < rows <= length_bound < TOPK else None
     limits = bound[:batch]
     counts = starts.diff()
-    if not bool(((counts > 0) & (counts <= limits) & (limits < TOPK)).all()):
+    valid_counts = counts == 1 if batch > MAX_RAGGED_PREFILL_BATCH else counts > 0
+    if not bool((valid_counts & (counts <= limits) & (limits < TOPK)).all()):
         return None
+    if batch > MAX_RAGGED_PREFILL_BATCH:
+        # All layers share this proof; no layer scans a tuple of per-request bounds.
+        return SingleRowPrefillShape(rows, int(limits.max()))
     return rows, tuple(limits.tolist())
 
 
@@ -202,18 +215,14 @@ def try_short_qli_prefill(
     query_start_loc: torch.Tensor | None = None,
 ) -> torch.Tensor | None:
     rows, bounds = shape
-    if isinstance(bounds, tuple):
+    if isinstance(shape, SingleRowPrefillShape):
+        batch = rows
+        length_bound = shape.max_length
+        if not 1 < batch <= MAX_BATCH or length_bound < 1:
+            return None
+    elif isinstance(bounds, tuple):
         batch = len(bounds)
-        if (
-            batch not in (2, 4)
-            or not batch <= rows <= sum(bounds)
-            or min(bounds) < 1
-            or query_start_loc is None
-            or query_start_loc.shape != (batch + 1,)
-            or query_start_loc.dtype != torch.int32
-            or query_start_loc.device != hidden.device
-            or not query_start_loc.is_contiguous()
-        ):
+        if not 2 <= batch <= MAX_RAGGED_PREFILL_BATCH or not batch <= rows <= sum(bounds) or min(bounds) < 1:
             return None
         length_bound = max(bounds)
     else:
@@ -221,6 +230,14 @@ def try_short_qli_prefill(
         length_bound = bounds
         if not 0 < rows <= length_bound:
             return None
+    if batch > 1 and (
+        query_start_loc is None
+        or query_start_loc.shape != (batch + 1,)
+        or query_start_loc.dtype != torch.int32
+        or query_start_loc.device != hidden.device
+        or not query_start_loc.is_contiguous()
+    ):
+        return None
     if (
         length_bound >= TOPK
         or hidden.shape[0] != rows

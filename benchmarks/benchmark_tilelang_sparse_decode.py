@@ -264,8 +264,11 @@ def main():
         if args.kv < max_tokens:
             parser.error("The KV length must cover every query in the request")
     elif prefill:
-        if args.batch not in (1, 2, 4) or not int(args.tokens) <= args.kv < 2048:
-            parser.error("Short QLI prefill requires 1, 2 or 4 requests and query_tokens <= KV length < 2048")
+        tokens = int(args.tokens)
+        if not tokens <= args.kv < 2048:
+            parser.error("Short QLI prefill requires query_tokens <= KV length < 2048")
+        if args.batch > 8 and tokens != 1:
+            parser.error("Short QLI prefill with more than eight requests requires one query token per request")
     elif args.kv not in (16384, 921600):
         parser.error("QLI supports 16384 or 921600 KV tokens")
     if not 1 <= args.topk <= 2048 or (args.op == "qli" and args.topk != 2048):
