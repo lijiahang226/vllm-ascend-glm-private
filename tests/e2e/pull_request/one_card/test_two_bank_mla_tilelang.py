@@ -170,3 +170,79 @@ def test_two_bank_c8_fp16_query_graph(storage_dtype, monkeypatch):
     torch.npu.synchronize()
     expected = two_bank_mla(q.float(), qr.float(), *args[2:], table.flip(1), quant_block_size=128)
     torch.testing.assert_close(captured.float(), expected, atol=0.002, rtol=0.02)
+
+
+def test_two_bank_fp8_compacted_prefix_graph():
+    if not torch.npu.is_available() or not torch.npu.get_device_name(0).startswith("Ascend950"):
+        pytest.skip("TileLang two-bank MLA requires Ascend 950")
+    pytest.importorskip("tilelang")
+    torch.manual_seed(43)
+    tokens, page_size, topk, window = 65, 128, 2048, 128
+    query = torch.zeros(tokens, 64, 512, device="npu", dtype=torch.bfloat16)
+    rope = torch.zeros(tokens, 64, 64, device="npu", dtype=torch.bfloat16)
+
+    def bank(pages, value):
+        payload = torch.full((pages, page_size, 1, 512), value, device="npu", dtype=torch.bfloat16).to(
+            torch.float8_e4m3fn
+        )
+        rotary = torch.zeros(pages, page_size, 1, 64, device="npu", dtype=torch.bfloat16)
+        scales = torch.ones(pages, page_size, 1, 4, device="npu", dtype=torch.float32)
+        packed = torch.cat((payload.view(torch.uint8), rotary.view(torch.uint8), scales.view(torch.uint8)), -1)
+        return (packed.view(torch.float8_e4m3fn),)
+
+    global_cache, local_cache = bank(2, 1), bank(1, 3)
+    global_cache[0].view(torch.uint8)[0, :, :, :512].fill_(127)
+    global_table = torch.ones(1, 19, device="npu", dtype=torch.int32)
+    global_table[:, 0], global_table[:, 18] = -1, 99
+    local_table = torch.zeros(1, 32, device="npu", dtype=torch.int32)
+    starts = torch.tensor([0, tokens], device="npu", dtype=torch.int32)
+    lengths = torch.tensor([4096], device="npu", dtype=torch.int32)
+    positions = torch.full((tokens, 2), 4095, device="npu", dtype=torch.int64)[:, 0]
+    positions[-1] = -1
+    counts = torch.tensor([0, 1, 63, 64, 65, 127, 128, 129, 2047, 2048], device="npu", dtype=torch.int32)
+    counts = counts.repeat(math.ceil(tokens / counts.numel()))[:tokens]
+    column = torch.arange(topk, device="npu", dtype=torch.int32)
+    invalid = torch.where(column % 3 == 0, -1, torch.where(column % 3 == 1, 0, 2304))
+    order = torch.randperm(topk, device="npu")
+    indices = torch.empty(tokens, 1, topk, device="npu", dtype=torch.int32)
+
+    def set_indices():
+        indices.copy_(
+            torch.where(column[None, :] < counts[:, None], column[None, :] + page_size, invalid)[..., order][:, None, :]
+        )
+
+    def attend():
+        return two_bank_mla_tilelang(
+            query,
+            rope,
+            global_cache,
+            local_cache,
+            indices,
+            global_table,
+            starts,
+            lengths,
+            window,
+            0.0625,
+            local_table,
+            quant_block_size=128,
+            query_positions=positions,
+        )
+
+    def expected(local_count):
+        denominator = (counts + local_count).clamp_min(1)
+        value = (counts.float() + 3 * local_count) / denominator
+        value.masked_fill_(positions < 0, 0)
+        return value[:, None, None].expand_as(query).to(query.dtype)
+
+    set_indices()
+    torch.testing.assert_close(attend(), expected(window), atol=0, rtol=0)
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        captured = attend()
+    counts.copy_(counts.flip(0))
+    positions.copy_(positions.flip(0))
+    local_table.fill_(-1)
+    set_indices()
+    graph.replay()
+    torch.npu.synchronize()
+    torch.testing.assert_close(captured, expected(0), atol=0, rtol=0)

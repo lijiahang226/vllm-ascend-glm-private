@@ -36,6 +36,16 @@ def two_bank_mla_fp8_kernel(topk, window, scale):
                     T.copy(Cache[slots[sid * kr + row], :640], raw[row, :])
 
     @T.macro
+    def read_full(Cache, sid, slots, raw):
+        # Compacted SFA tiles before the last tile contain only valid slots.
+        for block in T.serial(kr // gather_unroll):
+            for lane in T.unroll(gather_unroll):
+                row = block * gather_unroll + lane
+                slot = T.alloc_var("int32", init=slots[sid * kr + row])
+                T.assume(slot >= 0 and slot < Cache.shape[0])
+                T.copy(Cache[slot, :640], raw[row, :])
+
+    @T.macro
     def pack_payload(raw, panel, packed):
         # FP8 values are exact in BF16; merge the high FP32 halves.
         with T.SimdVF():
@@ -193,7 +203,10 @@ def two_bank_mla_fp8_kernel(topk, window, scale):
                         T.copy(Mask[token, key : key + key_tile], mask)
                         T.copy(Scales[token, :, key : key + key_tile], scales)
                         if key < global_length:
-                            read(G, sid, slots, raw)
+                            if tile + 1 < active_global_tiles:
+                                read_full(G, sid, slots, raw)
+                            else:
+                                read(G, sid, slots, raw)
                         else:
                             read(L, sid, slots, raw)
                     with T.Stage(1):
