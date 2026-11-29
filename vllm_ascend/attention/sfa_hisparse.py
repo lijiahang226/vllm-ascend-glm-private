@@ -212,6 +212,8 @@ class AscendHiSparseMetadataBuilder(AscendSFAMetadataBuilder):
 class AscendHiSparseImpl(AscendSFAImpl):
     """Keep HiSparse residency decisions on device, with an SFA layout bridge."""
 
+    _loop_decode_kv: tuple[torch.Tensor, torch.Tensor] | None = None
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         if self.enable_sparse_sfa_turboquant:
@@ -417,6 +419,8 @@ class AscendHiSparseImpl(AscendSFAImpl):
         finish_hisparse_kv_update(cache, attn_metadata)
 
     def forward(self, layer_name, hidden_states, kv_cache, attn_metadata, output=None):
+        if self.has_kv_reuse_cache:
+            self._loop_decode_kv = None
         if self.enable_sparse_sfa_c8:
             self._c8_length_workspace()
             if self.pcp_enabled:
@@ -754,6 +758,9 @@ class AscendHiSparseImpl(AscendSFAImpl):
             # The generic index-group resident shortcut uses the CUDA sparse
             # index converter when a batch also contains prefill tokens.
             physical = self._resolve_decode_topk(logical[:num_decode], metadata)
+            decode_cache = self.index_group.physical_kv_cache(self.index_group_index)
+            if self.has_kv_reuse_cache:
+                self._loop_decode_kv = (decode_cache, physical)
             lengths = None
             if self.enable_sparse_sfa_c8:
                 query_lengths, key_length = cache.runtime.cache_ops.attention_lengths
@@ -762,7 +769,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
                 self._attention_physical(
                     ql_nope[:num_decode],
                     q_pe[:num_decode] if q_pe is not None else None,
-                    self.index_group.physical_kv_cache(self.index_group_index),
+                    decode_cache,
                     physical,
                     indices_are_mapped=cache.runtime.cache_ops.attention_capacity > 0,
                     lengths=lengths,

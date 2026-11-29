@@ -125,7 +125,7 @@ def _hisparse_bank_state(impl, q_latent, q_rope, logical, metadata):
     main = torch.empty_like(q_latent)
     main_lse = main.new_empty(main.shape[:2], dtype=torch.float32)
     latent, rope, *_ = impl._workspace(q_latent.dtype)
-    num_decode = metadata.num_decode_tokens
+    num_decode = min(metadata.num_decode_tokens, logical.shape[0])
 
     def compute(packed, physical, offset):
         for start in range(0, physical.shape[0], latent.shape[0]):
@@ -138,8 +138,14 @@ def _hisparse_bank_state(impl, q_latent, q_rope, logical, metadata):
             )
 
     if num_decode:
-        physical = impl._resolve_decode_topk(logical[:num_decode], metadata)
-        compute(impl.index_group.physical_kv_cache(impl.index_group_index), physical, 0)
+        first_decode = impl._loop_decode_kv
+        if first_decode is None:
+            raise RuntimeError("GLM-5.4 Loop2 requires Loop1's physical decode rows")
+        impl._loop_decode_kv = None
+        packed, physical = first_decode
+        # The retained group indices and KV view belong to this step. Only
+        # mask invalid logical positions for the two-bank reference.
+        compute(packed, physical[:num_decode].masked_fill(logical[:num_decode] < 0, -1), 0)
     if num_decode < logical.shape[0]:
         staged, physical = impl._stage_prefill_topk(logical[num_decode:], metadata)
         compute(staged, physical, num_decode)

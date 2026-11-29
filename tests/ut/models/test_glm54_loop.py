@@ -47,8 +47,31 @@ def test_window_spec_accepts_core_mla_spec():
     assert cache.hisparse_cache is None
 
 
+def test_hisparse_loop1_retains_exact_decode_view_and_indices():
+    impl = AscendHiSparseImpl.__new__(AscendHiSparseImpl)
+    impl.has_kv_reuse_cache = True
+    impl.enable_sparse_sfa_c8 = False
+    impl.index_group_index = 0
+    cache, physical = torch.empty(2, 2, 3), torch.tensor([[1, 0]], dtype=torch.int32)
+    impl.index_group = Mock()
+    impl.index_group.physical_kv_cache.return_value = cache
+    impl.hisparse_cache = SimpleNamespace(runtime=SimpleNamespace(cache_ops=SimpleNamespace(attention_capacity=0)))
+    impl._resolve_decode_topk = Mock(return_value=physical)
+    query = torch.ones(1, 1, 2)
+    impl._attention_physical = Mock(return_value=query)
+    metadata = SimpleNamespace(
+        num_prefills=0, num_decode_tokens=1, req_id_per_token=torch.tensor([0]), query_start_loc=torch.tensor([0, 1])
+    )
+
+    impl._execute_sparse_flash_attention_process(query, None, None, physical, metadata, None, None)
+
+    impl._resolve_decode_topk.assert_called_once()
+    retained_cache, retained_indices = impl._loop_decode_kv
+    assert retained_cache is cache and retained_indices is physical
+
+
 @pytest.mark.parametrize("kernel_view", [False, True])
-def test_hisparse_loop_resolves_first_bank_and_writes_only_window(monkeypatch, attention_update, kernel_view):
+def test_hisparse_loop_reuses_first_decode_bank_and_writes_only_window(monkeypatch, attention_update, kernel_view):
     impl = AscendHiSparseImpl.__new__(AscendHiSparseImpl)
     impl.pcp_enabled = False
     impl.enable_sparse_sfa_c8 = False
@@ -63,7 +86,8 @@ def test_hisparse_loop_resolves_first_bank_and_writes_only_window(monkeypatch, a
     staged = source_rows[1:].flip(1).contiguous()
     impl.index_group = SimpleNamespace(physical_kv_cache=lambda layer: hot)
     impl.index_group_index = 0
-    impl._resolve_decode_topk = Mock(return_value=torch.tensor([[3, 2]], dtype=torch.int32))
+    impl._loop_decode_kv = (hot, torch.tensor([[3, 2]], dtype=torch.int32))
+    impl._resolve_decode_topk = Mock(side_effect=AssertionError("Loop2 must reuse Loop1's decode resolution"))
     impl._stage_prefill_topk = Mock(return_value=(staged, torch.tensor([[1, -1]], dtype=torch.int32)))
     impl._workspace = Mock(return_value=(torch.empty(1, 2, 1, 2), torch.empty(1, 2, 1, 1)))
     impl._project_native_qkv = Mock(return_value=(None, None))
@@ -111,7 +135,8 @@ def test_hisparse_loop_resolves_first_bank_and_writes_only_window(monkeypatch, a
     monkeypatch.setattr(loop_module.cache_ops, "pack_attention_rows", pack)
     output = torch.empty(2, 2)
     cache.attend(torch.ones(2, 4), None, metadata, output)
-    torch.testing.assert_close(impl._resolve_decode_topk.call_args.args[0], torch.tensor([[1, 0]], dtype=torch.int32))
+    impl._resolve_decode_topk.assert_not_called()
+    assert impl._loop_decode_kv is None
     torch.testing.assert_close(impl._stage_prefill_topk.call_args.args[0], torch.tensor([[0, -1]], dtype=torch.int32))
     impl.preprocess_kv_reuse.assert_not_called()
     expected = two_bank_mla(
