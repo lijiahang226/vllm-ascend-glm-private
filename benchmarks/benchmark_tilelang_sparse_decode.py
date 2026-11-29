@@ -37,7 +37,7 @@ def make_page_table(rng, batch, logical_pages, pool):
     return table
 
 
-def qsfa_inputs(rng, counts, length, pages, table, query_lengths, backend, topk):
+def qsfa_inputs(rng, counts, length, pages, table, query_lengths, backend, topk, *, prefill=False):
     import torch
 
     rows = sum(counts)
@@ -50,7 +50,7 @@ def qsfa_inputs(rng, counts, length, pages, table, query_lengths, backend, topk)
         block[..., 640:].copy_((torch.rand((*shape, 4)) + 0.5).view(torch.uint8))
 
     indices = torch.empty((rows, 1, topk), device="npu", dtype=torch.int32)
-    selected = row = 0
+    selected = pairs = row = 0
     # Stage each group of requests together, with fresh unique causal keys per query.
     for start in range(0, len(counts), 64):
         group = counts[start : start + 64]
@@ -58,8 +58,13 @@ def qsfa_inputs(rng, counts, length, pages, table, query_lengths, backend, topk)
         offset = 0
         for tokens in group:
             for pos in range(tokens):
-                buffer[offset + pos] = rng.choice(length - tokens + pos + 1, topk, replace=False)
-            selected += np.unique(buffer[offset : offset + tokens]).size
+                visible = length - tokens + pos + 1
+                live = min(visible, topk)
+                buffer[offset + pos, :live] = rng.choice(visible, live, replace=False)
+                buffer[offset + pos, live:] = -1
+                pairs += live
+            unique = np.unique(buffer[offset : offset + tokens])
+            selected += np.count_nonzero(unique >= 0)
             offset += tokens
         indices[row : row + offset, 0].copy_(torch.from_numpy(buffer))
         row += offset
@@ -68,7 +73,7 @@ def qsfa_inputs(rng, counts, length, pages, table, query_lengths, backend, topk)
     if backend == "tilelang":
         from vllm_ascend.ops.tilelang.qsfa import QSFA
 
-        op = QSFA(query, indices, query_lengths=query_lengths)
+        op = QSFA(query, indices, query_lengths=query_lengths, prefill=prefill)
 
         def run():
             return op(query, packed, indices, table, lengths)
@@ -100,7 +105,7 @@ def qsfa_inputs(rng, counts, length, pages, table, query_lengths, backend, topk)
             )
             return out[0] if isinstance(out, (list, tuple)) else out
 
-    useful_flops = rows * 2 * topk * 64 * (576 + 512)
+    useful_flops = pairs * 2 * 64 * (576 + 512)
     logical_bytes = selected * 656 + rows * (64 * 2 * (576 + 512) + topk * 4)
     return run, useful_flops, logical_bytes
 
@@ -215,11 +220,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("op", choices=("qsfa", "qli"))
     parser.add_argument("batch", type=int)
-    parser.add_argument("tokens", choices=[str(i) for i in range(1, 16)] + ["mixed"])
-    parser.add_argument("kv", type=int, help="QSFA: 131072. QLI: 16384 or 921600.")
+    parser.add_argument("tokens", help="Query tokens per request, or 'mixed' for 1–15-token decode.")
+    parser.add_argument("kv", type=int, help="Total KV length per request, including the new query tokens.")
     parser.add_argument("out", type=Path)
     parser.add_argument("--shared-pages", type=int)
     parser.add_argument("--samples", type=int, default=25)
+    parser.add_argument("--phase", choices=("decode", "prefill"), default="decode")
     parser.add_argument("--seed", type=int, default=147)
     parser.add_argument("--backend", choices=("tilelang", "ascend-c-v1", "ascend-c-v2"), default="tilelang")
     parser.add_argument("--topk", type=int, default=2048)
@@ -227,16 +233,33 @@ def main():
     args = parser.parse_args()
     if not 1 <= args.batch <= 10000 or args.samples < 1 or args.seed < 0:
         parser.error("Expected batch 1..10000, positive sample count and nonnegative seed")
-    lengths = (131072,) if args.op == "qsfa" else (16384, 921600)
-    if args.kv not in lengths:
-        parser.error(f"Supported KV lengths for {args.op}: {lengths}")
+    prefill = args.phase == "prefill"
+    if prefill and args.op != "qsfa":
+        parser.error("This benchmark supports prefill for QSFA")
+    if args.tokens == "mixed":
+        if prefill:
+            parser.error("Prefill requires a uniform query length")
+    elif (
+        not args.tokens.isascii()
+        or not args.tokens.isdecimal()
+        or not 1 <= int(args.tokens) <= (4096 if prefill else 15)
+    ):
+        parser.error("Use 1..15 query tokens for decode or 1..4096 for prefill")
+    if args.op == "qsfa":
+        if not 1 <= args.kv <= 131072:
+            parser.error("QSFA supports up to 131072 KV tokens")
+        max_tokens = min(args.batch, 15) if args.tokens == "mixed" else int(args.tokens)
+        if args.kv < max_tokens:
+            parser.error("The KV length must cover every query in the request")
+    elif args.kv not in (16384, 921600):
+        parser.error("QLI supports 16384 or 921600 KV tokens")
     if not 1 <= args.topk <= 2048 or (args.op == "qli" and args.topk != 2048):
         parser.error("QSFA supports 1..2048 sparse indices, QLI selects 2048")
     if args.op == "qsfa" and args.backend == "ascend-c-v2":
         parser.error("Use ascend-c-v1 for the native QSFA operator")
     if args.op == "qli" and args.backend == "ascend-c-v1" and args.weight_dtype != "bfloat16":
         parser.error("The native QLI V1 comparison needs --weight-dtype bfloat16")
-    logical_pages = args.kv // 128
+    logical_pages = (args.kv + 127) // 128
     if args.shared_pages is not None and not logical_pages <= args.shared_pages <= 2**31 - 1:
         parser.error(f"Expected an INT32 physical pool with at least {logical_pages} pages")
     if args.out.exists():
@@ -256,7 +279,7 @@ def main():
     table = torch.from_numpy(make_page_table(rng, args.batch, logical_pages, args.shared_pages)).npu()
     inputs = (counts, args.kv, pages, table, query_lengths)
     if args.op == "qsfa":
-        run, flops, nbytes = qsfa_inputs(rng, *inputs, args.backend, args.topk)
+        run, flops, nbytes = qsfa_inputs(rng, *inputs, args.backend, args.topk, prefill=prefill)
         peak_flops_per_us = 432e6
     else:
         run, flops, nbytes = qli_inputs(*inputs, args.backend, args.weight_dtype)
@@ -285,6 +308,7 @@ def main():
     budget = max(compute_us, bandwidth_us) / 0.75
     record = {
         "op": args.op,
+        "phase": args.phase,
         "backend": args.backend,
         "topk": args.topk,
         "weight_dtype": args.weight_dtype if args.op == "qli" else None,

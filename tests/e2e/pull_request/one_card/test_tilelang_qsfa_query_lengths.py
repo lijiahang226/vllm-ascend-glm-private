@@ -90,7 +90,16 @@ def test_qsfa_query_lengths(counts, wide_cache):
 
 @pytest.mark.parametrize(
     ("counts", "topk"),
-    [((1,), 1), ((6,), 128), ((2, 3), 129), ((1, 3, 2), 257), ((6,), 512), ((6,), 513), ((1, 2, 1), 2048)],
+    [
+        ((1,), 1),
+        ((6,), 128),
+        ((2, 3), 129),
+        ((1, 3, 2), 257),
+        ((6,), 512),
+        ((6,), 513),
+        ((1, 2, 1), 2048),
+        ((128, 128), 2048),
+    ],
 )
 def test_qsfa_matches_ascend_c(counts, topk):
     torch_npu = pytest.importorskip("torch_npu")
@@ -112,7 +121,8 @@ def test_qsfa_matches_ascend_c(counts, topk):
     query_ends = torch.tensor(counts, dtype=torch.int32).cumsum(0, dtype=torch.int32).npu()
     indices = torch.empty((rows, 1, topk), dtype=torch.int32, device=q.device)
     table = torch.empty((len(counts), pages), dtype=torch.int32, device=q.device)
-    op = QSFA(q, indices, query_lengths=counts)
+    prefill = counts[0] > 15
+    op = QSFA(q, indices, query_lengths=counts[0] if prefill else counts, prefill=prefill)
     for _ in range(2):
         # Change both inputs in place to exercise reuse of the padded buffers across layers.
         table.copy_(torch.stack([torch.randperm(pages, generator=rng) for _ in counts]).int())

@@ -15,6 +15,7 @@ from vllm_ascend.attention.glm54_sparse_decode import (
     get_catlass_qsfa_query_offsets,
     get_decode_query_lengths,
     get_qli_decode_shape,
+    get_qsfa_query_lengths,
     qsfa_fits_page_table,
 )
 from vllm_ascend.attention.sfa_v1 import AscendSFAImpl
@@ -81,6 +82,33 @@ def test_qsfa_rejects_page_table_overflow():
     assert qsfa_fits_page_table(metadata, table_width=1024)
     assert not qsfa_fits_page_table(metadata, table_width=1023)
     assert not qsfa_fits_page_table(_metadata(6, 131073), table_width=1025)
+
+
+def test_qsfa_separates_long_cached_prefill_from_initial_prompt_and_speculation():
+    meta = replace(
+        _metadata(256, 4352),
+        is_prefilling=torch.tensor([True, True]),
+        attn_state=AscendAttentionState.ChunkedPrefill,
+    )
+    assert get_qsfa_query_lengths(meta) == 256
+    assert get_decode_query_lengths(meta) is None
+    assert get_qsfa_query_lengths(_metadata(6, 4352)) == 6
+    half_page = replace(
+        meta, num_actual_tokens=128, num_input_tokens=128, query_start_loc_cpu=torch.tensor([0, 64, 128])
+    )
+    assert get_qsfa_query_lengths(half_page) == 64
+    assert get_qsfa_query_lengths(replace(meta, seq_lens_cpu=torch.tensor([256, 4352]))) is None
+    assert get_qsfa_query_lengths(replace(meta, is_prefilling=torch.tensor([True, False]))) is None
+    assert get_qsfa_query_lengths(replace(meta, query_start_loc_cpu=torch.tensor([0, 128, 512]))) is None
+    assert get_qsfa_query_lengths(replace(meta, num_input_tokens=513)) is None
+    partial_page = replace(
+        meta, num_actual_tokens=510, num_input_tokens=510, query_start_loc_cpu=torch.tensor([0, 255, 510])
+    )
+    assert get_qsfa_query_lengths(partial_page) is None
+    optimistic = replace(meta, seq_lens_cpu_is_exact=False)
+    assert get_qsfa_query_lengths(optimistic) is None
+    assert get_qsfa_query_lengths(optimistic, no_speculation=True) == 256
+    assert get_qsfa_query_lengths(replace(optimistic, seq_lens_cpu_upper_bound=None), no_speculation=True) is None
 
 
 def test_catlass_qsfa_uses_unpadded_host_offsets_for_decode():

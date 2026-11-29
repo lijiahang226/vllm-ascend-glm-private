@@ -71,6 +71,42 @@ def get_decode_query_lengths(metadata: "AscendCommonAttentionMetadata") -> Query
     return int(low) if low == high else tuple(counts.tolist())
 
 
+def get_qsfa_query_lengths(
+    metadata: "AscendCommonAttentionMetadata", *, no_speculation: bool = False
+) -> QueryLengths | None:
+    counts = get_decode_query_lengths(metadata)
+    if counts is not None:
+        return counts
+    batch = metadata.num_reqs
+    if (
+        not 1 <= batch <= MAX_BATCH
+        or not metadata.causal
+        or metadata.num_input_tokens != metadata.num_actual_tokens
+        or metadata.attn_state not in (AscendAttentionState.ChunkedPrefill, AscendAttentionState.PrefillCacheHit)
+        or metadata.is_prefilling is None
+        or metadata.is_prefilling.device.type != "cpu"
+        or metadata.is_prefilling[:batch].numel() != batch
+        or not metadata.is_prefilling[:batch].all()
+    ):
+        return None
+    tokens, extra = divmod(metadata.num_actual_tokens, batch)
+    if extra or tokens not in (64, 128, 256, 384, 512):
+        return None
+    starts = metadata.query_start_loc_cpu[: batch + 1]
+    if starts.numel() != batch + 1 or starts[0] != 0 or not (starts.diff() == tokens).all():
+        return None
+    # A long, cached prefix keeps each row's 2048 sparse slots useful. Device
+    # lengths still provide the actual per-row causal limit inside the kernel.
+    lengths = metadata.seq_lens_cpu if metadata.seq_lens_cpu_is_exact else None
+    if lengths is None and no_speculation:
+        # Without draft tokens the single-stage worker schedules the actual
+        # query width. The host upper bound is only a scheduling hint here.
+        lengths = metadata.seq_lens_cpu_upper_bound
+    if lengths is None or lengths.device.type != "cpu" or lengths[:batch].numel() != batch:
+        return None
+    return tokens if bool((lengths[:batch] >= TOPK + tokens).all()) else None
+
+
 def qsfa_fits_page_table(metadata: "AscendCommonAttentionMetadata", table_width: int) -> bool:
     lengths = metadata.seq_lens_cpu_upper_bound
     max_length = min(table_width, QSFA_TABLE_WIDTH) * PAGE_SIZE
@@ -201,6 +237,9 @@ def try_qsfa(
         return output
     if query_lengths is None or scale != QSFA_SCALE or not 1 <= batch <= MAX_BATCH:
         return None
+    prefill = isinstance(query_lengths, int) and query_lengths > MAX_QUERY_TOKENS
+    if prefill and (query_lengths > QSFA_CHUNK_ROWS or indices.shape[-1] != TOPK):
+        return None
     if isinstance(query_lengths, int):
         if rows != batch * query_lengths:
             return None
@@ -222,7 +261,10 @@ def try_qsfa(
         if workspace.qsfa is None or workspace.qsfa_shape != shape:
             from vllm_ascend.ops.tilelang.qsfa import QSFA
 
-            workspace.qsfa = QSFA(query, ids, query_lengths=counts)
+            if prefill:
+                workspace.qsfa = QSFA(query, ids, query_lengths=counts, prefill=True)
+            else:
+                workspace.qsfa = QSFA(query, ids, query_lengths=counts)
             workspace.qsfa_shape = shape
         result = workspace.qsfa(query, cache, ids, pages, lengths[first:last])
         if output is None:

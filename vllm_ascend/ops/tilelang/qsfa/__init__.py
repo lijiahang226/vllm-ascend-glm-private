@@ -7,7 +7,7 @@ from .general import GeneralQSFA
 from .nov_anchor_qpingtail import QSFA as NovAnchorQpingtail
 from .packed_tail_dma import QSFA as PackedTailDma
 from .packedcast import QSFA as Packedcast
-from .query_layout import normalize_layout
+from .query_layout import MAX_BATCH, MAX_LAUNCH_ROWS, normalize_layout
 from .sm15_buf_split import QSFA as Sm15BufSplit
 from .sm15_pair_fine import QSFA as Sm15PairFine
 from .sm15_pair_split import QSFA as Sm15PairSplit
@@ -73,9 +73,20 @@ _SCHEDULES = (
 class QSFA:
     """Single-stream Pass1 operator for a fixed local batch on Ascend 950DT."""
 
-    def __init__(self, q, idx, stats=False, *, query_lengths=6):
+    def __init__(self, q, idx, stats=False, *, query_lengths=6, prefill=False):
         self.rows = q.size(0)
-        self.batch, tokens, counts = normalize_layout(self.rows, query_lengths)
+        if prefill:
+            if (
+                type(query_lengths) is not int
+                or not 1 <= query_lengths <= MAX_LAUNCH_ROWS
+                or self.rows % query_lengths
+                or not 1 <= self.rows // query_lengths <= MAX_BATCH
+            ):
+                raise ValueError("Expected uniform prompt chunks of up to 4096 query tokens")
+            tokens, counts = query_lengths, ()
+            self.batch = self.rows // tokens
+        else:
+            self.batch, tokens, counts = normalize_layout(self.rows, query_lengths)
         if stats:
             raise ValueError("Pass1 only produces attention output")
         if q.shape != (self.rows, 64, 576) or idx.ndim != 3 or idx.shape[:2] != (self.rows, 1):
@@ -96,7 +107,7 @@ class QSFA:
         self.table_width = 0
         if self.topk <= 512:
             self.op = GeneralQSFA(q, idx, tokens, counts, stable_only=True)
-        elif tokens == 6 and self.batch <= len(_SCHEDULES):
+        elif not prefill and tokens == 6 and self.batch <= len(_SCHEDULES):
             self.op = _SCHEDULES[self.batch - 1](q, idx, stats)
         else:
             self.op = GeneralQSFA(q, idx, tokens, counts)

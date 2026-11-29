@@ -35,7 +35,7 @@ from vllm_ascend.attention.dsa_attn_kv_plan import write_dsa_cache
 from vllm_ascend.attention.glm54_sparse_decode import (
     QueryLengths,
     get_catlass_qsfa_query_offsets,
-    get_decode_query_lengths,
+    get_qsfa_query_lengths,
     qsfa_fits_page_table,
     supports_glm54_sparse_decode,
     try_qsfa,
@@ -650,6 +650,9 @@ class AscendSFAMetadataBuilder(MLACommonMetadataBuilder[AscendSFAMetadata]):
         )
         self._use_catlass_qsfa = enable_catlass_qsfa and supports_qsfa
         self._use_tilelang_qsfa = enable_tilelang_qsfa and supports_qsfa
+        self._qsfa_no_speculation = (
+            vllm_config.speculative_config is None and vllm_config.parallel_config.pipeline_parallel_size == 1
+        )
         self.nope_states: dict[int | None, SparseMLAMetadataState] = {}
 
         self.use_pcp = vllm_config.parallel_config.prefill_context_parallel_size > 1
@@ -811,7 +814,9 @@ class AscendSFAMetadataBuilder(MLACommonMetadataBuilder[AscendSFAMetadata]):
             max_seq_len=common_attn_metadata.max_seq_len,
             block_size=block_size,
             tilelang_qsfa_query_lengths=(
-                get_decode_query_lengths(common_attn_metadata)
+                get_qsfa_query_lengths(
+                    common_attn_metadata, no_speculation=getattr(self, "_qsfa_no_speculation", False)
+                )
                 if getattr(self, "_use_tilelang_qsfa", False)
                 and qsfa_fits_page_table(common_attn_metadata, block_table.shape[1])
                 else None

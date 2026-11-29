@@ -1,4 +1,4 @@
-# TileLang sparse decode operators
+# TileLang sparse attention and indexing
 
 These optional Python entry points target a single Ascend 950DT with the Ascend build of TileLang 0.1.15 and CANN 9.3.
 Construct one instance per execution stream on the current NPU. Both operators reuse their output buffers.
@@ -59,9 +59,12 @@ query. QSFA processes up to 4,096 query rows per launch. Its general streaming p
 per block independently for full chunks and the final chunk. The complete inputs, outputs and physical KV pool
 must fit on the device. Page tables may share physical pages across requests.
 
-The vLLM switches apply to unpadded causal eager decode at TP1, PCP1 and DCP1. Other layouts, graph execution,
-prefill, and QLI inputs with different KV lengths within one batch continue through the normal vLLM backend
-selection. The standalone TileLang classes implement the input contracts documented above.
+The vLLM switches apply to unpadded causal eager decode at TP1, PCP1 and DCP1. QSFA also handles pure prefill
+chunks with at least 2,048 cached tokens per request, physical K=2,048, and a uniform chunk of 64, 128, 256, 384,
+or 512 new tokens. The scheduler checks the cached prefix on the host. The kernel uses the live device KV lengths
+to compute each query's causal boundary. With speculation enabled the route requires exact host lengths.
+QSFA uses the existing backend selection for initial prompts, mixed prefill/decode batches, graph execution and other layouts.
+The standalone QSFA constructor accepts `prefill=True` for uniform chunks of up to 4,096 new tokens.
 
 ## Compare with Ascend C
 
@@ -71,9 +74,13 @@ Run the same arguments and seed on the same idle 950DT for each backend. For exa
 python benchmarks/benchmark_tilelang_sparse_decode.py qli 15 mixed 16384 out_tl --weight-dtype bfloat16
 python benchmarks/benchmark_tilelang_sparse_decode.py qli 15 mixed 16384 out_v1 --weight-dtype bfloat16 --backend ascend-c-v1
 python benchmarks/benchmark_tilelang_sparse_decode.py qli 15 mixed 16384 out_v2 --weight-dtype bfloat16 --backend ascend-c-v2
+python benchmarks/benchmark_tilelang_sparse_decode.py qsfa 1 256 4352 out_chunk --phase prefill
+python benchmarks/benchmark_tilelang_sparse_decode.py qsfa 1 256 4352 out_chunk_native --phase prefill --backend ascend-c-v1
 ```
 
-For QSFA, use `qsfa`, KV length 131072, and either `tilelang` or `ascend-c-v1`. The JSON includes the P50 sum
+For QSFA, specify the total KV length including new tokens, up to 131,072, and either `tilelang` or `ascend-c-v1`.
+For example, 256 new queries and 4,352 KV tokens describe a prefill chunk with a 4,096-token cached prefix.
+The benchmark calls the requested operator directly and counts each causal, selected query/key pair. The JSON includes the P50 sum
 of device kernel durations, raw samples, useful MFU, and effective MBU computed from logical bytes. HBM transactions
 can differ from logical bytes when requests share pages or cache lines are reused. The two ideal times use
 432 TFLOP/s for QSFA or 865 TFLOP/s for QLI and 4 TB/s for bandwidth. The larger ideal time is the roofline
