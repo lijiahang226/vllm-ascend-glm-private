@@ -15,6 +15,7 @@ def two_bank_mla_fp8_kernel(topk, window, scale):
     n, gp, lp = [T.dynamic(name) for name in ("n", "gp", "lp")]
     qt, qh, rt, rh = [T.dynamic(name, "int64") for name in ("qt", "qh", "rt", "rh")]
     key_tile, rows, kr = 64, 32, 32
+    head_stats_size = 64
     global_length = tilelang.math.cdiv(topk, key_tile) * key_tile
     length = global_length + tilelang.math.cdiv(window, key_tile) * key_tile
 
@@ -122,9 +123,10 @@ def two_bank_mla_fp8_kernel(topk, window, scale):
             value_l0 = T.alloc_l0b((key_tile, 128), "bfloat16")
             value_result = T.alloc_l0c((64, 128), "float32")
             numerator = T.alloc_shared((rows, 512), "float32")
-            maximum = T.alloc_shared((rows,), "float32")
-            mass = T.alloc_shared((rows,), "float32")
-            alpha = T.alloc_shared((rows,), "float32")
+            row_statistics = T.alloc_shared((head_stats_size,), "float32")
+            maximum = T.alloc_shared((head_stats_size,), "float32")
+            mass = T.alloc_shared((head_stats_size,), "float32")
+            alpha = T.alloc_shared((head_stats_size,), "float32")
             T.annotate_layout(
                 {
                     packed: make_ascend_compact_nz_layout(packed),
@@ -162,6 +164,7 @@ def two_bank_mla_fp8_kernel(topk, window, scale):
                     value_l0: 1,
                     value_result: 2,
                     numerator: 1,
+                    row_statistics: 1,
                     maximum: 1,
                     mass: 1,
                     alpha: 2,
@@ -261,16 +264,24 @@ def two_bank_mla_fp8_kernel(topk, window, scale):
                                 logits0123 = S.vadd(value3, logits012, full)
                                 logits_raw = S.vadd(logits0123, S.vld(probability[row, 0], "NORM"), full)
                                 logits = S.vsel(S.vmuls(logits_raw, T.float32(scale), full), negative, valid)
-                                old = S.vld(maximum[row], "BRC_B32")
-                                updated = S.vmax(old, S.vdupv(S.vcmax(logits, full), full), full)
-                                adjustment = S.vexpdif(old, updated, full)
+                                row_maximum = S.vdupv(S.vcmax(logits, full), full)
+                                S.vsts(row_statistics[row], row_maximum, one, "ONEPT_B32")
+                                S.vsts(probability[row, 0], logits, full, "NORM_B32")
+                            S.mem_bar("VST_VLD")
+                            heads_mask = S.pset(32, "PAT_VL32")
+                            old_heads = S.vld(maximum[0], "NORM")
+                            updated_heads = S.vmax(old_heads, S.vld(row_statistics[0], "NORM"), heads_mask)
+                            adjustments = S.vexpdif(old_heads, updated_heads, heads_mask)
+                            scaled_mass = S.vmul(S.vld(mass[0], "NORM"), adjustments, heads_mask)
+                            S.vsts(maximum[0], updated_heads, heads_mask, "NORM_B32")
+                            S.vsts(alpha[0], adjustments, heads_mask, "NORM_B32")
+                            S.vsts(mass[0], scaled_mass, heads_mask, "NORM_B32")
+                            S.mem_bar("VST_VLD")
+                            for row in range(rows):
+                                logits = S.vld(probability[row, 0], "NORM")
+                                updated = S.vld(maximum[row], "BRC_B32")
                                 p = S.vsel(S.vexpdif(logits, updated, full), zero, valid)
-                                total = S.vadd(
-                                    S.vmul(S.vld(mass[row], "BRC_B32"), adjustment, full), S.vcadd(p, full), full
-                                )
-                                S.vsts(maximum[row], updated, one, "ONEPT_B32")
-                                S.vsts(mass[row], total, one, "ONEPT_B32")
-                                S.vsts(alpha[row], adjustment, one, "ONEPT_B32")
+                                S.vsts(row_statistics[row], S.vcadd(p, full), one, "ONEPT_B32")
                                 S.vsts(probability[row, 0], p, full, "NORM_B32")
                                 scaled0 = S.vmul(p, factor0, full)
                                 high0 = S.vcvt(scaled0, "bfloat16", full, part=0)
@@ -288,6 +299,10 @@ def two_bank_mla_fp8_kernel(topk, window, scale):
                                 high_ptr1 = S.vsstb(
                                     packed_high1, high_ptr1, T.int32(((rows + 1) << 16) | 1), half_mask, update=True
                                 )
+                            S.mem_bar("VST_VLD")
+                            totals = S.vadd(S.vld(mass[0], "NORM"), S.vld(row_statistics[0], "NORM"), heads_mask)
+                            S.vsts(mass[0], totals, heads_mask, "NORM_B32")
+                            S.mem_bar("VST_VLD")
                         # Publish the first pair separately so PV can start before the second pair.
                         with T.Task():
                             T.dual_copy(phi0[:rows, :], p_pair0_l1[0:64, :])
