@@ -184,7 +184,7 @@ def _raw_qli_reference(torch_npu, ops, q, k, w, qs, device_ks, offsets, lengths,
     return native[0] if isinstance(native, (tuple, list)) else native
 
 
-@pytest.mark.parametrize("rows", [6, 512, 1024])
+@pytest.mark.parametrize("rows", [6, 511, 512, 1024, 1025, 1537, 2047])
 @pytest.mark.parametrize("native_version", ["v1", "v2"])
 def test_tilelang_short_qli_prefill_updates_device_length(rows, native_version):
     torch_npu = _require_950()
@@ -195,7 +195,8 @@ def test_tilelang_short_qli_prefill_updates_device_length(rows, native_version):
     from vllm_ascend.attention.glm54_sparse_decode import get_short_qli_prefill_shape, try_short_qli_prefill
     from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
 
-    upper, topk = rows + 128, 2048
+    topk = 2048
+    upper = min(rows + 128, topk - 1)
     pages = (upper + 127) // 128
     rng = torch.Generator().manual_seed(193)
     q = torch.randn(rows, 32, 128, generator=rng).to(torch.float8_e4m3fn).npu()
@@ -229,7 +230,7 @@ def test_tilelang_short_qli_prefill_updates_device_length(rows, native_version):
     assert shape == (rows, upper)
     context = ForwardContext(no_compile_layers={}, attn_metadata={}, slot_mapping={}, additional_kwargs={})
     with override_forward_context(context):
-        for actual in (rows + 125, rows):
+        for actual in (min(rows + 125, upper), rows):
             length.fill_(actual)
             out = try_short_qli_prefill(q, length, table, shape)
             assert out is not None and out.shape == (rows, 1, topk) and out.dtype == torch.int32
