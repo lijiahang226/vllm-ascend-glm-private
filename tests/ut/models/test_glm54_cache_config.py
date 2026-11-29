@@ -9,7 +9,11 @@ from vllm.config import KVTransferConfig
 from vllm.config.attention import HiSparseConfig
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_planning import _pool_bytes_per_block_from_builder
-from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
+from vllm.v1.core.single_type_kv_cache_manager import (
+    FullAttentionManager,
+    SlidingWindowManager,
+    register_all_kvcache_specs,
+)
 from vllm.v1.kv_cache_interface import (
     HiSparseHotSpec,
     HiSparseResidentSpec,
@@ -23,7 +27,12 @@ from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
-from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
+from vllm_ascend.core.kv_cache_interface import (
+    AscendMLAAttentionSpec,
+    AscendSFAIndexerCacheSpec,
+    register_ascend_kv_cache_specs,
+)
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.admission import AscendStoreHiSparseResidentSpec
 from vllm_ascend.models.glm54.cache_config import (
     Glm54WindowCacheSpec,
     allocate_glm54_cache,
@@ -68,7 +77,10 @@ def make_config(specs):
     )
 
 
-def test_hisparse_groups_keep_loop_windows_on_device(monkeypatch):
+@pytest.mark.parametrize("use_ascend_store", [False, True])
+def test_hisparse_groups_keep_loop_windows_on_device(monkeypatch, use_ascend_store):
+    register_all_kvcache_specs(None)
+    register_ascend_kv_cache_specs()
     specs = {
         "model.layers.0.attn": MLAAttentionSpec(
             block_size=128,
@@ -97,9 +109,20 @@ def test_hisparse_groups_keep_loop_windows_on_device(monkeypatch):
     config.cache_config.kv_cache_layout = KVCacheLayout.BLNHC
     config.cache_config.get_resolved_kv_cache_layout = lambda: KVCacheLayout.BLNHC
     config.speculative_config = None
-    config.kv_transfer_config = KVTransferConfig(
-        kv_connector="HiSparseConnector", kv_role="kv_both", kv_connector_extra_config={"host_pool_gib": 1}
-    )
+    host_connector = {
+        "kv_connector": "HiSparseConnector",
+        "kv_role": "kv_both",
+        "kv_connector_extra_config": {"host_pool_gib": 1},
+    }
+    config.kv_transfer_config = KVTransferConfig(**host_connector)
+    if use_ascend_store:
+        config.kv_transfer_config = KVTransferConfig(
+            kv_connector="MultiConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={
+                "connectors": [host_connector, {"kv_connector": "AscendStoreConnector", "kv_role": "kv_both"}]
+            },
+        )
     monkeypatch.setattr("vllm.v1.hisparse.layout.use_shared_hisparse_host_pool", lambda _: False)
 
     builder = AscendKVCacheConfigBuilder()
@@ -109,7 +132,8 @@ def test_hisparse_groups_keep_loop_windows_on_device(monkeypatch):
     assert host.role is KVCacheGroupRole.HISPARSE_SOURCE and host.host_resident
     assert host.layer_names == ["model.layers.0.attn"]
     assert indexer.role is KVCacheGroupRole.HISPARSE_INDEXER
-    assert isinstance(resident.kv_cache_spec, HiSparseResidentSpec)
+    resident_spec_type = AscendStoreHiSparseResidentSpec if use_ascend_store else HiSparseResidentSpec
+    assert type(resident.kv_cache_spec) is resident_spec_type
     assert isinstance(hot.kv_cache_spec, HiSparseHotSpec)
     assert window.layer_names == ["model.layers.1.attn"] and not window.host_resident
     assert not is_glm54_cache_groups(groups)

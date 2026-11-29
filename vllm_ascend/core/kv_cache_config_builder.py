@@ -97,14 +97,14 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
     ) -> list[KVCacheGroupSpec]:
         """Group layers, preferring the Ascend layout when one applies.
 
-        Precedence: Kimi-K3.1, GLM-Next, Qwen4-Exp MTP, then DSV4.1 /
+        Precedence: Core HiSparse, GLM-5.4, Kimi-K3.1, GLM-Next, Qwen4-Exp MTP, then DSV4.1 /
         mixed-page-size shared slots, then the Kimi-K3 DSpark mixed grouping,
         then vLLM's generic grouping.
         """
+        attention_config = getattr(vllm_config, "attention_config", None)
+        if getattr(attention_config, "hisparse_config", None) is not None:
+            return self._get_hisparse_cache_groups(vllm_config, kv_cache_spec)
         if is_glm54_model(vllm_config):
-            attention_config = getattr(vllm_config, "attention_config", None)
-            if getattr(attention_config, "hisparse_config", None) is not None:
-                return super().get_kv_cache_groups(vllm_config, kv_cache_spec)
             return glm54_cache_groups(vllm_config, kv_cache_spec)
         if vllm_config.model_config.hf_config.model_type == "kimi_k31":
             return paired_sfa_cache_groups(vllm_config, kv_cache_spec)
@@ -136,9 +136,12 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         if kimi_k3_groups is not None:
             return kimi_k3_groups
 
+        return super().get_kv_cache_groups(vllm_config, kv_cache_spec)
+
+    def _get_hisparse_cache_groups(
+        self, vllm_config: VllmConfig, kv_cache_spec: dict[str, KVCacheSpec]
+    ) -> list[KVCacheGroupSpec]:
         groups = super().get_kv_cache_groups(vllm_config, kv_cache_spec)
-        if vllm_config.attention_config.hisparse_config is None:
-            return groups
         transfer_config = vllm_config.kv_transfer_config
         if transfer_config is None or not transfer_config.has_connector("AscendStoreConnector"):
             return groups

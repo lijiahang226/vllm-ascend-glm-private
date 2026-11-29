@@ -20,6 +20,7 @@ pytest.importorskip(
 
 import torch
 from vllm.config import KVTransferConfig
+from vllm.config.attention import HiSparseConfig
 from vllm.v1.core import kv_cache_config_builder as upstream_builder_module
 from vllm.v1.core import kv_cache_planning
 from vllm.v1.core.kv_cache_planning import DefaultKVCacheConfigBuilder
@@ -29,6 +30,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheGroupSpec,
     MambaSpec,
     MLAAttentionSpec,
+    SparseCacheRole,
     UniformTypeKVCacheSpecs,
 )
 from vllm.v1.kv_cache_layout import KVCacheLayout
@@ -36,6 +38,7 @@ from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm_ascend.core import kv_cache_config_builder as builder_module
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.core.kv_cache_interface import (
+    AscendSFAIndexerCacheSpec,
     AscendSlidingWindowMLASpec,
     register_ascend_kv_cache_specs,
 )
@@ -129,6 +132,27 @@ def test_generic_uniform_spec_falls_back_to_default_grouping():
     assert result == expected
     assert len(result) == 1
     assert set(result[0].layer_names) == {"layer.a", "layer.b"}
+
+
+@pytest.mark.parametrize("use_hisparse", [False, True])
+def test_glm52_uses_core_grouping(use_hisparse):
+    runtime = make_runtime()
+    runtime.model_config.hf_config.model_type = "glm_moe_dsa"
+    runtime.model_config.hf_text_config = runtime.model_config.hf_config
+    runtime.model_config.hf_text_config.index_topk = 2048
+    runtime.model_config.max_model_len = 4096
+    runtime.speculative_config = None
+    runtime.kv_transfer_config = None
+    attrs = dict(block_size=128, num_kv_heads=1, dtype=torch.bfloat16)
+    specs = {
+        "model.layers.0.attn": MLAAttentionSpec(head_size=576, **attrs),
+        "model.layers.0.indexer": AscendSFAIndexerCacheSpec(head_size=128, cache_role=SparseCacheRole.INDEXER, **attrs),
+    }
+    if use_hisparse:
+        runtime.attention_config.hisparse_config = HiSparseConfig()
+    groups = AscendKVCacheConfigBuilder().get_kv_cache_groups(runtime, specs.copy())
+    assert groups == DefaultKVCacheConfigBuilder().get_kv_cache_groups(runtime, specs.copy())
+    assert any(group.host_resident for group in groups) == use_hisparse
 
 
 def test_layerwise_offload_budget_uses_one_block_backing(monkeypatch):
