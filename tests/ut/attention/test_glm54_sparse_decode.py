@@ -12,12 +12,14 @@ from vllm_ascend.ascend_config import AscendFusionConfig
 from vllm_ascend.attention import glm54_sparse_decode
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.glm54_sparse_decode import (
+    CATLASS_QSFA_TABLE_WIDTH,
     get_catlass_qsfa_query_offsets,
     get_fixed_qli_length,
     is_uniform_decode,
     qsfa_fits_page_table,
+    supports_glm54_sparse_decode,
 )
-from vllm_ascend.attention.sfa_v1 import AscendSFAImpl
+from vllm_ascend.attention.sfa_v1 import AscendSFAImpl, AscendSFAMetadataBuilder
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
 
 
@@ -83,8 +85,38 @@ def test_catlass_qsfa_uses_unpadded_host_offsets_for_decode():
         assert get_catlass_qsfa_query_offsets(replace(ragged, **changes), 1024) is None
 
 
+@pytest.mark.parametrize("pcp", [1, 8])
+@pytest.mark.parametrize("dcp", [1, 2])
+def test_catlass_supports_pcp_without_enabling_tilelang_or_dcp(monkeypatch, pcp, dcp):
+    monkeypatch.setattr(glm54_sparse_decode, "is_950", lambda: True)
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(model_type="glm_loop_text")),
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=1, prefill_context_parallel_size=pcp, decode_context_parallel_size=dcp
+        ),
+    )
+    assert supports_glm54_sparse_decode(config, allow_pcp=True) == (dcp == 1)
+    assert supports_glm54_sparse_decode(config) == (pcp == 1 and dcp == 1)
+
+
+def test_catlass_accepts_135k_but_preserves_tilelang_capacity():
+    metadata = _metadata(6, 135000)
+    assert get_catlass_qsfa_query_offsets(metadata, 1055) == (0, 6, 12)
+    assert not qsfa_fits_page_table(metadata, 1055)
+    assert get_catlass_qsfa_query_offsets(_metadata(6, 163841), 1281) is None
+
+
+@pytest.mark.parametrize("width", [1055, CATLASS_QSFA_TABLE_WIDTH + 1])
+def test_catlass_graph_capture_checks_full_table_capacity(width):
+    metadata = SimpleNamespace(block_table=torch.empty(2, width), catlass_qsfa_query_offsets=(0, 6, 12))
+    builder = SimpleNamespace(build=Mock(return_value=metadata))
+    result = AscendSFAMetadataBuilder.build_for_cudagraph_capture(builder, _metadata(6, 1))
+    assert result.catlass_qsfa_query_offsets == ((0, 6, 12) if width <= CATLASS_QSFA_TABLE_WIDTH else None)
+
+
 @pytest.mark.parametrize("eager", [True, False])
-def test_pass1_routes_catlass_qsfa_only_in_eager_mode(monkeypatch, eager):
+def test_pass1_routes_catlass_qsfa_in_eager_and_graph_modes(monkeypatch, eager):
+    monkeypatch.setattr(glm54_sparse_decode, "_is_npu", lambda _: True)
     monkeypatch.setattr(glm54_sparse_decode, "_is_eager_npu", lambda _: eager)
     output = torch.empty(3, 64, 512, dtype=torch.bfloat16)
     module_name = "vllm_ascend.ops.cutlass.mixed_quant_sparse_flash_mla_quant_mode2"
@@ -112,20 +144,32 @@ def test_pass1_routes_catlass_qsfa_only_in_eager_mode(monkeypatch, eager):
     )
 
     assert result is output
-    if eager:
-        kernel.run.assert_called_once()
-        args, kwargs = kernel.run.call_args
-        torch.testing.assert_close(args[0], torch.cat((q_latent, q_rope), dim=-1))
-        assert args[1] == 2
-        assert kwargs["ori_kv"] is cache
-        assert kwargs["ori_sparse_indices"] is indices
-        assert kwargs["cu_seqlens_q"] is metadata.query_start_loc
-        assert kwargs["seqused_ori_kv"] is lengths
-        assert kwargs["query_offsets_cpu"] is offsets
-        assert kwargs["ori_mask_mode"] == 3
-        fallback.assert_not_called()
-    else:
-        kernel.run.assert_not_called()
+    kernel.run.assert_called_once()
+    args, kwargs = kernel.run.call_args
+    torch.testing.assert_close(args[0], torch.cat((q_latent, q_rope), dim=-1))
+    assert args[1] == 2
+    assert kwargs["ori_kv"] is cache
+    assert kwargs["ori_sparse_indices"] is indices
+    assert kwargs["cu_seqlens_q"] is metadata.query_start_loc
+    assert kwargs["seqused_ori_kv"] is lengths
+    assert kwargs["query_offsets_cpu"] is offsets
+    assert kwargs["ori_mask_mode"] == 3
+    fallback.assert_not_called()
+
+    if not eager:
+        # The separate TileLang QSFA path must remain eager-only.
+        metadata.catlass_qsfa_query_offsets = None
+        AscendSFAImpl._execute_sparse_flash_attention_process(
+            impl,
+            torch.empty(12, 64, 512, dtype=torch.bfloat16),
+            torch.empty(12, 64, 64, dtype=torch.bfloat16),
+            (cache,),
+            torch.zeros(12, 1, 2048, dtype=torch.int32),
+            metadata,
+            torch.tensor([6, 12], dtype=torch.int32),
+            lengths,
+        )
+        assert kernel.run.call_count == 1
         fallback.assert_called_once()
 
 
