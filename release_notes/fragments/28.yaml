@@ -1,0 +1,6 @@
+pr: 28
+entries:
+  - category: feature
+    text: Added PCP prefill support to experimental GLM-5.4 C8 two-bank attention on Ascend 950, including live absolute query positions and zeroed graph padding.
+  - category: performance
+    text: Reduced work in TP1 FP8 two-bank attention by packing adjacent channel groups and compacting valid keys on device. Enable with ascend_fusion_config.fusion_ops_two_bank_mla.
