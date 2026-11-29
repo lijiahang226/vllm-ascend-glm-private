@@ -49,6 +49,8 @@ def two_bank_mla_kernel(
     trim_mode=ALL_ROWS,
     compensated=False,
     prepared_metadata=False,
+    explicit_positions=False,
+    position_dtype="int64",
 ):
     has_packed = any(f != "c16" for f in formats)
     assert not compensated or (pipelined and (latent_dim, rope_dim) == COMPENSATED_GEOMETRY)
@@ -74,7 +76,7 @@ def two_bank_mla_kernel(
     local_dtype = "uint8" if formats[1] != "c16" else dtype
     strides = tuple(
         tuple(T.dynamic(f"stride_{i}_{j}", "int64") for j in range(rank))
-        for i, rank in enumerate((3, 3, 4, 4, 4, 4, 2, 2, 2, 1, 1))
+        for i, rank in enumerate((3, 3, 4, 4, 4, 4, 2, 2, 2, 1, 1, 1))
     )
     strides = list(strides)
     for bank in range(2):
@@ -469,6 +471,7 @@ def two_bank_mla_kernel(
         LT,
         Starts,
         Lengths,
+        Positions,
         Limits,
         State,
         Out,
@@ -499,7 +502,10 @@ def two_bank_mla_kernel(
                                 lower = middle
                             else:
                                 upper = middle
-                        pos = Lengths[lower] - Starts[lower + 1] + token
+                        position = (
+                            Positions[token] if explicit_positions else Lengths[lower] - Starts[lower + 1] + token
+                        )
+                        pos = T.if_then_else(token < Starts[lower + 1] and Lengths[lower] > 0, position, -1)
                     q_l1 = T.alloc_l1((head_tile, q_width), compute_dtype)
                     kv_l1 = T.alloc_l1((key_tile, kv_width), compute_dtype)
                     p_l1 = T.alloc_l1((head_tile, key_tile), compute_dtype)
@@ -840,6 +846,7 @@ def two_bank_mla_kernel(
             LT: T.StridedTensor((requests, lw), strides[8], index_dtypes[2]),
             Starts: T.StridedTensor((requests + 1,), strides[9], index_dtypes[3]),
             Lengths: T.StridedTensor((requests,), strides[10], index_dtypes[4]),
+            Positions: T.StridedTensor((tokens if explicit_positions else 1,), strides[11], position_dtype),
             Limits: T.Tensor((limit_tokens,), "int32"),
             State: T.Tensor((state_tokens, splits, state_heads, state_width), "float32"),
             Out: T.Tensor((tokens, heads, latent_dim), dtype),
@@ -859,6 +866,7 @@ def two_bank_mla_kernel(
                 LT,
                 Starts,
                 Lengths,
+                Positions,
                 Limits,
                 State,
                 Out,
@@ -881,6 +889,7 @@ def two_bank_mla_kernel(
             LT: T.StridedTensor((requests, lw), strides[8], index_dtypes[2]),
             Starts: T.StridedTensor((requests + 1,), strides[9], index_dtypes[3]),
             Lengths: T.StridedTensor((requests,), strides[10], index_dtypes[4]),
+            Positions: T.StridedTensor((tokens if explicit_positions else 1,), strides[11], position_dtype),
             Limits: T.Tensor((limit_tokens,), "int32"),
             State: T.Tensor((state_tokens, splits, state_heads, state_width), "float32"),
             Out: T.Tensor((tokens, heads, latent_dim), dtype),
@@ -898,6 +907,7 @@ def two_bank_mla_kernel(
                 LT,
                 Starts,
                 Lengths,
+                Positions,
                 Limits,
                 State,
                 Out,
@@ -986,10 +996,10 @@ def index_limits(topk, index_dtype):
 
 
 @tilelang.jit(out_idx=None, target="ascend")
-def prepare_metadata(topk, window, page_size, index_dtypes, gp, lp):
+def prepare_metadata(topk, window, page_size, index_dtypes, gp, lp, explicit_positions=False, position_dtype="int64"):
     n, req, gw, lw = [T.dynamic(v) for v in ["n", "req", "gw", "lw"]]
     strides = [(T.dynamic(f"r{i}", "int64"), T.dynamic(f"c{i}", "int64")) for i in range(3)]
-    ss, ls = T.dynamic("ss", "int64"), T.dynamic("ls", "int64")
+    ss, ls, ps = [T.dynamic(name, "int64") for name in ("ss", "ls", "ps")]
     global_length = tilelang.math.cdiv(topk, QUANT_KEY_TILE) * QUANT_KEY_TILE
     length = global_length + tilelang.math.cdiv(window, QUANT_KEY_TILE) * QUANT_KEY_TILE
 
@@ -1000,6 +1010,7 @@ def prepare_metadata(topk, window, page_size, index_dtypes, gp, lp):
         LT: T.StridedTensor((req, lw), strides[2], index_dtypes[2]),
         Starts: T.StridedTensor((req + 1,), (ss,), index_dtypes[3]),
         Lengths: T.StridedTensor((req,), (ls,), index_dtypes[4]),
+        Positions: T.StridedTensor((n if explicit_positions else 1,), (ps,), position_dtype),
         Pages: T.Tensor((n, length), "int64"),
         Offsets: T.Tensor((n, length), "int32"),
         Mask: T.Tensor((n, length), "int32"),
@@ -1014,7 +1025,8 @@ def prepare_metadata(topk, window, page_size, index_dtypes, gp, lp):
                         lo = mid
                     else:
                         hi = mid
-                pos = Lengths[lo] - Starts[lo + 1] + t
+                position = Positions[t] if explicit_positions else Lengths[lo] - Starts[lo + 1] + t
+                pos = T.if_then_else(t < Starts[lo + 1] and Lengths[lo] > 0, position, -1)
                 with T.SimtVF(threads=VF_THREADS):
                     for k in T.Parallel(length):
                         logical = T.alloc_var("int64", init=-1)

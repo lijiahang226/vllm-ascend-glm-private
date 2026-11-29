@@ -39,3 +39,10 @@ def select_split_count(tokens: int, heads: int, topk: int, window: int, packed: 
     # Reuse split variants across ragged batches and reduce uneven worker waves.
     splits = 1 << (desired.bit_length() - 1)
     return min(key_tiles, splits)
+
+
+DIRECT_FP8_PAGE_SIZE = 128
+DIRECT_FP8_QUANT_BLOCK = 128
+DIRECT_FP8_ROW_BYTES = 656
+DIRECT_FP8_TOPK = 2048
+DIRECT_FP8_WINDOW = 128
