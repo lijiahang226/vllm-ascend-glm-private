@@ -34,41 +34,21 @@ def two_bank_mla_fp8_kernel(topk, window, scale):
 
     @T.macro
     def pack_payload(raw, panel, packed):
-        # FP8 payloads expand exactly to BF16; cache scales stay in FP32.
+        # FP8 values are exact in BF16; merge the high FP32 halves.
         with T.SimdVF():
-            wide_mask = S.pset(16, "PAT_ALL")
-            table_mask = S.pset(16, "PAT_ALL")
-            table_index = T.reinterpret(S.vci(T.int16(0), "int16"), "uint16x128")
-            lut = S.vadds(S.vshls(table_index, T.int32(4), table_mask), T.uint16(0x3C00), table_mask)
-            mask_0 = S.vcmps(table_index, T.uint16(0), table_mask, op="eq")
-            lut = S.vsel(S.vdup(T.uint16(0), "uint16", table_mask), lut, mask_0)
-            mask_1 = S.vcmps(table_index, T.uint16(1), table_mask, op="eq")
-            lut = S.vsel(S.vdup(T.uint16(15104), "uint16", table_mask), lut, mask_1)
-            mask_2 = S.vcmps(table_index, T.uint16(2), table_mask, op="eq")
-            lut = S.vsel(S.vdup(T.uint16(15232), "uint16", table_mask), lut, mask_2)
-            mask_3 = S.vcmps(table_index, T.uint16(3), table_mask, op="eq")
-            lut = S.vsel(S.vdup(T.uint16(15296), "uint16", table_mask), lut, mask_3)
-            mask_4 = S.vcmps(table_index, T.uint16(4), table_mask, op="eq")
-            lut = S.vsel(S.vdup(T.uint16(15360), "uint16", table_mask), lut, mask_4)
-            mask_5 = S.vcmps(table_index, T.uint16(5), table_mask, op="eq")
-            lut = S.vsel(S.vdup(T.uint16(15392), "uint16", table_mask), lut, mask_5)
-            mask_6 = S.vcmps(table_index, T.uint16(6), table_mask, op="eq")
-            lut = S.vsel(S.vdup(T.uint16(15424), "uint16", table_mask), lut, mask_6)
-            mask_7 = S.vcmps(table_index, T.uint16(7), table_mask, op="eq")
-            lut = S.vsel(S.vdup(T.uint16(15456), "uint16", table_mask), lut, mask_7)
-            mask_127 = S.vcmps(table_index, T.uint16(127), table_mask, op="eq")
-            lut = S.vsel(S.vdup(T.uint16(32704), "uint16", table_mask), lut, mask_127)
-            magnitude_mask = S.vdup(T.uint16(127), "uint16", wide_mask)
-            sign_mask = S.vdup(T.uint16(128), "uint16", wide_mask)
+            full = S.pset(32, "PAT_ALL")
+            wide = S.pset(16, "PAT_ALL")
+            high_mask = S.vdup(T.uint32(0xFFFF0000), "uint32", full)
             for half in range(2):
                 dst = S.make_ubuf_ptr(T.access_ptr(packed[0, half * 128], "w", kr + 1, 128), "bfloat16")
                 for row in range(kr):
-                    bits = T.reinterpret(S.vld(raw[row, panel * 256 + half * 128], "UNPK_B8"), "uint16x128")
-                    magnitude = S.vand(bits, magnitude_mask, wide_mask)
-                    sign = S.vshls(S.vand(bits, sign_mask, wide_mask), T.int32(8), wide_mask)
-                    selected = S.vselr(lut, magnitude)
-                    dense = T.reinterpret(S.vor(selected, sign, wide_mask), "bfloat16x128")
-                    dst = S.vsstb(dense, dst, T.int32(((kr + 1) << 16) | 1), wide_mask, update=True)
+                    raw_bits = T.reinterpret(S.vld(raw[row, panel * 256 + half * 128], "UNPK_B8"), "float8_e4m3fnx256")
+                    even = S.vcvt(raw_bits, "float32", part=0)
+                    odd = S.vcvt(raw_bits, "float32", part=2)
+                    even_bits = S.vshrs(T.reinterpret(even, "uint32x64"), T.int32(16), full)
+                    odd_bits = S.vand(T.reinterpret(odd, "uint32x64"), high_mask, full)
+                    dense = T.reinterpret(S.vor(even_bits, odd_bits, full), "bfloat16x128")
+                    dst = S.vsstb(dense, dst, T.int32(((kr + 1) << 16) | 1), wide, update=True)
 
     @T.macro
     def pack_rope(raw, packed):

@@ -950,3 +950,64 @@ def test_tilelang_fp8_multiple_queries_per_worker_graph(tokens):
     torch.npu.synchronize()
     torch.testing.assert_close(output, expected(0.5), rtol=0, atol=0)
     torch.testing.assert_close(output, attend(), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("tokens", [2, 33])
+def test_tilelang_fp8_finite_codes_graph(tokens):
+    pytest.importorskip("torch_npu")
+    if not torch.npu.is_available() or not torch.npu.get_device_name(0).startswith("Ascend950"):
+        pytest.skip("requires an Ascend 950 NPU")
+    pytest.importorskip("tilelang")
+    heads, latent_dim, page_size, topk = 64, 512, 128, 2048
+    query = torch.zeros(tokens, heads, latent_dim, device="npu", dtype=torch.bfloat16)
+    rope = query[:, :, :64].contiguous()
+    codes = (torch.arange(latent_dim, device="npu", dtype=torch.int32) % 256).to(torch.uint8)
+    codes = torch.where((codes & 127) == 127, torch.zeros_like(codes), codes)
+    key_rope = torch.zeros(1, page_size, 1, 64, device="npu", dtype=query.dtype)
+    scales = torch.ones(1, page_size, 1, 4, device="npu", dtype=torch.float32)
+
+    def bank(payload):
+        raw = torch.cat((payload, key_rope.view(torch.uint8), scales.view(torch.uint8)), -1)
+        return (raw.view(torch.float8_e4m3fn),)
+
+    payload = codes.expand(1, page_size, 1, latent_dim).contiguous()
+    global_cache, local_cache = bank(payload), bank(torch.zeros_like(payload))
+    indices = (torch.arange(topk, device="npu", dtype=torch.int32) % page_size).expand(tokens, 1, topk).contiguous()
+    starts = torch.arange(tokens + 1, device="npu", dtype=torch.int32)
+    lengths = torch.full((tokens,), page_size, device="npu", dtype=torch.int32)
+    table = torch.zeros(tokens, 1, device="npu", dtype=torch.int32)
+    positions = torch.full((tokens * 2,), page_size - 1, device="npu", dtype=torch.int64)[::2]
+
+    def attend():
+        return two_bank_mla_tilelang(
+            query,
+            rope,
+            global_cache,
+            local_cache,
+            indices,
+            table,
+            starts,
+            lengths,
+            page_size,
+            0.0625,
+            quant_block_size=page_size,
+            query_positions=positions,
+        )
+
+    def expected(payload_codes, factors):
+        values = payload_codes.view(torch.float8_e4m3fn).float() * factors.repeat_interleave(page_size)
+        return (values * topk / (topk + page_size)).to(query.dtype)[None, None, :].expand_as(query)
+
+    factors = torch.ones(4, device="npu", dtype=torch.float32)
+    torch.testing.assert_close(attend(), expected(codes, factors), rtol=0, atol=0)
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        output = attend()
+    changed_codes = codes.roll(73)
+    factors = torch.tensor([0.25, 0.5, 2, 4], device="npu", dtype=torch.float32)
+    global_cache[0].view(torch.uint8)[..., :latent_dim].copy_(changed_codes)
+    global_cache[0].view(torch.uint8).view(torch.float32)[..., -4:].copy_(factors)
+    graph.replay()
+    torch.npu.synchronize()
+    torch.testing.assert_close(output, expected(changed_codes, factors), rtol=0, atol=0)
+    torch.testing.assert_close(output, attend(), rtol=0, atol=0)
