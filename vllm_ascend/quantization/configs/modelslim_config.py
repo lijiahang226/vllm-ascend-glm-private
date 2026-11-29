@@ -756,7 +756,7 @@ class AscendModelSlimConfig(QuantizationConfig):
             )
             prefix = hf_to_vllm_mapper._map_name(prefix)
 
-        if model_type in ("glm5_next", "glm5_next_text", "glm_loop", "glm_loop_text"):
+        if model_type in ("glm5_next", "glm5_next_text", "glm_loop", "glm_loop_text", "glm_loop_mtp"):
             candidates: tuple[str, ...] = ()
             if prefix.startswith("language_model.model."):
                 candidates = (
