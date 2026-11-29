@@ -185,6 +185,11 @@ UPDATED_PACKED_MODULES_MAPPING: dict[str, dict[str, list[str]]] = {
         "experts": ["experts.0.gate_proj", "experts.0.up_proj", "experts.0.down_proj"],
         "fused_qkv_a_proj": ["q_a_proj", "kv_a_proj_with_mqa"],
     },
+    "glm_loop_mtp": {
+        "gate_up_proj": ["gate_proj", "up_proj"],
+        "experts": ["experts.0.gate_proj", "experts.0.up_proj", "experts.0.down_proj"],
+        "fused_qkv_a_proj": ["q_a_proj", "kv_a_proj_with_mqa"],
+    },
     "glm5_next_mtp": {
         "gate_up_proj": ["gate_proj", "up_proj"],
         "experts": ["experts.0.gate_proj", "experts.0.up_proj", "experts.0.down_proj"],
@@ -315,6 +320,9 @@ QUANT_MODEL_SUBSTR_MAPPINGS = {
     # GLM-5 MTP nests the decoder under ``mtp_block`` while the ModelSlim
     # description retains checkpoint-style names.
     "glm5_next_mtp": {
+        ".mtp_block.": ".",
+    },
+    "glm_loop_mtp": {
         ".mtp_block.": ".",
     },
     # Gemma4 MoE renames ".experts." to ".moe.experts." in the vLLM module tree
@@ -786,14 +794,14 @@ class AscendModelSlimConfig(QuantizationConfig):
                     if self._has_quant_weight(candidate):
                         return candidate
 
-        if model_type == "glm5_next_mtp" and prefix.startswith("model.layers."):
-            candidate = prefix.replace(
-                "model.layers.",
-                "model.language_model.layers.",
-                1,
-            )
-            if not self._has_quant_weight(prefix) and self._has_quant_weight(candidate):
-                return candidate
+        if model_type in ("glm5_next_mtp", "glm_loop_mtp") and prefix.startswith("model.layers."):
+            if not self._has_quant_weight(prefix):
+                for candidate in (
+                    prefix.replace("model.layers.", "language_model.model.layers.", 1),
+                    prefix.replace("model.layers.", "model.language_model.layers.", 1),
+                ):
+                    if self._has_quant_weight(candidate):
+                        return candidate
 
         if model_type == "step3p5_mtp" and prefix.startswith("model.layers."):
             # Step3P5 MTP and newly generated Step3P7 W8A8 MTP checkpoints use
