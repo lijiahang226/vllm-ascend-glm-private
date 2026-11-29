@@ -70,7 +70,7 @@ def test_unsupported_execution_is_rejected(field):
     elif field == "mtp":
         value.speculative_config = object()
     elif field == "pd":
-        value.kv_transfer_config = object()
+        value.kv_transfer_config = SimpleNamespace(kv_connector="OtherConnector")
     elif field == "cache":
         value.cache_config.cache_dtype = "turboquant_4bit_nc"
     elif field == "dbo":
@@ -78,6 +78,27 @@ def test_unsupported_execution_is_rejected(field):
     else:
         value.model_config.dtype = torch.float16
     with pytest.raises(ValueError):
+        validate_glm54_config(value)
+
+
+@pytest.mark.parametrize(
+    ("connector", "use_layerwise"),
+    [("MooncakePullConnector", False), ("MooncakeConnectorV2", False), ("MooncakeConnectorV2", True)],
+)
+def test_mooncake_pd_connectors_are_accepted(connector, use_layerwise):
+    value = config()
+    value.kv_transfer_config = SimpleNamespace(
+        kv_connector=connector, kv_connector_extra_config={"use_layerwise": use_layerwise}
+    )
+    assert validate_glm54_config(value) == LoopConfig(2, 4, 128)
+
+
+@pytest.mark.parametrize("cache_dtype", ["fp8", "int8"])
+def test_mooncake_v2_pd_requires_bf16_cache(cache_dtype):
+    value = config()
+    value.kv_transfer_config = SimpleNamespace(kv_connector="MooncakeConnectorV2")
+    value.cache_config.cache_dtype = cache_dtype
+    with pytest.raises(ValueError, match="PD requires BF16 KV cache"):
         validate_glm54_config(value)
 
 
