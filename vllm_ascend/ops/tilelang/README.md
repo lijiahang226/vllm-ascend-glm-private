@@ -82,7 +82,7 @@ python benchmarks/benchmark_tilelang_sparse_decode.py qli 15 mixed 16384 out_v1 
 python benchmarks/benchmark_tilelang_sparse_decode.py qli 15 mixed 16384 out_v2 --weight-dtype bfloat16 --backend ascend-c-v2
 python benchmarks/benchmark_tilelang_sparse_decode.py qsfa 1 256 4352 out_chunk --phase prefill
 python benchmarks/benchmark_tilelang_sparse_decode.py qsfa 1 256 4352 out_chunk_native --phase prefill --backend ascend-c-v1
-python benchmarks/benchmark_tilelang_sparse_decode.py qli 1 1024 1024 out_prompt --phase prefill --weight-dtype bfloat16
+python benchmarks/benchmark_tilelang_sparse_decode.py qli 4 256 511 out_prompt --phase prefill --weight-dtype bfloat16
 ```
 
 For QSFA, specify the total KV length including new tokens, up to 131,072, and either `tilelang` or `ascend-c-v1`.

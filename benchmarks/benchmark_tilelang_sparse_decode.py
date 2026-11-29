@@ -127,10 +127,13 @@ def qli_inputs(counts, length, pages, table, query_lengths, backend, weight_dtyp
     if prefill and backend == "tilelang":
         from vllm_ascend.ops.tilelang.qli.short_prefill import short_prefill_indices
 
-        lengths = torch.tensor([length], device=query.device, dtype=torch.int32)
+        lengths = torch.full((len(counts),), length, device=query.device, dtype=torch.int32)
+        offsets = (
+            torch.tensor(np.cumsum((0, *counts)), device=query.device, dtype=torch.int32) if len(counts) > 1 else None
+        )
 
         def run():
-            return short_prefill_indices(lengths, rows)
+            return short_prefill_indices(lengths, rows, offsets)
     elif backend == "tilelang":
         from vllm_ascend.ops.tilelang.qli import Indexer
 
@@ -261,8 +264,8 @@ def main():
         if args.kv < max_tokens:
             parser.error("The KV length must cover every query in the request")
     elif prefill:
-        if args.batch != 1 or not int(args.tokens) <= args.kv < 2048:
-            parser.error("Short QLI prefill requires one request and query_tokens <= KV length < 2048")
+        if args.batch not in (1, 2, 4) or not int(args.tokens) <= args.kv < 2048:
+            parser.error("Short QLI prefill requires 1, 2 or 4 requests and query_tokens <= KV length < 2048")
     elif args.kv not in (16384, 921600):
         parser.error("QLI supports 16384 or 921600 KV tokens")
     if not 1 <= args.topk <= 2048 or (args.op == "qli" and args.topk != 2048):
@@ -300,7 +303,7 @@ def main():
         result = run()
     if args.op == "qli" and prefill:
         ids = torch.arange(2048)
-        limits = torch.arange(args.kv - counts[0] + 1, args.kv + 1)
+        limits = torch.cat([torch.arange(args.kv - n + 1, args.kv + 1) for n in counts])
         reference = torch.where(ids < limits[:, None], ids, -1).int()
         torch.testing.assert_close(result.cpu(), reference[:, None, :], rtol=0, atol=0)
     elif args.op == "qli":
