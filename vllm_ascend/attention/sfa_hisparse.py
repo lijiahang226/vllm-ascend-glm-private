@@ -475,6 +475,19 @@ class AscendHiSparseImpl(AscendSFAImpl):
             packed = pack_c8_components(latent.contiguous(), rope.contiguous(), scales.contiguous())
             self._scatter_c8_kv(packed, slots.numel(), attn_metadata)
             return rope, latent, scales
+        latent, rope = self._prepare_bf16_kv(kv_no_split, cos, sin, attn_metadata)
+        num_tokens = latent.shape[0]
+        cache = self.hisparse_cache
+        destination, mapping, num_rows = hisparse_write_target(cache, attn_metadata, num_tokens, slots.numel())
+        num_valid_rows = getattr(attn_metadata, "hisparse_num_valid_write_rows", attn_metadata.query_start_loc[-1:])
+        scatter_packed_kv(latent[:num_rows], rope[:num_rows], destination, mapping, num_valid_rows)
+        # The common connector mirrors resident rows after this write. Draft
+        # rows are deferred until the next step, and FULL graphs are mirrored
+        # by finish_forward after replay.
+        finish_hisparse_kv_update(cache, attn_metadata)
+        return rope, latent
+
+    def _prepare_bf16_kv(self, kv_no_split, cos, sin, attn_metadata):
         values = kv_no_split.reshape(-1, self.kv_lora_rank + self.qk_rope_head_dim)
         num_tokens = values.shape[0]
         if self.qk_rope_head_dim:
@@ -493,15 +506,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
             # The native NoPE path uses the layer's normalization implementation.
             latent = self.kv_a_layernorm(values)
             rope = values[:, self.kv_lora_rank :]
-        cache = self.hisparse_cache
-        destination, mapping, num_rows = hisparse_write_target(cache, attn_metadata, num_tokens, slots.numel())
-        num_valid_rows = getattr(attn_metadata, "hisparse_num_valid_write_rows", attn_metadata.query_start_loc[-1:])
-        scatter_packed_kv(latent[:num_rows], rope[:num_rows], destination, mapping, num_valid_rows)
-        # The common connector mirrors resident rows after this write. Draft
-        # rows are deferred until the next step, and FULL graphs are mirrored
-        # by finish_forward after replay.
-        finish_hisparse_kv_update(cache, attn_metadata)
-        return rope, latent
+        return latent, rope
 
     def _store_packed_kv_cache(self, k_pe, k_nope, knope_scale, kv_cache, slot_mapping_sfa, attn_metadata) -> None:
         # exec_kv has already written through the current HiSparse destination
@@ -698,6 +703,28 @@ class AscendHiSparseImpl(AscendSFAImpl):
         logger.info_once("[hisparse] Resident paged Prefill active: mixed=%s", bool(num_decodes), scope="process")
         return output
 
+    def _resolve_decode_topk(self, logical, metadata):
+        cache = self.hisparse_cache
+        assert cache.source_block_table is not None
+        return cache.swap_in(
+            metadata.req_id_per_token[: logical.shape[0]],
+            block_table=cache.source_block_table,
+            logical_topk_indices=logical,
+            block_size=metadata.block_size,
+            num_valid_rows=metadata.query_start_loc[-1:],
+        )
+
+    def _stage_prefill_topk(self, logical, metadata):
+        host = self.hisparse_cache.runtime.host_cache
+        host = host.view(-1, metadata.prefill.host_staging_plan.block_size, host.shape[-1])
+        staged, staged_table, req_ids = self.index_group.stage_prefill_rows(self.index_group_index, host, metadata)
+        nonnegative = logical.clamp_min(0)
+        block_ids = nonnegative.to(torch.int64) // metadata.block_size
+        request_tables = staged_table[req_ids[: logical.shape[0]].to(torch.int64)]
+        physical = torch.gather(request_tables, 1, block_ids) * metadata.block_size
+        physical = physical + nonnegative % metadata.block_size
+        return staged, physical.masked_fill(logical < 0, -1).to(torch.int32)
+
     def _execute_sparse_flash_attention_process(
         self,
         ql_nope,
@@ -723,17 +750,10 @@ class AscendHiSparseImpl(AscendSFAImpl):
         num_decode = metadata.num_decode_tokens
         cache = self.hisparse_cache
         if num_decode:
-            assert cache.source_block_table is not None
             # Keep mixed prefill/decode batches on the NPU residency resolver.
             # The generic index-group resident shortcut uses the CUDA sparse
             # index converter when a batch also contains prefill tokens.
-            physical = cache.swap_in(
-                metadata.req_id_per_token[:num_decode],
-                block_table=cache.source_block_table,
-                logical_topk_indices=logical[:num_decode],
-                block_size=metadata.block_size,
-                num_valid_rows=metadata.query_start_loc[-1:],
-            )
+            physical = self._resolve_decode_topk(logical[:num_decode], metadata)
             lengths = None
             if self.enable_sparse_sfa_c8:
                 query_lengths, key_length = cache.runtime.cache_ops.attention_lengths
@@ -755,18 +775,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
                 query, query_rope, logical[num_decode:], metadata, actual_seq_lengths_query, actual_seq_lengths_key
             )
             if prefill_output is None:
-                host = cache.runtime.host_cache
-                host = host.view(-1, metadata.prefill.host_staging_plan.block_size, host.shape[-1])
-                staged, staged_table, req_ids = self.index_group.stage_prefill_rows(
-                    self.index_group_index, host, metadata
-                )
-                selected = logical[num_decode:]
-                nonnegative = selected.clamp_min(0)
-                block_ids = nonnegative.to(torch.int64) // metadata.block_size
-                request_tables = staged_table[req_ids.to(torch.int64)]
-                physical = torch.gather(request_tables, 1, block_ids) * metadata.block_size
-                physical = physical + nonnegative % metadata.block_size
-                physical = physical.masked_fill(selected < 0, -1).to(torch.int32)
+                staged, physical = self._stage_prefill_topk(logical[num_decode:], metadata)
                 prefill_output = self._attention_physical(query, query_rope, staged, physical)
             outputs.append(prefill_output)
         if not outputs:

@@ -102,6 +102,9 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         then vLLM's generic grouping.
         """
         if is_glm54_model(vllm_config):
+            attention_config = getattr(vllm_config, "attention_config", None)
+            if getattr(attention_config, "hisparse_config", None) is not None:
+                return super().get_kv_cache_groups(vllm_config, kv_cache_spec)
             return glm54_cache_groups(vllm_config, kv_cache_spec)
         if vllm_config.model_config.hf_config.model_type == "kimi_k31":
             return paired_sfa_cache_groups(vllm_config, kv_cache_spec)
