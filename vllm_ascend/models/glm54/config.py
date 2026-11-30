@@ -176,16 +176,21 @@ def validate_glm54_config(vllm_config):
         raise ValueError("GLM-5.4 supports MTP speculative decoding")
     transfer = vllm_config.kv_transfer_config
     if transfer is not None:
-        if transfer.kv_connector not in ("MooncakePullConnector", "MooncakeConnectorV2"):
+        connector = getattr(transfer, "kv_connector", None)
+        if connector not in ("MooncakePullConnector", "MooncakeConnectorV2"):
             raise ValueError("GLM-5.4 PD requires MooncakePullConnector or MooncakeConnectorV2")
         if cache_dtype not in ("auto", "bfloat16", "int8"):
             raise ValueError("GLM-5.4 PD supports BF16 and INT8 KV cache")
         if (
             cache_dtype == "int8"
-            and transfer.kv_connector == "MooncakeConnectorV2"
+            and connector == "MooncakeConnectorV2"
             and transfer.kv_connector_extra_config.get("use_layerwise", False)
         ):
             raise ValueError("GLM-5.4 PD INT8 KV cache requires Mooncake pull mode")
+        if bool(getattr(transfer, "is_kv_producer", False)) == bool(
+            getattr(transfer, "is_kv_consumer", False)
+        ):
+            raise ValueError("GLM-5.4 PD requires exactly one KV transfer role")
     if getattr(parallel, "enable_dbo", False):
         raise ValueError("GLM-5.4 does not support DBO")
     if getattr(config, "llama_4_scaling", None) is not None:
