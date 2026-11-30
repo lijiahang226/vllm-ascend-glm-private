@@ -5,9 +5,11 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
 from vllm_ascend.attention import utils as attention_utils
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
+from vllm_ascend.attention.sfa_hisparse import AscendHiSparseImpl
 from vllm_ascend.attention.sfa_v1 import AscendSFAImpl
 from vllm_ascend.models.glm54 import loop as loop_module
 from vllm_ascend.models.glm54.config import LoopConfig
@@ -29,6 +31,151 @@ def attention_update(monkeypatch):
     mock = Mock(side_effect=update)
     monkeypatch.setattr(attention_utils.torch_npu, "npu_attention_update", mock)
     return mock
+
+
+def test_window_spec_accepts_core_mla_spec():
+    source = Mock(layer_name="model.layers.2.attn")
+    source.get_kv_cache_spec.return_value = MLAAttentionSpec(
+        block_size=128, num_kv_heads=1, head_size=576, dtype=torch.bfloat16
+    )
+    config = SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context={}))
+    cache = loop_module.LoopKVCache(source, "model.layers.4.attn", 128, config)
+    spec = cache.get_kv_cache_spec(config)
+    assert spec.block_size == spec.sliding_window == 128
+    assert spec.source_layer_index == 2
+    assert not spec.uses_packed_sfa_main_cache
+    assert cache.hisparse_cache is None
+
+
+@pytest.mark.parametrize(("resident_prefill", "kernel_view"), [(True, True), (False, False)])
+def test_hisparse_fp8_loop_uses_resolved_history_and_its_own_window(
+    monkeypatch, attention_update, resident_prefill, kernel_view
+):
+    impl = AscendHiSparseImpl.__new__(AscendHiSparseImpl)
+    impl.pcp_enabled = False
+    impl.enable_sparse_sfa_c8 = True
+    impl.c8_cache_dtype = torch.float8_e4m3fn
+    impl.enable_sparse_sfa_turboquant = False
+    impl.sfa_qsfa_tile_size = 128
+    history = torch.zeros(2, 128, 656, dtype=torch.uint8).view(torch.float8_e4m3fn)
+    indices = torch.tensor([[1], [0]], dtype=torch.int32)
+    retained = torch.tensor([[129]], dtype=torch.int32)
+    impl.topk_indices_buffer = indices
+    impl._loop_decode_kv = (history, retained)
+    impl.hisparse_cache = Mock()
+    impl.hisparse_cache.runtime.cache_ops.attention_capacity = 256
+    impl._stage_prefill_topk = Mock(return_value=(history, retained))
+    q_latent = torch.ones(2, 1, 512, dtype=torch.bfloat16)
+    q_rope = torch.zeros(2, 1, 64, dtype=torch.bfloat16)
+    impl._try_c8_resident_prefill = Mock(
+        return_value=(q_latent[1:] * 2, torch.zeros(1, 1)) if resident_prefill else None
+    )
+    impl._project_native_qkv = Mock(return_value=(None, None))
+    impl._finish_native_qkv = Mock(return_value=(q_latent, q_rope))
+    impl._start_o_proj_weight_gather = Mock()
+    impl._v_up_proj = lambda value: value.squeeze(1)
+    impl._finalize_o_proj = lambda value, out: out.copy_(value)
+    latent = torch.ones(2, 512).to(torch.float8_e4m3fn)
+    rope = torch.zeros(2, 64, dtype=torch.bfloat16)
+    scales = torch.ones(2, 4, dtype=torch.float32)
+    monkeypatch.setattr(AscendSFAImpl, "_exec_kv_local", Mock(return_value=(rope, latent, scales)))
+    source = Mock(impl=impl, layer_name="model.layers.2.attn")
+    source.get_kv_cache_spec.return_value = MLAAttentionSpec(
+        block_size=128, num_kv_heads=1, head_size=576, dtype=torch.float8_e4m3fn, cache_dtype_str="fp8"
+    )
+    config = SimpleNamespace(
+        compilation_config=SimpleNamespace(static_forward_context={}),
+        model_config=SimpleNamespace(enforce_eager=True),
+    )
+    cache = loop_module.LoopKVCache(source, "loop", 128, config)
+    spec = cache.get_kv_cache_spec(config)
+    assert (spec.dtype, spec.head_size) == (torch.float8_e4m3fn, 656)
+    assert spec.uses_packed_sfa_main_cache
+    assert spec.get_block_stride_alignment() % 656 == 0
+
+    window = torch.zeros_like(history.view(torch.uint8)).view(torch.float8_e4m3fn)
+    cache.kv_cache = window if kernel_view else window.unsqueeze(1)
+    assert cache.get_attn_backend().get_builder_cls() is loop_module.AscendSFAMetadataBuilder
+    table = torch.tensor([[0], [1]], dtype=torch.int32)
+    local = SimpleNamespace(slot_mapping=torch.tensor([1, 130]), block_table=table)
+    monkeypatch.setattr(loop_module, "get_forward_context", lambda: SimpleNamespace(attn_metadata={"loop": local}))
+    scatter = Mock()
+    monkeypatch.setattr(loop_module.cache_ops, "scatter_packed_kv", scatter)
+    metadata = SimpleNamespace(
+        num_actual_tokens=2,
+        num_decode_tokens=1,
+        query_start_loc=torch.tensor([0, 1, 2]),
+        cum_query_lens=torch.tensor([1, 2]),
+        seq_lens=torch.tensor([2, 3]),
+        req_id_per_token=torch.tensor([0, 1]),
+        cos=q_rope,
+        sin=q_rope,
+    )
+
+    def run_bank(query, rotary, bank, topk, *, return_lse, indices_are_mapped=False):
+        assert return_lse
+        if bank is history:
+            torch.testing.assert_close(topk, retained)
+            return query * 2, torch.zeros_like(query[..., 0], dtype=torch.float32)
+        assert bank.data_ptr() == window.data_ptr()
+        torch.testing.assert_close(topk[:, :4], torch.tensor([[1, 0, -1, -1], [130, 129, 128, -1]], dtype=torch.int32))
+        return query * 4, torch.zeros_like(query[..., 0], dtype=torch.float32)
+
+    impl._c8_physical_attention = Mock(side_effect=run_bank)
+    output = torch.empty_like(q_latent.squeeze(1))
+    cache.attend(torch.ones(2, 4), None, metadata, output)
+
+    assert impl._loop_decode_kv is None
+    impl.hisparse_cache.swap_in.assert_not_called()
+    assert impl._stage_prefill_topk.call_count == int(not resident_prefill)
+    assert impl._c8_physical_attention.call_args_list[0].kwargs["indices_are_mapped"]
+    assert scatter.call_args.args[2].data_ptr() == window.data_ptr()
+    assert scatter.call_args.args[0].shape == (2, 656)
+    torch.testing.assert_close(output, torch.full_like(output, 3))
+
+
+def test_hisparse_loop1_retains_exact_decode_view_and_indices():
+    impl = AscendHiSparseImpl.__new__(AscendHiSparseImpl)
+    impl.has_kv_reuse_cache = True
+    impl.enable_sparse_sfa_c8 = False
+    impl.index_group_index = 0
+    cache, physical = torch.empty(2, 2, 3), torch.tensor([[1, 0]], dtype=torch.int32)
+    impl.index_group = Mock()
+    impl.index_group.physical_kv_cache.return_value = cache
+    impl.hisparse_cache = SimpleNamespace(
+        source_block_table=torch.tensor([[0]]),
+        swap_in=Mock(return_value=physical),
+        runtime=SimpleNamespace(cache_ops=SimpleNamespace(attention_capacity=0)),
+    )
+    query = torch.ones(1, 1, 2)
+    impl._attention_physical = Mock(return_value=query)
+    metadata = SimpleNamespace(
+        num_prefills=0,
+        num_decode_tokens=1,
+        req_id_per_token=torch.tensor([0]),
+        query_start_loc=torch.tensor([0, 1]),
+        block_size=2,
+    )
+
+    impl._execute_sparse_flash_attention_process(query, None, None, physical, metadata, None, None)
+
+    impl.hisparse_cache.swap_in.assert_called_once()
+    retained_cache, retained_indices = impl._loop_decode_kv
+    assert retained_cache is cache and retained_indices is physical
+
+
+def test_hisparse_loop_requires_c8_kv():
+    impl = AscendHiSparseImpl.__new__(AscendHiSparseImpl)
+    impl.pcp_enabled = False
+    impl.enable_sparse_sfa_c8 = False
+    source = Mock(impl=impl)
+    config = SimpleNamespace(
+        compilation_config=SimpleNamespace(static_forward_context={}),
+        model_config=SimpleNamespace(enforce_eager=True),
+    )
+
+    with pytest.raises(ValueError, match="requires C8 KV"):
+        loop_module.LoopKVCache(source, "layers.0.loop", 128, config)
 
 
 def test_later_slot_dispatches_with_source_bank_and_its_own_metadata(monkeypatch):

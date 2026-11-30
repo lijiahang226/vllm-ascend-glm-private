@@ -44,6 +44,20 @@ class Glm54Layout:
         return cls(config.loop_start_layer, config.loop_end_layer - config.loop_start_layer, 2, physical)
 
 
+def indexer_checkpoint_prefix(prefix, config):
+    if getattr(config, "model_type", None) != "glm_loop_text":
+        return prefix
+    layout = Glm54Layout.from_config(config)
+
+    def remap(match):
+        slot = int(match[2])
+        if not layout.coda_start <= slot < layout.effective_layers:
+            return match[0]
+        return f"{match[1]}{layout.physical_layer(slot)}"
+
+    return re.sub(r"(layers\.)([0-9]+)(?=\.)", remap, prefix, count=1)
+
+
 def map_quantization_layers(quant, layout, *, expand):
     quant = deepcopy(quant)
     for key in ("ignored_layers", "modules_to_not_convert"):

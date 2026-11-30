@@ -58,6 +58,7 @@ from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.utils import all_gather_async
+from vllm_ascend.models.glm54.layout import indexer_checkpoint_prefix
 from vllm_ascend.ops.rotary_embedding import get_cos_and_sin_mla
 from vllm_ascend.ops.triton.rope import rope_forward_triton_siso
 from vllm_ascend.ops.triton.sfa_indexer_store import store_indexer_key_scale
@@ -414,23 +415,27 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         self.qk_rope_head_dim = getattr(getattr(vllm_indexer, "config", None), "index_rope_dim", qk_rope_head_dim)
         vllm_indexer.topk_indices_buffer = None  # delete topk_indices_buffer
 
-        self.enable_sparse_li_c8 = get_ascend_config().is_sparse_li_c8_layer(self.k_cache.prefix)
+        vllm_config = get_current_vllm_config()
+        model_config = vllm_config.model_config
+        text_config = getattr(model_config, "hf_text_config", None)
+        quantization_prefix = indexer_checkpoint_prefix(self.k_cache.prefix, text_config)
+
+        self.enable_sparse_li_c8 = get_ascend_config().is_sparse_li_c8_layer(quantization_prefix)
         if self.enable_sparse_li_c8:
             self.c8_k_cache_dtype = kv_cache_dtype_str_to_dtype(
-                get_current_vllm_config().attention_config.indexer_kv_dtype,
-                get_current_vllm_config().model_config,
+                vllm_config.attention_config.indexer_kv_dtype,
+                model_config,
             )
             if self.c8_k_cache_dtype == torch.float8_e4m3fn:
                 self.c8_k_scale_cache_dtype = torch.float32
             elif self.c8_k_cache_dtype == torch.int8:
                 self.c8_k_scale_cache_dtype = torch.float16
 
-        self.enable_sparse_li_c4 = get_ascend_config().is_sparse_li_c4_layer(self.k_cache.prefix)
+        self.enable_sparse_li_c4 = get_ascend_config().is_sparse_li_c4_layer(quantization_prefix)
         if self.enable_sparse_li_c4:
             self.c4_k_cache_dtype, self.c4_k_scale_cache_dtype = torch.uint8, torch.float8_e8m0fnu
             self.c4_k_op_dtype = torch_npu.float4_e2m1fn_x2
 
-        vllm_config = get_current_vllm_config()
         spec = self._build_cache_spec(self.k_cache.get_kv_cache_spec(vllm_config), vllm_config)
         # TODO: Make upstream DeepseekV32IndexerCache a PluggableLayer so the
         # Ascend cache layer can be selected directly and create its backend,
@@ -438,9 +443,8 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         self.k_cache = AscendSFAIndexerCache(self.k_cache, spec, backend_cls=type(self))
         vllm_indexer.k_cache = self.k_cache
 
-        model_config = vllm_config.model_config
         model_type = model_config.hf_config.model_type
-        glm_loop = is_glm_loop_sfa(getattr(model_config, "hf_text_config", None))
+        glm_loop = is_glm_loop_sfa(text_config)
         self.is_rope_neox_style = not glm_loop and model_type != "glm_moe_dsa"
         self.use_torch_npu_lightning_indexer = glm_loop or model_type in ("glm_moe_dsa", "kimi_k31")
 

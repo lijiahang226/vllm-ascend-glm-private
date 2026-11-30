@@ -173,8 +173,6 @@ def validate_glm54_config(vllm_config):
     spec = vllm_config.speculative_config
     if spec is not None and getattr(spec, "method", None) != "mtp":
         raise ValueError("GLM-5.4 supports MTP speculative decoding")
-    if vllm_config.kv_transfer_config is not None:
-        raise ValueError("GLM-5.4 does not yet support KV transfer")
     if getattr(parallel, "enable_dbo", False) or getattr(parallel, "enable_eplb", False):
         raise ValueError("GLM-5.4 does not support DBO or EPLB")
     if getattr(config, "llama_4_scaling", None) is not None:

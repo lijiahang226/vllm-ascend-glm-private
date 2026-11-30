@@ -7,7 +7,7 @@ import pytest
 import torch
 from torch import nn
 from vllm.compilation.wrapper import TorchCompileWithNoGuardsWrapper
-from vllm.config import CUDAGraphMode
+from vllm.config import CUDAGraphMode, KVTransferConfig
 from vllm.config.compilation import CompilationMode
 from vllm.distributed import parallel_state
 from vllm.model_executor import offloader
@@ -56,7 +56,7 @@ def config():
     )
 
 
-@pytest.mark.parametrize("field", ["enforce_eager", "pp", "dcp", "tp_heads", "quant", "mtp", "pd", "dtype"])
+@pytest.mark.parametrize("field", ["enforce_eager", "pp", "dcp", "tp_heads", "quant", "mtp", "dtype"])
 def test_unsupported_execution_is_rejected(field):
     value = config()
     if field == "enforce_eager":
@@ -71,12 +71,16 @@ def test_unsupported_execution_is_rejected(field):
         value.quant_config = object()
     elif field == "mtp":
         value.speculative_config = object()
-    elif field == "pd":
-        value.kv_transfer_config = object()
     else:
         value.model_config.dtype = torch.float16
     with pytest.raises(ValueError):
         validate_glm54_config(value)
+
+
+def test_glm54_config_accepts_kv_transfer():
+    value = config()
+    value.kv_transfer_config = KVTransferConfig(kv_connector="MooncakeConnectorV2", kv_role="kv_consumer")
+    assert validate_glm54_config(value) == LoopConfig(2, 4, 128)
 
 
 @pytest.mark.parametrize(("tp_size", "dp_size"), [(1, 1), (8, 1), (4, 2), (8, 2)])
@@ -208,20 +212,22 @@ def test_single_token_sequence_parallel_restores_live_row_between_layers(monkeyp
     torch.testing.assert_close(states, torch.zeros(1, 4))
 
 
-def test_expanded_slots_share_weights_and_keep_one_topk_buffer_per_anchor(monkeypatch):
+@pytest.mark.parametrize("hisparse", [False, True])
+def test_expanded_slots_share_weights_and_keep_one_topk_buffer_per_anchor(monkeypatch, hisparse):
     value = config()
     text = value.model_config.hf_config
     text.hidden_size, text.vocab_size, text.index_topk = 4, 8, 2
     text.rms_norm_eps = 1e-5
     text.indexer_types = ["full", "shared"] * 3
-    value.scheduler_config = SimpleNamespace(max_num_batched_tokens=8)
+    value.attention_config = SimpleNamespace(hisparse_config=object() if hisparse else None)
+    value.scheduler_config = SimpleNamespace(max_num_batched_tokens=8, max_num_seqs=2)
     value.parallel_config.enable_eplb = False
     value.parallel_config.eplb_config = SimpleNamespace(num_redundant_experts=0)
     value.compilation_config.static_forward_context = {}
     value.compilation_config.static_all_moe_layers = []
 
     class PhysicalLayer(nn.Module):
-        def __init__(self, *, vllm_config, prefix, topk_indices_buffer):
+        def __init__(self, *, vllm_config, prefix, topk_indices_buffer, index_group_builder):
             super().__init__()
             self.hidden_size, self.use_mha, self.use_sequence_parallel_moe = 4, False, False
             self.routed_scaling_factor = 1.0
@@ -235,6 +241,7 @@ def test_expanded_slots_share_weights_and_keep_one_topk_buffer_per_anchor(monkey
             attention.layer_name = f"{prefix}.self_attn.attn"
             attention.impl = AscendSFAImpl.__new__(AscendSFAImpl)
             attention.impl.topk_indices_buffer = topk_indices_buffer
+            attention.impl.index_group_builder = index_group_builder
             wrapper.mla_attn = attention
             self.self_attn.mla_attn = wrapper
             vllm_config.compilation_config.static_forward_context[attention.layer_name] = attention
@@ -260,6 +267,11 @@ def test_expanded_slots_share_weights_and_keep_one_topk_buffer_per_anchor(monkey
     assert implementations[2].topk_indices_buffer is implementations[3].topk_indices_buffer
     assert implementations[4].topk_indices_buffer is implementations[2].topk_indices_buffer
     assert implementations[5].topk_indices_buffer is implementations[2].topk_indices_buffer
+    if hisparse:
+        group_builder = implementations[2].index_group_builder
+        assert group_builder.logical_topk_indices is implementations[2].topk_indices_buffer
+        assert group_builder is implementations[3].index_group_builder
+        assert group_builder is not implementations[6].index_group_builder
     implementations[2].topk_indices_buffer.fill_(2)
     implementations[6].topk_indices_buffer.fill_(9)
     assert torch.all(implementations[4].topk_indices_buffer == 2)

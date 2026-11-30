@@ -2,7 +2,12 @@
 
 from types import SimpleNamespace
 
-from vllm_ascend.models.glm54.layout import expand_glm54_config, map_quantization_layers, remap_glm54_weight_name
+from vllm_ascend.models.glm54.layout import (
+    expand_glm54_config,
+    indexer_checkpoint_prefix,
+    map_quantization_layers,
+    remap_glm54_weight_name,
+)
 
 
 def test_checkpoint_layout_expands_idempotently_and_keeps_mtp_out_of_target():
@@ -55,3 +60,14 @@ def test_quantization_exclusions_expand_shared_slots_and_restore_physical_draft_
     expand_glm54_config(config)
     assert config.quantization_config == expanded
     assert map_quantization_layers(expanded, layout, expand=False) == original
+
+
+def test_indexer_checkpoint_prefix_only_maps_target_coda():
+    config = SimpleNamespace(model_type="glm_loop_text", num_hidden_layers=78, loop_start_layer=26, loop_end_layer=54)
+    prefix = "model.layers.82.self_attn.indexer.k_cache"
+    assert indexer_checkpoint_prefix(prefix, config) == "model.layers.54.self_attn.indexer.k_cache"
+    for slot in (26, 54, 81, 106):
+        other_prefix = f"model.layers.{slot}.self_attn.indexer.k_cache"
+        assert indexer_checkpoint_prefix(other_prefix, config) == other_prefix
+    assert indexer_checkpoint_prefix(prefix, SimpleNamespace(model_type="glm_loop_mtp")) == prefix
+    assert indexer_checkpoint_prefix(prefix, None) == prefix

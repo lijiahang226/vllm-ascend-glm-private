@@ -11,8 +11,17 @@ from vllm.model_executor.models.utils import extract_layer_index
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.mla_v1 import AscendMLAAttention
-from vllm_ascend.attention.sfa_v1 import AscendSFAImpl, AscendSFAMetadata, needs_pcp_kv_gather
+from vllm_ascend.attention.sfa_hisparse import AscendHiSparseImpl
+from vllm_ascend.attention.sfa_v1 import (
+    AscendSFABackend,
+    AscendSFAImpl,
+    AscendSFAMetadata,
+    AscendSFAMetadataBuilder,
+    needs_pcp_kv_gather,
+)
 from vllm_ascend.attention.utils import merge_prefill_chunks
+from vllm_ascend.hisparse import cache_ops
+from vllm_ascend.hisparse.c8 import C8_ROW_BYTES, pack_c8_components
 from vllm_ascend.models.glm54.cache_config import Glm54WindowCacheSpec
 
 
@@ -105,6 +114,50 @@ def _torch_bank_state(q_latent, q_rope, latent, rope, mask, scale):
     return output.to(q_latent.dtype), scores.logsumexp(dim=-1).masked_fill(empty.squeeze(-1), -torch.inf)
 
 
+def _c8_hisparse_loop_attention(impl, q_latent, q_rope, logical, metadata, window_cache, window_table, window):
+    states = []
+    num_tokens = q_latent.shape[0]
+    num_decode = min(metadata.num_decode_tokens, num_tokens)
+    if num_decode:
+        if impl._loop_decode_kv is None:
+            raise RuntimeError("GLM-5.4 Loop2 requires Loop1's physical decode rows")
+        packed, physical = impl._loop_decode_kv
+        impl._loop_decode_kv = None
+        states.append(
+            impl._c8_physical_attention(
+                q_latent[:num_decode],
+                q_rope[:num_decode],
+                packed,
+                physical[:num_decode],
+                indices_are_mapped=impl.hisparse_cache.runtime.cache_ops.attention_capacity > 0,
+                return_lse=True,
+            )
+        )
+    if num_decode < num_tokens:
+        query, rope, topk = q_latent[num_decode:], q_rope[num_decode:], logical[num_decode:]
+        state = impl._try_c8_resident_prefill(
+            query, rope, topk, metadata, metadata.cum_query_lens, metadata.seq_lens, return_lse=True
+        )
+        if state is None:
+            staged, physical = impl._stage_prefill_topk(topk, metadata)
+            state = impl._c8_physical_attention(query, rope, staged, physical, return_lse=True)
+        states.append(state)
+    main, main_lse = states[0] if len(states) == 1 else tuple(torch.cat(parts) for parts in zip(*states, strict=True))
+
+    assert metadata.req_id_per_token is not None
+    requests = metadata.req_id_per_token[:num_tokens].long()
+    query_ends = metadata.query_start_loc[requests + 1]
+    positions = metadata.seq_lens[requests] - query_ends + torch.arange(num_tokens, device=q_latent.device)
+    ages = torch.arange((window + 127) // 128 * 128, device=q_latent.device)
+    positions = positions[:, None] - ages
+    safe = positions.clamp_min(0)
+    block = window_cache.shape[1]
+    pages = window_table[requests[:, None], safe // block]
+    physical = (pages * block + safe % block).int().masked_fill((positions < 0) | (ages >= window), -1)
+    local, local_lse = impl._c8_physical_attention(q_latent, q_rope, window_cache, physical, return_lse=True)
+    return _merge_bank_lse(main, main_lse, local, local_lse)
+
+
 def two_bank_mla(
     q_latent: torch.Tensor,
     q_rope: torch.Tensor,
@@ -141,12 +194,12 @@ def two_bank_mla(
         - query_start_loc[request_ids]
     )
     sparse_positions = first_indices.reshape(num_tokens, -1).long()
-    local_positions = query_positions[:, None] - torch.arange(window - 1, -1, -1, device=q_latent.device)
     sparse_mask = (sparse_positions >= 0) & (sparse_positions <= query_positions[:, None])
+    local_positions = query_positions[:, None] - torch.arange(window - 1, -1, -1, device=q_latent.device)
     local_mask = local_positions >= 0
-    page_size = first_cache[0].shape[1]
 
     def gather(cache, positions, table, valid, requests):
+        page_size = cache[0].shape[1]
         safe_positions = torch.where(valid, positions, 0).clamp(0, table.shape[1] * page_size - 1)
         pages = table[requests[:, None], safe_positions // page_size].long()
         slots = pages * page_size + safe_positions % page_size
@@ -199,6 +252,12 @@ def two_bank_mla(
             # Same-position entries from different passes are separate softmax terms.
             output[tile] = torch.einsum("thk,tkd->thd", scores.softmax(dim=-1), latent)
     return output
+
+
+class Glm54WindowAttentionBackend(AscendSFABackend):
+    @staticmethod
+    def get_builder_cls():
+        return AscendSFAMetadataBuilder
 
 
 class LoopAttentionImpl:
@@ -256,6 +315,13 @@ class LoopKVCache(AscendMLAAttention):
         self._source_ref = weakref.ref(source)
         self.layer_name = prefix
         self.kv_cache = torch.tensor([])
+        self.hisparse_cache = None
+        if isinstance(source.impl, AscendHiSparseImpl) and (
+            not source.impl.enable_sparse_sfa_c8
+            or source.impl.pcp_enabled
+            or not vllm_config.model_config.enforce_eager
+        ):
+            raise ValueError("GLM-5.4 HiSparse loop attention requires C8 KV, PCP=1 and eager execution")
         source.impl.has_kv_reuse_cache = True
         self.impl = LoopAttentionImpl(self)
         self.window = window
@@ -274,19 +340,25 @@ class LoopKVCache(AscendMLAAttention):
             return getattr(source, name)
 
     def get_attn_backend(self):
-        return self._source_ref().get_attn_backend()
+        source = self._source_ref()
+        if isinstance(source.impl, AscendHiSparseImpl):
+            return Glm54WindowAttentionBackend
+        return source.get_attn_backend()
 
     def get_kv_cache_spec(self, vllm_config):
-        source = self._source_ref().get_kv_cache_spec(vllm_config)
+        layer = self._source_ref()
+        source = layer.get_kv_cache_spec(vllm_config)
+        hisparse = isinstance(layer.impl, AscendHiSparseImpl)
         return Glm54WindowCacheSpec(
             block_size=source.block_size,
             num_kv_heads=source.num_kv_heads,
-            head_size=source.head_size,
-            dtype=source.dtype,
+            head_size=C8_ROW_BYTES if hisparse else source.head_size,
+            dtype=layer.impl.c8_cache_dtype if hisparse else source.dtype,
             cache_dtype_str=source.cache_dtype_str,
             sliding_window=self.window,
-            uses_packed_sfa_main_cache=source.uses_packed_sfa_main_cache,
-            source_layer_index=extract_layer_index(self._source_ref().layer_name),
+            uses_packed_sfa_main_cache=hisparse or getattr(source, "uses_packed_sfa_main_cache", False),
+            block_stride_alignment=C8_ROW_BYTES if hisparse else None,
+            source_layer_index=extract_layer_index(layer.layer_name),
         )
 
     def process_weights_after_loading(self, act_dtype=None):
@@ -294,24 +366,24 @@ class LoopKVCache(AscendMLAAttention):
         pass
 
     def _use_fused_attention(self, metadata: AscendSFAMetadata, q_latent: torch.Tensor, q_rope: torch.Tensor) -> bool:
-        # PCP prefill uses sharded query metadata. TileLang needs complete request rows.
+        # TileLang needs complete request rows, so PCP only supports decode here.
+        if self.impl.pcp_enabled and (
+            metadata.attn_state not in (AscendAttentionState.DecodeOnly, AscendAttentionState.SpecDecoding)
+            or metadata.num_decode_tokens != metadata.num_actual_tokens
+        ):
+            return False
         return (
             get_ascend_config().ascend_fusion_config.fusion_ops_two_bank_mla
             and self.impl.enable_sparse_sfa_c8
             and not metadata.pcp_has_global_prefill
-            and (
-                not self.impl.pcp_enabled
-                or (
-                    metadata.attn_state in (AscendAttentionState.DecodeOnly, AscendAttentionState.SpecDecoding)
-                    and metadata.num_decode_tokens == metadata.num_actual_tokens
-                )
-            )
             and q_latent.shape[-1] == _FUSED_LATENT_DIM
             and q_rope.shape[-1] == _FUSED_ROPE_DIM
         )
 
     def attend(self, hidden_states, main_cache, metadata, output):
         impl = self.impl
+        source_impl = self._source_ref().impl
+        hisparse = isinstance(source_impl, AscendHiSparseImpl)
         num_tokens = metadata.num_actual_tokens
         gather_kv = impl.pcp_enabled and needs_pcp_kv_gather(metadata, impl.is_pcp_decode_sharded)
         input_tokens = metadata.num_input_tokens if gather_kv else num_tokens
@@ -321,33 +393,61 @@ class LoopKVCache(AscendMLAAttention):
         slots = (
             impl._get_sfa_kv_slot_mapping(local_metadata) if gather_kv else local_metadata.slot_mapping[:input_tokens]
         )
-        q_latent, q_rope = impl.preprocess_kv_reuse(
-            hidden_states[:input_tokens],
-            metadata.cos[:input_tokens],
-            metadata.sin[:input_tokens],
-            target_cache=self.kv_cache,
-            slot_mapping=slots,
-            attn_metadata=local_metadata,
-        )
+        cos, sin = metadata.cos[:input_tokens], metadata.sin[:input_tokens]
+        local_cache = self.kv_cache
+        if hisparse:
+            # Core allocates [blocks, heads, tokens, width]. The window owns
+            # ordinary slots and must never write through the source handle.
+            packed_window = local_cache.squeeze(1) if local_cache.ndim == 4 else local_cache
+            local_cache = (packed_window,)
+            q_c, kv = source_impl._project_native_qkv(hidden_states[:input_tokens])
+            rope, latent, scales = AscendSFAImpl._exec_kv_local(
+                source_impl, kv, cos, sin, local_cache, slots, local_metadata
+            )
+            payload = pack_c8_components(latent.contiguous(), rope.contiguous(), scales.contiguous())
+            cache_ops.scatter_packed_kv(payload, payload[:, :0], packed_window.view(torch.uint8), slots)
+            q_latent, q_rope = source_impl._finish_native_qkv(
+                q_c, (rope, latent, scales), cos, sin, local_cache, slots, local_metadata, notify_hooks=False
+            )
+        else:
+            q_latent, q_rope = impl.preprocess_kv_reuse(
+                hidden_states[:input_tokens],
+                cos,
+                sin,
+                target_cache=local_cache,
+                slot_mapping=slots,
+                attn_metadata=local_metadata,
+            )
         impl._start_o_proj_weight_gather()
         if num_tokens == 0:
             latent_output = torch.zeros_like(q_latent)
             impl._finalize_o_proj(impl._v_up_proj(latent_output), output[:input_tokens])
             output[input_tokens:].zero_()
             return output
-        indices = self._source_ref().impl.topk_indices_buffer
+        indices = source_impl.topk_indices_buffer
         assert indices is not None
         q_latent, q_rope = q_latent[:num_tokens], q_rope[:num_tokens]
         first_indices = indices[:num_tokens]
         quant_block_size = impl.sfa_qsfa_tile_size if impl.uses_packed_sfa_main_cache else None
-        if self._use_fused_attention(metadata, q_latent, q_rope):
+        if hisparse:
+            latent_output = _c8_hisparse_loop_attention(
+                source_impl,
+                q_latent,
+                q_rope,
+                first_indices,
+                metadata,
+                local_cache[0],
+                local_metadata.block_table,
+                self.window,
+            )
+        elif self._use_fused_attention(metadata, q_latent, q_rope):
             from vllm_ascend.ops.tilelang.two_bank_mla import two_bank_mla_tilelang
 
             latent_output = two_bank_mla_tilelang(
                 q_latent,
                 q_rope,
                 main_cache,
-                self.kv_cache,
+                local_cache,
                 first_indices,
                 metadata.block_table,
                 metadata.query_start_loc,
@@ -362,7 +462,7 @@ class LoopKVCache(AscendMLAAttention):
                 q_latent,
                 q_rope,
                 main_cache,
-                self.kv_cache,
+                local_cache,
                 first_indices,
                 metadata.block_table,
                 metadata.query_start_loc,
