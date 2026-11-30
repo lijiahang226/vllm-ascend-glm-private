@@ -12,7 +12,7 @@ from codeowner_gate import CODEOWNERS_PATH, Rule, gh_api, match_rule, parse_code
 TARGET_BRANCH = "glm54"
 LABEL = "pr-inspection"
 BOT = "github-actions[bot]"
-CLOSERS = ("bnbryan", "lrf-vm", "TaoChen-M", "lijiahang226")
+CLOSERS = ("bnbryan", "lrf-vm", "TaoChen-M", "lijiahang226", "vrooml")
 
 REPO = "repos/{owner}/{repo}"
 ISSUE_MARKER = "<!-- glm54-pr-inspection: "
