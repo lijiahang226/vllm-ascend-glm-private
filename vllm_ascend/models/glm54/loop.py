@@ -366,18 +366,16 @@ class LoopKVCache(AscendMLAAttention):
         pass
 
     def _use_fused_attention(self, metadata: AscendSFAMetadata, q_latent: torch.Tensor, q_rope: torch.Tensor) -> bool:
-        # PCP prefill uses sharded query metadata. TileLang needs complete request rows.
+        # TileLang needs complete request rows, so PCP only supports decode here.
+        if self.impl.pcp_enabled and (
+            metadata.attn_state not in (AscendAttentionState.DecodeOnly, AscendAttentionState.SpecDecoding)
+            or metadata.num_decode_tokens != metadata.num_actual_tokens
+        ):
+            return False
         return (
             get_ascend_config().ascend_fusion_config.fusion_ops_two_bank_mla
             and self.impl.enable_sparse_sfa_c8
             and not metadata.pcp_has_global_prefill
-            and (
-                not self.impl.pcp_enabled
-                or (
-                    metadata.attn_state in (AscendAttentionState.DecodeOnly, AscendAttentionState.SpecDecoding)
-                    and metadata.num_decode_tokens == metadata.num_actual_tokens
-                )
-            )
             and q_latent.shape[-1] == _FUSED_LATENT_DIM
             and q_rope.shape[-1] == _FUSED_ROPE_DIM
         )
