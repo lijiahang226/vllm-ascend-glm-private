@@ -23,6 +23,7 @@ kernel/key pair once, before ACL graph capture.
 
 from __future__ import annotations
 
+import sys
 import time
 from typing import TYPE_CHECKING, Any
 
@@ -78,7 +79,14 @@ def _register_dspark_swa_indices_warmup(worker: NPUWorker) -> int:
     if not draft_groups:
         return 0
 
-    from vllm_ascend.attention.dsa_v1 import AscendDSAMetadataBuilder
+    # Draft metadata builders are initialized before warmup, so the DSA
+    # module is already loaded if a draft group uses one of its builders.
+    dsa_builder_type = getattr(
+        sys.modules.get("vllm_ascend.attention.dsa_v1"), "AscendDSAMetadataBuilder", None
+    )
+    if dsa_builder_type is None:
+        return 0
+
     from vllm_ascend.ops.triton.dspark_swa_indices import (
         register_dspark_swa_indices_warmup,
     )
@@ -87,7 +95,7 @@ def _register_dspark_swa_indices_warmup(worker: NPUWorker) -> int:
     with runner.jit_warmup_registry.activate():
         for adapter, attn_group in draft_groups:
             builder = attn_group.get_metadata_builder()
-            if not isinstance(builder, AscendDSAMetadataBuilder):
+            if not isinstance(builder, dsa_builder_type):
                 continue
             # Only the device-metadata (graph-capture) path needs pre-capture
             # JIT; the eager path compiles on first call outside any graph.

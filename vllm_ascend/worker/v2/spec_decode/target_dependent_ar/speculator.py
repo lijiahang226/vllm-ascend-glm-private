@@ -17,6 +17,7 @@
 # This file is a part of the vllm-ascend project.
 #
 import logging
+import sys
 from collections.abc import Mapping
 from contextlib import contextmanager
 from copy import copy
@@ -43,7 +44,6 @@ from vllm.v1.worker.utils import AttentionGroup
 from vllm_ascend.ascend_config import draft_config_context, get_ascend_config
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendAttentionState
 from vllm_ascend.attention.context_parallel.common_cp import CPKVScope
-from vllm_ascend.attention.dsa_v1 import AscendDSABackend
 from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
 from vllm_ascend.attention.mla_v1 import AscendMLABackend, AscendMLAMetadata
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend
@@ -379,15 +379,18 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
             # Use the first executable draft attention layer as the architecture
             # discriminator and cache it for ACL graph parameter updates.
             self.attn_backend = _get_graph_update_backend(self.attn_groups)
-        from vllm_ascend.models.qwen4_exp.qsa import AscendQSABackend
 
-        if issubclass(self.attn_backend, AscendDSABackend):
+        # A selected optional backend already loads its base class. Keep
+        # its model-specific dependencies out of other draft paths.
+        dsa_backend = getattr(sys.modules.get("vllm_ascend.attention.dsa_v1"), "AscendDSABackend", None)
+        qsa_backend = getattr(sys.modules.get("vllm_ascend.models.qwen4_exp.qsa"), "AscendQSABackend", None)
+        if dsa_backend is not None and issubclass(self.attn_backend, dsa_backend):
             self.attn_architecture = "DSA"
         elif issubclass(self.attn_backend, AscendMLABackend):
             self.attn_architecture = "MLA"
         elif issubclass(self.attn_backend, (AscendSFABackend, AscendSFAIndexerBackend)):
             self.attn_architecture = "SFA"
-        elif issubclass(self.attn_backend, AscendQSABackend):
+        elif qsa_backend is not None and issubclass(self.attn_backend, qsa_backend):
             self.attn_architecture = "QSA"
         elif issubclass(self.attn_backend, AscendAttentionBackend):
             self.attn_architecture = "GQA"

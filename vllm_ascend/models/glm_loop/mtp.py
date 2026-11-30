@@ -29,10 +29,10 @@ _PACKED_PROJECTIONS = {
     "mlp.shared_experts.up_proj": ("mlp.shared_experts.gate_up_proj", 1),
     "self_attn.q_a_proj": ("self_attn.fused_qkv_a_proj", 0),
     "self_attn.kv_a_proj_with_mqa": ("self_attn.fused_qkv_a_proj", 1),
-    "self_attn.indexer.wk": ("self_attn.indexer.wk_weights_proj", 0),
-    "self_attn.indexer.weights_proj": ("self_attn.indexer.wk_weights_proj", 1),
 }
-_BF16_PROJECTIONS = ("self_attn.kv_b_proj", "self_attn.indexer.wk")
+# The indexer loads its own WK weight and scale and fills its fused runtime
+# tensor after loading. Only the MLA absorption projection needs conversion here.
+_BF16_PROJECTIONS = ("self_attn.kv_b_proj",)
 
 
 def _fp8_to_bf16(weight: torch.Tensor, scales: torch.Tensor, block_shape: tuple[int, int]) -> torch.Tensor:
@@ -83,7 +83,6 @@ class GlmLoopMTP(nn.Module, DeepseekV2MixtureOfExperts, SupportsMRoPE):
     packed_modules_mapping = {
         "gate_up_proj": ["gate_proj", "up_proj"],
         "fused_qkv_a_proj": ["q_a_proj", "kv_a_proj_with_mqa"],
-        "wk_weights_proj": ["wk", "weights_proj"],
     }
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
