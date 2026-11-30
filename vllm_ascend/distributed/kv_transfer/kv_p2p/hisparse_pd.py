@@ -7,7 +7,6 @@ import threading
 from collections.abc import Callable
 from dataclasses import replace
 from functools import partial
-from typing import cast
 
 import numpy as np
 import torch
@@ -24,7 +23,6 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_worker import (
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     as_kv_cache_tensors,
 )
-from vllm_ascend.hisparse.binding import hisparse_indexer_transfer_views, hisparse_indexer_zero_views
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
 from vllm_ascend.utils import get_kv_cache_tensor_layers
 
@@ -39,8 +37,6 @@ def _is_packed_c8_window(spec) -> bool:
 
 
 class _HiSparsePullThread(MooncakePullRecvingThread):
-    packed_pages: dict[int, tuple[int, tuple[int, ...]]]
-
     def _append_spec_transfer_addresses(
         self,
         spec_index,
@@ -57,29 +53,12 @@ class _HiSparsePullThread(MooncakePullRecvingThread):
     ) -> Callable[[], None] | None:
         if remote_tp_size != self.tp_size or self.pcp_size != 1 or remote_dcp_size != 1:
             raise ValueError("HiSparse Pull requires equal P/D TP, D PCP=1, and P DCP=1")
-        if not transfer_entries_by_layer:
-            return None
-        spec = self.kv_cache_specs[spec_index]
-        peer = remote_metadata.metadata_by_pcp_rank[remote_pcp_rank].metadata_by_tp_rank[remote_tp_rank]
-        host_layers = {}
-        ordinary = {}
-        for pair, entries in transfer_entries_by_layer.items():
-            local_index, remote_index = pair
-            if local_index in self.packed_pages:
-                self._append_packed_reads(
-                    local_index,
-                    remote_index,
-                    peer.kv_caches_base_addr[remote_index],
-                    remote_metadata,
-                    entries,
-                    src_list,
-                    dst_list,
-                    length_list,
-                )
-            elif self.kv_cache_config.kv_cache_groups[self.group_indices[local_index]].host_resident:
-                host_layers[pair] = entries
-            else:
-                ordinary[pair] = entries
+        host_layers = {
+            pair: entries
+            for pair, entries in transfer_entries_by_layer.items()
+            if self.kv_cache_config.kv_cache_groups[self.group_indices[pair[0]]].host_resident
+        }
+        ordinary = {pair: entries for pair, entries in transfer_entries_by_layer.items() if pair not in host_layers}
         if ordinary:
             super()._append_spec_transfer_addresses(
                 spec_index,
@@ -98,6 +77,8 @@ class _HiSparsePullThread(MooncakePullRecvingThread):
             return None
 
         pages_to_reorder: dict[int, tuple[int, int, int]] = {}
+        spec = self.kv_cache_specs[spec_index]
+        peer = remote_metadata.metadata_by_pcp_rank[remote_pcp_rank].metadata_by_tp_rank[remote_tp_rank]
         for (local_index, remote_index), entries in host_layers.items():
             self._append_host_layer_reads(
                 spec,
@@ -112,47 +93,6 @@ class _HiSparsePullThread(MooncakePullRecvingThread):
                 pages_to_reorder=pages_to_reorder,
             )
         return partial(self._reorder_host_pages, pages_to_reorder) if pages_to_reorder else None
-
-    def _append_packed_reads(
-        self, local_index, remote_index, bases, remote_metadata, entries, local_dsts, remote_srcs, lengths
-    ):
-        # P publishes one address per component. D stores those bytes together
-        # in every kernel page, with possible padding between manager pages.
-        physical_scale, sizes = self.packed_pages[local_index]
-        remote_strides = remote_metadata.block_strides[remote_index]
-        if (
-            tuple(remote_metadata.block_lens[remote_index]) != sizes
-            or len(bases) != len(sizes)
-            or any(stride < size for stride, size in zip(remote_strides, sizes, strict=True))
-        ):
-            raise ValueError("HiSparse Pull C8 page components differ between P and D")
-        local_scale = self.block_size_scales[local_index][0]
-        remote_scale = remote_metadata.block_size_scales[remote_index][0]
-        page_bytes = sum(sizes)
-        local_base = self.kv_caches_base_addr[local_index][0]
-        manager_stride = self.block_strides[local_index][0]
-        transferred = {}
-        for _, local_blocks, remote_blocks in entries:
-            for local_block, remote_block in zip(local_blocks, remote_blocks, strict=True):
-                if 0 <= local_block < local_scale:
-                    continue
-                if not (
-                    local_scale <= local_block < self.local_metadata.num_blocks * local_scale
-                    and remote_scale <= remote_block < remote_metadata.num_blocks * remote_scale
-                ):
-                    raise ValueError("HiSparse Pull C8 page requires matching live pages")
-                manager_block, subpage = divmod(local_block, physical_scale)
-                if local_block in transferred:
-                    if transferred[local_block] != remote_block:
-                        raise ValueError("HiSparse Pull C8 page has conflicting P sources")
-                    continue
-                transferred[local_block] = remote_block
-                dst = local_base + manager_block * manager_stride + subpage * page_bytes
-                for base, stride, size in zip(bases, remote_strides, sizes, strict=True):
-                    local_dsts.append(dst)
-                    remote_srcs.append(base + remote_block * stride)
-                    lengths.append(size)
-                    dst += size
 
     def _append_host_layer_reads(
         self,
@@ -326,24 +266,15 @@ class _HiSparsePDWorker(_MemFabricPullWorker):
         self._host_pool_regions = {
             cache.untyped_storage().data_ptr(): cache.untyped_storage().nbytes() for cache in source_parts
         }
-        self._expanded_indexers: dict[str, tuple[int, tuple[int, ...]]] = {}
         for group_id in transfer_group_ids:
             group = config.kv_cache_groups[group_id]
             if group.role == "hisparse_indexer":
                 for name in group.layer_names:
-                    parts = as_kv_cache_tensors(caches[name])
-                    layer = context[name]
-                    if len(parts) == 2 and getattr(layer, "hisparse_block_stride", 1) > 1:
-                        scale = layer.hisparse_manager_block_size // parts[0].shape[1]
-                        sizes = tuple(part[0].numel() * part.element_size() for part in parts)
-                        self._expanded_indexers[name] = (scale, sizes)
-                        caches[name] = list(hisparse_indexer_zero_views(parts, layer))
-                    else:
-                        caches[name] = list(hisparse_indexer_transfer_views(parts, layer))
+                    stride = getattr(context[name], "hisparse_block_stride", 1)
+                    if stride > 1:
+                        caches[name] = [cache[::stride] for cache in as_kv_cache_tensors(caches[name])]
 
     def _create_recving_thread(self, ready_event: threading.Event) -> MooncakePullRecvingThread:
-        from vllm_ascend.attention.sfa_v1 import AscendSFABackend
-
         metadata = self.xfer_handshake_metadata
         assert isinstance(metadata, MooncakeTransferMetadata)
         config = self.kv_cache_config
@@ -351,29 +282,12 @@ class _HiSparsePDWorker(_MemFabricPullWorker):
         host_blocks = config.hisparse_host_num_blocks
         assert host_blocks is not None
         scales = list(metadata.block_size_scales)
-        packed_pages = {}
         for index, (group_id, name) in enumerate(zip(metadata.group_indices, metadata.layer_names, strict=True)):
-            spec = self.kv_cache_specs[self.layer_name_to_spec_index[name]]
             if group_id in host_groups:
                 parts = as_kv_cache_tensors(self.kv_caches[name])
                 scales[index] = [cache.shape[0] // host_blocks for cache in parts[: len(scales[index])]]
-            elif name in self._expanded_indexers:
-                scale, sizes = self._expanded_indexers[name]
-                scales[index] = [scale]
-                packed_pages[index] = (scale, sizes)
-            elif _is_packed_c8_window(spec):
-                (kernel_block,) = AscendSFABackend.get_supported_kernel_block_sizes(spec)
-                (page_bytes,) = metadata.block_lens[index]
-                scale, remainder = divmod(page_bytes, kernel_block * C8_ROW_BYTES)
-                if remainder or scale < 1 or scale * scales[index][0] * kernel_block != spec.block_size:
-                    raise ValueError("Invalid HiSparse Pull C8 window page geometry")
-                scales[index] = [scale * scales[index][0]]
-                packed_pages[index] = (scale, (page_bytes // scale,))
-
         self.xfer_handshake_metadata = replace(metadata, block_size_scales=scales)
-        thread = cast(_HiSparsePullThread, super()._create_recving_thread(ready_event))
-        thread.packed_pages = packed_pages
-        return thread
+        return super()._create_recving_thread(ready_event)
 
 
 def validate_hisparse_pd_config(transfer, kv_cache_config: KVCacheConfig) -> None:

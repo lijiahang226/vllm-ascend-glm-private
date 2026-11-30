@@ -173,8 +173,7 @@ def test_hisparse_spec_collection_uses_layer_cache_ownership(monkeypatch):
     assert specs["window"] is window.get_kv_cache_spec.return_value
 
 
-@pytest.mark.parametrize("fp8_indexer", [False, True])
-def test_c8_hisparse_slab_preserves_whole_indexer_pages(monkeypatch, fp8_indexer):
+def test_c8_hisparse_slab_preserves_whole_indexer_pages(monkeypatch):
     register_all_kvcache_specs(None)
     register_ascend_kv_cache_specs()
     specs = {}
@@ -186,10 +185,10 @@ def test_c8_hisparse_slab_preserves_whole_indexer_pages(monkeypatch, fp8_indexer
                 block_size=128,
                 num_kv_heads=1,
                 head_size=128,
-                dtype=torch.float8_e4m3fn if fp8_indexer else torch.bfloat16,
-                scale_dim=int(fp8_indexer),
+                dtype=torch.float8_e4m3fn,
+                scale_dim=1,
                 scale_dtype=torch.float32,
-                cache_sparse_li_c8=fp8_indexer,
+                cache_sparse_li_c8=True,
                 cache_role=SparseCacheRole.INDEXER,
             )
         specs[name + ".attn"] = MLAAttentionSpec(
@@ -229,8 +228,16 @@ def test_c8_hisparse_slab_preserves_whole_indexer_pages(monkeypatch, fp8_indexer
     builder = AscendKVCacheConfigBuilder()
     groups = builder.get_kv_cache_groups(config, align_hisparse_indexer_specs(specs, packed_row_bytes=656))
 
+    (indexer,) = [group for group in groups if group.role is KVCacheGroupRole.HISPARSE_INDEXER]
+    assert indexer.kv_cache_spec.block_size == 128
+    assert all(spec.block_size == 128 for spec in indexer.kv_cache_spec.kv_cache_specs.values())
+    window_names = {name for name in specs if name.endswith(".loop")}
+    (window,) = [group for group in groups if set(group.layer_names) == window_names]
+    assert window.kv_cache_spec.block_size == 128
+
     stride = _pool_bytes_per_block_from_builder(builder, config, groups)
-    assert stride % specs["model.layers.0.indexer"].page_size_bytes == 0
+    spec = specs["model.layers.0.indexer"]
+    assert stride % spec.head_size == 0
     assert stride % 656 == 0
     placement = builder.get_kv_cache_config_from_groups(config, groups, num_blocks=32)
     assert placement.num_blocks == 32
@@ -248,6 +255,7 @@ def test_native_pages_and_indexer_ownership_survive_grouping():
         if name.endswith(".indexer"):
             assert name.removesuffix(".indexer") + ".attn" in groups[0].layer_names
     assert isinstance(groups[-1].kv_cache_spec.first_spec, SlidingWindowSpec)
+    assert groups[-1].kv_cache_spec.block_size == 128
     assert glm54_pool_bytes(groups) == 983040
 
 

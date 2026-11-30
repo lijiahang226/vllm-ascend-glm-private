@@ -26,6 +26,7 @@ from vllm.v1.core.kv_cache_planning import get_kv_cache_config_from_groups as _u
 from vllm.v1.kv_cache_interface import (
     FullAttentionSpec,
     KVCacheConfig,
+    KVCacheGroupRole,
     KVCacheGroupSpec,
     KVCacheSpec,
     KVCacheSpecKind,
@@ -142,6 +143,15 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         self, vllm_config: VllmConfig, kv_cache_spec: dict[str, KVCacheSpec]
     ) -> list[KVCacheGroupSpec]:
         groups = super().get_kv_cache_groups(vllm_config, kv_cache_spec)
+        if is_glm54_model(vllm_config):
+            for i, group in enumerate(groups):
+                if group.role is KVCacheGroupRole.HISPARSE_INDEXER:
+                    # Keep the native 128-token Indexer pages in the shared slab.
+                    indexer_spec = UniformTypeKVCacheSpecs.from_specs(
+                        {name: kv_cache_spec[name] for name in group.layer_names}
+                    )
+                    assert indexer_spec is not None
+                    groups[i] = replace(group, kv_cache_spec=indexer_spec)
         transfer_config = vllm_config.kv_transfer_config
         if transfer_config is None or not transfer_config.has_connector("AscendStoreConnector"):
             return groups

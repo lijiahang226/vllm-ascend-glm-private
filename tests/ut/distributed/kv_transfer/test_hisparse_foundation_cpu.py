@@ -27,11 +27,7 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.attention import sfa_hisparse
-from vllm_ascend.attention.indexer import (
-    AscendHiSparseIndexerBackend,
-    AscendHiSparseIndexerMetadataBuilder,
-    AscendSFAIndexerMetadataBuilder,
-)
+from vllm_ascend.attention.indexer import AscendHiSparseIndexerBackend
 from vllm_ascend.attention.sfa_hisparse import (
     AscendHiSparseImpl,
     AscendHiSparseMetadataBuilder,
@@ -45,8 +41,6 @@ from vllm_ascend.hisparse.backend import AscendHiSparseBackend  # noqa: E402
 from vllm_ascend.hisparse.binding import (
     _bind_indexer_views,
     align_hisparse_indexer_specs,
-    hisparse_indexer_transfer_views,
-    hisparse_indexer_zero_views,
 )
 from vllm_ascend.hisparse.c8 import (
     c8_storage_view,
@@ -635,60 +629,6 @@ def test_expanded_indexer_alias_preserves_shared_slab_offsets(indexer_spec, bloc
     assert original[-1, 0, 1, 2] == -73
 
 
-@pytest.mark.parametrize("manager_size", [128, 768])
-def test_indexer_reads_written_rows_across_kernel_pages(monkeypatch, manager_size):
-    kernel_size, head_size = 128, 128
-    ratio = manager_size // kernel_size
-    manager_stride = 21 * manager_size * head_size
-    backing = torch.full((4 * manager_stride,), -1, dtype=torch.bfloat16)
-    original = backing.as_strided(
-        (4, 1, manager_size, head_size),
-        (manager_stride, manager_size * head_size, head_size, 1),
-        storage_offset=18 * manager_size * head_size,
-    )
-    resident = backing[2 * manager_stride : 3 * manager_stride]
-    before = resident.clone()
-    spec = AscendSFAIndexerCacheSpec(
-        block_size=manager_size,
-        block_table_block_size=kernel_size,
-        num_kv_heads=1,
-        head_size=head_size,
-        dtype=torch.bfloat16,
-    )
-    layer = NS()
-    caches = {"indexer": original}
-    _bind_indexer_views(caches, {"indexer": spec}, {"indexer": layer})
-    offsets = torch.arange(manager_size + 33)
-    manager_ids = torch.tensor([1, 3])
-    logical_slots = manager_ids[offsets // manager_size] * manager_size + offsets % manager_size
-    logical_table = (manager_ids[:, None] * ratio + torch.arange(ratio)).reshape(1, -1)
-    metadata = NS(block_table=logical_table, slot_mapping=torch.cat((logical_slots, torch.tensor([-1]))))
-    monkeypatch.setattr(AscendSFAIndexerMetadataBuilder, "_build", lambda *args, **kwargs: metadata)
-    builder = object.__new__(AscendHiSparseIndexerMetadataBuilder)
-    builder._cache_layers = [layer]
-    builder._physical_metadata_buffers = {}
-    builder._table_capacity = (1, ratio + 1)
-    builder._slot_capacity = metadata.slot_mapping.numel()
-    builder.kernel_block_size = kernel_size
-    builder.device = torch.device("cpu")
-    result = builder._build(None, "batch", False, False)
-
-    physical_slots = manager_ids[offsets // manager_size] * (manager_stride // head_size) + offsets % manager_size
-    torch.testing.assert_close(result.slot_mapping[:-1], physical_slots)
-    assert result.slot_mapping[-1].item() == -1
-    (view,) = caches["indexer"]
-    assert view.shape[1] == kernel_size
-    values = (offsets % 127).to(torch.bfloat16).unsqueeze(1).expand(-1, head_size)
-    view.view(-1, head_size)[result.slot_mapping[:-1]] = values
-    read_pages = result.block_table[0, offsets // kernel_size]
-    torch.testing.assert_close(view[read_pages, offsets % kernel_size, 0], values)
-    torch.testing.assert_close(resident, before)
-    (transfer_view,) = hisparse_indexer_transfer_views(caches["indexer"], layer)
-    assert transfer_view.shape == (4, manager_size, 1, head_size)
-    torch.testing.assert_close(transfer_view[1, :, 0], values[:manager_size])
-    torch.testing.assert_close(transfer_view[3, :33, 0], values[manager_size:])
-
-
 @pytest.mark.parametrize("c8", [False, True])
 def test_indexer_page_alignment_preserves_input_specs(indexer_spec, c8):
     source = MLAAttentionSpec(block_size=4, num_kv_heads=1, head_size=4, dtype=torch.float32)
@@ -1042,40 +982,4 @@ def test_c8_indexer_views_and_writes_preserve_neighboring_slab_bytes(
         expected[start : start + scale_size] = scale_bytes[i]
     scatter_indices = torch.stack((slots // spec.block_size, slots % spec.block_size), dim=-1)
     writer.write_cache(values, scales, slots, scatter_indices)
-    torch.testing.assert_close(raw, expected, rtol=0, atol=0)
-
-
-def test_c8_indexer_binds_multiple_kernel_pages_per_manager_page(indexer_spec):
-    spec = replace(
-        indexer_spec,
-        block_size=256,
-        head_size=128,
-        dtype=torch.float8_e4m3fn,
-        scale_dim=1,
-        scale_dtype=torch.float32,
-        cache_sparse_li_c8=True,
-    )
-    page_bytes = 128 * (128 + 4)
-    stride = 5 * page_bytes
-    raw = torch.full((stride + 3 * page_bytes,), 165, dtype=torch.uint8)
-    cache = raw.view(spec.dtype).as_strided((2, 1, 256, 132), (stride, 256 * 132, 132, 1))
-    layer = NS()
-    caches = {"indexer": cache}
-    _bind_indexer_views(caches, {"indexer": spec}, {"indexer": layer})
-
-    key, scale = caches["indexer"]
-    assert (layer.hisparse_manager_block_size, layer.hisparse_block_stride) == (256, 5)
-    assert key.shape == (7, 128, 1, 128)
-    assert scale.shape == (7, 128, 1, 1)
-    key.view(torch.uint8)[6, 0, 0].fill_(7)
-    scale[6, 0, 0].fill_(2.0)
-    expected = torch.full_like(raw, 165)
-    expected[6 * page_bytes : 6 * page_bytes + 128] = 7
-    scale_offset = 6 * page_bytes + 128 * 128
-    expected[scale_offset : scale_offset + 4] = torch.tensor([2.0]).view(torch.uint8)
-    torch.testing.assert_close(raw, expected, rtol=0, atol=0)
-
-    (zero_view,) = hisparse_indexer_zero_views(caches["indexer"], layer)
-    zero_view[1].zero_()
-    expected[stride : stride + 2 * page_bytes] = 0
     torch.testing.assert_close(raw, expected, rtol=0, atol=0)
