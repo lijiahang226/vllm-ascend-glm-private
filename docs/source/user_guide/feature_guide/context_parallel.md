@@ -122,12 +122,19 @@ Add these model options to the multi-node launch on both nodes:
 --additional-config '{"ascend_fusion_config":{"fusion_ops_two_bank_mla":true}}'
 ```
 
-Keep PP and DCP at 1. The deployment configuration uses native FP8 weights,
+This example uses PP1 and DCP1, native FP8 weights,
 BF16 KV caches, a 32K context limit and up to 16 concurrent requests.
 PCP partitions prefill tokens and assigns decode requests to individual
 PCP ranks, so concurrency affects utilization. It also uses more memory
 per device than TP8/DP2; measure memory and throughput for the intended workload.
 This configuration does not require an explicit compilation `cache_dir`.
+
+To shard the GLM-5.4 main KV cache across the same eight PCP ranks, add
+`--decode-context-parallel-size 8` and set `--cp-kv-cache-interleave-size` to
+the KV block size (for example, 128 for 128-token blocks). Keep PP at 1.
+Decode requests then run on every participating DCP rank. The second-pass
+sliding window stays replicated and uses PCP to exchange prefill KV.
+For other TP sizes, see [Combining PCP and DCP](#combining-pcp-and-dcp).
 
 ##### Eagle3 with GQA
 

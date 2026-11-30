@@ -240,11 +240,18 @@ def test_worker_reshapes_window_pages_as_split_mla(monkeypatch):
 
 
 @pytest.mark.parametrize(("cache_dtype", "dtype"), [("fp8", torch.float8_e4m3fn), ("int8", torch.int8)])
-def test_c8_cache_preserves_native_page_sizes_and_window_aliases(monkeypatch, cache_dtype, dtype):
+@pytest.mark.parametrize("indexer_replicas", [1, 4])
+def test_c8_cache_preserves_native_page_sizes_and_window_aliases(monkeypatch, cache_dtype, dtype, indexer_replicas):
     specs = make_specs()
     for name, spec in specs.items():
         if isinstance(spec, AscendSFAIndexerCacheSpec):
-            specs[name] = replace(spec, dtype=dtype, scale_dim=1, scale_dtype=torch.float32)
+            specs[name] = replace(
+                spec,
+                dtype=dtype,
+                scale_dim=1,
+                scale_dtype=torch.float32,
+                sfa_dcp_replicated_indexer_size=indexer_replicas,
+            )
         elif isinstance(spec, Glm54WindowCacheSpec):
             specs[name] = replace(spec, head_size=656, dtype=dtype, uses_packed_sfa_main_cache=True)
         else:
@@ -253,15 +260,15 @@ def test_c8_cache_preserves_native_page_sizes_and_window_aliases(monkeypatch, ca
     config.model_config.hf_text_config = config.model_config.hf_config
     config.kv_transfer_config = None
     groups = glm54_cache_groups(config, specs)
-    assert {spec.page_size_bytes for spec in specs.values()} == {128 * 656, 128 * 132}
+    assert {spec.page_size_bytes for spec in specs.values()} == {128 * 656, 128 * 132 * indexer_replicas}
     plan = glm54_cache_config(config, groups, glm54_pool_bytes(groups) * 4)
     raw = allocate_glm54_cache(config, plan, lambda size: torch.zeros(size, dtype=torch.int8))
     main, window = "model.layers.2.attn", "model.layers.2.loop_kv"
     assert raw[main] is raw[window]
     assert raw[window].numel() == 4 * 128 * 656
     key, scale = raw["model.layers.2.indexer"]
-    assert key.numel() == 4 * 128 * 128
-    assert scale.numel() == 4 * 128 * 4
+    assert key.numel() == 4 * indexer_replicas * 128 * 128
+    assert scale.numel() == 4 * indexer_replicas * 128 * 4
 
     group = groups[-1]
     attention = AttentionGroup(

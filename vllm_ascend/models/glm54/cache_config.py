@@ -128,6 +128,7 @@ def allocate_glm54_cache(config, cache_config, allocate):
         elif isinstance(spec, AscendSFAIndexerCacheSpec):
             scale_bytes = (
                 cache_config.num_blocks
+                * spec.sfa_dcp_replicated_indexer_size
                 * spec.block_size
                 * spec.num_kv_heads
                 * spec.scale_dim

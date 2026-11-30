@@ -462,6 +462,10 @@ class LoopKVCache(AscendMLAAttention):
             attn_metadata=local_metadata,
         )
         impl._start_o_proj_weight_gather()
+        if gather_kv and isinstance(impl, AscendSFADCPImpl):
+            # Pass 1 consumed its gather. Supply the main history again on every
+            # PCP rank, including ranks that will skip local window attention.
+            impl._record_dcp_kv_gather_context(main_cache, metadata)
         if num_tokens == 0:
             latent_output = torch.zeros_like(q_latent)
             impl._finalize_o_proj(impl._v_up_proj(latent_output), output[:input_tokens])
