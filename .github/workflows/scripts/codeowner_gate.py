@@ -52,6 +52,7 @@ import os
 import subprocess
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from typing import Any
@@ -198,7 +199,14 @@ def _token() -> str:
     raise SystemExit("GH_TOKEN or GITHUB_TOKEN must be set for GitHub API access")
 
 
-def gh_api(endpoint: str, **params: object) -> Any:
+def gh_api(
+    endpoint: str,
+    *,
+    method: str = "GET",
+    query: dict[str, str] | None = None,
+    json_body: dict[str, object] | None = None,
+    **params: object,
+) -> Any:
     """Paginated GitHub REST call using urllib (no gh CLI dependency).
 
     Self-hosted runners do not ship the gh CLI, so requests go through the
@@ -210,13 +218,20 @@ def gh_api(endpoint: str, **params: object) -> Any:
     path = endpoint.format(owner=repo.split("/")[0], repo=repo.split("/")[1], **params)
     items: list[object] = []
     is_array = False
-    url: str | None = f"https://api.github.com/{path}?per_page=100"
+    url: str | None = f"https://api.github.com/{path}"
+    if method == "GET":
+        query_string = urllib.parse.urlencode({"per_page": "100", **(query or {})})
+        url = f"{url}?{query_string}"
+    body_bytes = json.dumps(json_body).encode() if json_body is not None else None
     while url:
         request = urllib.request.Request(
             url,
+            data=body_bytes,
+            method=method,
             headers={
                 "Authorization": f"Bearer {_token()}",
                 "Accept": "application/vnd.github+json",
+                "Content-Type": "application/json",
                 "X-GitHub-Api-Version": "2022-11-28",
             },
         )
