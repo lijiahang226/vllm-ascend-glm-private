@@ -107,7 +107,8 @@ jobs:
           UV_EXTRA_INDEX_URL: https://repo.huaweicloud.com/ascend/repos/pypi https://repo.huaweicloud.com/ascend/repos/pypi/nightly
           UV_INDEX_STRATEGY: unsafe-best-match
         run: |
-          uv pip install -r requirements-dev.txt
+          uv pip install nanobind==2.9.2
+          CMAKE_PREFIX_PATH="$(python -m nanobind --cmake_dir)" uv pip install -r requirements-dev.txt
           uv pip install --no-deps flash-linear-attention-npu-a3==26.11.0.dev20261126
           uv pip install --no-deps --no-build-isolation -e .
 
