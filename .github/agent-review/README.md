@@ -1,7 +1,7 @@
 # AI Review Knowledge Base (vllm-ascend, RFC #21451)
 
 Review rules fed to the AI review agent. Structure mirrors the domain
-ownership already encoded in `.github/CODEOWNERS`, so the people who own a
+ownership already encoded in `.github/path-owners.txt`, so the people who own a
 module own the review rules for it.
 
 ## Layout
