@@ -57,7 +57,7 @@ import urllib.request
 from dataclasses import dataclass, field
 from typing import Any
 
-CODEOWNERS_PATH = ".github/CODEOWNERS"
+CODEOWNERS_PATH = ".github/path-owners.txt"
 
 # /ignore-owner: a maintainer escape hatch for the approval gate. The command
 # lives in a PR comment; the gate re-reads comments and re-validates the
