@@ -13,7 +13,7 @@ jobs:
     permissions:
       contents: read
       issues: write
-      pull-requests: read
+      pull-requests: write
     concurrency:
       group: glm54-pr-inspection-${{ github.event.pull_request.number || github.event.issue.number }}
     runs-on: ubuntu-latest
