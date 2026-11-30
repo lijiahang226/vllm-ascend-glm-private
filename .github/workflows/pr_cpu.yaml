@@ -50,26 +50,25 @@ jobs:
       fail-fast: false
       matrix:
         vllm: [main-verified, release-tag]
-    defaults:
-      run:
-        shell: bash
-    container:
-      image: swr.cn-north-12.myhuaweicloud.com/atlas_inference/cann@sha256:1c2c6de56adabc1d60fce3c5703fe1b7dba0a9e9aa50c4ab82c2a36f7cbdc83a
     env:
       HF_HUB_OFFLINE: '1'
       TORCH_DEVICE_BACKEND_AUTOLOAD: '0'
-      UV_EXTRA_INDEX_URL: https://repo.huaweicloud.com/ascend/repos/pypi https://repo.huaweicloud.com/ascend/repos/pypi/nightly https://download.pytorch.org/whl/cpu/
+      UV_EXTRA_INDEX_URL: https://repo.huaweicloud.com/ascend/repos/pypi https://repo.huaweicloud.com/ascend/repos/pypi/nightly
       UV_INDEX_STRATEGY: unsafe-best-match
       UV_HTTP_TIMEOUT: '120'
       UV_SYSTEM_PYTHON: '1'
-      UV_NO_CACHE: '1'
+      UV_TORCH_BACKEND: cpu
       VLLM_WORKER_MULTIPROC_METHOD: spawn
     steps:
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
       - name: Install system dependencies
         run: |
-          apt-get update -y
-          apt-get install -y --no-install-recommends git gcc g++ cmake libnuma-dev python3-pip
-          python3 -m pip install uv
+          sudo apt-get update -y
+          sudo apt-get install -y --no-install-recommends libnuma-dev
+          python -m pip install uv
 
       - uses: actions/checkout@v7
         with:
@@ -98,7 +97,7 @@ jobs:
           VLLM_TARGET_DEVICE: empty
         run: |
           uv pip install .
-          python3 -m pip uninstall -y triton
+          python -m pip uninstall -y triton
 
       - name: Install vLLM Ascend without compiling kernels
         working-directory: vllm-ascend
@@ -108,7 +107,7 @@ jobs:
         run: |
           uv pip install -r requirements-dev.txt
           uv pip install --no-deps flash-linear-attention-npu-a3==26.11.0.dev20261126
-          uv pip install --no-deps -e .
+          uv pip install --no-deps --no-build-isolation -e .
 
       - name: Run CPU unit tests
         working-directory: vllm-ascend
