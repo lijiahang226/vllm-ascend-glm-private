@@ -160,15 +160,15 @@ def update_tracker(pr_number: int) -> None:
             )
 
     issue_number = issue["number"]
-    people = sorted(set().union(*contacts.values()), key=str.casefold)
-    reminder = "\n".join(
-        [
-            f"{COMMENT_MARKER}{issue_number}{MARKER_END}",
-            f"@{author}, please contact the applicable code owners and record the outcome in #{issue_number}.",
-            "",
-            ", ".join(f"`{person}`" for person in people),
-        ]
-    )
+    reminder_lines = [
+        f"{COMMENT_MARKER}{issue_number}{MARKER_END}",
+        f"@{author}, please contact the code owners below and record the outcome in #{issue_number}.",
+        "",
+    ]
+    for pattern, owners in sorted(contacts.items()):
+        people = ", ".join(f"`{owner}`" for owner in sorted(owners, key=str.casefold))
+        reminder_lines.append(f"- `{pattern}` — {people}")
+    reminder = "\n".join(reminder_lines)
     if comment is None:
         gh_api(REPO + "/issues/{pr}/comments", method="POST", pr=pr_number, json_body={"body": reminder})
     elif comment["body"] != reminder:
