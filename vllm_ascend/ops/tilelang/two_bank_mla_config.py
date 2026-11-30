@@ -10,6 +10,8 @@ MAX_ACTIVE_BLOCKS = 32
 MAX_PACKED_DMA_BYTES = 1024
 PIPELINE_CHANNEL_TILE = 64
 BF16_DMA_ALIGNMENT = 16
+MIN_TP1_COMPENSATED_TOKENS = 3
+MIN_TP1_COMPENSATED_TOPK = 512
 MIN_TRIM_TOPK = 512
 MAX_TRIM_TOPK = 8192
 INDEX_LIMIT_BLOCKS = 64
@@ -37,3 +39,10 @@ def select_split_count(tokens: int, heads: int, topk: int, window: int, packed: 
     # Reuse split variants across ragged batches and reduce uneven worker waves.
     splits = 1 << (desired.bit_length() - 1)
     return min(key_tiles, splits)
+
+
+DIRECT_FP8_PAGE_SIZE = 128
+DIRECT_FP8_QUANT_BLOCK = 128
+DIRECT_FP8_ROW_BYTES = 656
+DIRECT_FP8_TOPK = 2048
+DIRECT_FP8_WINDOW = 128

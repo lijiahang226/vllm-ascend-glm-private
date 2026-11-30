@@ -239,15 +239,16 @@ def test_worker_reshapes_window_pages_as_split_mla(monkeypatch):
         assert latent.untyped_storage().data_ptr() == raw[name][0].untyped_storage().data_ptr()
 
 
-def test_fp8_cache_preserves_native_page_sizes_and_window_aliases(monkeypatch):
+@pytest.mark.parametrize(("cache_dtype", "dtype"), [("fp8", torch.float8_e4m3fn), ("int8", torch.int8)])
+def test_c8_cache_preserves_native_page_sizes_and_window_aliases(monkeypatch, cache_dtype, dtype):
     specs = make_specs()
     for name, spec in specs.items():
         if isinstance(spec, AscendSFAIndexerCacheSpec):
-            specs[name] = replace(spec, dtype=torch.float8_e4m3fn, scale_dim=1, scale_dtype=torch.float32)
+            specs[name] = replace(spec, dtype=dtype, scale_dim=1, scale_dtype=torch.float32)
         elif isinstance(spec, Glm54WindowCacheSpec):
-            specs[name] = replace(spec, head_size=656, dtype=torch.float8_e4m3fn, uses_packed_sfa_main_cache=True)
+            specs[name] = replace(spec, head_size=656, dtype=dtype, uses_packed_sfa_main_cache=True)
         else:
-            specs[name] = replace(spec, head_size=656, dtype=torch.float8_e4m3fn, cache_sparse_sfa_c8=True)
+            specs[name] = replace(spec, head_size=656, dtype=dtype, cache_sparse_sfa_c8=True)
     config = make_config(specs)
     config.model_config.hf_text_config = config.model_config.hf_config
     config.kv_transfer_config = None
@@ -272,10 +273,10 @@ def test_fp8_cache_preserves_native_page_sizes_and_window_aliases(monkeypatch):
     monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: config)
     monkeypatch.setattr(attn_utils, "_get_attention_kv_cache_dims", lambda *args: (512, 64))
     monkeypatch.setattr(attn_utils, "enable_sfa", lambda _: True)
-    caches = attn_utils._reshape_kv_cache_v2([attention], raw, "fp8", [128, 128], {}, plan)
+    caches = attn_utils._reshape_kv_cache_v2([attention], raw, cache_dtype, [128, 128], {}, plan)
     (rows,) = caches[window]
     assert rows.shape == (4, 128, 1, 656)
-    assert rows.dtype == torch.float8_e4m3fn
+    assert rows.dtype == dtype
     assert rows.data_ptr() == raw[main].data_ptr()
 
 

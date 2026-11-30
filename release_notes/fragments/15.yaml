@@ -1,0 +1,4 @@
+pr: 15
+entries:
+  - category: feature
+    text: Added opt-in TileLang quantized sparse flash attention and lightning indexer operators for fixed decode shapes on Ascend 950DT.

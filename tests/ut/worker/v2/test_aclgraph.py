@@ -68,12 +68,15 @@ def test_init_draft_prefill_graph():
 @pytest.mark.parametrize(
     ("decode_query_len", "mode", "expected"),
     [
-        (2, CUDAGraphMode.FULL_AND_PIECEWISE, CUDAGraphMode.PIECEWISE),
-        (2, CUDAGraphMode.FULL_DECODE_ONLY, CUDAGraphMode.NONE),
+        (2, CUDAGraphMode.FULL_AND_PIECEWISE, CUDAGraphMode.FULL_AND_PIECEWISE),
+        (2, CUDAGraphMode.FULL_DECODE_ONLY, CUDAGraphMode.FULL_DECODE_ONLY),
+        (2, CUDAGraphMode.FULL, CUDAGraphMode.FULL_DECODE_ONLY),
+        (2, CUDAGraphMode.PIECEWISE, CUDAGraphMode.PIECEWISE),
+        (2, CUDAGraphMode.NONE, CUDAGraphMode.NONE),
         (1, CUDAGraphMode.FULL_DECODE_ONLY, CUDAGraphMode.FULL_DECODE_ONLY),
     ],
 )
-def test_sharded_pcp_draft_prefill_avoids_full_graphs(decode_query_len, mode, expected):
+def test_sharded_pcp_draft_prefill_captures_uniform_model_forward(decode_query_len, mode, expected):
     """Sharded draft prefill stages inputs and all-gathers outside the forward."""
     with (
         patch.object(SpeculatorCudaGraphManager, "__init__", _parent_init),
@@ -204,6 +207,8 @@ def test_draft_decode_capture_respects_moe_comm_policy(
 def test_run_fullgraph_uses_updatable_graph():
     """Verify full-graph replay uses the updatable graph path."""
     manager = AutoRegressiveAclGraphManager.__new__(AutoRegressiveAclGraphManager)
+    manager.pcp_model_only = False
+    manager.model_replay_desc = None
     manager.update_stream = MagicMock()
     manager.is_draft_model_prefill = False
     backend = object()
@@ -234,6 +239,8 @@ def test_run_fullgraph_uses_updatable_graph():
 def test_run_fullgraph_uses_legacy_graph():
     """Verify full-graph replay falls back to the legacy graph path."""
     manager = AutoRegressiveAclGraphManager.__new__(AutoRegressiveAclGraphManager)
+    manager.pcp_model_only = False
+    manager.model_replay_desc = None
     manager.update_stream = MagicMock()
     manager.is_draft_model_prefill = False
     backend = object()
@@ -268,6 +275,8 @@ def test_run_fullgraph_uses_legacy_graph():
 def test_capture_draft_prefill_prepares_pcp_inputs_and_runs_forward(warmup):
     """Draft prefill capture stages PCP metadata before invoking its forward."""
     manager = AutoRegressiveAclGraphManager.__new__(AutoRegressiveAclGraphManager)
+    manager.pcp_model_only = False
+    manager.model_replay_desc = None
     manager.speculator = object()
     manager.is_draft_model_prefill = True
     manager.max_num_reqs = 4
@@ -322,6 +331,8 @@ def test_capture_draft_prefill_prepares_pcp_inputs_and_runs_forward(warmup):
 def test_capture_draft_decode_prepares_inputs_and_runs_forward():
     """Verify draft decode capture prepares inputs and invokes the forward path."""
     manager = AutoRegressiveAclGraphManager.__new__(AutoRegressiveAclGraphManager)
+    manager.pcp_model_only = False
+    manager.model_replay_desc = None
     manager.speculator = SimpleNamespace(num_speculative_steps=3)
     manager.is_draft_model_prefill = False
     manager.max_num_reqs = 3
@@ -393,6 +404,8 @@ def test_capture_draft_decode_prepares_inputs_and_runs_forward():
 def test_graph_replay_updates_full_graph_params():
     """Verify legacy graph replay updates full-graph parameters correctly."""
     manager = AutoRegressiveAclGraphManager.__new__(AutoRegressiveAclGraphManager)
+    manager.pcp_model_only = False
+    manager.model_replay_desc = None
     manager.update_stream = MagicMock()
     manager.is_draft_model_prefill = False
     draft_attn_metadatas = [{"draft": object()}]
@@ -472,6 +485,8 @@ def test_graph_replay_updates_full_graph_params():
 def test_updatable_graph_replay_uses_param_source(use_dcp, architecture, is_prefill):
     """Resolve the parameter source built for the current draft graph."""
     manager = AutoRegressiveAclGraphManager.__new__(AutoRegressiveAclGraphManager)
+    manager.pcp_model_only = False
+    manager.model_replay_desc = None
     manager.update_stream = MagicMock()
     manager.is_draft_model_prefill = is_prefill
     desc = MagicMock(num_reqs=2)

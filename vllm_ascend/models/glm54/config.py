@@ -157,8 +157,10 @@ def validate_glm54_config(vllm_config):
     config = getattr(model, "hf_text_config", model.hf_config)
     loop = LoopConfig.from_hf_config(config)
     parallel = vllm_config.parallel_config
-    if parallel.pipeline_parallel_size != 1 or parallel.decode_context_parallel_size != 1:
-        raise ValueError("GLM-5.4 currently requires PP=DCP=1")
+    if parallel.pipeline_parallel_size != 1:
+        raise ValueError("GLM-5.4 currently requires PP=1")
+    if parallel.prefill_context_parallel_size != 1 and parallel.decode_context_parallel_size != 1:
+        raise ValueError("GLM-5.4 currently requires DCP=1 with PCP")
     if config.num_attention_heads % parallel.tensor_parallel_size:
         raise ValueError("GLM-5.4 attention heads must be divisible by TP size")
     if not model.enforce_eager and vllm_config.compilation_config.cudagraph_mode != CUDAGraphMode.FULL_DECODE_ONLY:
@@ -166,17 +168,21 @@ def validate_glm54_config(vllm_config):
     quant = vllm_config.quant_config
     if quant is not None and getattr(quant, "get_name", lambda: "")() not in ("fp8", "ascend"):
         raise ValueError("GLM-5.4 supports native FP8 or Ascend quantization")
-    if vllm_config.cache_config.cache_dtype not in ("auto", "bfloat16", "fp8"):
-        raise ValueError("GLM-5.4 two-bank attention supports BF16 and FP8 KV")
+    if vllm_config.cache_config.cache_dtype not in ("auto", "bfloat16", "fp8", "int8"):
+        raise ValueError("GLM-5.4 two-bank attention supports BF16, FP8 and INT8 KV")
     if model.dtype != torch.bfloat16 or not config.q_lora_rank or not config.qk_rope_head_dim:
         raise ValueError("GLM-5.4 requires BF16 with Q-LoRA and RoPE")
     spec = vllm_config.speculative_config
     if spec is not None and getattr(spec, "method", None) != "mtp":
         raise ValueError("GLM-5.4 supports MTP speculative decoding")
-    if vllm_config.kv_transfer_config is not None:
-        raise ValueError("GLM-5.4 does not yet support KV transfer")
-    if getattr(parallel, "enable_dbo", False) or getattr(parallel, "enable_eplb", False):
-        raise ValueError("GLM-5.4 does not support DBO or EPLB")
+    transfer = vllm_config.kv_transfer_config
+    if transfer is not None:
+        if transfer.kv_connector not in ("MooncakePullConnector", "MooncakeConnectorV2"):
+            raise ValueError("GLM-5.4 PD requires MooncakePullConnector or MooncakeConnectorV2")
+        if vllm_config.cache_config.cache_dtype not in ("auto", "bfloat16"):
+            raise ValueError("GLM-5.4 PD requires BF16 KV cache")
+    if getattr(parallel, "enable_dbo", False):
+        raise ValueError("GLM-5.4 does not support DBO")
     if getattr(config, "llama_4_scaling", None) is not None:
         raise ValueError("GLM-5.4 does not support llama_4_scaling")
     return loop

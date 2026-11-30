@@ -1,0 +1,7 @@
+pr: 31
+entries:
+  - category: bugfix
+    text: >-
+      GLM-5.4 prefill-decode deployments with BF16 KV cache can now start with
+      `MooncakeConnectorV2`. Set `use_layerwise` to `true` in the connector extra
+      config to enable layerwise transfers.
