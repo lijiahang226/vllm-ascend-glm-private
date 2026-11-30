@@ -404,7 +404,9 @@ def two_bank_mla_fp8_kernel(topk, window, scale):
 
 
 @tilelang.jit(out_idx=None, target="ascend")
-def prepare_fp8_metadata(topk, window, page_size, index_dtypes, explicit_positions, position_dtype):
+def prepare_fp8_metadata(
+    topk, window, page_size, index_dtypes, explicit_positions, position_dtype, vector_scales=False
+):
     n, req, gp, lp, gw, lw = [T.dynamic(s) for s in ("n", "req", "gp", "lp", "gw", "lw")]
     strides = [tuple(T.dynamic(f"m{i}_{j}", "int64") for j in range(rank)) for i, rank in enumerate((2, 2, 2, 1, 1, 1))]
     global_length = tilelang.math.cdiv(topk, 64) * 64
@@ -429,6 +431,7 @@ def prepare_fp8_metadata(topk, window, page_size, index_dtypes, explicit_positio
             raw_slots = T.alloc_shared((length,), "int32")
             raw_mask = T.alloc_shared((length,), "int32")
             raw_scales = T.alloc_shared((4, length), "float32")
+            packed_scales = T.alloc_shared((length if vector_scales else 1, 4), "float32")
             out_slots = T.alloc_shared((length,), "int32")
             out_mask = T.alloc_shared((length,), "int32")
             out_scales = T.alloc_shared((4, length), "float32")
@@ -464,14 +467,34 @@ def prepare_fp8_metadata(topk, window, page_size, index_dtypes, explicit_positio
                         slot = T.cast(page * page_size + T.max(logical, 0) % page_size, "int32")
                         raw_slots[k] = T.if_then_else(page >= 0, slot, -1)
                         raw_mask[k] = T.cast(page >= 0, "int32")
-                        for g in T.unroll(4):
-                            val = T.alloc_var("float32", init=0)
-                            if page >= 0:
-                                if k < global_length:
-                                    val = G[slot, 160 + g]
-                                else:
-                                    val = L[slot, 160 + g]
-                            raw_scales[g, k] = val
+                        if vector_scales:
+                            for g in T.vectorized(4):
+                                packed_scales[k, g] = T.if_then_else(
+                                    page >= 0,
+                                    T.if_then_else(k < global_length, G[slot, 160 + g], L[slot, 160 + g]),
+                                    T.float32(0),
+                                )
+                        else:
+                            for g in T.unroll(4):
+                                val = T.alloc_var("float32", init=0)
+                                if page >= 0:
+                                    if k < global_length:
+                                        val = G[slot, 160 + g]
+                                    else:
+                                        val = L[slot, 160 + g]
+                                raw_scales[g, k] = val
+                if vector_scales:
+                    with T.SimdVF():
+                        full = S.pset(32, "PAT_ALL")
+                        lanes = T.reinterpret(S.vci(T.int32(0), "int32"), "uint32x64")
+                        offsets = S.vshls(lanes, T.int32(2), full)
+                        for block in range(length // 64):
+                            for group in range(4):
+                                address = S.vadds(offsets, T.uint32(group), full)
+                                values = S.vgather2(
+                                    T.access_ptr(packed_scales[block * 64, 0], "r", 64, 4), address, full
+                                )
+                                S.vsts(raw_scales[group, block * 64], values, full, "NORM_B32")
                 with T.SimtVF(threads=128):
                     entries = T.alloc_fragment((global_length,), "int32")
                     count = T.alloc_fragment((1,), "int32")
@@ -499,6 +522,8 @@ def prepare_fp8_metadata(topk, window, page_size, index_dtypes, explicit_positio
                             S.vsts(out_mask[block * 64], zero, full, "NORM_B32")
                             for group in range(4):
                                 S.vsts(out_scales[group, block * 64], float_zero, full, "NORM_B32")
+                        if vector_scales:
+                            S.mem_bar("VST_VST")
                         for block in range(global_length // 64):
                             valid = S.vcmps(S.vld(raw_mask[block * 64], "NORM"), T.int32(0), full, op="gt")
                             prefix = S.vusqz(valid, "int32")
