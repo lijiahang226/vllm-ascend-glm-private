@@ -111,6 +111,8 @@ jobs:
           CMAKE_PREFIX_PATH="$(python -m nanobind --cmake_dir)" uv pip install -r requirements-dev.txt
           uv pip install --no-deps flash-linear-attention-npu-a3==26.11.0.dev20261126
           uv pip install --no-deps --no-build-isolation -e .
+          # The CPU suite stubs torch_npu in pytest. Standalone subprocesses need a CPU-only environment.
+          uv pip uninstall torch-npu
 
       - name: Run CPU unit tests
         working-directory: vllm-ascend
