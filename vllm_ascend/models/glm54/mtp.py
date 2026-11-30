@@ -7,6 +7,7 @@ from vllm.platforms import current_platform
 
 from vllm_ascend.models.deepseek_mtp import AscendDeepSeekMTP
 from vllm_ascend.models.glm54.loop import interleaved_rope, register_mrope
+from vllm_ascend.ops.layernorm import AscendRMSNorm
 
 
 class Glm54MTP(AscendDeepSeekMTP):
@@ -48,4 +49,17 @@ class Glm54MTP(AscendDeepSeekMTP):
                     name = "model." + name[len("model.language_model.") :]
                 yield name.replace(".self_attn.indexers_proj.", ".self_attn.indexer.weights_proj."), tensor
 
-        return super().load_weights(draft_weights())
+        loaded = super().load_weights(draft_weights())
+        quant_description = getattr(self.quant_config, "quant_description", None)
+        prefix_mapper = getattr(self.quant_config, "quant_prefix_mapper", None)
+        if quant_description and prefix_mapper is not None:
+            # Whole-model bias detection also sees indexer/vision LayerNorm
+            # biases. Remove only unused RMSNorm defaults whose own weight is
+            # declared without a bias; keep real missing checkpoint tensors
+            # visible to upstream's strict loading check.
+            for name, module in self.named_modules():
+                if isinstance(module, AscendRMSNorm) and module.bias is not None and not module.bias_loaded:
+                    prefix = prefix_mapper(self.config.model_type, name)
+                    if f"{prefix}.weight" in quant_description and f"{prefix}.bias" not in quant_description:
+                        module.register_parameter("bias", None)
+        return loaded
