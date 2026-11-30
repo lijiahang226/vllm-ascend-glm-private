@@ -412,11 +412,9 @@ for PR CI.
 
 ### CODEOWNERS approval gate
 
-Alongside `DCO` and the CI gate, every changed file must be approved by at
-least one of its [CODEOWNERS](https://github.com/vllm-project/vllm-ascend/blob/main/.github/CODEOWNERS)
-owners before the PR can merge. Key points:
+The CI gate checks ownership for each changed file using `.github/path-owners.txt`.
 
-- Any owner listed in `.github/CODEOWNERS` counts as an approver, regardless of
+- Any owner listed in `.github/path-owners.txt` counts as an approver, regardless of
   their repository role — owners without org membership are intentional.
 - A pending "changes requested" review from any owner of a changed file blocks
   the merge even if another owner has approved. Address the feedback, then ask
@@ -444,7 +442,7 @@ owners before the PR can merge. Key points:
   PRs and never posts comments directly.
 - The gate also runs a CODEOWNERS health check. Entries pointing at a
   deleted/renamed path fail the gate for everyone - if your change removes or
-  renames files, update `.github/CODEOWNERS` in the same PR. Files without an
+  renames files, update `.github/path-owners.txt` in the same PR. Files without an
   owner yet are reported as non-blocking warnings (unclaimed modules are
   handled by maintainers at their own pace).
 - Paths marked `SKIP(owner)` in the file (for example, `tests/ut/`) are
