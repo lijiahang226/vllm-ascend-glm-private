@@ -82,23 +82,35 @@ def test_unsupported_execution_is_rejected(field):
 
 
 @pytest.mark.parametrize(
-    ("connector", "use_layerwise"),
-    [("MooncakePullConnector", False), ("MooncakeConnectorV2", False), ("MooncakeConnectorV2", True)],
+    ("connector", "use_layerwise", "cache_dtype"),
+    [
+        ("MooncakePullConnector", False, "auto"),
+        ("MooncakeConnectorV2", False, "auto"),
+        ("MooncakeConnectorV2", True, "auto"),
+        ("MooncakePullConnector", False, "int8"),
+        ("MooncakeConnectorV2", False, "int8"),
+    ],
 )
-def test_mooncake_pd_connectors_are_accepted(connector, use_layerwise):
+def test_mooncake_pd_connectors_are_accepted(connector, use_layerwise, cache_dtype):
     value = config()
     value.kv_transfer_config = SimpleNamespace(
         kv_connector=connector, kv_connector_extra_config={"use_layerwise": use_layerwise}
     )
+    value.cache_config.cache_dtype = cache_dtype
     assert validate_glm54_config(value) == LoopConfig(2, 4, 128)
 
 
-@pytest.mark.parametrize("cache_dtype", ["fp8", "int8"])
-def test_mooncake_v2_pd_requires_bf16_cache(cache_dtype):
+@pytest.mark.parametrize(
+    ("cache_dtype", "use_layerwise", "message"),
+    [("fp8", False, "PD supports BF16 and INT8 KV cache"), ("int8", True, "requires Mooncake pull mode")],
+)
+def test_mooncake_v2_pd_rejects_unsupported_cache(cache_dtype, use_layerwise, message):
     value = config()
-    value.kv_transfer_config = SimpleNamespace(kv_connector="MooncakeConnectorV2")
+    value.kv_transfer_config = SimpleNamespace(
+        kv_connector="MooncakeConnectorV2", kv_connector_extra_config={"use_layerwise": use_layerwise}
+    )
     value.cache_config.cache_dtype = cache_dtype
-    with pytest.raises(ValueError, match="PD requires BF16 KV cache"):
+    with pytest.raises(ValueError, match=message):
         validate_glm54_config(value)
 
 
