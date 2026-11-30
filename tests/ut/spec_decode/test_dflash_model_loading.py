@@ -75,9 +75,13 @@ def megamoe_target(tmp_path, monkeypatch):
         num_experts_per_tok=2,
         max_position_embeddings=128,
     ).save_pretrained(tmp_path)
-    model_config = ModelConfig(
-        model=str(tmp_path), skip_tokenizer_init=True, enforce_eager=True, max_model_len=128, dtype="bfloat16"
-    )
+    # vLLM inspects the architecture in a subprocess without pytest's NPU stubs.
+    with monkeypatch.context() as inspection_env:
+        inspection_env.setenv("VLLM_TARGET_DEVICE", "cpu")
+        inspection_env.setenv("VLLM_PLUGINS", "")
+        model_config = ModelConfig(
+            model=str(tmp_path), skip_tokenizer_init=True, enforce_eager=True, max_model_len=128, dtype="bfloat16"
+        )
     parallel_config = ParallelConfig(
         pipeline_parallel_size=2, prefill_context_parallel_size=8, enable_expert_parallel=True
     )
