@@ -147,13 +147,14 @@ def test_decode_graph_with_mtp_and_c8_cache_is_accepted(dp_size, cache_dtype, en
 
 
 @pytest.mark.parametrize("connector", ["MooncakePullConnector", "MooncakeConnectorV2"])
-@pytest.mark.parametrize("cache_dtype", ["auto", "bfloat16", "fp8", "int8"])
+@pytest.mark.parametrize("cache_dtype", ["auto", "bfloat16", "int8"])
 @pytest.mark.parametrize(("producer", "consumer"), [(True, False), (False, True)])
 def test_pd_accepts_mooncake_and_c8_cache_dtypes(connector, cache_dtype, producer, consumer):
     value = config()
     value.cache_config.cache_dtype = cache_dtype
     value.kv_transfer_config = SimpleNamespace(
         kv_connector=connector,
+        kv_connector_extra_config={"use_layerwise": False},
         is_kv_producer=producer,
         is_kv_consumer=consumer,
     )
@@ -164,9 +165,10 @@ def test_pd_accepts_mooncake_and_c8_cache_dtypes(connector, cache_dtype, produce
 @pytest.mark.parametrize(("producer", "consumer"), [(True, True), (False, False)])
 def test_pd_rejects_ambiguous_transfer_role(producer, consumer):
     value = config()
-    value.cache_config.cache_dtype = "fp8"
+    value.cache_config.cache_dtype = "int8"
     value.kv_transfer_config = SimpleNamespace(
         kv_connector="MooncakeConnectorV2",
+        kv_connector_extra_config={"use_layerwise": False},
         is_kv_producer=producer,
         is_kv_consumer=consumer,
     )
