@@ -166,7 +166,8 @@ def validate_glm54_config(vllm_config):
     quant = vllm_config.quant_config
     if quant is not None and getattr(quant, "get_name", lambda: "")() not in ("fp8", "ascend"):
         raise ValueError("GLM-5.4 supports native FP8 or Ascend quantization")
-    if vllm_config.cache_config.cache_dtype not in ("auto", "bfloat16", "fp8", "int8"):
+    cache_dtype = vllm_config.cache_config.cache_dtype
+    if cache_dtype not in ("auto", "bfloat16", "fp8", "int8"):
         raise ValueError("GLM-5.4 two-bank attention supports BF16, FP8 and INT8 KV")
     if model.dtype != torch.bfloat16 or not config.q_lora_rank or not config.qk_rope_head_dim:
         raise ValueError("GLM-5.4 requires BF16 with Q-LoRA and RoPE")
@@ -177,8 +178,14 @@ def validate_glm54_config(vllm_config):
     if transfer is not None:
         if transfer.kv_connector not in ("MooncakePullConnector", "MooncakeConnectorV2"):
             raise ValueError("GLM-5.4 PD requires MooncakePullConnector or MooncakeConnectorV2")
-        if vllm_config.cache_config.cache_dtype not in ("auto", "bfloat16"):
-            raise ValueError("GLM-5.4 PD requires BF16 KV cache")
+        if cache_dtype not in ("auto", "bfloat16", "int8"):
+            raise ValueError("GLM-5.4 PD supports BF16 and INT8 KV cache")
+        if (
+            cache_dtype == "int8"
+            and transfer.kv_connector == "MooncakeConnectorV2"
+            and transfer.kv_connector_extra_config.get("use_layerwise", False)
+        ):
+            raise ValueError("GLM-5.4 PD INT8 KV cache requires Mooncake pull mode")
     if getattr(parallel, "enable_dbo", False):
         raise ValueError("GLM-5.4 does not support DBO")
     if getattr(config, "llama_4_scaling", None) is not None:
