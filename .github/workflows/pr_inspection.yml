@@ -24,7 +24,7 @@ jobs:
           ref: refs/heads/glm54
           persist-credentials: false
           sparse-checkout: |
-            .github/CODEOWNERS
+            .github/path-owners.txt
             .github/workflows/scripts/codeowner_gate.py
             .github/workflows/scripts/pr_inspection.py
           sparse-checkout-cone-mode: false

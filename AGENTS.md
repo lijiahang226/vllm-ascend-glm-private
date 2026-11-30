@@ -290,7 +290,7 @@ When creating a PR, please follow the template in `.github/PULL_REQUEST_TEMPLATE
 
     **Only report test runs you actually performed.** Without NPU hardware, write "CI testing only" and let CI produce the hardware evidence — never claim NPU or performance results that were not produced.
 
-If the change renames or deletes files, update `.github/CODEOWNERS` in the same PR; entries pointing at removed paths fail the CI gate for everyone (see the [CODEOWNERS approval gate](docs/source/developer_guide/contribution/testing.md#codeowners-approval-gate)).
+If the change renames or deletes files, update `.github/path-owners.txt` in the same PR; entries pointing at removed paths fail the CI gate for everyone (see the [CODEOWNERS approval gate](docs/source/developer_guide/contribution/testing.md#codeowners-approval-gate)).
 
 Document public APIs and reflect user-facing behavior changes in the project docs.
 

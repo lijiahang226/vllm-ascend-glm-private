@@ -90,7 +90,7 @@ class _FakeGitHub:
             for run_id, jobs in fake.jobs_by_run.items():
                 if f"/actions/runs/{run_id}/jobs" in url:
                     return fake._respond({"jobs": jobs})
-            if "/contents/.github/CODEOWNERS" in url:
+            if "/contents/.github/path-owners.txt" in url:
                 if fake.contents_status:
                     raise urllib.error.HTTPError(url, fake.contents_status, "error", None, None)
                 payload = base64.b64encode(fake.codeowners.encode()).decode()
