@@ -159,8 +159,6 @@ def validate_glm54_config(vllm_config):
     parallel = vllm_config.parallel_config
     if parallel.pipeline_parallel_size != 1:
         raise ValueError("GLM-5.4 currently requires PP=1")
-    if parallel.prefill_context_parallel_size != 1 and parallel.decode_context_parallel_size != 1:
-        raise ValueError("GLM-5.4 currently requires DCP=1 with PCP")
     if config.num_attention_heads % parallel.tensor_parallel_size:
         raise ValueError("GLM-5.4 attention heads must be divisible by TP size")
     if not model.enforce_eager and vllm_config.compilation_config.cudagraph_mode != CUDAGraphMode.FULL_DECODE_ONLY:
