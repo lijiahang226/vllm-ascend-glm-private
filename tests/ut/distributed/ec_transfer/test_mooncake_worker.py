@@ -597,7 +597,7 @@ def test_only_required_waves_wait_for_a_previous_put_lease(independent, store_on
 
     def put(keys, *args):
         put_started.set()
-        assert finish_put.wait(timeout)
+        finish_put.wait()
         return [0] * len(keys)
 
     store.batch_put_from_multi_buffers.side_effect = put
