@@ -832,3 +832,5 @@ The output tokens will always be `[15, 284, 1026, 374]`. The logprobs reflect th
 For the Ascend-specific option definitions, see
 [Additional Configuration](../configuration/additional_config.md) and
 [Environment Variables](../configuration/env_vars.md).
+
+<!-- CODEOWNERS reminder smoke test for glm54. -->
