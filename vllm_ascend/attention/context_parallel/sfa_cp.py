@@ -576,14 +576,16 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
         *,
         defer_wait: bool = False,
     ) -> tuple | Callable[[], tuple]:
-        if self.pcp_enabled and self._has_prefill(attn_metadata):
-            assert isinstance(attn_metadata, AscendSFADCPMetadata)
+        # Replicated window writes share this implementation but already carry
+        # their own PCP slots. Only the sharded main cache needs DCP addresses.
+        if self.pcp_enabled and isinstance(attn_metadata, AscendSFADCPMetadata) and self._has_prefill(attn_metadata):
             assert attn_metadata.dcp_context is not None
             slots = attn_metadata.dcp_context.slot_mapping
         return super().exec_kv(kv_no_split, cos, sin, kv_cache, slots, attn_metadata, defer_wait=defer_wait)
 
     def _get_sfa_kv_slot_mapping(self, attn_metadata: M) -> torch.Tensor:
-        assert isinstance(attn_metadata, AscendSFADCPMetadata)
+        if not isinstance(attn_metadata, AscendSFADCPMetadata):
+            return super()._get_sfa_kv_slot_mapping(attn_metadata)
         assert attn_metadata.dcp_context is not None
         slots = attn_metadata.dcp_context.slot_mapping
         if self.pcp_enabled and self._has_prefill(attn_metadata):
