@@ -53,8 +53,6 @@ jobs:
     env:
       HF_HUB_OFFLINE: '1'
       TORCH_DEVICE_BACKEND_AUTOLOAD: '0'
-      UV_EXTRA_INDEX_URL: https://repo.huaweicloud.com/ascend/repos/pypi https://repo.huaweicloud.com/ascend/repos/pypi/nightly
-      UV_INDEX_STRATEGY: unsafe-best-match
       UV_HTTP_TIMEOUT: '120'
       UV_SYSTEM_PYTHON: '1'
       UV_TORCH_BACKEND: cpu
@@ -95,6 +93,8 @@ jobs:
         working-directory: vllm-empty
         env:
           VLLM_TARGET_DEVICE: empty
+          # The optional Rust server frontend is outside the CPU unit test suite.
+          CARGO_NET_OFFLINE: 'true'
         run: |
           uv pip install .
           python -m pip uninstall -y triton
@@ -104,6 +104,8 @@ jobs:
         env:
           SOC_VERSION: ascend910b1
           COMPILE_CUSTOM_KERNELS: '0'
+          UV_EXTRA_INDEX_URL: https://repo.huaweicloud.com/ascend/repos/pypi https://repo.huaweicloud.com/ascend/repos/pypi/nightly
+          UV_INDEX_STRATEGY: unsafe-best-match
         run: |
           uv pip install -r requirements-dev.txt
           uv pip install --no-deps flash-linear-attention-npu-a3===26.10.0+feature
