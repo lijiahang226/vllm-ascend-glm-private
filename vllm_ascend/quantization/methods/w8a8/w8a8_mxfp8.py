@@ -381,6 +381,14 @@ class AscendW8A8MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
         self._dynamic_mx_quant_scale_alg = get_dynamic_mx_quant_scale_alg(vllm_config)
 
     def supports_fused_activation(self, activation: MoEActivation) -> bool:
+        # npu_grouped_matmul_swiglu_quant_v2 does not support scale_alg=CEIL;
+        # fall back to unfused apply_gmm1 -> npu_swiglu -> apply_act_quant(CEIL)
+        # for standard SILU when CEIL scaling is active.
+        if (
+            self._dynamic_mx_quant_scale_alg == DynamicMXQuantScaleAlg.CEIL
+            and getattr(activation, "value", activation) == MoEActivation.SILU.value
+        ):
+            return False
         # Only MiniMax's A5 CEIL-scale MXFP8 path has been validated with the
         # fused clipped activation. Keep the scale and activation requirements
         # together without changing the supported activations of other models.

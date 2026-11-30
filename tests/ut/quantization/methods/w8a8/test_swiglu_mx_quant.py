@@ -34,8 +34,10 @@ def make_method(scale_alg, enable_eplb=False):
 @pytest.mark.parametrize("activation", list(MoEActivation))
 def test_fused_activation_dispatch(scale_alg, activation, enable_eplb):
     method = make_method(scale_alg, enable_eplb=enable_eplb)
-    expected = activation in (MoEActivation.SILU, MoEActivation.SWIGLUSTEP) or (
-        scale_alg == DynamicMXQuantScaleAlg.CEIL and activation == MoEActivation.SWIGLUOAI_UNINTERLEAVE
+    expected = (
+        activation == MoEActivation.SWIGLUSTEP
+        or (scale_alg == DynamicMXQuantScaleAlg.MAX_EXPONENT and activation == MoEActivation.SILU)
+        or (scale_alg == DynamicMXQuantScaleAlg.CEIL and activation == MoEActivation.SWIGLUOAI_UNINTERLEAVE)
     )
     assert method.supports_fused_activation(activation) == expected
 
@@ -45,6 +47,10 @@ def test_enabling_one_model_does_not_change_other_instances():
     other_model = make_method(0)
     assert enabled.supports_fused_activation(MoEActivation.SWIGLUOAI_UNINTERLEAVE)
     assert not other_model.supports_fused_activation(MoEActivation.SWIGLUOAI_UNINTERLEAVE)
+    assert not enabled.supports_fused_activation(MoEActivation.SILU)
+    assert not enabled.supports_fused_activation("silu")
+    assert other_model.supports_fused_activation(MoEActivation.SILU)
+    assert other_model.supports_fused_activation("silu")
     assert "fused_activations" not in vars(enabled)
     assert "fused_activations" not in vars(other_model)
     assert module.AscendW8A8MXFP8DynamicFusedMoEMethod.fused_activations == frozenset({"silu", "swiglustep"})
@@ -159,3 +165,38 @@ def test_swiglustep_mlp_dispatch(scale_alg, group_list_type, swiglu_limit):
     method.apply_gmm1.assert_called_once_with(inputs)
     method.apply_act_quant.assert_not_called()
     method.apply_gmm2.assert_called_once_with(inputs, quantized, scales)
+
+
+@pytest.mark.parametrize("scale_alg", [0, 1])
+def test_silu_mlp_dispatch_falls_back_for_ceil_scale_alg(scale_alg):
+    method = make_method(scale_alg)
+    packed = torch.randn(4, 128, dtype=torch.bfloat16)
+    activated = torch.randn(4, 64, dtype=torch.bfloat16)
+    quantized = torch.zeros(4, 64, dtype=torch.float8_e4m3fn)
+    scales = torch.ones(4, 1, 2, dtype=torch.uint8)
+    method.apply_gmm1 = Mock(return_value=packed)
+    method.apply_gmm1_act_quant = Mock(return_value=(quantized, scales))
+    method.apply_act_quant = Mock(return_value=(quantized, scales))
+    method.apply_gmm2 = Mock(return_value="result")
+    inputs = SimpleNamespace(
+        activation=MoEActivation.SILU,
+        quant=SimpleNamespace(is_quant=True),
+        lora_context=None,
+        swiglu_limit=0.0,
+    )
+    with (
+        patch("vllm_ascend.ops.fused_moe.moe_mlp.torch_npu.npu_swiglu", return_value=activated) as npu_swiglu,
+        patch("vllm_ascend.ops.fused_moe.moe_mlp.maybe_record_event", return_value=None),
+    ):
+        assert apply_moe_mlp(inputs, method) == ("result", None)
+    method.apply_gmm2.assert_called_once_with(inputs, quantized, scales)
+    if scale_alg == DynamicMXQuantScaleAlg.CEIL:
+        method.apply_gmm1_act_quant.assert_not_called()
+        method.apply_gmm1.assert_called_once_with(inputs)
+        npu_swiglu.assert_called_once_with(packed)
+        method.apply_act_quant.assert_called_once_with(inputs, activated)
+    else:
+        method.apply_gmm1_act_quant.assert_called_once_with(inputs)
+        method.apply_gmm1.assert_not_called()
+        npu_swiglu.assert_not_called()
+        method.apply_act_quant.assert_not_called()
