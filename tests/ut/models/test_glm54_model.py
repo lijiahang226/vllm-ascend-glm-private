@@ -81,25 +81,18 @@ def test_unsupported_execution_is_rejected(field):
         validate_glm54_config(value)
 
 
+@pytest.mark.parametrize("cache_dtype", ["auto", "bfloat16", "fp8", "int8"])
 @pytest.mark.parametrize(
     ("connector", "use_layerwise"),
     [("MooncakePullConnector", False), ("MooncakeConnectorV2", False), ("MooncakeConnectorV2", True)],
 )
-def test_mooncake_pd_connectors_are_accepted(connector, use_layerwise):
+def test_mooncake_pd_connectors_are_accepted(connector, use_layerwise, cache_dtype):
     value = config()
     value.kv_transfer_config = SimpleNamespace(
         kv_connector=connector, kv_connector_extra_config={"use_layerwise": use_layerwise}
     )
-    assert validate_glm54_config(value) == LoopConfig(2, 4, 128)
-
-
-@pytest.mark.parametrize("cache_dtype", ["fp8", "int8"])
-def test_mooncake_v2_pd_requires_bf16_cache(cache_dtype):
-    value = config()
-    value.kv_transfer_config = SimpleNamespace(kv_connector="MooncakeConnectorV2")
     value.cache_config.cache_dtype = cache_dtype
-    with pytest.raises(ValueError, match="PD requires BF16 KV cache"):
-        validate_glm54_config(value)
+    assert validate_glm54_config(value) == LoopConfig(2, 4, 128)
 
 
 @pytest.mark.parametrize(("tp_size", "dp_size"), [(1, 1), (8, 1), (4, 2), (8, 2)])

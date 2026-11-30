@@ -13,11 +13,13 @@ from vllm.v1.kv_cache_interface import (
     UniformTypeKVCacheSpecs,
 )
 
+from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import base_worker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import (
     MooncakeBaseConnectorWorker,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.stats import MooncakeKVConnectorStats
+from vllm_ascend.models.glm54.cache_config import Glm54WindowCacheSpec
 
 from .helpers import make_full_spec, make_kv_cache_tensor, make_sfa_indexer_spec, make_sliding_spec
 
@@ -792,3 +794,64 @@ def test_base_worker_abstract_contract() -> None:
         worker.get_block_ids_with_load_errors()
     with pytest.raises(NotImplementedError):
         worker.start_load_kv(MagicMock())
+
+
+@pytest.mark.parametrize("dtype", [torch.float8_e4m3fn, torch.int8])
+def test_glm54_c8_publishes_complete_main_window_and_indexer_pages(monkeypatch, dtype):
+    main, window, indexer = "layer.0", "layer.1", "layer.0.indexer"
+    main_spec = AscendMLAAttentionSpec(
+        block_size=16, num_kv_heads=1, head_size=656, dtype=dtype, cache_sparse_sfa_c8=True
+    )
+    window_spec = Glm54WindowCacheSpec(
+        block_size=16,
+        num_kv_heads=1,
+        head_size=656,
+        dtype=dtype,
+        sliding_window=64,
+        uses_packed_sfa_main_cache=True,
+        source_layer_index=0,
+    )
+    indexer_spec = AscendSFAIndexerCacheSpec(
+        block_size=16,
+        num_kv_heads=1,
+        head_size=128,
+        dtype=torch.float8_e4m3fn,
+        scale_dim=1,
+        scale_dtype=torch.float32,
+    )
+    packed = torch.zeros((4, 16, 1, 656), dtype=torch.int8).view(dtype)
+    key = torch.zeros((4, 16, 1, 128), dtype=torch.float8_e4m3fn)
+    scale = torch.ones((4, 16, 1, 1), dtype=torch.float32)
+    full_group = UniformTypeKVCacheSpecs(block_size=16, kv_cache_specs={main: main_spec, indexer: indexer_spec})
+    config = KVCacheConfig(
+        num_blocks=4,
+        kv_cache_tensors=[
+            make_kv_cache_tensor(size=packed.nbytes, layers=[main, window], layer_stride=0, block_stride=16 * 656),
+            make_kv_cache_tensor(
+                size=key.nbytes + scale.nbytes, layers=[indexer], layer_stride=0, block_stride=16 * 132
+            ),
+        ],
+        kv_cache_groups=[
+            KVCacheGroupSpec(layer_names=[main, indexer], kv_cache_spec=full_group),
+            KVCacheGroupSpec(layer_names=[window], kv_cache_spec=window_spec),
+        ],
+    )
+    worker = MooncakeBaseConnectorWorker.__new__(MooncakeBaseConnectorWorker)
+    worker.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=16))
+    worker.ascend_config = SimpleNamespace(kvpp_config=SimpleNamespace(size=1))
+    worker.pcp_rank, worker.tp_rank, worker.tp_size = 0, 0, 1
+    worker.kv_cache_config = config
+    worker.engine_id, worker.te_rpc_port = "glm54-c8", 9000
+    worker.block_size, worker.side_channel_host, worker.handshake_port = 16, "127.0.0.1", 5000
+    monkeypatch.setattr(base_worker, "global_te", MagicMock())
+    worker.register_kv_caches({main: (packed,), window: (packed,), indexer: (key, scale)})
+    metadata = worker.xfer_handshake_metadata
+    for name in (main, window):
+        i = metadata.layer_names.index(name)
+        assert metadata.kv_caches_base_addr[i] == [packed.data_ptr()]
+        assert metadata.block_lens[i] == [16 * 656]
+        assert metadata.block_strides[i] == [16 * 656]
+    i = metadata.layer_names.index(indexer)
+    assert metadata.kv_caches_base_addr[i] == [key.data_ptr(), scale.data_ptr()]
+    assert metadata.block_lens[i] == [16 * 128, 16 * 4]
+    assert metadata.block_strides[i] == [16 * 128, 16 * 4]
