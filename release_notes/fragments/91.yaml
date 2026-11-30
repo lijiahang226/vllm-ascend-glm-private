@@ -1,0 +1,6 @@
+pr: 91
+entries:
+  - category: feature
+    text: Added GLM-5.4 HiSparse support for C8 KV caches in eager mode with PCP=1.
+    model: glm-5.4
+    hardware: [A5]
