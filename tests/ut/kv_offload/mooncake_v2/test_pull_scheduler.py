@@ -12,6 +12,7 @@ import pytest
 import torch
 import zmq
 from cachetools import TTLCache
+from vllm.config import KVTransferConfig
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256
 from vllm.v1.core import kv_cache_utils
@@ -77,6 +78,7 @@ def make_sending_thread(
 
 def make_pull_scheduler() -> MooncakePullConnectorScheduler:
     scheduler = MooncakePullConnectorScheduler.__new__(MooncakePullConnectorScheduler)
+    scheduler.kv_transfer_config = KVTransferConfig()
     scheduler.need_truncate = False
     scheduler._logged_mamba_allocation = False
     scheduler.num_speculative_tokens = 0
