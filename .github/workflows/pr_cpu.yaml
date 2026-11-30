@@ -93,6 +93,8 @@ jobs:
         working-directory: vllm-empty
         env:
           VLLM_TARGET_DEVICE: empty
+          # The optional Rust server frontend is outside the CPU unit test suite.
+          CARGO_NET_OFFLINE: 'true'
         run: |
           uv pip install .
           python -m pip uninstall -y triton
