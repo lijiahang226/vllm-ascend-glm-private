@@ -66,8 +66,8 @@ def register_mrope(module, config, device):
 
 
 _REFERENCE_QUERY_TILE = 64
-_FUSED_DECODE_LATENT_DIM = 512
-_FUSED_DECODE_ROPE_DIM = 64
+_FUSED_LATENT_DIM = 512
+_FUSED_ROPE_DIM = 64
 
 
 def _merge_bank_lse(
@@ -293,17 +293,21 @@ class LoopKVCache(AscendMLAAttention):
         # The physical layer owns projection weights and their postprocessing.
         pass
 
-    def _use_fused_decode(self, metadata: AscendSFAMetadata, q_latent: torch.Tensor, q_rope: torch.Tensor) -> bool:
-        # Ascend C8 keeps continuous scales. The reference allows fused decode
-        # for those scales without the power-of-two path's head/token cutoff.
+    def _use_fused_attention(self, metadata: AscendSFAMetadata, q_latent: torch.Tensor, q_rope: torch.Tensor) -> bool:
+        # PCP prefill uses sharded query metadata. TileLang needs complete request rows.
         return (
             get_ascend_config().ascend_fusion_config.fusion_ops_two_bank_mla
             and self.impl.enable_sparse_sfa_c8
-            and metadata.attn_state in (AscendAttentionState.DecodeOnly, AscendAttentionState.SpecDecoding)
             and not metadata.pcp_has_global_prefill
-            and metadata.num_decode_tokens == metadata.num_actual_tokens
-            and q_latent.shape[-1] == _FUSED_DECODE_LATENT_DIM
-            and q_rope.shape[-1] == _FUSED_DECODE_ROPE_DIM
+            and (
+                not self.impl.pcp_enabled
+                or (
+                    metadata.attn_state in (AscendAttentionState.DecodeOnly, AscendAttentionState.SpecDecoding)
+                    and metadata.num_decode_tokens == metadata.num_actual_tokens
+                )
+            )
+            and q_latent.shape[-1] == _FUSED_LATENT_DIM
+            and q_rope.shape[-1] == _FUSED_ROPE_DIM
         )
 
     def attend(self, hidden_states, main_cache, metadata, output):
@@ -336,7 +340,7 @@ class LoopKVCache(AscendMLAAttention):
         q_latent, q_rope = q_latent[:num_tokens], q_rope[:num_tokens]
         first_indices = indices[:num_tokens]
         quant_block_size = impl.sfa_qsfa_tile_size if impl.uses_packed_sfa_main_cache else None
-        if self._use_fused_decode(metadata, q_latent, q_rope):
+        if self._use_fused_attention(metadata, q_latent, q_rope):
             from vllm_ascend.ops.tilelang.two_bank_mla import two_bank_mla_tilelang
 
             latent_output = two_bank_mla_tilelang(

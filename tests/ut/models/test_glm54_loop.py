@@ -87,12 +87,17 @@ def test_later_slot_dispatches_with_source_bank_and_its_own_metadata(monkeypatch
 
 
 @pytest.mark.parametrize("use_prolog", [True, False], ids=["prolog", "native"])
-@pytest.mark.parametrize("mode", ["prefill", "mixed", "decode", "decode-c16", "spec-decode", "pcp-prefill"])
+@pytest.mark.parametrize(
+    "mode",
+    ["prefill", "prefill-fusion-off", "mixed", "pcp-mixed", "decode", "decode-c16", "spec-decode", "pcp-prefill"],
+)
 def test_loop2_preprocessing_writes_only_window_slots(monkeypatch, attention_update, use_prolog, mode):
-    fused = mode in ("decode", "spec-decode")
+    fused = mode in ("prefill", "mixed", "decode", "spec-decode")
     state = {
         "prefill": AscendAttentionState.ChunkedPrefill,
+        "prefill-fusion-off": AscendAttentionState.ChunkedPrefill,
         "mixed": AscendAttentionState.SpecDecoding,
+        "pcp-mixed": AscendAttentionState.SpecDecoding,
         "decode": AscendAttentionState.DecodeOnly,
         "decode-c16": AscendAttentionState.DecodeOnly,
         "spec-decode": AscendAttentionState.SpecDecoding,
@@ -107,7 +112,8 @@ def test_loop2_preprocessing_writes_only_window_slots(monkeypatch, attention_upd
     weight_uk = torch.empty(1, 8, 8)
     main = SimpleNamespace(
         num_actual_tokens=2,
-        num_decode_tokens=1 if mode == "mixed" else (0 if mode == "prefill" else 2),
+        num_decode_tokens=1 if mode.endswith("mixed") else (0 if mode.startswith("prefill") else 2),
+        uses_pcp_sharded_layout=False,
         attn_state=state,
         pcp_has_global_prefill=mode == "pcp-prefill",
         cos=torch.ones(3, 1, 1, 8),
@@ -117,7 +123,9 @@ def test_loop2_preprocessing_writes_only_window_slots(monkeypatch, attention_upd
         query_start_loc=torch.tensor([0, 2]),
         seq_lens=torch.tensor([2]),
     )
-    window = SimpleNamespace(slot_mapping=torch.tensor([8, 9, -1]), block_table=torch.tensor([[2]]))
+    window = SimpleNamespace(
+        uses_pcp_sharded_layout=False, slot_mapping=torch.tensor([8, 9, -1]), block_table=torch.tensor([[2]])
+    )
     context = SimpleNamespace(attn_metadata={"loop": window})
     monkeypatch.setattr(loop_module, "get_forward_context", lambda: context)
     tilelang = Mock(return_value=query + 4)
@@ -127,10 +135,13 @@ def test_loop2_preprocessing_writes_only_window_slots(monkeypatch, attention_upd
     monkeypatch.setattr(
         loop_module,
         "get_ascend_config",
-        lambda: SimpleNamespace(ascend_fusion_config=SimpleNamespace(fusion_ops_two_bank_mla=True)),
+        lambda: SimpleNamespace(
+            ascend_fusion_config=SimpleNamespace(fusion_ops_two_bank_mla=mode != "prefill-fusion-off")
+        ),
     )
     impl = AscendSFAImpl.__new__(AscendSFAImpl)
-    impl.pcp_enabled = False
+    impl.pcp_enabled = mode in ("pcp-prefill", "pcp-mixed")
+    impl.is_pcp_decode_sharded = False
     impl.kv_reuse_prolog_weight_uk = weight_uk if use_prolog else None
     impl.enable_sparse_sfa_c8 = mode != "decode-c16"
     impl.enable_sparse_sfa_turboquant = False
