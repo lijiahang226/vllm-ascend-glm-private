@@ -5,7 +5,13 @@ from dataclasses import dataclass, field, replace
 
 from vllm.model_executor.models.utils import extract_layer_index
 from vllm.v1.core.kv_cache_planning import may_override_num_blocks
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroupSpec, KVCacheTensor, UniformTypeKVCacheSpecs
+from vllm.v1.kv_cache_interface import (
+    KVCacheConfig,
+    KVCacheGroupRole,
+    KVCacheGroupSpec,
+    KVCacheTensor,
+    UniformTypeKVCacheSpecs,
+)
 
 from vllm_ascend.core.kv_cache_interface import (
     AscendMLAAttentionSpec,
@@ -30,6 +36,9 @@ def is_glm54_model(config):
 
 
 def is_glm54_cache_groups(groups):
+    """Identify the native GLM-5.4 layout, whose windows can alias MLA slots."""
+    if any(group.role is KVCacheGroupRole.HISPARSE_INDEXER for group in groups):
+        return False
     return any(
         isinstance(spec, Glm54WindowCacheSpec)
         for group in groups

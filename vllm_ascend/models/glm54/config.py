@@ -175,21 +175,25 @@ def validate_glm54_config(vllm_config):
     if spec is not None and getattr(spec, "method", None) != "mtp":
         raise ValueError("GLM-5.4 supports MTP speculative decoding")
     transfer = vllm_config.kv_transfer_config
-    if transfer is not None:
+    attention = getattr(vllm_config, "attention_config", None)
+    if transfer is not None and not (
+        getattr(attention, "hisparse_config", None) is not None and transfer.has_connector("HiSparseConnector")
+    ):
         connector = getattr(transfer, "kv_connector", None)
         if connector not in ("MooncakePullConnector", "MooncakeConnectorV2"):
             raise ValueError("GLM-5.4 PD requires MooncakePullConnector or MooncakeConnectorV2")
-        if cache_dtype not in ("auto", "bfloat16", "int8"):
-            raise ValueError("GLM-5.4 PD supports BF16 and INT8 KV cache")
-        if (
-            cache_dtype == "int8"
+        extra = transfer.kv_connector_extra_config or {}
+        fp8_memfabric_pull = (
+            cache_dtype == "fp8"
             and connector == "MooncakeConnectorV2"
-            and transfer.kv_connector_extra_config.get("use_layerwise", False)
-        ):
+            and extra.get("transfer_backend") == "memfabric"
+            and not extra.get("use_layerwise", False)
+        )
+        if cache_dtype not in ("auto", "bfloat16", "int8") and not fp8_memfabric_pull:
+            raise ValueError("GLM-5.4 PD supports BF16 and INT8 KV cache")
+        if cache_dtype == "int8" and connector == "MooncakeConnectorV2" and extra.get("use_layerwise", False):
             raise ValueError("GLM-5.4 PD INT8 KV cache requires Mooncake pull mode")
-        if bool(getattr(transfer, "is_kv_producer", False)) == bool(
-            getattr(transfer, "is_kv_consumer", False)
-        ):
+        if bool(getattr(transfer, "is_kv_producer", False)) == bool(getattr(transfer, "is_kv_consumer", False)):
             raise ValueError("GLM-5.4 PD requires exactly one KV transfer role")
     if getattr(parallel, "enable_dbo", False):
         raise ValueError("GLM-5.4 does not support DBO")
