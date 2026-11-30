@@ -58,7 +58,7 @@ from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.utils import all_gather_async
-from vllm_ascend.models.glm54.layout import checkpoint_layer_prefix
+from vllm_ascend.models.glm54.layout import indexer_checkpoint_prefix
 from vllm_ascend.ops.rotary_embedding import get_cos_and_sin_mla
 from vllm_ascend.ops.triton.rope import rope_forward_triton_siso
 from vllm_ascend.ops.triton.sfa_indexer_store import store_indexer_key_scale
@@ -418,10 +418,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         vllm_config = get_current_vllm_config()
         model_config = vllm_config.model_config
         text_config = getattr(model_config, "hf_text_config", None)
-        quantization_prefix = self.k_cache.prefix
-        if getattr(text_config, "model_type", None) == "glm_loop_text":
-            # Quant descriptions address checkpoint layers, not expanded loop slots.
-            quantization_prefix = checkpoint_layer_prefix(quantization_prefix, text_config, coda_only=True)
+        quantization_prefix = indexer_checkpoint_prefix(self.k_cache.prefix, text_config)
 
         self.enable_sparse_li_c8 = get_ascend_config().is_sparse_li_c8_layer(quantization_prefix)
         if self.enable_sparse_li_c8:
