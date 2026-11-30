@@ -1,0 +1,117 @@
+name: CPU PR CI
+
+on:
+  pull_request:
+    branches: [main, glm54]
+    types: [opened, reopened, synchronize, ready_for_review]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cpu-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  pre-commit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Install lint tools
+        run: |
+          python -m pip install -r requirements-lint.txt
+          archive="$RUNNER_TEMP/gitleaks.tar.gz"
+          curl -fsSL --retry 3 -o "$archive" \
+            https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
+          printf '%s  %s\n' 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb "$archive" | sha256sum -c
+          tar -xzf "$archive" -C "$RUNNER_TEMP" gitleaks
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+
+      - name: Run pre-commit on changed files
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          SHELLCHECK_OPTS: --exclude=SC2046,SC2006,SC2086
+        run: pre-commit run --from-ref "$BASE_SHA" --to-ref HEAD --hook-stage manual --show-diff-on-failure
+
+  cpu-ut:
+    name: cpu-ut (${{ matrix.vllm }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        vllm: [main-verified, release-tag]
+    env:
+      HF_HUB_OFFLINE: '1'
+      TORCH_DEVICE_BACKEND_AUTOLOAD: '0'
+      UV_HTTP_TIMEOUT: '120'
+      UV_SYSTEM_PYTHON: '1'
+      UV_TORCH_BACKEND: cpu
+      VLLM_WORKER_MULTIPROC_METHOD: spawn
+    steps:
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y --no-install-recommends libnuma-dev
+          python -m pip install uv
+
+      - uses: actions/checkout@v7
+        with:
+          path: vllm-ascend
+          persist-credentials: false
+
+      - name: Read pinned vLLM ref
+        id: vllm
+        working-directory: vllm-ascend
+        env:
+          VLLM_PIN: ${{ matrix.vllm }}
+        run: |
+          ref="$(tr -d '[:space:]' < ".github/vllm-${VLLM_PIN}.commit")"
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v7
+        with:
+          repository: vllm-project/vllm
+          ref: ${{ steps.vllm.outputs.ref }}
+          path: vllm-empty
+          persist-credentials: false
+
+      - name: Install vLLM without device extensions
+        working-directory: vllm-empty
+        env:
+          VLLM_TARGET_DEVICE: empty
+          # The optional Rust server frontend is outside the CPU unit test suite.
+          CARGO_NET_OFFLINE: 'true'
+        run: |
+          uv pip install .
+          python -m pip uninstall -y triton
+
+      - name: Install vLLM Ascend without compiling kernels
+        working-directory: vllm-ascend
+        env:
+          SOC_VERSION: ascend910b1
+          COMPILE_CUSTOM_KERNELS: '0'
+          UV_EXTRA_INDEX_URL: https://repo.huaweicloud.com/ascend/repos/pypi https://repo.huaweicloud.com/ascend/repos/pypi/nightly
+          UV_INDEX_STRATEGY: unsafe-best-match
+        run: |
+          uv pip install nanobind==2.9.2
+          CMAKE_PREFIX_PATH="$(python -m nanobind --cmake_dir)" uv pip install -r requirements-dev.txt
+          uv pip install --no-deps flash-linear-attention-npu-a3===26.10.0+feature
+          uv pip install --no-deps --no-build-isolation -e .
+
+      - name: Run CPU unit tests
+        working-directory: vllm-ascend
+        run: .github/workflows/scripts/run_selected_tests.sh cpu 0 without-device tests/ut

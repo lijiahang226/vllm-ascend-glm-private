@@ -2195,6 +2195,7 @@ def test_draft_prefill_capture_accepts_draft_slot_mappings(dcp_size: int, num_re
     block_tables = SimpleNamespace(cp_size=1, get_dummy_block_tables=MagicMock(), get_dummy_slot_mappings=MagicMock())
     graph_manager = AutoRegressiveAclGraphManager.__new__(AutoRegressiveAclGraphManager)
     graph_manager.is_draft_model_prefill = True
+    graph_manager.pcp_model_only = True
     graph_manager.speculator = None
     graph_manager.max_num_reqs = 4
     graph_manager.vllm_config = vllm_config

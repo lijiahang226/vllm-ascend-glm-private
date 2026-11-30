@@ -171,7 +171,11 @@ def reviewer_in_owner_pool(pr_number: int, pr_author: str, reviewer: str, base_r
     """
     if reviewer == pr_author:
         return False
-    data = owners_gate.gh_api("repos/{owner}/{repo}/contents/.github/CODEOWNERS", ref=base_ref)
+    data = owners_gate.gh_api(
+        "repos/{owner}/{repo}/contents/{path}",
+        path=owners_gate.CODEOWNERS_PATH,
+        query={"ref": base_ref},
+    )
     rules = owners_gate.parse_codeowners(base64.b64decode(data["content"]).decode())
     pool: set[str] = set()
     for path in owners_gate.get_pr_files(pr_number):

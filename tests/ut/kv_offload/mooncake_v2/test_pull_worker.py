@@ -25,6 +25,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_worker import (
     MooncakePullConnectorWorker,
     MooncakePullRecvingThread,
 )
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.stats import MooncakeKVConnectorStats
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     SizedDict,
     group_concurrent_contiguous,
@@ -70,6 +71,8 @@ def make_thread(**overrides: object) -> MooncakePullRecvingThread:
     thread.can_report_invalid_block_ids = True
     thread.invalid_block_ids = set()
     thread.invalid_block_ids_lock = threading.Lock()
+    thread.transfer_stats = MooncakeKVConnectorStats()
+    thread.transfer_stats_lock = threading.Lock()
     thread.finished_requests = queue.SimpleQueue()
     thread.request_queue = queue.Queue()
     for name, value in overrides.items():

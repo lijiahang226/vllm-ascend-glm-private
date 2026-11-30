@@ -75,6 +75,8 @@ def megamoe_target(tmp_path, monkeypatch):
         num_experts_per_tok=2,
         max_position_embeddings=128,
     ).save_pretrained(tmp_path)
+    # Run model inspection with the CPU suite's torch_npu stubs.
+    monkeypatch.setattr("vllm.model_executor.models.registry._run_in_subprocess", lambda inspect: inspect())
     model_config = ModelConfig(
         model=str(tmp_path), skip_tokenizer_init=True, enforce_eager=True, max_model_len=128, dtype="bfloat16"
     )
