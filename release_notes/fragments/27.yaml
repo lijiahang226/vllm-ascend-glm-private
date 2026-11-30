@@ -8,3 +8,6 @@ entries:
       Short causal prefills with fewer than 2,048 KV tokens per request can skip
       QLI scoring for up to eight requests with different query lengths, or up to
       10,000 requests with one query token each.
+      On Ascend 950, GLM-5.4 deployments using DCP with 64 gathered query heads
+      and PCP=1 can enable `ascend_fusion_config.fusion_ops_tilelang_qsfa` for
+      eager sparse decode with a sharded FP8 KV cache.

@@ -15,6 +15,7 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.attention.ops.pcp import _gather_prefill_cache_inputs
 
 import vllm_ascend.attention.sfa_v1 as sparse_mla
+from vllm_ascend.attention import glm54_sparse_decode as dispatch
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.context_parallel.common_cp import DCPMetadataBuilderMixin
 from vllm_ascend.attention.context_parallel.sfa_cp import (
@@ -1630,6 +1631,45 @@ def test_sfa_dcp_local_sequence_lengths_follow_interleave_layout() -> None:
     torch.testing.assert_close(rank1, torch.tensor([0, 0, 0, 1, 4, 4, 4], dtype=torch.int32))
 
 
+@pytest.mark.parametrize(
+    ("columns", "global_upper", "eligible"),
+    [(1024, None, True), (1025, None, False), (1025, 262144, True), (1025, 262145, False)],
+)
+def test_dcp_qsfa_use_of_wide_table_requires_all_rank_capacity(monkeypatch, columns, global_upper, eligible):
+    # Rank 1 still fits after the boundary; rank 0 owns the first token of the next stripe.
+    builder = _make_builder(rank=1)
+    builder.use_dcp = True
+    builder._use_tilelang_dcp_qsfa = True
+    builder.decode_threshold = 1
+    builder.vllm_config = SimpleNamespace()
+    builder.dcp_local_seq_lens_buf = torch.empty(1, dtype=torch.int32)
+    table = torch.zeros((1, columns), dtype=torch.int32)
+    slots = torch.tensor([0])
+    common = SimpleNamespace(
+        num_reqs=1,
+        num_input_tokens=1,
+        num_actual_tokens=1,
+        causal=True,
+        is_prefilling=None,
+        attn_state=AscendAttentionState.DecodeOnly,
+        query_start_loc_cpu=torch.tensor([0, 1]),
+        slot_mapping=slots,
+        block_table_tensor=table,
+        dcp_local_seq_lens=torch.tensor([131072]),
+        seq_lens=torch.tensor([262144]),
+        seq_lens_cpu_upper_bound=None if global_upper is None else torch.tensor([global_upper]),
+    )
+    metadata = AscendSFADCPMetadata.__new__(AscendSFADCPMetadata)
+    monkeypatch.setattr(builder, "_get_dcp_local_block_table", lambda blocks, batch: table)
+    monkeypatch.setattr(builder, "_build_block_table_replicated_view", lambda blocks, seq_lens: table)
+    monkeypatch.setattr(builder, "_build_slot_mapping_replicated_view", lambda common, blocks: slots)
+    prefix = "vllm_ascend.attention.context_parallel.sfa_cp."
+    monkeypatch.setattr(prefix + "is_pd_decode_recompute_scheduler_enabled", lambda _: False)
+    monkeypatch.setattr(prefix + "split_decodes_and_prefills", lambda *args, **kwargs: (1, 0, 1, 0))
+    result = builder._build_with_metadata_view(common, lambda: metadata)
+    assert result.tilelang_qsfa_query_lengths == (1 if eligible else None)
+
+
 def test_sfa_dcp_builds_replicated_block_table_view() -> None:
     builder = _make_builder()
     local_block_table = torch.tensor([[10, 11, 12, 13]], dtype=torch.int32)
@@ -1734,6 +1774,88 @@ def test_sfa_dcp_prefill_passes_contiguous_gathered_cache() -> None:
     for actual, expected in zip(execute.call_args.args[3], gathered):
         assert actual.is_contiguous()
         torch.testing.assert_close(actual, expected)
+
+
+@pytest.mark.parametrize(
+    ("eager", "heads", "return_lse"), [(True, 64, False), (True, 64, True), (False, 64, False), (True, 32, False)]
+)
+def test_dcp_qsfa_decode_uses_rank_local_lse(monkeypatch, eager, heads, return_lse):
+    impl = AscendSFADCPImpl.__new__(AscendSFADCPImpl)
+    impl.dcp_group = object()
+    impl._local_topk = False
+    impl.qk_rope_head_dim = 64
+    impl.scale = 0.0625
+    impl.enable_sparse_sfa_turboquant = False
+    rows = 3
+    packed = torch.randn(rows, heads, 576).bfloat16()
+    local_heads = heads // 2
+    local_q = packed[:, :local_heads]
+    cache = torch.empty(2, 128, 1, 656, dtype=torch.float8_e4m3fn)
+    ids = torch.zeros(rows, 1, 129, dtype=torch.int32)
+    local_ids = torch.full_like(ids, -1)
+    query_ends = torch.tensor([2, 3], dtype=torch.int32)
+    global_lens = torch.tensor([256, 128], dtype=torch.int32)
+    context = SimpleNamespace(
+        gather_context=object(),
+        kv_gather_block_ids=None,
+        seq_lens=torch.tensor([128, 0], dtype=torch.int32),
+        block_table=torch.tensor([[1], [0]], dtype=torch.int32),
+    )
+    metadata = SimpleNamespace(
+        dcp_context=context,
+        block_size=128,
+        num_prefills=0,
+        pcp_has_global_prefill=False,
+        tilelang_qsfa_query_lengths=(2, 1),
+    )
+    impl._finish_dcp_packed_gather = Mock(return_value=packed)
+    impl._remap_sparse_indices = Mock(return_value=local_ids)
+    prefix = "vllm_ascend.attention.context_parallel.sfa_cp."
+    monkeypatch.setattr(prefix + "enable_sfa_dcp_force_tmajor_restore", lambda: False)
+    monkeypatch.setattr(dispatch, "_is_eager_npu", lambda query: eager)
+    workspace = dispatch._SparseDecodeWorkspace()
+    monkeypatch.setattr(dispatch, "_workspace", lambda stream: workspace)
+    monkeypatch.setattr(torch.npu, "current_stream", lambda device: None)
+    output = packed[..., :512].contiguous()
+    lse = torch.randn(rows, heads, 1)
+    tilelang_op = Mock(return_value=(output, lse))
+    kernel = Mock(return_value=tilelang_op)
+    monkeypatch.setitem(sys.modules, "vllm_ascend.ops.tilelang.qsfa", SimpleNamespace(QSFA=kernel))
+    native_max = lse.transpose(0, 1).contiguous()
+    native_sum = torch.ones_like(native_max)
+    native = Mock(return_value=(output, native_max, native_sum))
+    monkeypatch.setattr(sparse_mla.DeviceOperator, "execute_sparse_flash_attention_process", native)
+    local_out = output[:, :local_heads]
+    merged = torch.cat((local_out.float(), lse[:, :local_heads]), dim=-1) if return_lse else local_out
+    impl._merge_dcp_outputs = Mock(return_value=merged)
+
+    actual = impl._execute_sparse_flash_attention_process(
+        local_q[..., :512], local_q[..., 512:], (cache,), ids, metadata, query_ends, global_lens, return_lse=return_lse
+    )
+    impl._remap_sparse_indices.assert_called_once_with(ids)
+    if eager and heads == 64:
+        native.assert_not_called()
+        assert kernel.call_args.kwargs["stats"] and not kernel.call_args.kwargs["causal"]
+        q, kv, selected, pages, lens = tilelang_op.call_args.args
+        torch.testing.assert_close(q, packed)
+        assert kv is cache
+        torch.testing.assert_close(selected, local_ids)
+        torch.testing.assert_close(pages, context.block_table)
+        torch.testing.assert_close(lens, context.seq_lens)
+        assert impl._merge_dcp_outputs.call_args.kwargs.get("softmax_sum") is None
+    else:
+        kernel.assert_not_called()
+        assert native.call_args.args[4] is local_ids
+        assert native.call_args.args[7] is context.seq_lens
+        assert native.call_args.kwargs["block_table"] is context.block_table
+        assert native.call_args.kwargs["sparse_mode"] == 0 and native.call_args.kwargs["return_lse"]
+    torch.testing.assert_close(impl._merge_dcp_outputs.call_args.args[1], lse)
+    if return_lse:
+        assert impl._merge_dcp_outputs.call_args.kwargs["return_lse"]
+        torch.testing.assert_close(actual[0], merged[..., :-1])
+        torch.testing.assert_close(actual[1], merged[..., -1:])
+    else:
+        torch.testing.assert_close(actual, merged)
 
 
 @pytest.mark.parametrize(

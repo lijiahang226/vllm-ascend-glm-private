@@ -57,6 +57,22 @@ def test_sparse_decode_switches_are_independent_and_opt_in():
     assert not (qsfa.fusion_ops_two_bank_mla or qli.fusion_ops_two_bank_mla)
 
 
+@pytest.mark.parametrize(
+    ("tp", "pcp", "dcp", "plain_decode", "dcp_qsfa"),
+    [(1, 1, 1, True, False), (2, 1, 2, False, True), (2, 2, 2, False, False), (2, 1, 1, False, False)],
+)
+def test_dcp_qsfa_support_keeps_qli_and_pcp_gates(monkeypatch, tp, pcp, dcp, plain_decode, dcp_qsfa):
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(model_type="glm_loop_text")),
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=tp, prefill_context_parallel_size=pcp, decode_context_parallel_size=dcp
+        ),
+    )
+    monkeypatch.setattr(dispatch, "is_950", lambda: True)
+    assert dispatch.supports_glm54_sparse_decode(config) is plain_decode
+    assert dispatch.supports_glm54_sparse_decode(config, dcp_qsfa=True) is dcp_qsfa
+
+
 @pytest.mark.parametrize("tokens", range(1, 16))
 @pytest.mark.parametrize("batch", [1, 65, 10000])
 def test_decode_shape_accepts_uniform_batches(batch, tokens):
@@ -400,15 +416,21 @@ def test_qsfa_chunks_preserve_row_and_request_order(monkeypatch):
     observed = []
 
     class QSFA:
-        def __init__(self, query, ids, *, query_lengths):
+        def __init__(self, query, ids, *, query_lengths, stats=False, causal=True):
             self.counts = query_lengths
+            self.return_lse = stats
+            assert causal is not stats
             self.buf = query.new_empty((query.shape[0], 64, 512))
+            self.lse = self.buf.new_empty((query.shape[0], 64, 1), dtype=torch.float32)
 
         def __call__(self, query, kv, ids, pages, lengths):
             assert torch.equal(query[:, 0, 0].float(), ids[:, 0, 0].float())
             assert pages.shape == (2, 1)
             observed.append((self.counts, pages[:, 0].tolist(), lengths.tolist()))
-            return self.buf.copy_(query[..., :512])
+            self.buf.copy_(query[..., :512])
+            if self.return_lse:
+                return self.buf, self.lse.copy_(query[..., :1] + 10)
+            return self.buf
 
     monkeypatch.setitem(sys.modules, "vllm_ascend.ops.tilelang.qsfa", SimpleNamespace(QSFA=QSFA))
     monkeypatch.setattr(dispatch, "_is_eager_npu", lambda query: True)
@@ -418,6 +440,11 @@ def test_qsfa_chunks_preserve_row_and_request_order(monkeypatch):
     monkeypatch.setattr(dispatch, "_workspace", lambda stream: workspace)
     result = dispatch.try_qsfa(q, rope, kv, indices, table, lens, 0.0625, query_lengths=counts)
     assert torch.equal(result, q)
+    assert observed == [((1, 2), [0, 1], [16, 17]), ((1, 2), [2, 3], [18, 19])]
+    observed.clear()
+    result, lse = dispatch.try_qsfa(q, rope, kv, indices, table, lens, 0.0625, query_lengths=counts, dcp_local=True)
+    assert torch.equal(result, q)
+    torch.testing.assert_close(lse, q[..., :1].float() + 10)
     assert observed == [((1, 2), [0, 1], [16, 17]), ((1, 2), [2, 3], [18, 19])]
 
 

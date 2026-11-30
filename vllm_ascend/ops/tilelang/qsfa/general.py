@@ -24,17 +24,24 @@ def _stream_kernel(tokens, group, topk):
 
 
 @lru_cache(maxsize=16)
-def _repair_kernel(tokens, stable_only=False, topk=2048):
-    return tilelang.compile(repair.repair(topk, tokens, stable_only), target="ascend", execution_backend="cython")
+def _repair_kernel(tokens, stable_only=False, topk=2048, return_lse=False, causal=True):
+    # TVM FFI launches on the current Torch NPU stream. Its launch check is
+    # independent of thread-local ACL errors left by HCCL topology discovery.
+    return tilelang.compile(
+        repair.repair(topk, tokens, stable_only, return_lse=return_lse, causal=causal),
+        target="ascend",
+        execution_backend="tvm_ffi" if return_lse and not causal else "cython",
+    )
 
 
 class GeneralQSFA:
-    def __init__(self, q, idx, tokens, counts, *, stable_only=False):
+    def __init__(self, q, idx, tokens, counts, *, stable_only=False, return_lse=False, causal=True):
         rows = q.shape[0]
         self.tokens = tokens
         self.topk = idx.shape[-1]
-        self.stable_only = stable_only
+        self.stable_only = stable_only or return_lse or not causal
         self.out = q.new_empty((rows, 64, 512))
+        self.lse = q.new_empty((rows, 64, 1), dtype=torch.float32) if return_lse else None
         self.chunk_rows = MAX_LAUNCH_ROWS // tokens * tokens if tokens else MAX_LAUNCH_ROWS
         self.metadata = []
         if not tokens:
@@ -43,20 +50,24 @@ class GeneralQSFA:
             owners = torch.arange(len(counts), dtype=torch.int32, device="cpu").repeat_interleave(
                 torch.tensor(counts, device="cpu")
             )
-            offsets = torch.tensor(
-                [pos + 1 - count for count in counts for pos in range(count)], dtype=torch.int32, device="cpu"
-            )
+            offsets = None
+            if causal:
+                offsets = torch.tensor(
+                    [pos + 1 - count for count in counts for pos in range(count)], dtype=torch.int32, device="cpu"
+                )
             for first in range(0, rows, self.chunk_rows):
                 owner = owners[first : first + self.chunk_rows]
                 meta = idx.new_empty(2 * len(owner))
                 meta[: len(owner)].copy_(owner)
-                self.metadata.append((meta, offsets[first : first + len(owner)].to(idx.device)))
+                offset = None if offsets is None else offsets[first : first + len(owner)].to(idx.device)
+                self.metadata.append((meta, offset))
 
         # For narrow launches, divide the 16 sparse KV tiles per query across
         # cores. Divisor steps make the last block finish on a tile boundary.
         if self.stable_only:
-            self.main = _repair_kernel(tokens, True, self.topk)
-            self.flags = idx.new_empty((min(rows, self.chunk_rows), 2))
+            self.main = _repair_kernel(tokens, True, self.topk, return_lse, causal)
+            if not return_lse:
+                self.flags = idx.new_empty((min(rows, self.chunk_rows), 2))
         elif rows < 32 and self.topk == 2048:
             self.steps = min(16, 1 << ((rows + 1) // 2 - 1).bit_length())
             splits = 16 // self.steps
@@ -86,11 +97,13 @@ class GeneralQSFA:
                 local_table = table
                 meta, offset = self.metadata[chunk]
                 torch.index_select(lens, 0, meta[:n], out=meta[n:])
-                meta[n:].add_(offset)
+                if offset is not None:
+                    meta[n:].add_(offset)
             out = self.out[first:end].view(-1, 512)
             inputs = (q[first:end].view(-1, 576), packed, local_table, idx[first:end].view(n, self.topk), meta)
             if self.stable_only:
-                self.main(*inputs, out, self.flags[:n])
+                aux = self.flags[:n] if self.lse is None else self.lse[first:end, :, 0]
+                self.main(*inputs, out, aux)
             elif self.steps:
                 self.main(*inputs, self.parts, self.mass, self.flags)
                 self.merge(*inputs, out, self.parts, self.mass, self.flags)
@@ -99,4 +112,4 @@ class GeneralQSFA:
                 self.stream_kernels[n](*inputs, out, flags)
                 if self.merge is not None:
                     self.merge(*inputs, out, flags)
-        return self.out
+        return self.out if self.lse is None else (self.out, self.lse)

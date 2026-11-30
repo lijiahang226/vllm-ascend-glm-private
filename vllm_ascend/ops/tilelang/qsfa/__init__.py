@@ -71,9 +71,9 @@ _SCHEDULES = (
 
 
 class QSFA:
-    """Single-stream Pass1 operator for a fixed local batch on Ascend 950DT."""
+    """Pass1 attention. With stats=True, also return FP32 logsumexp [tokens, heads, 1]."""
 
-    def __init__(self, q, idx, stats=False, *, query_lengths=6, prefill=False):
+    def __init__(self, q, idx, stats=False, *, query_lengths=6, prefill=False, causal=True):
         self.rows = q.size(0)
         if prefill:
             if (
@@ -87,8 +87,6 @@ class QSFA:
             self.batch = self.rows // tokens
         else:
             self.batch, tokens, counts = normalize_layout(self.rows, query_lengths)
-        if stats:
-            raise ValueError("Pass1 only produces attention output")
         if q.shape != (self.rows, 64, 576) or idx.ndim != 3 or idx.shape[:2] != (self.rows, 1):
             raise ValueError("Expected query [T, 64, 576] and indices [T, 1, K]")
         if q.dtype != torch.bfloat16 or idx.dtype != torch.int32 or idx.device != q.device:
@@ -105,8 +103,17 @@ class QSFA:
             idx = self.padded_indices
         self.padded_table = None
         self.table_width = 0
-        if self.topk <= 512:
-            self.op = GeneralQSFA(q, idx, tokens, counts, stable_only=kernel_topk not in (128, 512))
+        if stats or not causal or self.topk <= 512:
+            # The stable kernel retains the maxima and masses for every head.
+            self.op = GeneralQSFA(
+                q,
+                idx,
+                tokens,
+                counts,
+                stable_only=kernel_topk not in (128, 512),
+                return_lse=stats,
+                causal=causal,
+            )
         elif not prefill and tokens == 6 and self.batch <= len(_SCHEDULES):
             self.op = _SCHEDULES[self.batch - 1](q, idx, stats)
         else:

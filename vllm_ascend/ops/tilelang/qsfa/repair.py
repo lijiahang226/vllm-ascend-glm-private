@@ -6,7 +6,7 @@ from tilelang.layout.ascend import make_ascend_compact_nz_layout, make_ascend_ma
 from .query_layout import causal_offset, length_index, request_index
 
 
-def repair(k, query_tokens=6, stable_only=False):
+def repair(k, query_tokens=6, stable_only=False, *, return_lse=False, causal=True):
     # A standalone stable pass parallelizes the reductions across queries;
     # the flag-driven repair scans larger groups to amortize its empty path.
     rows_per_block = 1 if stable_only else 16
@@ -15,6 +15,9 @@ def repair(k, query_tokens=6, stable_only=False):
     metadata_size = b if query_tokens else 2 * rows
     chunks = k // 128
     pages = T.dynamic("pages")
+    # The unconditional stable pass can write its LSE in place of reading repair flags.
+    aux_width = 64 if return_lse else 2
+    aux_dtype = "float32" if return_lse else "int32"
 
     @T.prim_func
     def repair_attention(
@@ -24,10 +27,10 @@ def repair(k, query_tokens=6, stable_only=False):
         Idx: T.Tensor((rows, k), "int32"),
         Lens: T.Tensor((metadata_size,), "int32"),
         Output: T.Tensor((rows * 64, 512), "bfloat16"),
-        Flag: T.Tensor((rows, 2), "int32"),
+        Aux: T.Tensor((rows, aux_width), aux_dtype),
     ):
         with T.MixedKernel(T.ceildiv(rows, rows_per_block), sids=2) as (block, sid):
-            pair_flags = T.view(Flag, (rows,), "int64")
+            pair_flags = T.view(Aux, (rows, aux_width // 2), "int64")
             q = T.alloc_l1((64, 576), "bfloat16")
             qa = T.alloc_l0a((64, 96), "bfloat16")
             kb = T.alloc_l0b((128, 96), "bfloat16")
@@ -66,7 +69,7 @@ def repair(k, query_tokens=6, stable_only=False):
             for offset in T.Serial(rows_per_block):
                 t = block * rows_per_block + offset
                 if t < rows:
-                    if stable_only or pair_flags[t] != 0:
+                    if stable_only or pair_flags[t, 0] != 0:
                         T.copy(Table[request_index(t, Lens, query_tokens), 0:1024], page_map)
                         T.copy(Q[t * 64 : (t + 1) * 64, 0:576], q)
                         with T.SimtVF(threads=256):
@@ -98,10 +101,11 @@ def repair(k, query_tokens=6, stable_only=False):
                                 with T.SimtVF(threads=128):
                                     for j in T.Parallel(128):
                                         pos = ids[j]
-                                        limit = Lens[length_index(t, rows, query_tokens)] + causal_offset(
-                                            t, query_tokens
-                                        )
-                                        valid = (pos >= 0) & (pos < limit) & (chunk * 128 + j < limit)
+                                        query_offset = causal_offset(t, query_tokens) if causal else 0
+                                        limit = Lens[length_index(t, rows, query_tokens)] + query_offset
+                                        # Remapped DCP indices already passed global causal filtering.
+                                        rank_in_range = (chunk * 128 + j < limit) if causal else True
+                                        valid = (pos >= 0) & (pos < limit) & rank_in_range
                                         safe = T.if_then_else(valid, pos, 0)
                                         slots[j] = T.if_then_else(valid, page_map[safe // 128] * 128 + safe % 128, -1)
                                 for part in T.Serial(2):
@@ -189,11 +193,17 @@ def repair(k, query_tokens=6, stable_only=False):
                                                 T.simd.vsts(accum[h, d], T.simd.vadd(T.simd.vmul(old, scale), current))
                         with T.SimdVF():
                             mask = T.simd.pset(32, "PAT_ALL")
+                            one_lane = T.simd.pset(32, "PAT_VL1")
                             for h in T.Serial(32):
-                                inv = T.simd.vdiv(
-                                    T.simd.vdup(1.0, "float32"),
-                                    T.simd.vmax(T.simd.vld(sm[h], dist="BRC_B32"), T.simd.vdup(1.0, "float32")),
-                                )
+                                mass = T.simd.vld(sm[h], dist="BRC_B32")
+                                safe_mass = T.simd.vmax(mass, T.simd.vdup(1.0, "float32"))
+                                inv = T.simd.vdiv(T.simd.vdup(1.0, "float32"), safe_mass)
+                                if return_lse:
+                                    log_mass = T.simd.vln(safe_mass, mask)
+                                    lse = T.simd.vadd(T.simd.vld(mx[h], dist="BRC_B32"), log_mass)
+                                    nonempty = T.simd.vcmps(mass, 0.0, mask, op="gt")
+                                    lse = T.simd.vsel(lse, T.simd.vdup(-T.infinity("float32"), "float32"), nonempty)
+                                    T.simd.vsts(mx[h], lse, one_lane, dist="ONEPT_B32", extent=1)
                                 for v in T.Serial(8):
                                     T.simd.vsts(
                                         out[h, v * 64],
@@ -202,6 +212,8 @@ def repair(k, query_tokens=6, stable_only=False):
                                         dist="PK_B32",
                                     )
                         T.copy(out, Output[t * 64 + sid * 32 : t * 64 + (sid + 1) * 32, 0:512])
+                        if return_lse:
+                            T.copy(mx, Aux[t, sid * 32 : (sid + 1) * 32])
 
     return repair_attention
 

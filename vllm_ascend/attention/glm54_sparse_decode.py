@@ -30,13 +30,16 @@ QSFA_SCALE = 0.0625
 QLI_KV_LENGTHS = (16384, 921600)
 
 
-def supports_glm54_sparse_decode(vllm_config: "VllmConfig") -> bool:
+def supports_glm54_sparse_decode(vllm_config: "VllmConfig", *, dcp_qsfa: bool = False) -> bool:
     parallel = vllm_config.parallel_config
     return (
         getattr(vllm_config.model_config.hf_text_config, "model_type", None) == "glm_loop_text"
-        and parallel.tensor_parallel_size == 1
         and parallel.prefill_context_parallel_size == 1
-        and parallel.decode_context_parallel_size == 1
+        and (
+            parallel.decode_context_parallel_size > 1
+            if dcp_qsfa
+            else parallel.tensor_parallel_size == parallel.decode_context_parallel_size == 1
+        )
         and is_950()
     )
 
@@ -285,7 +288,7 @@ def try_short_qli_prefill(
 class _SparseDecodeWorkspace:
     def __init__(self) -> None:
         self.qsfa: QSFA | None = None
-        self.qsfa_shape: tuple[int, QueryLengths, int] | None = None
+        self.qsfa_shape: tuple[int, QueryLengths, int, bool] | None = None
         self.qli: Indexer | None = None
 
 
@@ -316,22 +319,25 @@ def try_qsfa(
     query_lengths: QueryLengths | None = None,
     query_start_loc: torch.Tensor | None = None,
     catlass_query_offsets: tuple[int, ...] | None = None,
-) -> torch.Tensor | None:
+    dcp_local: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None:
     if table.ndim != 2 or table.shape[1] == 0:
         return None
     batch = table.shape[0]
     rows = q_latent.shape[0]
+    # DCP already gathered complete query heads. Keep its packed view through
+    # chunking instead of splitting/re-concatenating the latent and RoPE parts.
+    packed = dcp_local and q_rope is None
     if (
-        q_latent.shape != (rows, 64, 512)
+        q_latent.shape != (rows, 64, 576 if packed else 512)
         or q_latent.dtype != torch.bfloat16
-        or q_rope is None
-        or q_rope.shape != (rows, 64, 64)
-        or q_rope.dtype != torch.bfloat16
+        or (not packed and (q_rope is None or q_rope.shape != (rows, 64, 64) or q_rope.dtype != torch.bfloat16))
         or indices.ndim != 3
         or indices.shape[:2] != (rows, 1)
         or not 1 <= indices.shape[-1] <= TOPK
         or indices.dtype != torch.int32
         or cache.shape[1:] != (PAGE_SIZE, 1, 656)
+        or (dcp_local and (cache.shape[0] == 0 or table.shape[1] > QSFA_TABLE_WIDTH))
         or cache.dtype != torch.float8_e4m3fn
         or not cache.is_contiguous()
         or table.dtype != torch.int32
@@ -341,7 +347,8 @@ def try_qsfa(
     ):
         return None
     if (
-        indices.shape[-1] == TOPK
+        not dcp_local
+        and indices.shape[-1] == TOPK
         and catlass_query_offsets is not None
         and len(catlass_query_offsets) == batch + 1
         and catlass_query_offsets[-1] == rows
@@ -370,6 +377,8 @@ def try_qsfa(
     if query_lengths is None or scale != QSFA_SCALE or not 1 <= batch <= MAX_BATCH:
         return None
     prefill = isinstance(query_lengths, int) and query_lengths > MAX_QUERY_TOKENS
+    if dcp_local and prefill:
+        return None
     if prefill and (query_lengths > QSFA_CHUNK_ROWS or indices.shape[-1] != TOPK):
         return None
     if isinstance(query_lengths, int):
@@ -381,19 +390,22 @@ def try_qsfa(
     max_width = query_lengths if isinstance(query_lengths, int) else max(query_lengths)
     chunk_size = batch if rows <= QSFA_CHUNK_ROWS else QSFA_CHUNK_ROWS // max_width
     output = None if chunk_size == batch else q_latent.new_empty((rows, 64, 512))
+    lse = q_latent.new_empty((rows, 64, 1), dtype=torch.float32) if dcp_local and output is not None else None
     start = 0
     for first in range(0, batch, chunk_size):
         last = min(first + chunk_size, batch)
         counts = query_lengths if isinstance(query_lengths, int) else query_lengths[first:last]
         end = start + ((last - first) * counts if isinstance(counts, int) else sum(counts))
-        query = torch.cat((q_latent[start:end], q_rope[start:end]), dim=-1)
+        query = q_latent[start:end] if packed else torch.cat((q_latent[start:end], q_rope[start:end]), dim=-1)
         ids = indices[start:end]
         pages = table[first:last, :QSFA_TABLE_WIDTH]
-        shape = (last - first, counts, ids.shape[-1])
+        shape = (last - first, counts, ids.shape[-1], dcp_local)
         if workspace.qsfa is None or workspace.qsfa_shape != shape:
             from vllm_ascend.ops.tilelang.qsfa import QSFA
 
-            if prefill:
+            if dcp_local:
+                workspace.qsfa = QSFA(query, ids, stats=True, query_lengths=counts, causal=False)
+            elif prefill:
                 workspace.qsfa = QSFA(query, ids, query_lengths=counts, prefill=True)
             else:
                 workspace.qsfa = QSFA(query, ids, query_lengths=counts)
@@ -401,9 +413,13 @@ def try_qsfa(
         result = workspace.qsfa(query, cache, ids, pages, lengths[first:last])
         if output is None:
             return result
+        if dcp_local:
+            result, chunk_lse = result
+            assert lse is not None
+            lse[start:end].copy_(chunk_lse)
         output[start:end].copy_(result)
         start = end
-    return output
+    return (output, lse) if dcp_local else output
 
 
 def try_qli(

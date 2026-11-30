@@ -9,6 +9,7 @@ from vllm.v1.attention.backends.utils import get_dcp_local_seq_lens
 from vllm.v1.kv_cache_interface import AttentionSpec
 
 import vllm_ascend.ops.triton.dcp.dcp_a2a  # noqa: F401
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.context_parallel.common_cp import (
     DCPImplMixin,
@@ -27,6 +28,13 @@ from vllm_ascend.attention.context_parallel.sfa_dcp_utils import (
     get_sfa_pcp_global_metadata,
 )
 from vllm_ascend.attention.context_parallel.sharded_indexer import use_local_topk_output
+from vllm_ascend.attention.glm54_sparse_decode import (
+    PAGE_SIZE,
+    QSFA_TABLE_WIDTH,
+    get_decode_query_lengths,
+    supports_glm54_sparse_decode,
+    try_qsfa,
+)
 from vllm_ascend.attention.sfa_v1 import (
     AscendSFAImpl,
     AscendSFAMetadata,
@@ -123,6 +131,13 @@ class AscendSFADCPMetadataBuilder(
             supports_dcp_with_varlen,
         )
         self.use_dcp = is_dcp_enabled()
+        self._use_tilelang_dcp_qsfa = (
+            getattr(kv_cache_spec, "uses_packed_sfa_main_cache", False)
+            and kv_cache_spec.dtype == torch.float8_e4m3fn
+            and self.kernel_block_size == PAGE_SIZE
+            and get_ascend_config().ascend_fusion_config.fusion_ops_tilelang_qsfa is True
+            and supports_glm54_sparse_decode(vllm_config, dcp_qsfa=True)
+        )
         self.cp_kv_cache_interleave_size = vllm_config.parallel_config.cp_kv_cache_interleave_size
         assert self.dcp_size > 1, "AscendSFADCPMetadataBuilder requires DCP world size > 1."
         if self.cp_kv_cache_interleave_size <= 0:
@@ -377,6 +392,21 @@ class AscendSFADCPMetadataBuilder(
             kv_gather_block_ids=kv_gather_block_ids,
             kv_gather_block_table=kv_gather_block_table,
         )
+        if getattr(self, "_use_tilelang_dcp_qsfa", False) and num_prefills == 0 and kv_gather_block_ids is None:
+            fits = dcp_block_table.shape[1] <= QSFA_TABLE_WIDTH
+            upper = common_attn_metadata.seq_lens_cpu_upper_bound
+            if not fits and upper is not None and upper.device.type == "cpu" and upper.numel() >= num_reqs:
+                # Rank zero owns the first interleaved stripe, hence has the
+                # largest local length. All ranks can use the same host proof.
+                local_upper = get_dcp_local_seq_lens(
+                    upper[:num_reqs],
+                    dcp_size=self.dcp_size,
+                    dcp_rank=0,
+                    cp_kv_cache_interleave_size=self.cp_kv_cache_interleave_size,
+                )
+                fits = bool((local_upper <= QSFA_TABLE_WIDTH * PAGE_SIZE).all())
+            if fits:
+                metadata.tilelang_qsfa_query_lengths = get_decode_query_lengths(common_attn_metadata)
         metadata.num_decodes = num_decodes
         metadata.num_decode_tokens = num_decode_tokens
         metadata.num_prefills = num_prefills
@@ -990,32 +1020,46 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
                 gather_context,
                 keep_view=not enable_sfa_dcp_force_tmajor_restore(),
             )
-        sfa_output, softmax_max, softmax_sum = DeviceOperator.execute_sparse_flash_attention_process(
-            self,
-            ql_nope,
-            q_pe,
-            kv_cache,
-            topk_indices,
-            attn_metadata,
-            actual_seq_lengths_query,
-            dcp_context.seq_lens,
-            block_table=dcp_context.block_table,
-            # The indexer already applies global causal visibility, including
-            # distributed local candidates on the sharded-indexer path.
-            # After DCP remaps topk indices to local KV positions, local KV
-            # length no longer shares the same coordinate system as global
-            # query length, so SFA must not apply its right-down causal crop.
-            sparse_mode=0,
-            return_lse=True,
-            **packed_query_kwargs,
-        )
-        sfa_output, softmax_max, softmax_sum = self._mask_nope_dcp_padding(
-            sfa_output, actual_seq_lengths_query, softmax_max, softmax_sum
-        )
-        # Form LSE while packing on every device; keep max/sum in FP32.
-        softmax_lse = softmax_max
-        sum_for_pack = softmax_sum.permute(1, 0, 2).reshape(softmax_sum.shape[1], -1, 1)
-        softmax_lse = softmax_lse.permute(1, 0, 2).reshape(softmax_lse.shape[1], -1, 1)
+        local_result = None
+        query_lengths = getattr(attn_metadata, "tilelang_qsfa_query_lengths", None)
+        if isinstance(query_lengths, (int, tuple)) and "packed_query" in packed_query_kwargs:
+            local_result = try_qsfa(
+                packed_query_kwargs["packed_query"],
+                None,
+                kv_cache[0],
+                topk_indices,
+                dcp_context.block_table[:, :QSFA_TABLE_WIDTH],
+                dcp_context.seq_lens,
+                self.scale,
+                query_lengths=query_lengths,
+                dcp_local=True,
+            )
+        if local_result is not None:
+            sfa_output, softmax_lse = local_result
+            sum_for_pack = None
+        else:
+            sfa_output, softmax_max, softmax_sum = DeviceOperator.execute_sparse_flash_attention_process(
+                self,
+                ql_nope,
+                q_pe,
+                kv_cache,
+                topk_indices,
+                attn_metadata,
+                actual_seq_lengths_query,
+                dcp_context.seq_lens,
+                block_table=dcp_context.block_table,
+                # The indexer already applies global causal visibility. Both
+                # backends must avoid a second causal crop in local coordinates.
+                sparse_mode=0,
+                return_lse=True,
+                **packed_query_kwargs,
+            )
+            sfa_output, softmax_max, softmax_sum = self._mask_nope_dcp_padding(
+                sfa_output, actual_seq_lengths_query, softmax_max, softmax_sum
+            )
+            # The native kernel's stats are converted to LSE in the pack step.
+            sum_for_pack = softmax_sum.permute(1, 0, 2).reshape(softmax_sum.shape[1], -1, 1)
+            softmax_lse = softmax_max.permute(1, 0, 2).reshape(softmax_max.shape[1], -1, 1)
         if return_lse:
             merged = self._merge_dcp_outputs(sfa_output.float(), softmax_lse, softmax_sum=sum_for_pack, return_lse=True)
             return merged[..., :-1], merged[..., -1:]
