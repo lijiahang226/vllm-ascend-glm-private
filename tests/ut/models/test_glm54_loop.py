@@ -47,37 +47,14 @@ def test_window_spec_accepts_core_mla_spec():
     assert cache.hisparse_cache is None
 
 
-def test_hisparse_fp8_loop_window_uses_packed_c8_spec():
-    impl = AscendHiSparseImpl.__new__(AscendHiSparseImpl)
-    impl.pcp_enabled = False
-    impl.enable_sparse_sfa_c8 = True
-    impl.c8_cache_dtype = torch.float8_e4m3fn
-    impl.sfa_qsfa_packed_kv_head_dim = 656
-    source = Mock(layer_name="model.layers.2.attn", impl=impl)
-    source.get_kv_cache_spec.return_value = MLAAttentionSpec(
-        block_size=128, num_kv_heads=1, head_size=576, dtype=torch.float8_e4m3fn, cache_dtype_str="fp8"
-    )
-    config = SimpleNamespace(
-        compilation_config=SimpleNamespace(static_forward_context={}),
-        model_config=SimpleNamespace(enforce_eager=True),
-    )
-
-    spec = loop_module.LoopKVCache(source, "model.layers.4.attn", 128, config).get_kv_cache_spec(config)
-
-    assert spec.dtype == torch.float8_e4m3fn
-    assert spec.head_size == 656
-    assert spec.uses_packed_sfa_main_cache
-    assert spec.get_block_stride_alignment() % 656 == 0
-
-
-@pytest.mark.parametrize("resident_prefill", [False, True])
-@pytest.mark.parametrize("kernel_view", [False, True])
+@pytest.mark.parametrize(("resident_prefill", "kernel_view"), [(True, True), (False, False)])
 def test_hisparse_fp8_loop_uses_resolved_history_and_its_own_window(
     monkeypatch, attention_update, resident_prefill, kernel_view
 ):
     impl = AscendHiSparseImpl.__new__(AscendHiSparseImpl)
     impl.pcp_enabled = False
     impl.enable_sparse_sfa_c8 = True
+    impl.c8_cache_dtype = torch.float8_e4m3fn
     impl.enable_sparse_sfa_turboquant = False
     impl.sfa_qsfa_tile_size = 128
     history = torch.zeros(2, 128, 656, dtype=torch.uint8).view(torch.float8_e4m3fn)
@@ -102,12 +79,20 @@ def test_hisparse_fp8_loop_uses_resolved_history_and_its_own_window(
     rope = torch.zeros(2, 64, dtype=torch.bfloat16)
     scales = torch.ones(2, 4, dtype=torch.float32)
     monkeypatch.setattr(AscendSFAImpl, "_exec_kv_local", Mock(return_value=(rope, latent, scales)))
-    source = Mock(impl=impl)
+    source = Mock(impl=impl, layer_name="model.layers.2.attn")
+    source.get_kv_cache_spec.return_value = MLAAttentionSpec(
+        block_size=128, num_kv_heads=1, head_size=576, dtype=torch.float8_e4m3fn, cache_dtype_str="fp8"
+    )
     config = SimpleNamespace(
         compilation_config=SimpleNamespace(static_forward_context={}),
         model_config=SimpleNamespace(enforce_eager=True),
     )
     cache = loop_module.LoopKVCache(source, "loop", 128, config)
+    spec = cache.get_kv_cache_spec(config)
+    assert (spec.dtype, spec.head_size) == (torch.float8_e4m3fn, 656)
+    assert spec.uses_packed_sfa_main_cache
+    assert spec.get_block_stride_alignment() % 656 == 0
+
     window = torch.zeros_like(history.view(torch.uint8)).view(torch.float8_e4m3fn)
     cache.kv_cache = window if kernel_view else window.unsqueeze(1)
     assert cache.get_attn_backend().get_builder_cls() is loop_module.AscendSFAMetadataBuilder

@@ -173,7 +173,8 @@ def test_hisparse_spec_collection_uses_layer_cache_ownership(monkeypatch):
     assert specs["window"] is window.get_kv_cache_spec.return_value
 
 
-def test_c8_hisparse_slab_preserves_whole_indexer_pages(monkeypatch):
+@pytest.mark.parametrize("model_type", ["glm_loop_text", "glm_moe_dsa"])
+def test_c8_hisparse_slab_preserves_whole_indexer_pages(monkeypatch, model_type):
     register_all_kvcache_specs(None)
     register_ascend_kv_cache_specs()
     specs = {}
@@ -216,7 +217,7 @@ def test_c8_hisparse_slab_preserves_whole_indexer_pages(monkeypatch):
     config.parallel_config = SimpleNamespace(decode_context_parallel_size=1, prefill_context_parallel_size=1)
     config.scheduler_config.max_num_batched_tokens = 2048
     config.max_in_flight_tokens = 2048
-    config.model_config.hf_text_config = SimpleNamespace(model_type="glm_loop_text", index_topk=2048)
+    config.model_config.hf_text_config = SimpleNamespace(model_type=model_type, index_topk=2048)
     config.model_config.supports_kv_cache_grouping = False
     config.cache_config.kv_cache_layout = KVCacheLayout.BLNHC
     config.cache_config.get_resolved_kv_cache_layout = lambda: KVCacheLayout.BLNHC

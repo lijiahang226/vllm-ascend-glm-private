@@ -143,15 +143,17 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         self, vllm_config: VllmConfig, kv_cache_spec: dict[str, KVCacheSpec]
     ) -> list[KVCacheGroupSpec]:
         groups = super().get_kv_cache_groups(vllm_config, kv_cache_spec)
-        if is_glm54_model(vllm_config):
-            for i, group in enumerate(groups):
-                if group.role is KVCacheGroupRole.HISPARSE_INDEXER:
-                    # Keep the native 128-token Indexer pages in the shared slab.
-                    indexer_spec = UniformTypeKVCacheSpecs.from_specs(
-                        {name: kv_cache_spec[name] for name in group.layer_names}
-                    )
-                    assert indexer_spec is not None
-                    groups[i] = replace(group, kv_cache_spec=indexer_spec)
+        for i, group in enumerate(groups):
+            if group.role is not KVCacheGroupRole.HISPARSE_INDEXER:
+                continue
+            native_block_size = kv_cache_spec[group.layer_names[0]].block_size
+            if group.kv_cache_spec.block_size > native_block_size:
+                # Keep native pages until Ascend's HiSparse Indexer supports expanded manager pages.
+                indexer_spec = UniformTypeKVCacheSpecs.from_specs(
+                    {name: kv_cache_spec[name] for name in group.layer_names}
+                )
+                assert indexer_spec is not None
+                groups[i] = replace(group, kv_cache_spec=indexer_spec)
         transfer_config = vllm_config.kv_transfer_config
         if transfer_config is None or not transfer_config.has_connector("AscendStoreConnector"):
             return groups

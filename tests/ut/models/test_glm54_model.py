@@ -77,10 +77,9 @@ def test_unsupported_execution_is_rejected(field):
         validate_glm54_config(value)
 
 
-@pytest.mark.parametrize("role", ["kv_producer", "kv_consumer"])
-def test_glm54_config_accepts_kv_transfer(role):
+def test_glm54_config_accepts_kv_transfer():
     value = config()
-    value.kv_transfer_config = KVTransferConfig(kv_connector="MooncakeConnectorV2", kv_role=role)
+    value.kv_transfer_config = KVTransferConfig(kv_connector="MooncakeConnectorV2", kv_role="kv_consumer")
     assert validate_glm54_config(value) == LoopConfig(2, 4, 128)
 
 

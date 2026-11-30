@@ -5,9 +5,8 @@ from dataclasses import dataclass, field, replace
 
 from vllm.model_executor.models.utils import extract_layer_index
 from vllm.v1.kv_cache_interface import (
-    HiSparseHotSpec,
-    HiSparseResidentSpec,
     KVCacheConfig,
+    KVCacheGroupRole,
     KVCacheGroupSpec,
     KVCacheTensor,
     UniformTypeKVCacheSpecs,
@@ -37,7 +36,7 @@ def is_glm54_model(config):
 
 def is_glm54_cache_groups(groups):
     """Identify the native GLM-5.4 layout, whose windows can alias MLA slots."""
-    if any(isinstance(group.kv_cache_spec, (HiSparseResidentSpec, HiSparseHotSpec)) for group in groups):
+    if any(group.role is KVCacheGroupRole.HISPARSE_INDEXER for group in groups):
         return False
     return any(
         isinstance(spec, Glm54WindowCacheSpec)
