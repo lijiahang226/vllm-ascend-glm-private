@@ -811,6 +811,7 @@ class NPUPlatform(Platform):
         from vllm_ascend.quantization.methods.kv_cache.turboquant.config import validate_turboquant
 
         validate_turboquant(vllm_config)
+        _normalize_fp8_cache_dtype(vllm_config)
         if vllm_config.cache_config.cache_dtype == "fp8" or vllm_config.attention_config.indexer_kv_dtype == "fp8":
             assert get_current_hardware_profile().supports(HardwareCapability.FP8_ATTENTION)
 
@@ -1019,6 +1020,16 @@ def _configure_minimax_m3_a5_mixed_kv_cache(vllm_config: VllmConfig) -> None:
         ", ".join(gqa_layer_ids),
         cache_config.cache_dtype,
     )
+
+
+def _normalize_fp8_cache_dtype(vllm_config: VllmConfig) -> None:
+    """Use the native one-byte C8 dtype when the device lacks FP8 attention."""
+    if get_current_hardware_profile().supports(HardwareCapability.FP8_ATTENTION):
+        return
+    if vllm_config.cache_config.cache_dtype == "fp8":
+        vllm_config.cache_config.cache_dtype = "int8"
+    if getattr(vllm_config.attention_config, "indexer_kv_dtype", None) == "fp8":
+        vllm_config.attention_config.indexer_kv_dtype = "int8"
 
 
 def _normalize_sleep_backend(model_config) -> None:

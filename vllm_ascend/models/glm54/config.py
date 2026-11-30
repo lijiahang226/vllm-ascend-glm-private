@@ -6,11 +6,9 @@ from dataclasses import dataclass
 import torch
 from transformers import PretrainedConfig
 from vllm.config import CUDAGraphMode
-from vllm.logger import logger
 from vllm.model_executor.models.config import VerifyAndUpdateConfig
 from vllm.transformers_utils.model_arch_config_convertor import ModelArchConfigConvertorBase
 
-from vllm_ascend.device.device_config import AscendDeviceType, get_ascend_device_type
 from vllm_ascend.models.glm54.layout import Glm54Layout, expand_glm54_config, map_quantization_layers
 
 GLM54_TARGET_TYPES = ("glm_loop", "glm_loop_text")
@@ -151,15 +149,6 @@ class Glm54ModelConfig(VerifyAndUpdateConfig):
 
     @staticmethod
     def verify_and_update_config(vllm_config):
-        if get_ascend_device_type() == AscendDeviceType.A3:
-            # A3 CANN has no FP8 tensor creation path. Use the equivalent
-            # one-byte INT8 C8 layout while preserving the user-facing FP8
-            # selection and raw-byte PD transfer.
-            if vllm_config.cache_config.cache_dtype == "fp8":
-                vllm_config.cache_config.cache_dtype = "int8"
-                logger.warning_once("GLM-5.4 maps FP8 KV cache to the native A3 INT8 C8 layout.")
-            if getattr(vllm_config.attention_config, "indexer_kv_dtype", None) == "fp8":
-                vllm_config.attention_config.indexer_kv_dtype = "int8"
         validate_glm54_config(vllm_config)
 
 

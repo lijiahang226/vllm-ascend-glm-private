@@ -25,6 +25,7 @@ from vllm_ascend.platform import (
     NPUPlatform,
     _install_device_id_narrowing,
     _narrow_visible_devices_to_device_ids,
+    _normalize_fp8_cache_dtype,
     _normalize_sleep_backend,
     _setup_compile_backend,
     _validate_deepseek_v4_tp_config,
@@ -435,6 +436,25 @@ def test_setup_compile_backend_disables_static_kernel_flags_without_cudagraph():
     assert ascend_cfg["enable_npugraph_ex"] is False
     assert ascend_cfg["enable_static_kernel"] is False
     assert ascend_cfg["enable_super_kernel"] is False
+
+
+@pytest.mark.parametrize(
+    ("device_type", "expected"),
+    [(AscendDeviceType.A3, "int8"), (AscendDeviceType.A5, "fp8")],
+)
+def test_normalize_fp8_cache_dtype_uses_hardware_native_c8_layout(device_type, expected):
+    vllm_config = SimpleNamespace(
+        cache_config=SimpleNamespace(cache_dtype="fp8"),
+        attention_config=SimpleNamespace(indexer_kv_dtype="fp8"),
+    )
+    with patch(
+        "vllm_ascend.platform.get_current_hardware_profile",
+        return_value=get_hardware_profile(device_type),
+    ):
+        _normalize_fp8_cache_dtype(vllm_config)
+
+    assert vllm_config.cache_config.cache_dtype == expected
+    assert vllm_config.attention_config.indexer_kv_dtype == expected
 
 
 @pytest.mark.parametrize("use_custom_path", [True, False])
