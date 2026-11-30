@@ -49,6 +49,7 @@ def _state(model, kvpp_is_dummy_run=False):
 
     state = default.AscendModelState.__new__(default.AscendModelState)
     state.model = model
+    state.rope_state = None
     state.kvpp_is_dummy_run = kvpp_is_dummy_run
     return state
 

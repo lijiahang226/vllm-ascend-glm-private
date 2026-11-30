@@ -43,6 +43,7 @@ def state(monkeypatch, request):
         self.vllm_config = config
         self.model = model
         self.max_num_reqs = 4
+        self.rope_state = None
 
     monkeypatch.setattr(AscendModelState, "__init__", init)
     monkeypatch.setattr(DefaultModelState, "prepare_inputs", lambda *args: {})
