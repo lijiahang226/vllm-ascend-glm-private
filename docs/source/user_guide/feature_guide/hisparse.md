@@ -89,6 +89,12 @@ For a `MultiConnector` configuration, put `transfer_backend` in the
 `HiSparseConnector` child's extra configuration. This setting selects
 the private Host allocator. Omitting it uses native ACL Host-memory registration.
 
+For P/D with MemFabric, put `shared_mode` in the `HiSparseConnector` child's
+`kv_connector_extra_config`. It defaults to `true` (SHARED). Set it to
+`false` to use LOCAL with giant pages for a single-rank Decode Host pool.
+Reserve static huge pages on the Decode host before starting the service.
+Multi-rank Host pools use SHARED.
+
 ### Combining HiSparse with AscendStore
 
 AscendStore saves and restores Host Source and NPU Indexer pages. HiSparse

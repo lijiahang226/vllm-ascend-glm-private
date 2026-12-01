@@ -225,15 +225,16 @@ def shared_offload_sdk(monkeypatch):
     return sdk, group, configs, allocations, dva_queries
 
 
-def test_single_rank_memfabric_offload_uses_local_giant_pages(shared_offload_sdk):
+@pytest.mark.parametrize("options, scene", [({}, "shared"), ({"shared_mode": False}, "local")])
+def test_single_rank_memfabric_offload_scene(shared_offload_sdk, options, scene):
     sdk, _, configs, allocations, dva_queries = shared_offload_sdk
-    region = host_pool.MemFabricSharedHostRegion([4096])
+    region = host_pool.MemFabricSharedHostRegion([4096], **options)
 
     assert allocations == [1024**3]
     (config,) = configs
-    assert config.scene == "local"
-    assert config.flags == sdk.OFFLOAD_FLAG_GIANT_PAGE
-    assert not hasattr(config, "store_url")
+    assert config.scene == scene
+    assert getattr(config, "flags", 0) == (sdk.OFFLOAD_FLAG_GIANT_PAGE if scene == "local" else 0)
+    assert hasattr(config, "store_url") is (scene == "shared")
     assert (config.world_size, config.rank_id) == (1, 0)
     assert config.alloc_size == config.reserve_size == allocations[0]
     assert dva_queries == [0]
@@ -242,9 +243,9 @@ def test_single_rank_memfabric_offload_uses_local_giant_pages(shared_offload_sdk
 
 def test_shared_offload_contributes_once_and_exposes_real_zero_copy_views(shared_offload_sdk):
     _, group, configs, allocations, dva_queries = shared_offload_sdk
-    leader = host_pool.MemFabricSharedHostRegion([32, 64], group=group)
+    leader = host_pool.MemFabricSharedHostRegion([32, 64], group=group, shared_mode=False)
     group.rank_in_group = 1
-    follower = host_pool.MemFabricSharedHostRegion([32, 64], group=group)
+    follower = host_pool.MemFabricSharedHostRegion([32, 64], group=group, shared_mode=False)
     assert allocations == [1024**3]
     assert [config.alloc_size for config in configs] == [1024**3, 0]
     assert all(not getattr(config, "flags", 0) for config in configs)
