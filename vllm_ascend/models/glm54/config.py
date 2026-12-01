@@ -179,8 +179,8 @@ def validate_glm54_config(vllm_config):
         connector = getattr(transfer, "kv_connector", None)
         if connector not in ("MooncakePullConnector", "MooncakeConnectorV2"):
             raise ValueError("GLM-5.4 PD requires MooncakePullConnector or MooncakeConnectorV2")
-        if cache_dtype not in ("auto", "bfloat16", "int8"):
-            raise ValueError("GLM-5.4 PD supports BF16 and INT8 KV cache")
+        if cache_dtype not in ("auto", "bfloat16", "fp8", "int8"):
+            raise ValueError("GLM-5.4 PD supports BF16, FP8 and INT8 KV cache")
         if (
             cache_dtype == "int8"
             and connector == "MooncakeConnectorV2"

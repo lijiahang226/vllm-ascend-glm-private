@@ -103,17 +103,13 @@ def test_mooncake_pd_connectors_are_accepted(connector, use_layerwise, cache_dty
     assert validate_glm54_config(value) == LoopConfig(2, 4, 128)
 
 
-@pytest.mark.parametrize(
-    ("cache_dtype", "use_layerwise", "message"),
-    [("fp8", False, "PD supports BF16 and INT8 KV cache"), ("int8", True, "requires Mooncake pull mode")],
-)
-def test_mooncake_v2_pd_rejects_unsupported_cache(cache_dtype, use_layerwise, message):
+def test_mooncake_v2_pd_rejects_layerwise_int8():
     value = config()
     value.kv_transfer_config = SimpleNamespace(
-        kv_connector="MooncakeConnectorV2", kv_connector_extra_config={"use_layerwise": use_layerwise}
+        kv_connector="MooncakeConnectorV2", kv_connector_extra_config={"use_layerwise": True}
     )
-    value.cache_config.cache_dtype = cache_dtype
-    with pytest.raises(ValueError, match=message):
+    value.cache_config.cache_dtype = "int8"
+    with pytest.raises(ValueError, match="requires Mooncake pull mode"):
         validate_glm54_config(value)
 
 
@@ -147,7 +143,7 @@ def test_decode_graph_with_mtp_and_c8_cache_is_accepted(dp_size, cache_dtype, en
 
 
 @pytest.mark.parametrize("connector", ["MooncakePullConnector", "MooncakeConnectorV2"])
-@pytest.mark.parametrize("cache_dtype", ["auto", "bfloat16", "int8"])
+@pytest.mark.parametrize("cache_dtype", ["auto", "bfloat16", "fp8", "int8"])
 @pytest.mark.parametrize(("producer", "consumer"), [(True, False), (False, True)])
 def test_pd_accepts_mooncake_and_c8_cache_dtypes(connector, cache_dtype, producer, consumer):
     value = config()
@@ -157,6 +153,19 @@ def test_pd_accepts_mooncake_and_c8_cache_dtypes(connector, cache_dtype, produce
         kv_connector_extra_config={"use_layerwise": False},
         is_kv_producer=producer,
         is_kv_consumer=consumer,
+    )
+
+    assert validate_glm54_config(value) == LoopConfig(2, 4, 128)
+
+
+def test_pd_accepts_a5_fp8_layerwise_v2():
+    value = config()
+    value.cache_config.cache_dtype = "fp8"
+    value.kv_transfer_config = SimpleNamespace(
+        kv_connector="MooncakeConnectorV2",
+        kv_connector_extra_config={"use_layerwise": True},
+        is_kv_producer=True,
+        is_kv_consumer=False,
     )
 
     assert validate_glm54_config(value) == LoopConfig(2, 4, 128)
