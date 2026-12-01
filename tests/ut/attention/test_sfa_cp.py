@@ -74,7 +74,7 @@ def test_k31_prolog_v3_route_preserves_other_backends(impl_cls, is_kimi_k31, pcp
         impl.dcp_group = object()
     quant_cls = AscendW8A8MXFP8DynamicLinearMethod
     impl.fused_qkv_a_proj = SimpleNamespace(quant_method=SimpleNamespace(quant_method=quant_cls.__new__(quant_cls)))
-    impl.q_proj = SimpleNamespace(_chunk_size=0)
+    impl.q_proj = SimpleNamespace(_chunk_size=0, quant_method=impl.fused_qkv_a_proj.quant_method)
     impl.q_a_layernorm = object()
     impl.kv_a_layernorm = object()
     impl.qk_rope_head_dim = 64
@@ -1777,7 +1777,7 @@ def test_sfa_pcp_keeps_prolog_v3_enabled(is_kv_consumer, sfa_c8, quantized_index
     impl.is_pcp_decode_sharded = False
     quant_cls = AscendW8A8DynamicLinearMethod
     impl.fused_qkv_a_proj = SimpleNamespace(quant_method=SimpleNamespace(quant_method=quant_cls.__new__(quant_cls)))
-    impl.q_proj = SimpleNamespace(_chunk_size=0)
+    impl.q_proj = SimpleNamespace(_chunk_size=0, quant_method=impl.fused_qkv_a_proj.quant_method)
     impl.q_a_layernorm = object()
     impl.kv_a_layernorm = object()
     impl.qk_rope_head_dim = 64

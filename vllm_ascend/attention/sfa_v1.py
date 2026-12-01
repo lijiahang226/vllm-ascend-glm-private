@@ -61,7 +61,6 @@ from vllm_ascend.attention.utils import (
     get_tq_fused_slot_bytes,
     get_tq_packed_bytes,
     has_requests_to_run_as_prefill,
-    is_glm_loop_sfa,
     maybe_save_kv_layer_to_connector,
     notify_kv_cache_written,
     sfa_uses_model_rope,
@@ -911,7 +910,6 @@ class AscendSFAImpl(MLAAttentionImpl):
     supports_pcp: ClassVar[bool] = True
     o_proj_full_pools: ClassVar[dict[Any, torch.Tensor]] = {}
     o_proj_weight_switch_pool_key = "sfa_pcp_o_proj"
-    force_native_preprocess: bool = False
     has_kv_reuse_cache: bool = False
     kv_reuse_prolog_weight_uk: torch.Tensor | None = None
     position_rope: tuple[torch.Tensor, torch.Tensor] | None = None
@@ -989,7 +987,6 @@ class AscendSFAImpl(MLAAttentionImpl):
         self.layer_name = kwargs.get("layer_name")
         hf_config = self.vllm_config.model_config.hf_config
         hf_text_config = getattr(self.vllm_config.model_config, "hf_text_config", None)
-        self.force_native_preprocess = is_glm_loop_sfa(hf_text_config)
         self.is_kimi_k31 = hf_config.model_type == "kimi_k31" or getattr(type(hf_config), "is_kimi_k31", False)
         self._decode_o_proj_out = (
             self.is_kimi_k31
@@ -1171,6 +1168,8 @@ class AscendSFAImpl(MLAAttentionImpl):
             dispose_layer(self.kv_b_proj)
         self.preprocess_type = self._resolve_preprocess_type(act_dtype)
 
+        if self.has_kv_reuse_cache and self.preprocess_type == PreprocessType.PROLOG_V3:
+            self.kv_reuse_prolog_weight_uk = self.W_UK_T
         if self.preprocess_type == PreprocessType.NATIVE:
             if self.has_kv_reuse_cache:
                 self._prepare_kv_reuse_prolog()
@@ -1217,7 +1216,10 @@ class AscendSFAImpl(MLAAttentionImpl):
 
     @staticmethod
     def _get_layer_quant_method(layer: torch.nn.Module | None):
-        return getattr(getattr(layer, "quant_method", None), "quant_method", None)
+        method = getattr(getattr(layer, "quant_method", None), "quant_method", None)
+        if isinstance(method, AscendFp8BlockLinearMethod) and method.use_mxfp8:
+            return method.mxfp8_method
+        return method
 
     def _prepare_kv_reuse_prolog(self) -> None:
         self.kv_reuse_prolog_weight_uk = None
@@ -1232,8 +1234,6 @@ class AscendSFAImpl(MLAAttentionImpl):
             return
         for layer in (self.fused_qkv_a_proj, self.q_proj):
             method = self._get_layer_quant_method(layer)
-            if isinstance(method, AscendFp8BlockLinearMethod) and method.use_mxfp8:
-                method = method.mxfp8_method
             if type(method) is not AscendW8A8MXFP8DynamicLinearMethod:
                 return
 
@@ -1252,8 +1252,6 @@ class AscendSFAImpl(MLAAttentionImpl):
 
     def _fused_preprocess_type(self) -> PreprocessType | None:
         """Return the enabled fused preprocess type, or None if it cannot run."""
-        if self.force_native_preprocess:
-            return None
         quant_method = self._get_layer_quant_method(self.fused_qkv_a_proj)
         qt = type(quant_method) if quant_method is not None else None
 
@@ -1306,6 +1304,11 @@ class AscendSFAImpl(MLAAttentionImpl):
         quant_method = self._get_layer_quant_method(self.fused_qkv_a_proj)
         qt = type(quant_method) if quant_method is not None else None
         if pp_type is PreprocessType.PROLOG_V3:
+            if (
+                qt in (AscendW8A8DynamicLinearMethod, AscendW8A8MXFP8DynamicLinearMethod)
+                and type(self._get_layer_quant_method(self.q_proj)) is not qt
+            ):
+                reasons.append("PROLOG_V3 requires matching quantization for Q/KV projections.")
             # Prolog's indexer query can carry quantization scales independently
             # of the MLA weight type. Preserve the native query for an
             # unquantized indexer, including layers that later toggle skip_topk.
@@ -1362,14 +1365,16 @@ class AscendSFAImpl(MLAAttentionImpl):
             self.fused_qkv_a_proj.weight.data = self.fused_qkv_a_proj.weight.data.T
 
         fused_weight = self.fused_qkv_a_proj.weight.data
-        if keep_native or (
-            qt is AscendW8A8DynamicLinearMethod and self.enable_sparse_sfa_c8 and self.c8_cache_dtype == torch.int8
+        if (
+            keep_native
+            or qt is AscendW8A8MXFP8DynamicLinearMethod
+            or (qt is AscendW8A8DynamicLinearMethod and self.enable_sparse_sfa_c8 and self.c8_cache_dtype == torch.int8)
         ):
             # Native matmuls can retain NZ weights. Slice the logical ND matrix for Prolog.
             fused_weight = torch_npu.npu_format_cast(fused_weight, ACL_FORMAT_FRACTAL_ND)
         weight_dq = fused_weight[..., : self.q_lora_rank].contiguous()
         weight_dkv_kr = fused_weight[..., self.q_lora_rank :].contiguous()
-        if keep_native:
+        if keep_native or qt is AscendW8A8MXFP8DynamicLinearMethod:
             weight_uq_qr = torch_npu.npu_format_cast(self.q_proj.weight.data, ACL_FORMAT_FRACTAL_ND)
         elif qt is not None:
             weight_uq_qr = self.q_proj.weight.data.contiguous()
