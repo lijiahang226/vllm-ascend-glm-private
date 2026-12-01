@@ -87,11 +87,13 @@ def test_window_spec_accepts_core_mla_spec():
 
 
 @pytest.mark.parametrize(("resident_prefill", "kernel_view"), [(True, True), (False, False)])
+@pytest.mark.parametrize(("pcp_enabled", "actual_tokens"), [(False, 2), (True, 2), (True, 0)])
 def test_hisparse_fp8_loop_uses_resolved_history_and_its_own_window(
-    monkeypatch, attention_update, resident_prefill, kernel_view
+    monkeypatch, attention_update, resident_prefill, kernel_view, pcp_enabled, actual_tokens
 ):
     impl = AscendHiSparseImpl.__new__(AscendHiSparseImpl)
-    impl.pcp_enabled = False
+    impl.pcp_enabled = pcp_enabled
+    impl.is_pcp_decode_sharded = True
     impl.enable_sparse_sfa_c8 = True
     impl.c8_cache_dtype = torch.float8_e4m3fn
     impl.enable_sparse_sfa_turboquant = False
@@ -100,7 +102,7 @@ def test_hisparse_fp8_loop_uses_resolved_history_and_its_own_window(
     indices = torch.tensor([[1], [0]], dtype=torch.int32)
     retained = torch.tensor([[129]], dtype=torch.int32)
     impl.topk_indices_buffer = indices
-    impl._loop_decode_kv = (history, retained)
+    impl._loop_decode_kv = (history, retained) if actual_tokens else None
     impl.hisparse_cache = Mock()
     impl.hisparse_cache.runtime.cache_ops.attention_capacity = 256
     impl._stage_prefill_topk = Mock(return_value=(history, retained))
@@ -137,13 +139,21 @@ def test_hisparse_fp8_loop_uses_resolved_history_and_its_own_window(
     assert cache.get_attn_backend().get_builder_cls() is loop_module.AscendSFAMetadataBuilder
     table = torch.tensor([[0], [1]], dtype=torch.int32)
     local = SimpleNamespace(slot_mapping=torch.tensor([1, 130]), block_table=table)
+    local.pcp_slot_mapping = torch.tensor([1, 130, -1, 133] if actual_tokens else [-1, -1, 130, 133])
+    gather = Mock(side_effect=lambda payload, dim: torch.cat((payload, payload ^ 1), dim=dim))
+    monkeypatch.setattr(loop_module, "get_pcp_group", lambda: SimpleNamespace(all_gather=gather))
     monkeypatch.setattr(loop_module, "get_forward_context", lambda: SimpleNamespace(attn_metadata={"loop": local}))
     scatter = Mock()
     monkeypatch.setattr(loop_module.cache_ops, "scatter_packed_kv", scatter)
     metadata = SimpleNamespace(
-        num_actual_tokens=2,
-        num_decode_tokens=1,
-        query_start_loc=torch.tensor([0, 1, 2]),
+        num_actual_tokens=actual_tokens,
+        num_input_tokens=2,
+        num_decode_tokens=int(bool(actual_tokens)),
+        num_prefills=int(bool(actual_tokens)),
+        pcp_has_global_prefill=pcp_enabled,
+        uses_pcp_sharded_layout=pcp_enabled,
+        positions=torch.tensor([5, 7]),
+        query_start_loc=torch.tensor([0, 1, 2]) if actual_tokens else torch.zeros(3, dtype=torch.long),
         cum_query_lens=torch.tensor([1, 2]),
         seq_lens=torch.tensor([2, 3]),
         req_id_per_token=torch.tensor([0, 1]),
@@ -157,7 +167,8 @@ def test_hisparse_fp8_loop_uses_resolved_history_and_its_own_window(
             torch.testing.assert_close(topk, retained)
             return query * 2, torch.zeros_like(query[..., 0], dtype=torch.float32)
         assert bank.data_ptr() == window.data_ptr()
-        torch.testing.assert_close(topk[:, :4], torch.tensor([[1, 0, -1, -1], [130, 129, 128, -1]], dtype=torch.int32))
+        window_rows = [[5, 4, 3, 2], [135, 134, 133, 132]] if pcp_enabled else [[1, 0, -1, -1], [130, 129, 128, -1]]
+        torch.testing.assert_close(topk[:, :4], torch.tensor(window_rows, dtype=torch.int32))
         return query * 4, torch.zeros_like(query[..., 0], dtype=torch.float32)
 
     impl._c8_physical_attention = Mock(side_effect=run_bank)
@@ -166,11 +177,24 @@ def test_hisparse_fp8_loop_uses_resolved_history_and_its_own_window(
 
     assert impl._loop_decode_kv is None
     impl.hisparse_cache.swap_in.assert_not_called()
-    assert impl._stage_prefill_topk.call_count == int(not resident_prefill)
-    assert impl._c8_physical_attention.call_args_list[0].kwargs["indices_are_mapped"]
+    if actual_tokens:
+        assert impl._stage_prefill_topk.call_count == int(not resident_prefill)
+        assert impl._c8_physical_attention.call_args_list[0].kwargs["indices_are_mapped"]
+    else:
+        impl._stage_prefill_topk.assert_not_called()
+        impl._c8_physical_attention.assert_not_called()
     assert scatter.call_args.args[2].data_ptr() == window.data_ptr()
-    assert scatter.call_args.args[0].shape == (2, 656)
-    torch.testing.assert_close(output, torch.full_like(output, 3))
+    payload, _, _, slots = scatter.call_args.args
+    if pcp_enabled:
+        gather.assert_called_once()
+        torch.testing.assert_close(payload[:2], gather.call_args.args[0])
+        torch.testing.assert_close(payload[2:], payload[:2] ^ 1)
+        torch.testing.assert_close(slots, local.pcp_slot_mapping)
+    else:
+        gather.assert_not_called()
+        assert payload.shape == (2, 656)
+        torch.testing.assert_close(slots, local.slot_mapping)
+    torch.testing.assert_close(output, torch.full_like(output, 3 if actual_tokens else 0))
 
 
 def test_hisparse_loop1_retains_exact_decode_view_and_indices():

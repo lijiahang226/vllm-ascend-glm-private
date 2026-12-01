@@ -5,6 +5,7 @@ from copy import copy
 
 import torch
 from torch import nn
+from vllm.distributed import get_pcp_group
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.models.utils import extract_layer_index
 
@@ -202,8 +203,11 @@ def _c8_hisparse_loop_attention(impl, q_latent, q_rope, logical, metadata, windo
 
     assert metadata.req_id_per_token is not None
     requests = metadata.req_id_per_token[:num_tokens].long()
-    query_ends = metadata.query_start_loc[requests + 1]
-    positions = metadata.seq_lens[requests] - query_ends + torch.arange(num_tokens, device=q_latent.device)
+    if metadata.uses_pcp_sharded_layout:
+        positions = metadata.positions[:num_tokens]
+    else:
+        query_ends = metadata.query_start_loc[requests + 1]
+        positions = metadata.seq_lens[requests] - query_ends + torch.arange(num_tokens, device=q_latent.device)
     ages = torch.arange((window + 127) // 128 * 128, device=q_latent.device)
     positions = positions[:, None] - ages
     safe = positions.clamp_min(0)
@@ -395,11 +399,9 @@ class LoopKVCache(AscendMLAAttention):
         self.kv_cache = torch.tensor([])
         self.hisparse_cache = None
         if isinstance(source.impl, AscendHiSparseImpl) and (
-            not source.impl.enable_sparse_sfa_c8
-            or source.impl.pcp_enabled
-            or not vllm_config.model_config.enforce_eager
+            not source.impl.enable_sparse_sfa_c8 or not vllm_config.model_config.enforce_eager
         ):
-            raise ValueError("GLM-5.4 HiSparse loop attention requires C8 KV, PCP=1 and eager execution")
+            raise ValueError("GLM-5.4 HiSparse loop attention requires C8 KV and eager execution")
         source.impl.has_kv_reuse_cache = True
         self.impl = LoopAttentionImpl(self)
         self.window = window
@@ -521,6 +523,10 @@ class LoopKVCache(AscendMLAAttention):
             q_c, kv = impl._project_native_qkv(hidden_states[:input_tokens])
             rope, latent, scales = AscendSFAImpl._exec_kv_local(impl, kv, cos, sin, local_cache, slots, local_metadata)
             payload = pack_c8_components(latent.contiguous(), rope.contiguous(), scales.contiguous())
+            if gather_kv:
+                # PCP slots already mark padding and duplicate decode rows with -1.
+                payload = get_pcp_group().all_gather(payload, dim=0)
+                slots = slots[: payload.shape[0]]
             cache_ops.scatter_packed_kv(payload, payload[:, :0], packed_window.view(torch.uint8), slots)
             q_latent, q_rope = impl._finish_native_qkv(
                 q_c, (rope, latent, scales), cos, sin, local_cache, slots, local_metadata, notify_hooks=False
