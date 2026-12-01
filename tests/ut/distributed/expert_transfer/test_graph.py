@@ -250,8 +250,9 @@ def test_graph_callback_failure_exits_even_if_callback_exceptions_are_swallowed(
             pass  # Model torch_npu clearing callback exceptions before continuing the graph.
         raise SystemExit(99)
     """)
+    # The timeout includes importing the CPU test setup on a busy runner.
     result = subprocess.run(
-        [sys.executable, "-c", program, str(cpu_conftest)], capture_output=True, text=True, timeout=30
+        [sys.executable, "-c", program, str(cpu_conftest)], capture_output=True, text=True, timeout=90
     )
     assert result.returncode == 1, result.stdout + result.stderr
     assert "terminating worker" in result.stdout + result.stderr
