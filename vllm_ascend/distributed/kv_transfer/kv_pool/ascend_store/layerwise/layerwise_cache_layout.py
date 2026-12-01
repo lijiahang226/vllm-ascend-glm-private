@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Collection, Mapping
 from copy import copy
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from math import lcm
 from typing import Any
 
@@ -27,6 +27,17 @@ SpecReuseRules = Mapping[type[KVCacheSpec], bool | Callable[[KVCacheSpec], bool]
 
 
 @dataclass(frozen=True)
+class ModelReusePolicy:
+    spec_rules: SpecReuseRules
+    # Keep entries sharing the same native tensor and byte range in one slot.
+    preserve_native_cache_entry_bindings: bool = False
+    # Cache entry name -> names of KV entries it reads from other layers.
+    resolve_source_kv_entry_dependencies: (
+        Callable[[Mapping[str, KVCacheSpec], Mapping[str, int]], dict[str, tuple[str, ...]]] | None
+    ) = None
+
+
+@dataclass(frozen=True)
 class LayerwiseReuseLayout:
     layers: tuple[int, ...]
     cache_layer_indices: dict[str, int]
@@ -42,6 +53,8 @@ class LayerwiseReuseLayout:
     num_prefetch_layers: int
     reused_cache_names: frozenset[str]
     draft_entry_names: frozenset[str]
+    # Only readers whose source will have been overwritten need a transfer.
+    restore_entries: dict[int, tuple[str, ...]] = field(default_factory=dict)
 
     @property
     def has_layer_reuse(self) -> bool:
