@@ -25,7 +25,7 @@ from vllm_ascend.attention.utils import SFA_QSFA_TILE_SIZE, get_cann_sfa_lse_op,
 from vllm_ascend.device.device_config import AscendDeviceType, get_ascend_device_type
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.hisparse import cache_ops
-from vllm_ascend.hisparse.c8 import C8_ROW_BYTES, pack_c8_components
+from vllm_ascend.hisparse.c8 import C8_ROW_BYTES, c8_storage_view, map_c8_physical_indices, pack_c8_components
 from vllm_ascend.models.glm54.cache_config import Glm54WindowCacheSpec
 
 
@@ -172,7 +172,9 @@ def _cann_window_state(q_latent, q_rope, cache, block_table, query_ends, seq_len
     return output.masked_fill(padding[:, None, None], 0), lse.masked_fill(padding[:, None], -torch.inf)
 
 
-def _c8_hisparse_loop_attention(impl, q_latent, q_rope, logical, metadata, window_cache, window_table, window):
+def _c8_hisparse_loop_attention(
+    impl, q_latent, q_rope, logical, metadata, window_cache, window_table, window, *, use_tilelang=False
+):
     states = []
     num_tokens = q_latent.shape[0]
     num_decode = min(metadata.num_decode_tokens, num_tokens)
@@ -181,13 +183,35 @@ def _c8_hisparse_loop_attention(impl, q_latent, q_rope, logical, metadata, windo
             raise RuntimeError("GLM-5.4 Loop2 requires Loop1's physical decode rows")
         packed, physical = impl._loop_decode_kv
         impl._loop_decode_kv = None
+        indices_are_mapped = impl.hisparse_cache.runtime.cache_ops.attention_capacity > 0
+        if use_tilelang and num_decode == num_tokens:
+            from vllm_ascend.ops.tilelang.two_bank_mla import two_bank_mla_tilelang
+
+            history, block, stride, capacity = c8_storage_view(packed)
+            if not indices_are_mapped:
+                physical = map_c8_physical_indices(physical, block, stride, capacity)
+            return two_bank_mla_tilelang(
+                q_latent,
+                q_rope,
+                (history.unsqueeze(1),),
+                (window_cache.unsqueeze(2),),
+                physical[:num_decode],
+                window_table,
+                metadata.query_start_loc,
+                metadata.seq_lens,
+                window,
+                impl.scale,
+                quant_block_size=impl.sfa_qsfa_tile_size,
+                query_positions=metadata.positions[:num_tokens] if metadata.uses_pcp_sharded_layout else None,
+                physical_history=True,
+            )
         states.append(
             impl._c8_physical_attention(
                 q_latent[:num_decode],
                 q_rope[:num_decode],
                 packed,
                 physical[:num_decode],
-                indices_are_mapped=impl.hisparse_cache.runtime.cache_ops.attention_capacity > 0,
+                indices_are_mapped=indices_are_mapped,
                 return_lse=True,
             )
         )
@@ -572,6 +596,15 @@ class LoopKVCache(AscendMLAAttention):
         first_indices = indices[:num_tokens]
         quant_block_size = impl.sfa_qsfa_tile_size if impl.uses_packed_sfa_main_cache else None
         if hisparse:
+            use_tilelang = (
+                metadata.num_decode_tokens == num_tokens
+                and metadata.num_prefills == 0
+                and not metadata.pcp_has_global_prefill
+                and self._use_fused_attention(metadata, q_latent, q_rope)
+                and impl.c8_cache_dtype == torch.float8_e4m3fn
+                and impl.vllm_config.attention_config.indexer_kv_dtype == "fp8"
+                and get_ascend_device_type() == AscendDeviceType.A5
+            )
             latent_output = _c8_hisparse_loop_attention(
                 impl,
                 q_latent,
@@ -581,6 +614,7 @@ class LoopKVCache(AscendMLAAttention):
                 local_cache[0],
                 local_metadata.block_table,
                 self.window,
+                use_tilelang=use_tilelang,
             )
         elif isinstance(impl, AscendSFADCPImpl):
             latent_output = self._attend_dcp(impl, q_latent, q_rope, main_cache, metadata, local_metadata)

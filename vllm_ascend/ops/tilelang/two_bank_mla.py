@@ -70,6 +70,7 @@ def two_bank_mla_tilelang(
     *,
     quant_block_size: int | None = None,
     query_positions: torch.Tensor | None = None,
+    physical_history: bool = False,
 ) -> torch.Tensor:
     """Attend jointly to indexed global KV and causal window KV on Ascend 950.
 
@@ -85,6 +86,8 @@ def two_bank_mla_tilelang(
     ends at the actual token count, and seq_lens includes this step's queries.
     Rows beyond the final start offset or with zero seq_lens produce zero output.
     query_positions supplies live absolute positions for PCP's noncontiguous queries.
+    With physical_history, each history page is one packed FP8 row and
+    first_indices address those rows directly. Only the window uses a page table.
     """
     if type(window) is not int or window <= 0:
         raise ValueError("window must be a positive integer")
@@ -103,16 +106,22 @@ def two_bank_mla_tilelang(
     packed = len(first_cache) == 1 or len(local_cache) == 1
     if packed and (type(quant_block_size) is not int or quant_block_size <= 0 or latent_dim % quant_block_size):
         raise ValueError("C8 quant_block_size must be a positive divisor of latent_dim")
-    page_size = first_cache[0].shape[1] if first_cache[0].ndim == 4 else 0
+    if physical_history and any(
+        len(bank) != 1 or bank[0].dtype != torch.float8_e4m3fn for bank in (first_cache, local_cache)
+    ):
+        raise ValueError("Physical history requires two packed FP8 banks")
+    paged = local_cache[0] if physical_history else first_cache[0]
+    page_size = paged.shape[1] if paged.ndim == 4 else 0
     if page_size <= 0:
         raise ValueError("KV caches must have a positive page size")
-    for bank in (first_cache, local_cache):
+    history_page_size = 1 if physical_history else page_size
+    for bank, bank_page_size in ((first_cache, history_page_size), (local_cache, page_size)):
         if any(component.ndim != 4 for component in bank):
             raise ValueError("KV caches must have shape [pages, page_size, 1, channels]")
         pages = bank[0].shape[0]
         if len(bank) == 1:
             row_bytes = latent_dim + 2 * rope_dim + 4 * (latent_dim // quant_block_size)
-            if bank[0].shape != (pages, page_size, 1, row_bytes) or bank[0].dtype not in (
+            if bank[0].shape != (pages, bank_page_size, 1, row_bytes) or bank[0].dtype not in (
                 torch.float8_e4m3fn,
                 torch.int8,
             ):
@@ -184,7 +193,8 @@ def two_bank_mla_tilelang(
     positions = query_positions if explicit_positions else seq_lens[:1]
     position_dtype = str(positions.dtype).removeprefix("torch.")
     if (
-        tokens >= MAX_ACTIVE_BLOCKS
+        not physical_history
+        and tokens >= MAX_ACTIVE_BLOCKS
         and heads == REUSE_HEAD_TILE
         and (latent_dim, rope_dim) == COMPENSATED_GEOMETRY
         and topk == DIRECT_FP8_TOPK
@@ -328,6 +338,7 @@ def two_bank_mla_tilelang(
             prepared_metadata=bool(extra_metadata),
             explicit_positions=explicit_positions,
             position_dtype=position_dtype,
+            physical_history=physical_history,
         )
         kernel(
             q_latent,

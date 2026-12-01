@@ -279,6 +279,51 @@ def test_hisparse_graph_masks_window_rows_using_live_query_end(attention_update,
     assert torch.all(second[1] == 0)
 
 
+@pytest.mark.parametrize("indices_are_mapped", [False, True])
+def test_hisparse_tilelang_decode_reuses_physical_history(monkeypatch, indices_are_mapped):
+    backing = torch.zeros((2, 2, 128, 656), dtype=torch.uint8).view(torch.float8_e4m3fn)
+    history, window = backing[:, 1], backing[:, 0]
+    virtual = torch.tensor([[128, -1, 0, 128], [-1, -1, -1, -1]], dtype=torch.int32)
+    physical = torch.tensor([[256, -1, 0, 256], [-1, -1, -1, -1]], dtype=torch.int32)
+    table = torch.tensor([[0, 1]], dtype=torch.int32)
+    query = torch.ones((2, 1, 512), dtype=torch.bfloat16)
+    rope = query[..., :64]
+    metadata = SimpleNamespace(
+        num_decode_tokens=2,
+        uses_pcp_sharded_layout=True,
+        positions=torch.tensor([3, 0]),
+        query_start_loc=torch.tensor([0, 1]),
+        seq_lens=torch.tensor([4]),
+    )
+    impl = Mock()
+    impl._loop_decode_kv = (history, physical if indices_are_mapped else virtual)
+    impl.hisparse_cache.runtime.cache_ops.attention_capacity = int(indices_are_mapped)
+    impl.sfa_qsfa_tile_size = 128
+    impl.scale = 0.0625
+    fused = Mock(return_value=query)
+    monkeypatch.setattr(tilelang_module, "two_bank_mla_tilelang", fused)
+
+    result = loop_module._c8_hisparse_loop_attention(
+        impl, query, rope, virtual, metadata, window, table, 128, use_tilelang=True
+    )
+
+    assert result is query and impl._loop_decode_kv is None
+    impl._c8_physical_attention.assert_not_called()
+    impl.hisparse_cache.swap_in.assert_not_called()
+    (history_view,), (window_view,), rows = fused.call_args.args[2:5]
+    assert history_view.data_ptr() == history.data_ptr()
+    assert history_view.shape == (384, 1, 1, 656)
+    assert window_view.data_ptr() == window.data_ptr()
+    assert window_view.stride(0) == window.stride(0)
+    torch.testing.assert_close(rows, physical)
+    assert fused.call_args.args[5] is table
+    assert fused.call_args.args[6] is metadata.query_start_loc
+    torch.testing.assert_close(fused.call_args.kwargs["query_positions"], metadata.positions)
+    assert fused.call_args.kwargs["physical_history"]
+    with pytest.raises(ValueError, match="requires an Ascend 950 NPU"):
+        two_bank_mla_tilelang(*fused.call_args.args, **fused.call_args.kwargs)
+
+
 def test_hisparse_loop_requires_c8_kv():
     impl = AscendHiSparseImpl.__new__(AscendHiSparseImpl)
     impl.pcp_enabled = False

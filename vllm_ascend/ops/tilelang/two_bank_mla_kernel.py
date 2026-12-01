@@ -51,6 +51,7 @@ def two_bank_mla_kernel(
     prepared_metadata=False,
     explicit_positions=False,
     position_dtype="int64",
+    physical_history=False,
 ):
     has_packed = any(f != "c16" for f in formats)
     assert not compensated or (pipelined and (latent_dim, rope_dim) == COMPENSATED_GEOMETRY)
@@ -73,6 +74,7 @@ def two_bank_mla_kernel(
     global_channels = packed_bytes if formats[0] != "c16" else latent_dim
     local_channels = packed_bytes if formats[1] != "c16" else latent_dim
     global_dtype = "uint8" if formats[0] != "c16" else dtype
+    global_page_size = 1 if physical_history else page_size
     local_dtype = "uint8" if formats[1] != "c16" else dtype
     strides = tuple(
         tuple(T.dynamic(f"stride_{i}_{j}", "int64") for j in range(rank))
@@ -669,10 +671,13 @@ def two_bank_mla_kernel(
                                         if entry < topk:
                                             if topk > 0:
                                                 logical = Indices[token, entry]
-                                            if logical >= 0 and logical <= pos and logical // page_size < gw:
+                                            if physical_history:
+                                                if pos >= 0:
+                                                    physical = logical
+                                            elif logical >= 0 and logical <= pos and logical // page_size < gw:
                                                 physical = GT[lower, logical // page_size]
                                         pages[row] = physical
-                                        offsets[row] = T.cast(T.max(logical, 0) % page_size, "int32")
+                                        offsets[row] = T.cast(T.max(logical, 0) % global_page_size, "int32")
                                         mask[row] = T.cast(physical >= 0 and physical < gp, "int32")
                             if formats[0] == "c16":
                                 load_dense(Global, GlobalR, pages, offsets, mask, sid, kv_ub, kv_nd, use_dma[0])
@@ -837,8 +842,8 @@ def two_bank_mla_kernel(
         def main(
             Q: T.StridedTensor((tokens, heads, latent_dim), strides[0], dtype),
             QR: T.StridedTensor((tokens, heads, rope_buffer_dim), strides[1], dtype),
-            Global: T.StridedTensor((gp, page_size, 1, global_channels), strides[2], global_dtype),
-            GlobalR: T.StridedTensor((gp, page_size, 1, rope_buffer_dim), strides[3], dtype),
+            Global: T.StridedTensor((gp, global_page_size, 1, global_channels), strides[2], global_dtype),
+            GlobalR: T.StridedTensor((gp, global_page_size, 1, rope_buffer_dim), strides[3], dtype),
             Local: T.StridedTensor((lp, page_size, 1, local_channels), strides[4], local_dtype),
             LocalR: T.StridedTensor((lp, page_size, 1, rope_buffer_dim), strides[5], dtype),
             Indices: T.StridedTensor((tokens, width), strides[6], index_dtypes[0]),
@@ -880,8 +885,8 @@ def two_bank_mla_kernel(
         def main(
             Q: T.StridedTensor((tokens, heads, latent_dim), strides[0], dtype),
             QR: T.StridedTensor((tokens, heads, rope_buffer_dim), strides[1], dtype),
-            Global: T.StridedTensor((gp, page_size, 1, global_channels), strides[2], global_dtype),
-            GlobalR: T.StridedTensor((gp, page_size, 1, rope_buffer_dim), strides[3], dtype),
+            Global: T.StridedTensor((gp, global_page_size, 1, global_channels), strides[2], global_dtype),
+            GlobalR: T.StridedTensor((gp, global_page_size, 1, rope_buffer_dim), strides[3], dtype),
             Local: T.StridedTensor((lp, page_size, 1, local_channels), strides[4], local_dtype),
             LocalR: T.StridedTensor((lp, page_size, 1, rope_buffer_dim), strides[5], dtype),
             Indices: T.StridedTensor((tokens, width), strides[6], index_dtypes[0]),
