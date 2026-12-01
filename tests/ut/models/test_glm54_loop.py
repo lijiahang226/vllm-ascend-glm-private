@@ -87,10 +87,10 @@ def test_window_spec_accepts_core_mla_spec():
     assert cache.hisparse_cache is None
 
 
-@pytest.mark.parametrize(("resident_prefill", "kernel_view"), [(True, True), (False, False)])
+@pytest.mark.parametrize("kernel_view", [True, False])
 @pytest.mark.parametrize(("pcp_enabled", "actual_tokens"), [(False, 2), (True, 2), (True, 0)])
 def test_hisparse_fp8_loop_uses_resolved_history_and_its_own_window(
-    monkeypatch, attention_update, resident_prefill, kernel_view, pcp_enabled, actual_tokens
+    monkeypatch, kernel_view, pcp_enabled, actual_tokens
 ):
     impl = AscendHiSparseImpl.__new__(AscendHiSparseImpl)
     impl.pcp_enabled = pcp_enabled
@@ -98,6 +98,7 @@ def test_hisparse_fp8_loop_uses_resolved_history_and_its_own_window(
     impl.enable_sparse_sfa_c8 = True
     impl.c8_cache_dtype = torch.float8_e4m3fn
     impl.enable_sparse_sfa_turboquant = False
+    impl.scale = 0.0625
     impl.sfa_qsfa_tile_size = 128
     history = torch.zeros(2, 128, 656, dtype=torch.uint8).view(torch.float8_e4m3fn)
     indices = torch.tensor([[1], [0]], dtype=torch.int32)
@@ -109,9 +110,7 @@ def test_hisparse_fp8_loop_uses_resolved_history_and_its_own_window(
     impl._stage_prefill_topk = Mock(return_value=(history, retained))
     q_latent = torch.ones(2, 1, 512, dtype=torch.bfloat16)
     q_rope = torch.zeros(2, 1, 64, dtype=torch.bfloat16)
-    impl._try_c8_resident_prefill = Mock(
-        return_value=(q_latent[1:] * 2, torch.zeros(1, 1)) if resident_prefill else None
-    )
+    impl._c8_resident_prefill_view = Mock(return_value=None)
     impl._project_native_qkv = Mock(return_value=(None, None))
     impl._finish_native_qkv = Mock(return_value=(q_latent, q_rope))
     impl._start_o_proj_weight_gather = Mock()
@@ -150,6 +149,7 @@ def test_hisparse_fp8_loop_uses_resolved_history_and_its_own_window(
         num_actual_tokens=actual_tokens,
         num_input_tokens=2,
         num_decode_tokens=int(bool(actual_tokens)),
+        num_decodes=int(bool(actual_tokens)),
         num_prefills=int(bool(actual_tokens)),
         pcp_has_global_prefill=pcp_enabled,
         uses_pcp_sharded_layout=pcp_enabled,
@@ -162,28 +162,20 @@ def test_hisparse_fp8_loop_uses_resolved_history_and_its_own_window(
         sin=q_rope,
     )
 
-    def run_bank(query, rotary, bank, topk, *, return_lse, indices_are_mapped=False):
-        assert return_lse
-        if bank is history:
-            torch.testing.assert_close(topk, retained)
-            return query * 2, torch.zeros_like(query[..., 0], dtype=torch.float32)
-        assert bank.data_ptr() == window.data_ptr()
-        window_rows = [[5, 4, 3, 2], [135, 134, 133, 132]] if pcp_enabled else [[1, 0, -1, -1], [130, 129, 128, -1]]
-        torch.testing.assert_close(topk[:, :4], torch.tensor(window_rows, dtype=torch.int32))
-        return query * 4, torch.zeros_like(query[..., 0], dtype=torch.float32)
-
-    impl._c8_physical_attention = Mock(side_effect=run_bank)
+    fused = Mock(side_effect=lambda query, *args, **kwargs: query * 3)
+    monkeypatch.setattr(tilelang_module, "two_bank_mla_tilelang", fused)
     output = torch.empty_like(q_latent.squeeze(1))
     cache.attend(torch.ones(2, 4), None, metadata, output)
 
     assert impl._loop_decode_kv is None
     impl.hisparse_cache.swap_in.assert_not_called()
     if actual_tokens:
-        assert impl._stage_prefill_topk.call_count == int(not resident_prefill)
-        assert impl._c8_physical_attention.call_args_list[0].kwargs["indices_are_mapped"]
+        impl._stage_prefill_topk.assert_called_once()
+        assert fused.call_count == 2
+        assert all(call.args[3][0].data_ptr() == window.data_ptr() for call in fused.call_args_list)
     else:
         impl._stage_prefill_topk.assert_not_called()
-        impl._c8_physical_attention.assert_not_called()
+        fused.assert_not_called()
     assert scatter.call_args.args[2].data_ptr() == window.data_ptr()
     payload, _, _, slots, valid_rows = scatter.call_args.args
     assert valid_rows is None
@@ -245,40 +237,6 @@ def test_hisparse_loop_accepts_full_decode_only():
         loop_module.LoopKVCache(source, "layers.1.loop", 128, config)
 
 
-@pytest.mark.parametrize("uses_pcp_sharded_layout", [False, True])
-def test_hisparse_graph_masks_window_rows_using_live_query_end(attention_update, uses_pcp_sharded_layout):
-    query = torch.ones(2, 1, 4)
-    window = torch.zeros(2, 128, 656, dtype=torch.uint8)
-    table = torch.tensor([[1, 0], [0, 1]], dtype=torch.int32)
-    logical = torch.zeros((2, 128), dtype=torch.int32)
-    metadata = SimpleNamespace(
-        hisparse_for_capture=True,
-        num_decode_tokens=2,
-        uses_pcp_sharded_layout=uses_pcp_sharded_layout,
-        positions=torch.tensor([127, 128]),
-        req_id_per_token=torch.tensor([0, 1]),
-        query_start_loc=torch.tensor([0, 1, 2]),
-        seq_lens=torch.tensor([128, 129]),
-    )
-    impl = Mock()
-    impl.hisparse_cache.runtime.cache_ops.attention_capacity = 256
-    impl._c8_physical_attention.return_value = (query, torch.zeros(2, 1))
-    impl._loop_decode_kv = (window, logical)
-    args = (impl, query, query, logical, metadata, window, table, 128)
-    first = loop_module._c8_hisparse_loop_attention(*args)
-    assert torch.all(first == 1)
-
-    # Replay the same captured extent with one actual decode row.
-    metadata.query_start_loc[-1] = 1
-    impl._loop_decode_kv = (window, logical)
-    second = loop_module._c8_hisparse_loop_attention(*args)
-    indices = impl._c8_physical_attention.call_args.args[3]
-    assert indices[0, 0] == 255
-    assert torch.all(indices[1] == -1)
-    assert torch.all(second[0] == 1)
-    assert torch.all(second[1] == 0)
-
-
 @pytest.mark.parametrize("indices_are_mapped", [False, True])
 def test_hisparse_tilelang_decode_reuses_physical_history(monkeypatch, indices_are_mapped):
     backing = torch.zeros((2, 2, 128, 656), dtype=torch.uint8).view(torch.float8_e4m3fn)
@@ -290,6 +248,7 @@ def test_hisparse_tilelang_decode_reuses_physical_history(monkeypatch, indices_a
     rope = query[..., :64]
     metadata = SimpleNamespace(
         num_decode_tokens=2,
+        num_decodes=1,
         uses_pcp_sharded_layout=True,
         positions=torch.tensor([3, 0]),
         query_start_loc=torch.tensor([0, 1]),
@@ -303,9 +262,7 @@ def test_hisparse_tilelang_decode_reuses_physical_history(monkeypatch, indices_a
     fused = Mock(return_value=query)
     monkeypatch.setattr(tilelang_module, "two_bank_mla_tilelang", fused)
 
-    result = loop_module._c8_hisparse_loop_attention(
-        impl, query, rope, virtual, metadata, window, table, 128, use_tilelang=True
-    )
+    result = loop_module._hisparse_two_bank_attention(impl, query, rope, virtual, metadata, window, table, 128)
 
     assert result is query and impl._loop_decode_kv is None
     impl._c8_physical_attention.assert_not_called()
@@ -316,12 +273,68 @@ def test_hisparse_tilelang_decode_reuses_physical_history(monkeypatch, indices_a
     assert window_view.data_ptr() == window.data_ptr()
     assert window_view.stride(0) == window.stride(0)
     torch.testing.assert_close(rows, physical)
-    assert fused.call_args.args[5] is table
-    assert fused.call_args.args[6] is metadata.query_start_loc
+    torch.testing.assert_close(fused.call_args.args[5], table)
+    torch.testing.assert_close(fused.call_args.args[6], metadata.query_start_loc)
     torch.testing.assert_close(fused.call_args.kwargs["query_positions"], metadata.positions)
     assert fused.call_args.kwargs["physical_history"]
     with pytest.raises(ValueError, match="requires an Ascend 950 NPU"):
         two_bank_mla_tilelang(*fused.call_args.args, **fused.call_args.kwargs)
+
+
+@pytest.mark.parametrize("num_decode", [0, 1])
+@pytest.mark.parametrize("resident", [False, True])
+def test_hisparse_tilelang_prefill_and_mixed(monkeypatch, num_decode, resident):
+    cache = torch.zeros((2, 128, 656), dtype=torch.uint8).view(torch.float8_e4m3fn)
+    window_table = torch.tensor([[0], [1]], dtype=torch.int32)
+    resident_table = 1 - window_table[num_decode:]
+    query = torch.ones((3, 1, 512), dtype=torch.bfloat16)
+    rope = query[..., :64]
+    logical = torch.tensor([[0], [1], [2]], dtype=torch.int32)
+    staged_rows = logical[num_decode:] + 128
+    metadata = SimpleNamespace(
+        num_decode_tokens=num_decode,
+        num_decodes=num_decode,
+        num_actual_tokens=3,
+        uses_pcp_sharded_layout=True,
+        positions=torch.tensor([7, 11, 15]),
+        query_start_loc=torch.tensor([0, 1, 3]),
+        cum_query_lens=torch.tensor([1, 3]),
+        req_id_per_token=torch.tensor([0, 1, 1]),
+        seq_lens=torch.tensor([8, 16]),
+    )
+    impl = Mock(scale=0.0625, sfa_qsfa_tile_size=128)
+    impl._loop_decode_kv = (cache, logical[:num_decode]) if num_decode else None
+    impl.hisparse_cache.runtime.cache_ops.attention_capacity = 256
+    impl._c8_resident_prefill_view.return_value = (cache, resident_table) if resident else None
+    impl._stage_prefill_topk.return_value = (cache, staged_rows)
+    calls = []
+
+    def tilelang(q, *args, **kwargs):
+        with pytest.raises(ValueError, match="requires an Ascend 950 NPU"):
+            two_bank_mla_tilelang(q, *args, **kwargs)
+        calls.append((q, *args, kwargs))
+        return torch.full_like(q, len(calls))
+
+    monkeypatch.setattr(tilelang_module, "two_bank_mla_tilelang", tilelang)
+    result = loop_module._hisparse_two_bank_attention(impl, query, rope, logical, metadata, cache, window_table, 128)
+
+    assert len(calls) == 1 + num_decode
+    impl._c8_physical_attention.assert_not_called()
+    assert impl._stage_prefill_topk.call_count == int(not resident)
+    if num_decode:
+        assert impl._loop_decode_kv is None
+        assert calls[0][-1]["physical_history"]
+        torch.testing.assert_close(result[:1], torch.ones_like(result[:1]))
+    prefill = calls[-1]
+    assert prefill[-1]["physical_history"] is not resident
+    torch.testing.assert_close(prefill[4], logical[num_decode:] if resident else staged_rows)
+    torch.testing.assert_close(prefill[6], metadata.query_start_loc[num_decode:] - num_decode)
+    torch.testing.assert_close(prefill[7], metadata.seq_lens[num_decode:])
+    torch.testing.assert_close(prefill[-1]["query_positions"], metadata.positions[num_decode:])
+    torch.testing.assert_close(prefill[-1]["local_block_table"], window_table[num_decode:])
+    if resident:
+        assert prefill[5] is resident_table
+    torch.testing.assert_close(result[num_decode:], torch.full_like(result[num_decode:], 1 + num_decode))
 
 
 def test_hisparse_loop_requires_c8_kv():

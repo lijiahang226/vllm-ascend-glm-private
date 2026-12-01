@@ -172,84 +172,79 @@ def _cann_window_state(q_latent, q_rope, cache, block_table, query_ends, seq_len
     return output.masked_fill(padding[:, None, None], 0), lse.masked_fill(padding[:, None], -torch.inf)
 
 
-def _c8_hisparse_loop_attention(
-    impl, q_latent, q_rope, logical, metadata, window_cache, window_table, window, *, use_tilelang=False
-):
-    states = []
+def _hisparse_two_bank_attention(impl, q_latent, q_rope, logical, metadata, window_cache, window_table, window):
+    from vllm_ascend.ops.tilelang.two_bank_mla import two_bank_mla_tilelang
+
     num_tokens = q_latent.shape[0]
     num_decode = min(metadata.num_decode_tokens, num_tokens)
+    num_decodes = metadata.num_decodes
+    query_positions = metadata.positions[:num_tokens] if metadata.uses_pcp_sharded_layout else None
+    window_bank = (window_cache.unsqueeze(2),)
+
+    def attend(history, indices, tokens, requests, history_table=None, *, indices_are_mapped=False):
+        local_table = window_table[requests]
+        starts = metadata.query_start_loc[requests.start : requests.stop + 1]
+        if tokens.start:
+            starts = starts - tokens.start
+        physical_history = history_table is None
+        if physical_history:
+            history, block, stride, capacity = c8_storage_view(history)
+            if not indices_are_mapped:
+                indices = map_c8_physical_indices(indices, block, stride, capacity)
+            history_bank = (history.unsqueeze(1),)
+            history_table = local_table
+        else:
+            history_bank = (history.unsqueeze(2),)
+        return two_bank_mla_tilelang(
+            q_latent[tokens],
+            q_rope[tokens],
+            history_bank,
+            window_bank,
+            indices,
+            history_table,
+            starts,
+            metadata.seq_lens[requests],
+            window,
+            impl.scale,
+            local_block_table=local_table,
+            quant_block_size=impl.sfa_qsfa_tile_size,
+            query_positions=query_positions[tokens] if query_positions is not None else None,
+            physical_history=physical_history,
+        )
+
+    outputs = []
     if num_decode:
         if impl._loop_decode_kv is None:
             raise RuntimeError("GLM-5.4 Loop2 requires Loop1's physical decode rows")
-        packed, physical = impl._loop_decode_kv
+        history, physical = impl._loop_decode_kv
         impl._loop_decode_kv = None
-        indices_are_mapped = impl.hisparse_cache.runtime.cache_ops.attention_capacity > 0
-        if use_tilelang and num_decode == num_tokens:
-            from vllm_ascend.ops.tilelang.two_bank_mla import two_bank_mla_tilelang
-
-            history, block, stride, capacity = c8_storage_view(packed)
-            if not indices_are_mapped:
-                physical = map_c8_physical_indices(physical, block, stride, capacity)
-            return two_bank_mla_tilelang(
-                q_latent,
-                q_rope,
-                (history.unsqueeze(1),),
-                (window_cache.unsqueeze(2),),
+        outputs.append(
+            attend(
+                history,
                 physical[:num_decode],
-                window_table,
-                metadata.query_start_loc,
-                metadata.seq_lens,
-                window,
-                impl.scale,
-                quant_block_size=impl.sfa_qsfa_tile_size,
-                query_positions=metadata.positions[:num_tokens] if metadata.uses_pcp_sharded_layout else None,
-                physical_history=True,
-            )
-        states.append(
-            impl._c8_physical_attention(
-                q_latent[:num_decode],
-                q_rope[:num_decode],
-                packed,
-                physical[:num_decode],
-                indices_are_mapped=indices_are_mapped,
-                return_lse=True,
+                slice(0, num_decode),
+                slice(0, num_decodes),
+                indices_are_mapped=impl.hisparse_cache.runtime.cache_ops.attention_capacity > 0,
             )
         )
     if num_decode < num_tokens:
-        query, rope, topk = q_latent[num_decode:], q_rope[num_decode:], logical[num_decode:]
-        state = impl._try_c8_resident_prefill(
-            query, rope, topk, metadata, metadata.cum_query_lens, metadata.seq_lens, return_lse=True
+        indices = logical[num_decode:]
+        resident = impl._c8_resident_prefill_view(metadata)
+        if resident is None:
+            history, indices = impl._stage_prefill_topk(indices, metadata)
+            history_table = None
+        else:
+            history, history_table = resident
+        outputs.append(
+            attend(
+                history,
+                indices,
+                slice(num_decode, num_tokens),
+                slice(num_decodes, metadata.seq_lens.shape[0]),
+                history_table,
+            )
         )
-        if state is None:
-            staged, physical = impl._stage_prefill_topk(topk, metadata)
-            state = impl._c8_physical_attention(query, rope, staged, physical, return_lse=True)
-        states.append(state)
-    main, main_lse = states[0] if len(states) == 1 else tuple(torch.cat(parts) for parts in zip(*states, strict=True))
-
-    assert metadata.req_id_per_token is not None
-    requests = metadata.req_id_per_token[:num_tokens].long()
-    rows = torch.arange(num_tokens, device=q_latent.device)
-    if metadata.uses_pcp_sharded_layout:
-        positions = metadata.positions[:num_tokens]
-    else:
-        query_ends = metadata.query_start_loc[requests + 1]
-        positions = metadata.seq_lens[requests] - query_ends + rows
-    valid_rows = None
-    if getattr(metadata, "hisparse_for_capture", False):
-        # A replay can have fewer live rows than the captured batch.
-        valid_rows = rows < metadata.query_start_loc[-1]
-        positions = positions.masked_fill(~valid_rows, -1)
-    ages = torch.arange((window + 127) // 128 * 128, device=q_latent.device)
-    positions = positions[:, None] - ages
-    safe = positions.clamp_min(0)
-    block = window_cache.shape[1]
-    pages = window_table[requests[:, None], safe // block]
-    physical = (pages * block + safe % block).int().masked_fill((positions < 0) | (ages >= window), -1)
-    local, local_lse = impl._c8_physical_attention(q_latent, q_rope, window_cache, physical, return_lse=True)
-    result = _merge_bank_lse(main, main_lse, local, local_lse)
-    if valid_rows is not None:
-        result = result.masked_fill(~valid_rows[:, None, None], 0)
-    return result
+    return outputs[0] if len(outputs) == 1 else torch.cat(outputs, dim=0)
 
 
 def two_bank_mla(
@@ -596,16 +591,7 @@ class LoopKVCache(AscendMLAAttention):
         first_indices = indices[:num_tokens]
         quant_block_size = impl.sfa_qsfa_tile_size if impl.uses_packed_sfa_main_cache else None
         if hisparse:
-            use_tilelang = (
-                metadata.num_decode_tokens == num_tokens
-                and metadata.num_prefills == 0
-                and not metadata.pcp_has_global_prefill
-                and self._use_fused_attention(metadata, q_latent, q_rope)
-                and impl.c8_cache_dtype == torch.float8_e4m3fn
-                and impl.vllm_config.attention_config.indexer_kv_dtype == "fp8"
-                and get_ascend_device_type() == AscendDeviceType.A5
-            )
-            latent_output = _c8_hisparse_loop_attention(
+            latent_output = _hisparse_two_bank_attention(
                 impl,
                 q_latent,
                 q_rope,
@@ -614,7 +600,6 @@ class LoopKVCache(AscendMLAAttention):
                 local_cache[0],
                 local_metadata.block_table,
                 self.window,
-                use_tilelang=use_tilelang,
             )
         elif isinstance(impl, AscendSFADCPImpl):
             latent_output = self._attend_dcp(impl, q_latent, q_rope, main_cache, metadata, local_metadata)

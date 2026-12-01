@@ -25,7 +25,6 @@ from vllm_ascend.attention.sfa_v1 import (
     AscendSFAMetadataBuilder,
     needs_pcp_kv_gather,
 )
-from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.hisparse import cache_ops
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
@@ -34,12 +33,6 @@ from vllm_ascend.ops.triton.hisparse import _TRITON_SCATTER_MIN_REPRESENTATIVES,
 
 # Bound the temporary D2D packing workspace independently of prefill length.
 _ATTENTION_CHUNK_ROWS = 32
-
-
-def _c8_output_logsumexp(result):
-    output, maximum, total = result
-    lse = (maximum + total.log()).masked_fill(total <= 0, -torch.inf)
-    return output, lse.squeeze(0)
 
 
 def finish_hisparse_kv_update(cache, metadata) -> None:
@@ -520,9 +513,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
         # which would duplicate the write and can overwrite unrelated slab rows.
         return
 
-    def _c8_physical_attention(
-        self, query, query_rope, cache, indices, *, indices_are_mapped=False, lengths=None, return_lse=False
-    ):
+    def _c8_physical_attention(self, query, query_rope, cache, indices, *, indices_are_mapped=False, lengths=None):
         """Adapt native packed rows to the existing quantized SFA operation.
 
         Keep compaction stable, including duplicates. Decode lengths describe
@@ -576,10 +567,8 @@ class AscendHiSparseImpl(AscendSFAImpl):
             key_quant_mode=2,
             value_quant_mode=2,
             rope_head_dim=64,
-            return_softmax_lse=return_lse,
+            return_softmax_lse=False,
         )
-        if return_lse:
-            return _c8_output_logsumexp(result)
         if isinstance(result, tuple):
             result = result[0]
         # Native C8 clears empty query/head ranges, including graph padding.
@@ -649,19 +638,13 @@ class AscendHiSparseImpl(AscendSFAImpl):
             outputs.append(result)
         return torch.cat(outputs, dim=0) if len(outputs) > 1 else outputs[0]
 
-    def _try_c8_resident_prefill(
-        self, query, query_rope, logical_topk, metadata, query_ends, key_lengths, *, return_lse=False
-    ):
+    def _c8_resident_prefill_view(self, metadata):
         num_decodes = metadata.num_decodes
-        num_decode_tokens = metadata.num_decode_tokens
-        num_prefill_tokens = metadata.num_actual_tokens - num_decode_tokens
         if (
             not self.enable_sparse_sfa_c8
             or metadata.hisparse_for_capture
-            or query_rope is None
-            or num_prefill_tokens <= 0
+            or metadata.num_actual_tokens <= metadata.num_decode_tokens
             or metadata.num_reqs != num_decodes + metadata.num_prefills
-            or not (query.shape[0] == logical_topk.shape[0] == num_prefill_tokens)
         ):
             return None
         cache = self.hisparse_cache
@@ -675,8 +658,6 @@ class AscendHiSparseImpl(AscendSFAImpl):
             or cache.block_table is None
             or state_indices is None
             or state_indices.numel() < metadata.num_reqs
-            or query_ends.shape != (metadata.num_reqs,)
-            or key_lengths.shape != (metadata.num_reqs,)
         ):
             return None
         if (
@@ -699,6 +680,22 @@ class AscendHiSparseImpl(AscendSFAImpl):
             return None
         table = cache.block_table.index_select(0, state_indices[num_decodes : metadata.num_reqs].to(torch.long))
         table.clamp_min_(0).mul_(page_stride)
+        return storage, table
+
+    def _try_c8_resident_prefill(self, query, query_rope, logical_topk, metadata, query_ends, key_lengths):
+        num_decodes = metadata.num_decodes
+        num_decode_tokens = metadata.num_decode_tokens
+        if (
+            query_rope is None
+            or not (query.shape[0] == logical_topk.shape[0] == metadata.num_actual_tokens - num_decode_tokens)
+            or query_ends.shape != (metadata.num_reqs,)
+            or key_lengths.shape != (metadata.num_reqs,)
+        ):
+            return None
+        resident = self._c8_resident_prefill_view(metadata)
+        if resident is None:
+            return None
+        storage, table = resident
         if num_decodes:
             query_ends = query_ends[num_decodes:] - num_decode_tokens
             key_lengths = key_lengths[num_decodes:]
@@ -711,12 +708,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
             query_ends,
             key_lengths,
         )
-        if return_lse:
-            output = _c8_output_logsumexp(
-                DeviceOperator.execute_sparse_flash_attention_process(self, *args, block_table=table, return_lse=True)
-            )
-        else:
-            output = super()._execute_sparse_flash_attention_process(*args, block_table=table)
+        output = super()._execute_sparse_flash_attention_process(*args, block_table=table)
         logger.info_once("[hisparse] Resident paged Prefill active: mixed=%s", bool(num_decodes), scope="process")
         return output
 
