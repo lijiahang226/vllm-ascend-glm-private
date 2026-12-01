@@ -86,7 +86,7 @@ def test_expanded_window_slots_alias_only_their_first_cycle_owners():
     config = make_config(specs)
     groups = glm54_cache_groups(config, specs)
     assert set(groups[1].layer_names) == {"model.layers.4.attn", "model.layers.5.attn"}
-    plan = glm54_cache_config(config, groups, glm54_pool_bytes(groups) * 8)
+    plan = glm54_cache_config(config, groups, 8)
     owners = {name: index for index, tensor in enumerate(plan.kv_cache_tensors) for name in tensor.layers}
     assert owners["model.layers.4.attn"] == owners["model.layers.2.attn"]
     assert owners["model.layers.5.attn"] == owners["model.layers.3.attn"]
@@ -112,7 +112,7 @@ def test_full_checkpoint_uses_two_retention_groups_with_native_page_sizes():
     assert [len(group.layer_names) for group in groups] == [99, 28]
     assert {spec.page_size_bytes for spec in specs.values()} == {144 * 1024, 32 * 1024}
     assert glm54_pool_bytes(groups) == (78 * 144 + 21 * 32) * 1024
-    plan = glm54_cache_config(config, groups, glm54_pool_bytes(groups) * 8)
+    plan = glm54_cache_config(config, groups, 8)
     assert len(plan.kv_cache_tensors) == 99
     assert sum(len(tensor.layers) == 2 for tensor in plan.kv_cache_tensors) == 28
 
@@ -121,7 +121,7 @@ def test_full_checkpoint_uses_two_retention_groups_with_native_page_sizes():
     "layers,index_stride,loop_layers",
     [(6, 2, (2, 3)), (7, 2, (2, 3, 4)), (8, 1, (1, 2, 3)), (78, 4, tuple(range(20, 60)))],
 )
-def test_every_group_has_distinct_slots_and_the_plan_fits_the_budget(layers, index_stride, loop_layers):
+def test_every_group_has_distinct_slots_and_uses_core_block_count(layers, index_stride, loop_layers):
     specs = make_specs(layers, index_stride, loop_layers)
     config = make_config(specs)
     groups = glm54_cache_groups(config, specs)
@@ -129,7 +129,7 @@ def test_every_group_has_distinct_slots_and_the_plan_fits_the_budget(layers, ind
     assert set(groups[0].layer_names) == {name for name in specs if not name.endswith(".loop_kv")}
     assert set(groups[1].layer_names) == {name for name in specs if name.endswith(".loop_kv")}
     cost = glm54_pool_bytes(groups)
-    plan = glm54_cache_config(config, groups, cost * 7 + cost // 2)
+    plan = glm54_cache_config(config, groups, 7)
     assert plan.num_blocks == 7
     assert sum(tensor.size for tensor in plan.kv_cache_tensors) == 7 * cost
     owners = {name: slot for slot, tensor in enumerate(plan.kv_cache_tensors) for name in tensor.layers}
@@ -153,7 +153,7 @@ def test_shared_backings_preserve_live_first_pass_pages():
     specs = make_specs()
     config = make_config(specs)
     groups = glm54_cache_groups(config, specs)
-    plan = glm54_cache_config(config, groups, glm54_pool_bytes(groups) * 8)
+    plan = glm54_cache_config(config, groups, 8)
     sizes = []
 
     def allocate(size):
@@ -217,7 +217,7 @@ def test_worker_reshapes_window_pages_as_split_mla(monkeypatch):
     config.model_config.hf_text_config = config.model_config.hf_config
     config.kv_transfer_config = None
     groups = glm54_cache_groups(config, specs)
-    plan = glm54_cache_config(config, groups, glm54_pool_bytes(groups) * 8)
+    plan = glm54_cache_config(config, groups, 8)
     raw = allocate_glm54_cache(config, plan, lambda size: torch.zeros(size, dtype=torch.int8))
     group = groups[-1]
     spec = group.kv_cache_spec.first_spec
@@ -261,7 +261,7 @@ def test_c8_cache_preserves_native_page_sizes_and_window_aliases(monkeypatch, ca
     config.kv_transfer_config = None
     groups = glm54_cache_groups(config, specs)
     assert {spec.page_size_bytes for spec in specs.values()} == {128 * 656, 128 * 132 * indexer_replicas}
-    plan = glm54_cache_config(config, groups, glm54_pool_bytes(groups) * 4)
+    plan = glm54_cache_config(config, groups, 4)
     raw = allocate_glm54_cache(config, plan, lambda size: torch.zeros(size, dtype=torch.int8))
     main, window = "model.layers.2.attn", "model.layers.2.loop_kv"
     assert raw[main] is raw[window]
@@ -287,7 +287,8 @@ def test_c8_cache_preserves_native_page_sizes_and_window_aliases(monkeypatch, ca
     assert rows.data_ptr() == raw[main].data_ptr()
 
 
-def test_builder_uses_the_same_native_cost_for_planning_and_materialization():
+@pytest.mark.parametrize("override", [None, 5, 99])
+def test_builder_uses_the_same_native_cost_for_planning_and_materialization(override):
     specs = make_specs()
     config = make_config(specs)
     builder = AscendKVCacheConfigBuilder()
@@ -296,6 +297,7 @@ def test_builder_uses_the_same_native_cost_for_planning_and_materialization():
     config.kv_transfer_config = None
     assert _pool_bytes_per_block_from_builder(builder, config, groups) == 983040
     assert builder._get_native_pool_bytes_per_block(config, groups) == 983040
+    config.cache_config.num_gpu_blocks_override = override
     plan = builder.get_kv_cache_config_from_groups(config, groups, num_blocks=11)
     assert plan.num_blocks == 11
     assert sum(tensor.size for tensor in plan.kv_cache_tensors) == 983040 * 11
@@ -312,7 +314,7 @@ def test_worker_does_not_scale_the_shared_pool_budget_twice(monkeypatch):
     monkeypatch.setattr("vllm_ascend.worker.worker.get_kv_cache_groups", lambda *args: groups)
     budget = 128 * 1024 * 1024
     assert worker._scale_kv_cache_memory_for_multi_group(budget) == budget
-    assert glm54_cache_config(config, groups, budget).num_blocks == 136
+    assert glm54_cache_config(config, groups, budget // glm54_pool_bytes(groups)).num_blocks == 136
 
 
 def test_disabled_hybrid_management_is_rejected():

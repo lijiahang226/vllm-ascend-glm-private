@@ -109,7 +109,7 @@ jobs:
         run: |
           uv pip install nanobind==2.9.2
           CMAKE_PREFIX_PATH="$(python -m nanobind --cmake_dir)" uv pip install -r requirements-dev.txt
-          uv pip install --no-deps flash-linear-attention-npu-a3===26.10.0+feature
+          uv pip install --no-deps flash-linear-attention-npu-a3==26.11.0.dev20261126
           uv pip install --no-deps --no-build-isolation -e .
 
       - name: Run CPU unit tests
