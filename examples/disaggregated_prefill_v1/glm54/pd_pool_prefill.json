@@ -1,0 +1,31 @@
+{
+  "kv_connector": "MultiConnector",
+  "kv_role": "kv_producer",
+  "kv_port": 29100,
+  "engine_id": "0",
+  "kv_load_failure_policy": "fail",
+  "kv_connector_extra_config": {
+    "connectors": [
+      {
+        "kv_connector": "MooncakeConnectorV2",
+        "kv_role": "kv_producer",
+        "kv_port": 29100,
+        "kv_connector_extra_config": {
+          "use_ascend_direct": true,
+          "use_layerwise": true,
+          "prefill": {"dp_size": 1, "tp_size": 1, "pcp_size": 8, "pp_size": 1},
+          "decode": {"tp_size": 1, "dp_size": 8}
+        }
+      },
+      {
+        "kv_connector": "AscendStoreConnector",
+        "kv_role": "kv_producer",
+        "kv_connector_extra_config": {
+          "backend": "memcache",
+          "lookup_rpc_port": "520",
+          "use_layerwise": true
+        }
+      }
+    ]
+  }
+}

@@ -73,6 +73,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     is_kv_save_role,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import BaseKVPoolWorker
+from vllm_ascend.models.glm54.cache_config import is_glm54_cache_groups
 
 # PERF-TUNE switch: defer the last layer's save drain out of the forward
 # critical path; the drain runs at the start of the next step's start_load_kv.
@@ -84,6 +85,8 @@ _LW_DEFER_LAST_SAVE = os.environ.get("VLLM_ASCEND_LW_DEFER_LAST_SAVE", "0") == "
 
 
 class LayerwiseKVPoolWorker(BaseKVPoolWorker):
+    glm54_window_groups: frozenset[int] = frozenset()
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -510,6 +513,12 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             self.layer_save_tasks = [[] for _ in range(self.num_layers)]
         if self._transfer_threads_started:
             return
+        if self.kv_cache_config is not None:
+            self.glm54_window_groups = frozenset(
+                group_id
+                for group_id, group in enumerate(self.kv_cache_config.kv_cache_groups)
+                if is_glm54_cache_groups([group])
+            )
         self.layer_load_finished_events = [threading.Event() for i in range(self.num_layers)]
         self.layer_save_finished_events = [threading.Event() for i in range(self.num_layers)]
         self.sync_save_events = [torch.npu.Event() for i in range(self.num_layers)]
@@ -1528,6 +1537,17 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             num_local = self.num_layers
         self._wait_for_final_layer_save(num_local)
 
+    def _mask_freed_glm54_window_blocks(self, request: ReqMeta) -> None:
+        block_ids = request.block_ids_by_group
+        masks = list(request.store_masks) if request.store_masks is not None else [None] * len(block_ids)
+        for group_id in self.glm54_window_groups:
+            selected = masks[group_id]
+            masks[group_id] = [
+                block_id > 0 and (selected is None or i >= len(selected) or selected[i])
+                for i, block_id in enumerate(block_ids[group_id])
+            ]
+        request.store_masks = tuple(masks)
+
     def process_layer_data(self, requests: list[ReqMeta]) -> None:
         self._masked_runs_cache.clear()
         # Keep this method safe for direct callers as well as metadata binding.
@@ -1544,6 +1564,8 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             num_local = self.num_layers
         for request in requests:
             request.store_masks = self._compute_reachable_store_masks(request)
+            if self.glm54_window_groups and request.can_save:
+                self._mask_freed_glm54_window_blocks(request)
         group_requests = self._data_plane.prepare_sessions(requests)
         for local_layer in range(num_local):
             for group_id, layer_idx_in_group in self._groups_for_layerwise_transfer(local_layer):
@@ -1792,6 +1814,11 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                 self.kv_recv_thread.raise_if_failed()
             elif self.external_slot_release_waiter is not None:
                 self.external_slot_release_waiter(self.current_layer)
+            if self.glm54_window_groups:
+                with self._invalid_block_ids_lock:
+                    restore_failed = bool(self._failed_requests or self._invalid_block_ids)
+                if restore_failed or self.kv_recv_thread.load_disabled.is_set():
+                    raise RuntimeError("GLM-5.4 cannot use a partially restored KV prefix")
             if getattr(self, "layerwise_offload", False) or getattr(self, "block_key_hybrid", False):
                 self._check_hybrid_load_errors()
         except Exception:
