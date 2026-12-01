@@ -231,7 +231,14 @@ class BaseKVPoolWorker(ABC):
         self.use_eagle = use_eagle_fn() is True if callable(use_eagle_fn) else False
         self.original_block_size = infer_group_block_sizes(vllm_config.cache_config.block_size, kv_cache_groups)
         self.cacheable_group_ids = infer_cacheable_group_ids(kv_cache_groups)
-        self.grouped_block_size = [block_size * self.dcp_size for block_size in self.original_block_size]
+        self.grouped_block_size = infer_group_block_sizes(
+            vllm_config.cache_config.block_size, kv_cache_groups, self.dcp_size
+        )
+        self.dcp_replicated_group_ids = frozenset(
+            group_id
+            for group_id, (physical, logical) in enumerate(zip(self.original_block_size, self.grouped_block_size))
+            if self.dcp_size > 1 and physical == logical
+        )
         self.hash_block_size = kv_cache_config.hash_block_size
         for group_id in self.cacheable_group_ids:
             group_block_size = self.grouped_block_size[group_id]
@@ -644,7 +651,7 @@ class BaseKVPoolWorker(ABC):
         # per-layer bytes, and an unaligned stride yields GVA addresses that
         # SDMA rejects. With put_step == 1 every rank owns a distinct region
         # key and no shard separation is needed.
-        if self.put_step > 1 and self.dcp_size > 1:
+        if self.put_step > 1 and self.dcp_size > 1 and group_id not in getattr(self, "dcp_replicated_group_ids", ()):
             gva_align = 2 * 1024 * 1024
             shard_stride = (shard_bytes + gva_align - 1) // gva_align * gva_align
             return shard_stride * self.dcp_size
@@ -1147,6 +1154,8 @@ class BaseKVPoolWorker(ABC):
         if self.use_kvpp or group_id in self.sharded_mamba_group_ids:
             return 1
         align_state = group_id < len(self.group_uses_align_state) and self.group_uses_align_state[group_id]
+        if getattr(self, "use_layerwise_transfer", False) and group_id in getattr(self, "dcp_replicated_group_ids", ()):
+            return max(1, self.put_step) * pcp_size
         if self.dcp_size > 1 or align_state:
             return pcp_size
         return max(1, self.put_step) * pcp_size

@@ -221,15 +221,14 @@ def test_glm54_store_options_are_independent(pcp_size, option):
     assert validate_glm54_config(value) == LoopConfig(2, 4, 128)
 
 
-def test_store_reads_and_writes_require_dcp_one():
+def test_store_accepts_dcp_with_replicated_windows():
     value = config()
     value.parallel_config.tensor_parallel_size = value.parallel_config.decode_context_parallel_size = 2
     value.kv_transfer_config = SimpleNamespace(
         kv_connector="AscendStoreConnector",
         kv_connector_extra_config={"backend": "memcache", "use_layerwise": True},
     )
-    with pytest.raises(ValueError, match="pool reads/writes require DCP=1"):
-        validate_glm54_config(value)
+    assert validate_glm54_config(value) == LoopConfig(2, 4, 128)
 
 
 @pytest.mark.parametrize("role", ["kv_producer", "kv_consumer"])
@@ -299,9 +298,7 @@ def test_decode_store_config_options(connector, cache_dtype, flag):
         extra[flag] = "mooncake"
     elif flag is not None:
         extra[flag] = True
-    transfer = SimpleNamespace(
-        kv_connector=connector, kv_role="kv_consumer", kv_connector_extra_config=extra
-    )
+    transfer = SimpleNamespace(kv_connector=connector, kv_role="kv_consumer", kv_connector_extra_config=extra)
     if connector == "MultiConnector":
         transfer.kv_connector_extra_config = {
             "connectors": [
