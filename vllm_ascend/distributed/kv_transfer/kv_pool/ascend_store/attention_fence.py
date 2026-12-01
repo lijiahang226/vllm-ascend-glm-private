@@ -71,6 +71,7 @@ class AttentionSaveGate:
         self.event: torch.npu.Event | None = None
         self.on_start: Callable[[], None] | None = None
         self.on_finish: Callable[[], None] | None = None
+        self.window_only = False
         self._recorded = False
 
     def record(self, stream: torch.npu.Stream | None = None) -> None:
@@ -124,7 +125,7 @@ def record_attention_compute_start() -> None:
         load_gate, save_gate = _attention_load_gate, _attention_save_gate
     if load_gate is not None:
         load_gate.record()
-    if save_gate is not None:
+    if save_gate is not None and not save_gate.window_only:
         save_gate.record()
 
 

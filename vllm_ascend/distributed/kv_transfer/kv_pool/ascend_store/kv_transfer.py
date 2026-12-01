@@ -236,6 +236,8 @@ class KVTransferThread(threading.Thread):
         direction: int,
         max_transfer_blocks: int,
         max_transfer_bytes: int,
+        *,
+        copy_flag: int = 0,
     ) -> int:
         if len(gvas) == 0:
             return 0
@@ -275,6 +277,7 @@ class KVTransferThread(threading.Thread):
                 split_addrs.tolist(),
                 split_sizes.tolist(),
                 direction,
+                **({"flag": copy_flag} if copy_flag else {}),
             )
             if res != 0:
                 logger.error("[KVPOOL] batch_copy %s FAILED res=%d", dir_name, res)
