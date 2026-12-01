@@ -5,6 +5,7 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+from vllm.config import CUDAGraphMode
 from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
 from vllm_ascend.attention import utils as attention_utils
@@ -184,7 +185,8 @@ def test_hisparse_fp8_loop_uses_resolved_history_and_its_own_window(
         impl._stage_prefill_topk.assert_not_called()
         impl._c8_physical_attention.assert_not_called()
     assert scatter.call_args.args[2].data_ptr() == window.data_ptr()
-    payload, _, _, slots = scatter.call_args.args
+    payload, _, _, slots, valid_rows = scatter.call_args.args
+    assert valid_rows is None
     if pcp_enabled:
         gather.assert_called_once()
         torch.testing.assert_close(payload[:2], gather.call_args.args[0])
@@ -225,6 +227,56 @@ def test_hisparse_loop1_retains_exact_decode_view_and_indices():
     impl.hisparse_cache.swap_in.assert_called_once()
     retained_cache, retained_indices = impl._loop_decode_kv
     assert retained_cache is cache and retained_indices is physical
+
+
+def test_hisparse_loop_accepts_full_decode_only():
+    impl = AscendHiSparseImpl.__new__(AscendHiSparseImpl)
+    impl.pcp_enabled = False
+    impl.enable_sparse_sfa_c8 = True
+    source = Mock(impl=impl)
+    config = SimpleNamespace(
+        compilation_config=SimpleNamespace(static_forward_context={}, cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY),
+        model_config=SimpleNamespace(enforce_eager=False),
+    )
+    loop_module.LoopKVCache(source, "layers.0.loop", 128, config)
+
+    config.compilation_config.cudagraph_mode = CUDAGraphMode.FULL
+    with pytest.raises(ValueError, match="FULL_DECODE_ONLY"):
+        loop_module.LoopKVCache(source, "layers.1.loop", 128, config)
+
+
+@pytest.mark.parametrize("uses_pcp_sharded_layout", [False, True])
+def test_hisparse_graph_masks_window_rows_using_live_query_end(attention_update, uses_pcp_sharded_layout):
+    query = torch.ones(2, 1, 4)
+    window = torch.zeros(2, 128, 656, dtype=torch.uint8)
+    table = torch.tensor([[1, 0], [0, 1]], dtype=torch.int32)
+    logical = torch.zeros((2, 128), dtype=torch.int32)
+    metadata = SimpleNamespace(
+        hisparse_for_capture=True,
+        num_decode_tokens=2,
+        uses_pcp_sharded_layout=uses_pcp_sharded_layout,
+        positions=torch.tensor([127, 128]),
+        req_id_per_token=torch.tensor([0, 1]),
+        query_start_loc=torch.tensor([0, 1, 2]),
+        seq_lens=torch.tensor([128, 129]),
+    )
+    impl = Mock()
+    impl.hisparse_cache.runtime.cache_ops.attention_capacity = 256
+    impl._c8_physical_attention.return_value = (query, torch.zeros(2, 1))
+    impl._loop_decode_kv = (window, logical)
+    args = (impl, query, query, logical, metadata, window, table, 128)
+    first = loop_module._c8_hisparse_loop_attention(*args)
+    assert torch.all(first == 1)
+
+    # Replay the same captured extent with one actual decode row.
+    metadata.query_start_loc[-1] = 1
+    impl._loop_decode_kv = (window, logical)
+    second = loop_module._c8_hisparse_loop_attention(*args)
+    indices = impl._c8_physical_attention.call_args.args[3]
+    assert indices[0, 0] == 255
+    assert torch.all(indices[1] == -1)
+    assert torch.all(second[0] == 1)
+    assert torch.all(second[1] == 0)
 
 
 def test_hisparse_loop_requires_c8_kv():
