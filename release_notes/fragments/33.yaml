@@ -1,0 +1,6 @@
+pr: 33
+entries:
+  - category: feature
+    text: GLM-5.4 PD disaggregation now supports MooncakeConnectorV2 and FP8/INT8 C8 KV cache transfer.
+    model: glm-5.4
+    hardware: [A3]

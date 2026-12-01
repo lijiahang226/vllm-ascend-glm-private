@@ -40,7 +40,10 @@ The following table lists additional configuration options available in vLLM Asc
 | `finegrained_tp_config`             | dict | `{}`    | Configuration options for fine-grained tensor parallelism. See [Fine-Grained Tensor Parallelism](../feature_guide/Fine_grained_TP.md). |
 | `kv_trace`                  | dict | `{}`    | Per-engine KV cache address diagnostics for Model Runner V2. `enabled` defaults to `false`; `action` accepts `"log"` (default) or `"raise"`. See [KV Trace](../feature_guide/kv_trace.md). |
 | `ascend_compilation_config`         | dict | `{}`    | Configuration options for Ascend compilation                                                              |
-| `ascend_fusion_config.fusion_ops_two_bank_mla` | bool | `False` | Enable experimental TileLang two-bank MLA on Ascend 950 for GLM-5.4 prefill, decode and mixed batches with latent dimensions 1–512 and RoPE dimensions 0–128. Supports BF16/FP16 caches and native SFA FP8 E4M3FN/INT8 C8 caches, with independent formats per bank. Eligible C8 shapes use compensated BF16 matrix operands with FP32 softmax and accumulation; other shapes retain the existing implementation. Requires a compatible TileLang installation. |
+| `ascend_fusion_config.fusion_ops_two_bank_mla` | bool | `False` | Enable experimental TileLang two-bank MLA on Ascend 950 for GLM-5.4 C8 prefill, decode and mixed batches, including PCP prefill, with 512 latent and 64 RoPE dimensions. Supports native SFA FP8 E4M3FN/INT8 C8 caches. The TP1 FP8 path packs channel groups together and compacts valid keys on device; matrix operands use BF16 with FP32 scales, softmax and accumulation. Other eligible C8 shapes retain compensated operands. DCP retains its existing attention path. The standalone operator also accepts BF16/FP16 caches, latent dimensions 1–512, RoPE dimensions 0–128 and explicit absolute query positions. Requires a compatible TileLang installation. |
+| `ascend_fusion_config.fusion_ops_catlass_qsfa` | bool | `False` | Enable CATLASS QSFA for GLM-5.4 Pass1 decode on Ascend 950 with TP1 and DCP1, including PCP8 and FULL_DECODE_ONLY graphs. Requires `ascend-catlass-dsl==2.2.1`, BF16 queries, FP8 KV cache (`--kv-cache-dtype fp8`), 128-token pages and at most 163,840 KV tokens per request. Graph capture requires the full configured page table to fit this limit; larger tables use the existing attention path in graphs. Eligible batches prefer CATLASS when both QSFA switches are enabled. |
+| `ascend_fusion_config.fusion_ops_tilelang_qsfa` | bool | `False` | Enable TileLang QSFA for GLM-5.4 Pass1 eager decode on Ascend 950 with TP1, PCP1 and DCP1. Requires BF16 queries, FP8 KV cache (`--kv-cache-dtype fp8`), 128-token pages, and 1–50 requests each with six query tokens and up to 131,072 KV tokens. Other batches use the existing SFA backend. |
+| `ascend_fusion_config.fusion_ops_tilelang_qli` | bool | `False` | Enable TileLang QLI for GLM-5.4 eager decode on Ascend 950 with TP1, PCP1 and DCP1. Requires an FP8 indexer cache (`--attention-config.indexer-kv-dtype fp8`), 128-token pages, and 1–64 requests each with five query tokens and the same exact KV length of 16,384 or 921,600. Other batches use the existing indexer backend. |
 | `ascend_warmup_config`              | dict | `{}`    | Configuration options for startup warmup that overlaps weight loading                                     |
 | `eplb_config`                       | dict | `{}`    | Ascend extensions for upstream EPLB. See [Expert Parallelism Load Balancer](../feature_guide/expert_parallelism_load_balancer.md). |
 | `scheduler_config`                  | dict | `{}`    | Configuration options for Ascend scheduler extensions, including balance scheduling, recompute scheduling, DyntraLB, ShortRequestFirst, and dynamic chunked pipeline parallel. |
@@ -149,7 +152,7 @@ Both warmups run on a background thread during weight loading. The worker waits 
 
 **eplb_config**
 
-Accepts `load_collection_phase`, `expert_placement_path`, and `stair_config`.
+Accepts `load_collection_phase`, `mode`, `expert_placement_path`, and `stair_config`.
 Configure upstream EPLB through `--enable-eplb` and `--eplb-config`. Ascend uses the STAIR policy by
 default and moves expert weights asynchronously over HIXL when it is available
 on every EPLB rank, falling back to Gloo CPU staging otherwise. Select
@@ -161,7 +164,8 @@ for the advanced STAIR fields and their defaults.
 | Name | Type | Default | Description |
 | ---- | ---- | ------- | ----------- |
 | `load_collection_phase` | str | `"all"` | Select `"all"`, `"prefill"`, or `"decode"` load submission. Only effective with the STAIR policy; a value other than `"all"` requires `--enable-eplb`. Any batch containing a prefill request is classified entirely as prefill. |
-| `expert_placement_path` | str | `None` | JSON file path on global rank 0's host where committed expert placements are atomically exported whenever a rearranged layout achieves a new lowest observed whole-model peak-to-mean rank-load ratio before the next rearrangement. Requires `--enable-eplb`, elastic EP disabled, and one EP group per PP stage covering all worker ranks. |
+| `mode` | str | `"dynamic"` | Select `"dynamic"` or `"static"`. `"dynamic"` runs runtime load collection and asynchronous expert rearrangement; `"static"` loads expert weights directly according to a `version: 1` placement snapshot from `expert_placement_path` without expert rearrangement, skipping runtime load recording unless `log_balancedness=true` (requires `--enable-eplb` and `expert_placement_path`). |
+| `expert_placement_path` | str | `None` | JSON file path on global rank 0's host for expert placement snapshots. When `mode="dynamic"`, committed placements are atomically exported whenever a rearranged layout achieves a new lowest observed whole-model peak-to-mean rank-load ratio before the next rearrangement (requires one EP group per PP stage covering all worker ranks). When `mode="static"`, required input snapshot path. Requires `--enable-eplb` and elastic EP disabled. |
 | `stair_config` | dict | `{}` | Advanced STAIR policy tuning. See the [EPLB tuning suggestions table](../feature_guide/expert_parallelism_load_balancer.md#tuning-suggestions) for all fields, defaults, and ranges. |
 
 <span id="scheduler_config"></span>**scheduler_config**
@@ -196,6 +200,8 @@ DyntraLB balances decode requests across data-parallel ranks. It is supported on
 PD-disaggregated decode nodes (`kv_role="kv_consumer"`) with `data_parallel_size > 1`.
 `dyntra_lb_config.enabled` and `recompute_scheduler_enable` are independent sibling
 settings; enabling both selects the combined DyntraLB recompute scheduler.
+For deployment requirements, tuning, and diagnostics, see the
+[DyntraLB guide](../feature_guide/dyntra_lb.md).
 
 | Name | Type | Default | Description |
 | ---- | ---- | ------- | ----------- |

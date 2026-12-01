@@ -7,22 +7,100 @@ import pytest
 import torch
 from test_glm54_model import config
 
-from vllm_ascend.attention.sfa_v1 import AscendSFAImpl
+from vllm_ascend.attention import sfa_v1
+from vllm_ascend.attention.context_parallel.sfa_cp import AscendSFADCPImpl
+from vllm_ascend.attention.sfa_v1 import AscendSFAImpl, AscendSFAMetadata
 from vllm_ascend.models.glm54 import loop as loop_module
 from vllm_ascend.models.glm54.config import LoopConfig, validate_glm54_config
 from vllm_ascend.models.glm54.loop import LoopKVCache
 
 
-def test_pcp8_dp2_config_keeps_pp_and_dcp_guards():
+@pytest.mark.parametrize("dcp_size", [1, 8])
+def test_dp8_allows_decode_context_parallelism_with_expert_parallel(dcp_size):
     value = config()
-    value.parallel_config.prefill_context_parallel_size = 8
+    value.parallel_config.data_parallel_size = 8
+    value.parallel_config.tensor_parallel_size = 8
+    value.parallel_config.decode_context_parallel_size = dcp_size
+    value.parallel_config.enable_expert_parallel = True
+    assert validate_glm54_config(value) == LoopConfig(2, 4, 128)
+
+
+@pytest.mark.parametrize(("tp", "pcp", "dcp"), [(1, 8, 1), (1, 8, 8), (2, 2, 2), (2, 2, 4)])
+def test_pcp_dp2_config_allows_sfa_topologies_and_keeps_pp_guard(tp, pcp, dcp):
+    value = config()
+    value.parallel_config.tensor_parallel_size = tp
+    value.parallel_config.prefill_context_parallel_size = pcp
+    value.parallel_config.decode_context_parallel_size = dcp
     value.parallel_config.data_parallel_size = 2
     assert validate_glm54_config(value) == LoopConfig(2, 4, 128)
-    for field in ("pipeline_parallel_size", "decode_context_parallel_size"):
-        setattr(value.parallel_config, field, 2)
-        with pytest.raises(ValueError, match="PP=DCP=1"):
-            validate_glm54_config(value)
-        setattr(value.parallel_config, field, 1)
+    value.parallel_config.pipeline_parallel_size = 2
+    with pytest.raises(ValueError, match="PP=1"):
+        validate_glm54_config(value)
+
+
+@pytest.mark.parametrize(("num_actual", "prefill"), [(2, True), (0, True), (2, False)])
+def test_stacked_loop_uses_window_slots_and_gathers_main_history(monkeypatch, num_actual, prefill):
+    impl = AscendSFADCPImpl.__new__(AscendSFADCPImpl)
+    impl.pcp_enabled, impl.is_pcp_decode_sharded = True, False
+    impl.enable_sparse_sfa_c8 = impl.enable_sparse_sfa_turboquant = False
+    impl.qk_rope_head_dim = 2
+    impl.kv_reuse_prolog_weight_uk = None
+    impl.topk_indices_buffer = torch.zeros(2, 1, dtype=torch.int32)
+    hidden = torch.ones(2, 4)
+    query = hidden.view(2, 1, 4)
+    impl._project_native_qkv = Mock(return_value=(hidden, hidden))
+    impl._q_proj_and_k_up_proj = Mock(return_value=(query, query))
+    impl.rope_single = Mock(return_value=query)
+    impl._exec_kv_local = Mock(return_value=(None, None))
+    impl._start_o_proj_weight_gather = Mock()
+    impl._v_up_proj = lambda value: value.flatten(1)
+    impl._finalize_o_proj = lambda value, out: out.copy_(value)
+    impl._record_dcp_kv_gather_context = Mock()
+    main_cache = (torch.empty(1),)
+    source = Mock(impl=impl)
+    cache = LoopKVCache(
+        source, "window", 128, SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context={}))
+    )
+    cache.kv_cache = (torch.empty(1),)
+    main = SimpleNamespace(
+        num_actual_tokens=num_actual,
+        num_input_tokens=2,
+        uses_pcp_sharded_layout=True,
+        num_prefills=int(prefill and num_actual > 0),
+        pcp_has_global_prefill=prefill,
+        cos=hidden,
+        sin=hidden,
+    )
+    # Mixed step: decode row 0 is replicated, the two prefill rows have different owners.
+    slots = torch.tensor([8, 11, -1, 15] if num_actual else [-1, -1, 11, 15])
+    window = AscendSFAMetadata.__new__(AscendSFAMetadata)
+    window.slot_mapping, window.pcp_slot_mapping = slots[:2], slots
+    window.num_input_tokens = 2
+    window.num_decode_tokens = min(num_actual, 1) if prefill else 2
+    window.uses_pcp_sharded_layout = True
+    window.num_prefills, window.pcp_has_global_prefill = main.num_prefills, prefill
+    monkeypatch.setattr(loop_module, "get_forward_context", lambda: SimpleNamespace(attn_metadata={"window": window}))
+    monkeypatch.setattr(sfa_v1, "get_pcp_group", lambda: SimpleNamespace(world_size=2))
+    monkeypatch.setattr(sfa_v1, "all_gather_async", lambda value, _: (torch.cat([value, value]), None))
+    attend = Mock(return_value=query)
+    monkeypatch.setattr(cache, "_attend_dcp", attend)
+    output = torch.empty_like(hidden)
+    cache.attend(hidden, main_cache, main, output)
+    _, _, _, written_cache, written_slots, written_metadata = impl._exec_kv_local.call_args.args
+    assert written_cache is cache.kv_cache and written_metadata is window
+    expected_slots = slots[[0, 1, 3]] if prefill and num_actual else slots
+    torch.testing.assert_close(written_slots, expected_slots if prefill else slots[:2])
+    if prefill:
+        impl._record_dcp_kv_gather_context.assert_called_once_with(main_cache, main)
+    else:
+        impl._record_dcp_kv_gather_context.assert_not_called()
+    if num_actual:
+        attend.assert_called_once()
+        assert attend.call_args.args[3] is main_cache
+        assert attend.call_args.args[4] is main and attend.call_args.args[5] is window
+    else:
+        attend.assert_not_called()
+    torch.testing.assert_close(output, hidden if num_actual else torch.zeros_like(hidden))
 
 
 def test_loop_prolog_gathers_window_kv_with_window_slot_mapping():

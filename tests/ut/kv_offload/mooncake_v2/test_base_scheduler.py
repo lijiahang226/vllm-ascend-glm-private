@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
+from vllm.config import KVTransferConfig
 from vllm.v1.kv_cache_interface import KVCacheGroupSpec, KVCacheSpec, UniformTypeKVCacheSpecs
 
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import base_scheduler
@@ -270,6 +271,7 @@ def test_base_scheduler_abstract_contract_and_legacy_metadata_delegation() -> No
 @pytest.mark.parametrize("params", [None, {}, {"do_remote_prefill": True}, {"do_remote_decode": True}])
 def test_base_scheduler_on_new_request_truncates_only_stateful_producer(need_truncate, params):
     scheduler = MooncakeBaseConnectorScheduler.__new__(MooncakeBaseConnectorScheduler)
+    scheduler.kv_transfer_config = KVTransferConfig()
     scheduler.need_truncate = need_truncate
     scheduler.kv_cache_config = SimpleNamespace(hash_block_size=2)
     scheduler.vllm_config = SimpleNamespace(num_hash_lookahead_tokens=1)
@@ -308,6 +310,7 @@ def test_base_scheduler_on_new_request_truncates_only_stateful_producer(need_tru
 )
 def test_shared_remote_prefill_tokens(need_truncate, computed, expected):
     scheduler = MooncakeBaseConnectorScheduler.__new__(MooncakeBaseConnectorScheduler)
+    scheduler.kv_transfer_config = KVTransferConfig()
     scheduler.need_truncate = need_truncate
     request = make_request(kv_transfer_params={"do_remote_prefill": True})
 

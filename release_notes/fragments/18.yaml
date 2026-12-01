@@ -1,0 +1,7 @@
+pr: 18
+entries:
+  - category: feature
+    text: >-
+      GLM-5.4 can opt into TileLang QSFA or QLI for supported FP8 eager decode
+      batches on Ascend 950 using `fusion_ops_tilelang_qsfa` or
+      `fusion_ops_tilelang_qli` under `ascend_fusion_config`.

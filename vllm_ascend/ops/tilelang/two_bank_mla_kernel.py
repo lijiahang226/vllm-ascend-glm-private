@@ -48,9 +48,13 @@ def two_bank_mla_kernel(
     pipelined=False,
     trim_mode=ALL_ROWS,
     compensated=False,
+    prepared_metadata=False,
+    explicit_positions=False,
+    position_dtype="int64",
 ):
     has_packed = any(f != "c16" for f in formats)
     assert not compensated or (pipelined and (latent_dim, rope_dim) == COMPENSATED_GEOMETRY)
+    assert not prepared_metadata or compensated
     # Keep high/low BF16 components; accumulate QK and all four PV products in FP32.
     key_tile = QUANT_KEY_TILE if has_packed else KEY_TILE
     compute_dtype = "bfloat16" if compensated else "float32" if has_packed else dtype
@@ -72,7 +76,7 @@ def two_bank_mla_kernel(
     local_dtype = "uint8" if formats[1] != "c16" else dtype
     strides = tuple(
         tuple(T.dynamic(f"stride_{i}_{j}", "int64") for j in range(rank))
-        for i, rank in enumerate((3, 3, 4, 4, 4, 4, 2, 2, 2, 1, 1))
+        for i, rank in enumerate((3, 3, 4, 4, 4, 4, 2, 2, 2, 1, 1, 1))
     )
     strides = list(strides)
     for bank in range(2):
@@ -103,6 +107,7 @@ def two_bank_mla_kernel(
         kv_width = tilelang.math.cdiv(kv_width, VALUE_PANEL) * VALUE_PANEL
     global_tiles = tilelang.math.cdiv(topk, key_tile)
     key_tiles = global_tiles + tilelang.math.cdiv(window, key_tile)
+    metadata_width = key_tiles * key_tile
     limit_tokens = tokens if trim_mode else 1
     state_tokens = tokens if splits > 1 else 1
     state_heads = heads if splits > 1 else 1
@@ -453,22 +458,26 @@ def two_bank_mla_kernel(
                                 value_r - T.cast(destination[r, latent_padded + column], "float32"), "bfloat16"
                             )
 
-    @T.prim_func
-    def main(
-        Q: T.StridedTensor((tokens, heads, latent_dim), strides[0], dtype),
-        QR: T.StridedTensor((tokens, heads, rope_buffer_dim), strides[1], dtype),
-        Global: T.StridedTensor((gp, page_size, 1, global_channels), strides[2], global_dtype),
-        GlobalR: T.StridedTensor((gp, page_size, 1, rope_buffer_dim), strides[3], dtype),
-        Local: T.StridedTensor((lp, page_size, 1, local_channels), strides[4], local_dtype),
-        LocalR: T.StridedTensor((lp, page_size, 1, rope_buffer_dim), strides[5], dtype),
-        Indices: T.StridedTensor((tokens, width), strides[6], index_dtypes[0]),
-        GT: T.StridedTensor((requests, gw), strides[7], index_dtypes[1]),
-        LT: T.StridedTensor((requests, lw), strides[8], index_dtypes[2]),
-        Starts: T.StridedTensor((requests + 1,), strides[9], index_dtypes[3]),
-        Lengths: T.StridedTensor((requests,), strides[10], index_dtypes[4]),
-        Limits: T.Tensor((limit_tokens,), "int32"),
-        State: T.Tensor((state_tokens, splits, state_heads, state_width), "float32"),
-        Out: T.Tensor((tokens, heads, latent_dim), dtype),
+    @T.macro
+    def attention_body(
+        Q,
+        QR,
+        Global,
+        GlobalR,
+        Local,
+        LocalR,
+        Indices,
+        GT,
+        LT,
+        Starts,
+        Lengths,
+        Positions,
+        Limits,
+        State,
+        Out,
+        PreparedPages,
+        PreparedOffsets,
+        PreparedMask,
     ):
         """Reuse bounded on-chip buffers across head/split tasks and query waves."""
         tasks = tokens * groups * splits
@@ -484,15 +493,19 @@ def two_bank_mla_kernel(
                 if trim_mode == ALL_ROWS or (
                     (Limits[token] != global_tiles) if trim_mode == PARTIAL_ROWS else (Limits[token] == global_tiles)
                 ):
-                    lower = T.alloc_var("int32", init=0)
-                    upper = T.alloc_var("int32", init=requests)
-                    while lower + 1 < upper:
-                        middle = (lower + upper) // 2
-                        if Starts[middle] <= token:
-                            lower = middle
-                        else:
-                            upper = middle
-                    pos = Lengths[lower] - Starts[lower + 1] + token
+                    if not prepared_metadata:
+                        lower = T.alloc_var("int32", init=0)
+                        upper = T.alloc_var("int32", init=requests)
+                        while lower + 1 < upper:
+                            middle = (lower + upper) // 2
+                            if Starts[middle] <= token:
+                                lower = middle
+                            else:
+                                upper = middle
+                        position = (
+                            Positions[token] if explicit_positions else Lengths[lower] - Starts[lower + 1] + token
+                        )
+                        pos = T.if_then_else(token < Starts[lower + 1] and Lengths[lower] > 0, position, -1)
                     q_l1 = T.alloc_l1((head_tile, q_width), compute_dtype)
                     kv_l1 = T.alloc_l1((key_tile, kv_width), compute_dtype)
                     p_l1 = T.alloc_l1((head_tile, key_tile), compute_dtype)
@@ -500,6 +513,9 @@ def two_bank_mla_kernel(
                     k_l0 = T.alloc_l0b((key_tile, qk_panel), compute_dtype)
                     p_l0 = T.alloc_l0a((head_tile, key_tile), compute_dtype)
                     v_l0 = T.alloc_l0b((key_tile, VALUE_PANEL), compute_dtype)
+                    if compensated:
+                        p_low_l0 = T.alloc_l0a((head_tile, key_tile), compute_dtype)
+                        v_low_l0 = T.alloc_l0b((key_tile, VALUE_PANEL), compute_dtype)
                     score_l0 = T.alloc_l0c((head_tile, key_tile), "float32")
                     value_l0 = T.alloc_l0c((head_tile, VALUE_PANEL), "float32")
                     q_ub = T.alloc_shared((rows + 1, QK_PANEL if pipelined else q_width), compute_dtype)
@@ -547,12 +563,12 @@ def two_bank_mla_kernel(
                                 q_l1: 1,
                                 q_ub: 1,
                                 q_nd: 1,
-                                kv_ub: 1 if compensated else (1, "auto"),
+                                kv_ub: 2 if compensated else (1, "auto"),
                                 raw: 2 if compensated else (1, "auto"),
                                 scales: 1 if compensated else (1, "auto"),
                                 kv_l1: 2,
                                 p_l1: 2,
-                                p_l0: 2,
+                                p_l0: 1 if compensated else 2,
                                 score_l0: 2,
                                 scores: 1 if compensated else 2,
                                 prob: 1 if compensated else 2,
@@ -561,14 +577,16 @@ def two_bank_mla_kernel(
                                 k_l0: 1 if compensated else 2,
                                 v_l0: 1,
                                 value_l0: 1 if compensated else 2,
-                                partial: 1 if compensated else 2,
+                                partial: 2,
                                 mask: 2,
                                 pages: 2,
                                 offsets: 2,
                             }
                         )
                     if compensated:
-                        T.annotate_buffer_versions({kv_low: 1, prob_low: 1, kv_low_l1: 2, p_low_l1: 2})
+                        T.annotate_buffer_versions(
+                            {kv_low: 2, prob_low: 1, kv_low_l1: 2, p_low_l1: 2, p_low_l0: 1, v_low_l0: 1}
+                        )
                     with T.SimdVF():
                         full = S.pset(32, "PAT_ALL")
                         zero = S.vdup(T.float32(0), "float32", full)
@@ -638,19 +656,24 @@ def two_bank_mla_kernel(
                     ):
                         tile = ordinal * splits + part
                         if tile < active_global_tiles:
-                            with T.SimtVF(threads=VF_THREADS):
-                                for row in T.Parallel(key_tile):
-                                    entry = tile * key_tile + row
-                                    logical = T.alloc_var("int64", init=-1)
-                                    physical = T.alloc_var("int64", init=-1)
-                                    if entry < topk:
-                                        if topk > 0:
-                                            logical = Indices[token, entry]
-                                        if logical >= 0 and logical <= pos and logical // page_size < gw:
-                                            physical = GT[lower, logical // page_size]
-                                    pages[row] = physical
-                                    offsets[row] = T.cast(T.max(logical, 0) % page_size, "int32")
-                                    mask[row] = T.cast(physical >= 0 and physical < gp, "int32")
+                            if prepared_metadata:
+                                T.copy(PreparedPages[token, tile * key_tile : (tile + 1) * key_tile], pages)
+                                T.copy(PreparedOffsets[token, tile * key_tile : (tile + 1) * key_tile], offsets)
+                                T.copy(PreparedMask[token, tile * key_tile : (tile + 1) * key_tile], mask)
+                            else:
+                                with T.SimtVF(threads=VF_THREADS):
+                                    for row in T.Parallel(key_tile):
+                                        entry = tile * key_tile + row
+                                        logical = T.alloc_var("int64", init=-1)
+                                        physical = T.alloc_var("int64", init=-1)
+                                        if entry < topk:
+                                            if topk > 0:
+                                                logical = Indices[token, entry]
+                                            if logical >= 0 and logical <= pos and logical // page_size < gw:
+                                                physical = GT[lower, logical // page_size]
+                                        pages[row] = physical
+                                        offsets[row] = T.cast(T.max(logical, 0) % page_size, "int32")
+                                        mask[row] = T.cast(physical >= 0 and physical < gp, "int32")
                             if formats[0] == "c16":
                                 load_dense(Global, GlobalR, pages, offsets, mask, sid, kv_ub, kv_nd, use_dma[0])
                             else:
@@ -670,16 +693,27 @@ def two_bank_mla_kernel(
                                     use_dma[0],
                                 )
                         else:
-                            with T.SimtVF(threads=VF_THREADS):
-                                for row in T.Parallel(key_tile):
-                                    entry = (tile - active_global_tiles) * key_tile + row
-                                    logical = pos - window + 1 + entry
-                                    physical = T.alloc_var("int64", init=-1)
-                                    if entry < window and logical >= 0 and logical <= pos and logical // page_size < lw:
-                                        physical = LT[lower, logical // page_size]
-                                    pages[row] = physical
-                                    offsets[row] = T.cast(T.max(logical, 0) % page_size, "int32")
-                                    mask[row] = T.cast(physical >= 0 and physical < lp, "int32")
+                            if prepared_metadata:
+                                metadata_key = (global_tiles + tile - active_global_tiles) * key_tile
+                                T.copy(PreparedPages[token, metadata_key : metadata_key + key_tile], pages)
+                                T.copy(PreparedOffsets[token, metadata_key : metadata_key + key_tile], offsets)
+                                T.copy(PreparedMask[token, metadata_key : metadata_key + key_tile], mask)
+                            else:
+                                with T.SimtVF(threads=VF_THREADS):
+                                    for row in T.Parallel(key_tile):
+                                        entry = (tile - active_global_tiles) * key_tile + row
+                                        logical = pos - window + 1 + entry
+                                        physical = T.alloc_var("int64", init=-1)
+                                        if (
+                                            entry < window
+                                            and logical >= 0
+                                            and logical <= pos
+                                            and logical // page_size < lw
+                                        ):
+                                            physical = LT[lower, logical // page_size]
+                                        pages[row] = physical
+                                        offsets[row] = T.cast(T.max(logical, 0) % page_size, "int32")
+                                        mask[row] = T.cast(physical >= 0 and physical < lp, "int32")
                             if formats[1] == "c16":
                                 load_dense(Local, LocalR, pages, offsets, mask, sid, kv_ub, kv_nd, use_dma[1])
                             else:
@@ -716,21 +750,17 @@ def two_bank_mla_kernel(
                         T.dual_copy(prob[:rows, :], p_l1)
                         if compensated:
                             T.dual_copy(prob_low[:rows, :], p_low_l1)
-                        else:
-                            T.copy(p_l1, p_l0)
+                            T.copy(p_low_l1, p_low_l0)
+                        T.copy(p_l1, p_l0)
                         for panel in T.serial(v_width // VALUE_PANEL):
                             if compensated:
-                                T.copy(p_l1, p_l0)
+                                T.copy(kv_low_l1[:, panel * VALUE_PANEL : (panel + 1) * VALUE_PANEL], v_low_l0)
                             T.copy(kv_l1[:, panel * VALUE_PANEL : (panel + 1) * VALUE_PANEL], v_l0)
                             T.gemm(p_l0, v_l0, value_l0, clear_accum=True)
                             if compensated:
-                                T.copy(kv_low_l1[:, panel * VALUE_PANEL : (panel + 1) * VALUE_PANEL], v_l0)
-                                T.gemm(p_l0, v_l0, value_l0, clear_accum=False)
-                                T.copy(p_low_l1, p_l0)
-                                T.copy(kv_l1[:, panel * VALUE_PANEL : (panel + 1) * VALUE_PANEL], v_l0)
-                                T.gemm(p_l0, v_l0, value_l0, clear_accum=False)
-                                T.copy(kv_low_l1[:, panel * VALUE_PANEL : (panel + 1) * VALUE_PANEL], v_l0)
-                                T.gemm(p_l0, v_l0, value_l0, clear_accum=False)
+                                T.gemm(p_l0, v_low_l0, value_l0, clear_accum=False)
+                                T.gemm(p_low_l0, v_l0, value_l0, clear_accum=False)
+                                T.gemm(p_low_l0, v_low_l0, value_l0, clear_accum=False)
                             T.dual_copy(value_l0, partial)
                             with T.SimdVF():
                                 full = S.pset(32, "PAT_ALL")
@@ -800,6 +830,91 @@ def two_bank_mla_kernel(
                                 if h < heads:
                                     State[token, part, h, latent_dim] = maximum[r]
                                     State[token, part, h, latent_dim + 1] = mass[r]
+
+    if prepared_metadata:
+
+        @T.prim_func
+        def main(
+            Q: T.StridedTensor((tokens, heads, latent_dim), strides[0], dtype),
+            QR: T.StridedTensor((tokens, heads, rope_buffer_dim), strides[1], dtype),
+            Global: T.StridedTensor((gp, page_size, 1, global_channels), strides[2], global_dtype),
+            GlobalR: T.StridedTensor((gp, page_size, 1, rope_buffer_dim), strides[3], dtype),
+            Local: T.StridedTensor((lp, page_size, 1, local_channels), strides[4], local_dtype),
+            LocalR: T.StridedTensor((lp, page_size, 1, rope_buffer_dim), strides[5], dtype),
+            Indices: T.StridedTensor((tokens, width), strides[6], index_dtypes[0]),
+            GT: T.StridedTensor((requests, gw), strides[7], index_dtypes[1]),
+            LT: T.StridedTensor((requests, lw), strides[8], index_dtypes[2]),
+            Starts: T.StridedTensor((requests + 1,), strides[9], index_dtypes[3]),
+            Lengths: T.StridedTensor((requests,), strides[10], index_dtypes[4]),
+            Positions: T.StridedTensor((tokens if explicit_positions else 1,), strides[11], position_dtype),
+            Limits: T.Tensor((limit_tokens,), "int32"),
+            State: T.Tensor((state_tokens, splits, state_heads, state_width), "float32"),
+            Out: T.Tensor((tokens, heads, latent_dim), dtype),
+            PreparedPages: T.Tensor((tokens, metadata_width), "int64"),
+            PreparedOffsets: T.Tensor((tokens, metadata_width), "int32"),
+            PreparedMask: T.Tensor((tokens, metadata_width), "int32"),
+        ):
+            attention_body(
+                Q,
+                QR,
+                Global,
+                GlobalR,
+                Local,
+                LocalR,
+                Indices,
+                GT,
+                LT,
+                Starts,
+                Lengths,
+                Positions,
+                Limits,
+                State,
+                Out,
+                PreparedPages,
+                PreparedOffsets,
+                PreparedMask,
+            )
+    else:
+
+        @T.prim_func
+        def main(
+            Q: T.StridedTensor((tokens, heads, latent_dim), strides[0], dtype),
+            QR: T.StridedTensor((tokens, heads, rope_buffer_dim), strides[1], dtype),
+            Global: T.StridedTensor((gp, page_size, 1, global_channels), strides[2], global_dtype),
+            GlobalR: T.StridedTensor((gp, page_size, 1, rope_buffer_dim), strides[3], dtype),
+            Local: T.StridedTensor((lp, page_size, 1, local_channels), strides[4], local_dtype),
+            LocalR: T.StridedTensor((lp, page_size, 1, rope_buffer_dim), strides[5], dtype),
+            Indices: T.StridedTensor((tokens, width), strides[6], index_dtypes[0]),
+            GT: T.StridedTensor((requests, gw), strides[7], index_dtypes[1]),
+            LT: T.StridedTensor((requests, lw), strides[8], index_dtypes[2]),
+            Starts: T.StridedTensor((requests + 1,), strides[9], index_dtypes[3]),
+            Lengths: T.StridedTensor((requests,), strides[10], index_dtypes[4]),
+            Positions: T.StridedTensor((tokens if explicit_positions else 1,), strides[11], position_dtype),
+            Limits: T.Tensor((limit_tokens,), "int32"),
+            State: T.Tensor((state_tokens, splits, state_heads, state_width), "float32"),
+            Out: T.Tensor((tokens, heads, latent_dim), dtype),
+        ):
+            # The original entry needs no metadata buffers; these aliases are unused.
+            attention_body(
+                Q,
+                QR,
+                Global,
+                GlobalR,
+                Local,
+                LocalR,
+                Indices,
+                GT,
+                LT,
+                Starts,
+                Lengths,
+                Positions,
+                Limits,
+                State,
+                Out,
+                Indices,
+                Indices,
+                Indices,
+            )
 
     return main
 
@@ -876,5 +991,60 @@ def index_limits(topk, index_dtype):
                                     entries[i] = i + 1
                         T.reduce_max(entries, last, dim=0)
                         Limits[token] = T.ceildiv(last[0], QUANT_KEY_TILE)
+
+    return main
+
+
+@tilelang.jit(out_idx=None, target="ascend")
+def prepare_metadata(topk, window, page_size, index_dtypes, gp, lp, explicit_positions=False, position_dtype="int64"):
+    n, req, gw, lw = [T.dynamic(v) for v in ["n", "req", "gw", "lw"]]
+    strides = [(T.dynamic(f"r{i}", "int64"), T.dynamic(f"c{i}", "int64")) for i in range(3)]
+    ss, ls, ps = [T.dynamic(name, "int64") for name in ("ss", "ls", "ps")]
+    global_length = tilelang.math.cdiv(topk, QUANT_KEY_TILE) * QUANT_KEY_TILE
+    length = global_length + tilelang.math.cdiv(window, QUANT_KEY_TILE) * QUANT_KEY_TILE
+
+    @T.prim_func
+    def main(
+        Indices: T.StridedTensor((n, topk), strides[0], index_dtypes[0]),
+        GT: T.StridedTensor((req, gw), strides[1], index_dtypes[1]),
+        LT: T.StridedTensor((req, lw), strides[2], index_dtypes[2]),
+        Starts: T.StridedTensor((req + 1,), (ss,), index_dtypes[3]),
+        Lengths: T.StridedTensor((req,), (ls,), index_dtypes[4]),
+        Positions: T.StridedTensor((n if explicit_positions else 1,), (ps,), position_dtype),
+        Pages: T.Tensor((n, length), "int64"),
+        Offsets: T.Tensor((n, length), "int32"),
+        Mask: T.Tensor((n, length), "int32"),
+    ):
+        with T.Kernel(T.min(n, INDEX_LIMIT_BLOCKS)) as worker:
+            for t in T.serial(worker, n, INDEX_LIMIT_BLOCKS):
+                lo = T.alloc_var("int32", init=0)
+                hi = T.alloc_var("int32", init=req)
+                while lo + 1 < hi:
+                    mid = (lo + hi) // 2
+                    if Starts[mid] <= t:
+                        lo = mid
+                    else:
+                        hi = mid
+                position = Positions[t] if explicit_positions else Lengths[lo] - Starts[lo + 1] + t
+                pos = T.if_then_else(t < Starts[lo + 1] and Lengths[lo] > 0, position, -1)
+                with T.SimtVF(threads=VF_THREADS):
+                    for k in T.Parallel(length):
+                        logical = T.alloc_var("int64", init=-1)
+                        physical = T.alloc_var("int64", init=-1)
+                        valid = T.alloc_var("bool", init=False)
+                        if k < global_length:
+                            if k < topk:
+                                logical = Indices[t, k]
+                            if logical >= 0 and logical <= pos and logical // page_size < gw:
+                                physical = GT[lo, logical // page_size]
+                            valid = physical >= 0 and physical < gp
+                        else:
+                            logical = pos - window + 1 + k - global_length
+                            if logical >= 0 and logical <= pos and logical // page_size < lw:
+                                physical = LT[lo, logical // page_size]
+                            valid = physical >= 0 and physical < lp
+                        Pages[t, k] = physical
+                        Offsets[t, k] = T.cast(T.max(logical, 0) % page_size, "int32")
+                        Mask[t, k] = T.cast(valid, "int32")
 
     return main

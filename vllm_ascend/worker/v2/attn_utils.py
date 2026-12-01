@@ -164,19 +164,14 @@ def _align_hybrid_attention_page_sizes(kv_cache_specs: dict[str, KVCacheSpec], m
     reference = max(attention_specs.values(), key=lambda spec: spec.real_page_size_bytes)
     page_size = reference.real_page_size_bytes
     for layer_name, spec in attention_specs.items():
-        # Ascend packs each layer as [all K blocks][all V blocks]. Equal
-        # padded pages alone do not isolate block IDs: a smaller SWA K segment
-        # can overlap another request's full-attention V block. Grow scheduler
-        # blocks before padding; the backend still splits them into kernel blocks.
-        if (
-            page_size % spec.real_page_size_bytes
-            or spec.head_size * reference.head_size_v != reference.head_size * spec.head_size_v
-        ):
+        if spec.head_size * reference.head_size_v != reference.head_size * spec.head_size_v:
             raise ValueError(
                 f"Cannot align hybrid attention K/V pages for {layer_name}: "
-                "the shared contiguous cache requires matching K/V size ratios "
-                "and divisible unpadded page sizes."
+                "the shared contiguous cache requires matching K/V size ratios."
             )
+        if page_size % spec.real_page_size_bytes:
+            # Keep the logical block size and let the caller pad the physical page.
+            continue
         ratio = page_size // spec.real_page_size_bytes
         if ratio > 1:
             kv_cache_specs[layer_name] = replace(
@@ -359,6 +354,7 @@ def build_attn_metadata(
     # extra attributes for ascend npus.
     parallel_config: ParallelConfig | None = None,
     seq_lens_np: np.ndarray | None = None,
+    seq_lens_cpu_is_exact: bool = False,
     seq_lens_cpu_upper_bound: torch.Tensor | None = None,
     num_computed_tokens_cpu: torch.Tensor | None = None,
     positions: torch.Tensor | None = None,
@@ -388,6 +384,7 @@ def build_attn_metadata(
     if skip_ring_state_update is None:
         skip_ring_state_update = ring_state_update_skipped()
     if seq_lens_np is None:
+        seq_lens_cpu_is_exact = False
         if seq_lens_cpu_upper_bound is not None:
             # FIA needs a CPU-side seq_lens upper bound for each request when
             # speculative decoding does not provide exact CPU sequence lengths.
@@ -501,6 +498,7 @@ def build_attn_metadata(
             query_start_loc=query_start_loc_gpu,
             query_start_loc_cpu=query_start_loc_cpu,
             seq_lens_cpu=seq_lens_cpu,
+            seq_lens_cpu_is_exact=seq_lens_cpu_is_exact,
             seq_lens_cpu_upper_bound=seq_lens_cpu_upper_bound,
             seq_lens=seq_lens[:num_reqs],
             num_reqs=num_reqs,

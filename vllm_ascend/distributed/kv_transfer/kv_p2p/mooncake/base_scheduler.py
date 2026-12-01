@@ -339,7 +339,7 @@ class MooncakeMetadataThread(threading.Thread):
             self.ready_event.set()
 
     def _run_busy_loop(self, sock: Any) -> None:
-        decoder = msgspec.msgpack.Decoder(type=tuple)
+        decoder: msgspec.msgpack.Decoder[tuple] = msgspec.msgpack.Decoder(type=tuple)
         while not self.stop_event.is_set():
             try:
                 frames = sock.recv_multipart()
@@ -511,11 +511,17 @@ class MooncakeBaseConnectorScheduler:
     def _state_prefill_token_count(self, num_prompt_tokens: int) -> int:
         """Return the prompt token count transferred for stateful models."""
         if self.need_truncate and num_prompt_tokens > 1:
+            if self.kv_transfer_config.get_from_extra_config("glm54_align_prefill_chunks", False):
+                chunk = self.vllm_config.scheduler_config.max_num_batched_tokens
+                if self.pcp_size != 1 or self.dcp_size != 1 or any(size != chunk for size in self.group_block_size):
+                    raise ValueError("Aligned GLM 5.4 PD chunks require PCP1, DCP1 and one KV block per chunk")
+                if num_prompt_tokens > chunk:
+                    return (num_prompt_tokens - 1) // chunk * chunk
             return num_prompt_tokens - 1
         return num_prompt_tokens
 
     def _truncate_request_for_prefill(self, request: "Request") -> None:
-        """Drop the last P-side prompt token for stateful model transfer."""
+        """Leave the P-side prompt suffix to Decode for stateful model transfer."""
         params = request.kv_transfer_params
         if (
             params is None
@@ -525,15 +531,16 @@ class MooncakeBaseConnectorScheduler:
         ):
             return
 
+        retained = self._state_prefill_token_count(request.num_prompt_tokens)
         if request.prompt_token_ids is not None:
-            request.prompt_token_ids.pop()
+            del request.prompt_token_ids[retained:]
         elif request.prompt_embeds is not None:
-            request.prompt_embeds = request.prompt_embeds[:-1]
+            request.prompt_embeds = request.prompt_embeds[:retained]
         else:
             return
 
-        request._all_token_ids.pop()
-        request.num_prompt_tokens -= 1
+        del request._all_token_ids[retained:]
+        request.num_prompt_tokens = retained
         request.max_tokens = 1
         hash_block_size = self.kv_cache_config.hash_block_size
         assert hash_block_size is not None
@@ -573,6 +580,12 @@ class MooncakeBaseConnectorScheduler:
         if params is not None and params.get("do_remote_prefill"):
             token_ids = request.prompt_token_ids or []
             actual = self._state_prefill_token_count(len(token_ids))
+            if (
+                self.kv_transfer_config.get_from_extra_config("glm54_align_prefill_chunks", False)
+                and not params.get("do_virtual", False)
+                and params.get("remote_num_prompt_tokens") != actual
+            ):
+                raise ValueError("GLM 5.4 Prefill and Decode disagree on the aligned prompt length")
             params["num_computed_tokens"] = num_computed_tokens
             count = max(actual - num_computed_tokens, 0)
             if count > 0:

@@ -1,0 +1,34 @@
+name: GLM-5.4 PR inspection
+
+on:
+  workflow_call:
+
+jobs:
+  track:
+    if: >-
+      github.repository == 'lijiahang226/vllm-ascend-glm-private' &&
+      ((github.event_name == 'pull_request_target' && github.base_ref == 'glm54' &&
+      github.event.pull_request.draft == false && github.event.pull_request.state == 'open') ||
+      (github.event_name == 'issues' && github.event.action == 'closed'))
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: write
+    concurrency:
+      group: glm54-pr-inspection-${{ github.event.pull_request.number || github.event.issue.number }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: refs/heads/glm54
+          persist-credentials: false
+          sparse-checkout: |
+            .github/path-owners.txt
+            .github/workflows/scripts/codeowner_gate.py
+            .github/workflows/scripts/pr_inspection.py
+          sparse-checkout-cone-mode: false
+      - name: Maintain the inspection issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/workflows/scripts/pr_inspection.py
