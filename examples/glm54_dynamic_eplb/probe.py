@@ -6,13 +6,12 @@ Use fresh OFF and ON server processes with identical weights and decoding settin
 Capture OFF first. Run traffic on ON, check its fresh rank-0 worker log, then
 capture ON. The client cannot toggle or discover server EPLB via the HTTP API.
 Exit 0: selected check passed; 1: mismatch/insufficient migration evidence;
-2: invalid input, HTTP failure, or unusable artifact. No third-party imports.
+2: invalid input, HTTP failure, or unusable artifact. The client requires the regex package.
 """
 
 import argparse
 import json
 import math
-import re
 import sys
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
@@ -22,6 +21,8 @@ from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
+
+import regex as re
 
 PROMPTS = (
     "The first four prime numbers are",
