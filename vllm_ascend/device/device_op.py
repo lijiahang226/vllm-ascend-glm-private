@@ -589,6 +589,7 @@ class BaseDeviceAdaptor:
         use_torch_npu_lightning_indexer: bool,
         *,
         topk: int = 2048,
+        enable_sparse_li_mxfp8: bool = False,
     ) -> torch.Tensor:
         indexer_cache_idx = indexer_k_cache_idx
         if enable_sparse_li_c4:
@@ -1167,6 +1168,10 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         if getattr(cache_spec, "cache_sparse_li_c4", False):
             return QLIMetadataConfig(
                 hf_config.index_n_heads, hf_config.index_head_dim, 5, topk=getattr(hf_config, "index_topk", 2048)
+            )
+        if getattr(cache_spec, "cache_sparse_li_mxfp8", False):
+            return QLIMetadataConfig(
+                hf_config.index_n_heads, hf_config.index_head_dim, 3, topk=getattr(hf_config, "index_topk", 2048)
             )
         if not getattr(cache_spec, "cache_sparse_li_c8", False):
             return None
@@ -1896,48 +1901,42 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         use_torch_npu_lightning_indexer: bool,
         *,
         topk: int = 2048,
+        enable_sparse_li_mxfp8: bool = False,
     ) -> torch.Tensor:
         indexer_cache_idx = indexer_k_cache_idx
         indexer_scale_cache_idx = indexer_scale_cache_idx
 
-        if enable_sparse_li_c4:
+        if enable_sparse_li_c4 or enable_sparse_li_mxfp8:
             assert len(kv_cache) == 2
             assert q_li_shape_ori is not None
             assert q_li_scale is not None
 
-            # C4 uses cann_ops_transformer.quant_lightning_indexer (V2 API)
-            # with quant_mode=5: q/k=float4_e2m1, scale=float8_e8m0, w=float32.
-            # V2 API uses: topk (not sparse_count), mask_mode (not sparse_mode),
-            # cu_seqlens_q/seqused_k (not actual_seq_lengths_*),
-            # and requires metadata from quant_lightning_indexer_metadata.
-            # k_descale (PA_BBND, quant_mode=5): (block_num, block_size, k_n, d/64, 2)
+            # MXFP4 and MXFP8 share the grouped E8M0 QLI V2 contract.
             key_dequant_scale = kv_cache[indexer_scale_cache_idx]
-            # quant_mode=5 requires weights to be float32.
-            weights_c4 = weights.to(torch.float32)
+            quant_mode = 3 if enable_sparse_li_mxfp8 else 5
 
             from vllm_ascend.attention.indexer import QLIMetadataConfig, get_qli_metadata
 
             metadata_op, quant_li_op = A5DeviceAdaptor._load_cann_quant_lightning_indexer_ops()
             inputs = get_qli_metadata(
                 getattr(attn_metadata, "qli_inputs", None),
-                QLIMetadataConfig(q_li_shape_ori[1], q_li_shape_ori[-1], 5, topk=topk),
+                QLIMetadataConfig(q_li_shape_ori[1], q_li_shape_ori[-1], quant_mode, topk=topk),
                 actual_seq_lengths_query,
                 actual_seq_lengths_key,
                 metadata_op,
             )
 
-            # FP4 (float4_e2m1fn_x2) packs 2 values per byte: npu_dynamic_mx_quant
-            # returns half the elements.  View q_li to the packed shape (d/2)
-            # rather than the original logical shape (d).
-            q_li_packed_shape = (*q_li_shape_ori[:-1], q_li_shape_ori[-1] // 2)
+            # MXFP4 packs two values per byte. MXFP8 has one value per byte.
+            q_li_width = q_li_shape_ori[-1] if enable_sparse_li_mxfp8 else q_li_shape_ori[-1] // 2
+            q_li_packed_shape = (*q_li_shape_ori[:-1], q_li_width)
             topk_indices, _ = quant_li_op(
                 q_li.view(q_li_packed_shape),
                 kv_cache[indexer_cache_idx],
-                weights_c4,
+                weights.to(torch.float32),
                 q_li_scale,
                 key_dequant_scale,
                 topk=inputs.config.topk,
-                quant_mode=5,
+                quant_mode=quant_mode,
                 cu_seqlens_q=inputs.query_start_loc,
                 seqused_k=inputs.seq_lens,
                 block_table=attn_metadata.block_table,

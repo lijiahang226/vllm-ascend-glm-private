@@ -21,6 +21,9 @@ if TYPE_CHECKING:
 
 PAGE_SIZE = 128
 TOPK = 2048
+CATLASS_QLI_MAX_TOPK = 8192
+CATLASS_QLI_HEADS = 32
+CATLASS_QLI_HEAD_DIM = 128
 QSFA_QUERY_TOKENS = 6
 QSFA_MAX_BATCH = 50
 QSFA_TABLE_WIDTH = 1024
@@ -42,7 +45,7 @@ def supports_glm54_sparse_decode(vllm_config: "VllmConfig", *, allow_pcp: bool =
     )
 
 
-def _is_unpadded_causal_decode(metadata: "AscendCommonAttentionMetadata") -> bool:
+def is_unpadded_causal_decode(metadata: "AscendCommonAttentionMetadata") -> bool:
     batch = metadata.num_reqs
     return (
         batch > 0
@@ -58,7 +61,7 @@ def is_uniform_decode(metadata: "AscendCommonAttentionMetadata", query_tokens: i
     if (
         batch > max_batch
         or metadata.num_actual_tokens != batch * query_tokens
-        or not _is_unpadded_causal_decode(metadata)
+        or not is_unpadded_causal_decode(metadata)
     ):
         return False
     starts = metadata.query_start_loc_cpu[: batch + 1]
@@ -78,7 +81,7 @@ def get_catlass_qsfa_query_offsets(
 ) -> tuple[int, ...] | None:
     if not (
         table_width > 0
-        and _is_unpadded_causal_decode(metadata)
+        and is_unpadded_causal_decode(metadata)
         and qsfa_fits_page_table(metadata, table_width, max_table_width=CATLASS_QSFA_TABLE_WIDTH)
     ):
         return None
@@ -204,6 +207,60 @@ def try_qsfa(
 
         workspace.qsfa = QSFA(query, indices)
     return workspace.qsfa(query, cache, indices.contiguous(), table.contiguous(), lengths.contiguous())
+
+
+def try_catlass_qli(
+    query: torch.Tensor,
+    query_scale: torch.Tensor,
+    weights: torch.Tensor,
+    key: torch.Tensor,
+    key_scale: torch.Tensor,
+    table: torch.Tensor,
+    query_start_loc: torch.Tensor | None,
+    lengths: torch.Tensor,
+    topk: int,
+) -> torch.Tensor | None:
+    rows, batch = query.shape[0], table.shape[0]
+    if (
+        not _is_npu(query)
+        or query.shape != (rows, CATLASS_QLI_HEADS, CATLASS_QLI_HEAD_DIM)
+        or query.dtype != torch.float8_e4m3fn
+        or query_scale.shape != (rows, CATLASS_QLI_HEADS, 2, 2)
+        or query_scale.dtype != torch.float8_e8m0fnu
+        or weights.shape != (rows, CATLASS_QLI_HEADS)
+        or key.shape[1:] != (PAGE_SIZE, 1, CATLASS_QLI_HEAD_DIM)
+        or key.dtype != torch.float8_e4m3fn
+        or not key.is_contiguous()
+        or key_scale.shape != (*key.shape[:3], 2, 2)
+        or key_scale.dtype != torch.float8_e8m0fnu
+        or not key_scale.is_contiguous()
+        or table.ndim != 2
+        or table.shape[1] == 0
+        or table.dtype != torch.int32
+        or query_start_loc is None
+        or query_start_loc.shape != (batch + 1,)
+        or lengths.shape != (batch,)
+        or not 1 <= topk <= CATLASS_QLI_MAX_TOPK
+    ):
+        return None
+    from vllm_ascend.ops.cutlass.quant_lightning_indexer_v2.quant_lightning_indexer_v2_single import (
+        quant_lightning_indexer_v2_single,
+    )
+
+    indices, _ = quant_lightning_indexer_v2_single(
+        query.contiguous(),
+        key,
+        weights.to(torch.float32).contiguous(),
+        query_scale.contiguous(),
+        key_scale,
+        cu_seqlens_q=query_start_loc.to(torch.int32).contiguous(),
+        seqused_k=lengths.to(torch.int32).contiguous(),
+        block_table=table.contiguous(),
+        quant_mode=3,
+        topk=topk,
+        mask_mode=3,
+    )
+    return indices.contiguous()
 
 
 def try_qli(

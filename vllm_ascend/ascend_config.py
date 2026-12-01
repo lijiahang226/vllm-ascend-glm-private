@@ -182,6 +182,7 @@ class AscendFusionConfig:
     fusion_ops_gmmswigluquant: bool = True
     fusion_ops_two_bank_mla: bool = False
     fusion_ops_catlass_qsfa: bool = False
+    fusion_ops_catlass_qli: bool = False
     fusion_ops_tilelang_qsfa: bool = False
     fusion_ops_tilelang_qli: bool = False
 
@@ -1011,6 +1012,24 @@ class AscendConfig:
         self.enable_sparse_li_c4 = vllm_config.attention_config.indexer_kv_dtype == "mxfp4" and use_sparse
         if self.enable_sparse_li_c8 and self.enable_sparse_li_c4:
             raise ValueError("enable_sparse_li_c8 and enable_sparse_li_c4 are mutually exclusive.")
+        indexer_mxfp8 = vllm_config.attention_config.indexer_kv_dtype == "mxfp8"
+        if self.ascend_fusion_config.fusion_ops_catlass_qli and not indexer_mxfp8:
+            raise ValueError("CATLASS QLI requires attention_config.indexer_kv_dtype='mxfp8'.")
+        if indexer_mxfp8:
+            from vllm_ascend.attention.glm54_sparse_decode import supports_glm54_sparse_decode
+
+            hf_config = vc.model_config.hf_text_config
+            if (
+                not use_sparse
+                or not supports_glm54_sparse_decode(vc)
+                or getattr(hf_config, "index_n_heads", None) != 32
+                or getattr(hf_config, "index_head_dim", None) != 128
+                or getattr(vc, "kv_transfer_config", None) is not None
+            ):
+                raise ValueError(
+                    "MXFP8 QLI requires colocated GLM-5.4 on Ascend 950 "
+                    "with TP1, PCP1, DCP1, 32 indexer heads and head dim 128."
+                )
         quant_config = getattr(vc, "quant_config", None)
         (
             self._sparse_li_c8_layer_ids,

@@ -48,10 +48,13 @@ def _metadata(query_tokens: int, kv_length: int) -> AscendCommonAttentionMetadat
 def test_sparse_decode_switches_are_independent_and_opt_in():
     default = AscendFusionConfig()
     catlass = AscendFusionConfig(fusion_ops_catlass_qsfa=True)
+    catlass_qli = AscendFusionConfig(fusion_ops_catlass_qli=True)
     qsfa = AscendFusionConfig(fusion_ops_tilelang_qsfa=True)
     qli = AscendFusionConfig(fusion_ops_tilelang_qli=True)
     assert not (default.fusion_ops_tilelang_qsfa or default.fusion_ops_tilelang_qli)
     assert not default.fusion_ops_catlass_qsfa
+    assert not default.fusion_ops_catlass_qli
+    assert catlass_qli.fusion_ops_catlass_qli and not catlass_qli.fusion_ops_catlass_qsfa
     assert catlass.fusion_ops_catlass_qsfa and not catlass.fusion_ops_tilelang_qsfa
     assert qsfa.fusion_ops_tilelang_qsfa and not qsfa.fusion_ops_tilelang_qli
     assert qli.fusion_ops_tilelang_qli and not qli.fusion_ops_tilelang_qsfa
@@ -181,3 +184,36 @@ def test_qli_requires_matching_exact_kv_lengths(length):
     assert get_fixed_qli_length(replace(metadata, seq_lens_cpu=torch.tensor([length, length - 1]))) is None
     assert get_fixed_qli_length(replace(metadata, num_input_tokens=15)) is None
     assert get_fixed_qli_length(_metadata(6, length)) is None
+
+
+@pytest.mark.parametrize("page_size", [64, 128])
+def test_catlass_qli_dispatch_during_graph_capture(monkeypatch, page_size):
+    monkeypatch.setattr(glm54_sparse_decode, "_is_npu", lambda _: True)
+    monkeypatch.setattr(glm54_sparse_decode, "_is_eager_npu", lambda _: False)
+    module_name = "vllm_ascend.ops.cutlass.quant_lightning_indexer_v2.quant_lightning_indexer_v2_single"
+    kernel = ModuleType(module_name)
+    indices = torch.empty((6, 1, 2048), dtype=torch.int32)
+    kernel.quant_lightning_indexer_v2_single = Mock(return_value=(indices, None))
+    monkeypatch.setitem(sys.modules, module_name, kernel)
+    query = torch.empty((6, 32, 128), dtype=torch.float8_e4m3fn)
+    query_scale = torch.empty((6, 32, 2, 2), dtype=torch.float8_e8m0fnu)
+    weights = torch.empty((32, 6), dtype=torch.bfloat16).t()
+    key = torch.empty((2, page_size, 1, 128), dtype=torch.float8_e4m3fn)
+    key_scale = torch.empty((2, page_size, 1, 2, 2), dtype=torch.float8_e8m0fnu)
+    table = torch.tensor([[0, 1]], dtype=torch.int32)
+    offsets = torch.tensor([0, 6], dtype=torch.int32)
+    lengths = torch.tensor([253], dtype=torch.int32)
+    result = glm54_sparse_decode.try_catlass_qli(
+        query, query_scale, weights, key, key_scale, table, offsets, lengths, 2048
+    )
+    if page_size == 64:
+        assert result is None
+        kernel.quant_lightning_indexer_v2_single.assert_not_called()
+        return
+    assert result is indices
+    kernel.quant_lightning_indexer_v2_single.assert_called_once()
+    args, kwargs = kernel.quant_lightning_indexer_v2_single.call_args
+    assert args[1] is key and args[4] is key_scale
+    assert args[2].is_contiguous() and args[2].dtype == torch.float32
+    assert kwargs["cu_seqlens_q"] is offsets and kwargs["seqused_k"] is lengths
+    assert kwargs["quant_mode"] == 3 and kwargs["mask_mode"] == 3
