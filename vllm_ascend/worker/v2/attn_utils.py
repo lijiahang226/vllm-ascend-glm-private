@@ -219,7 +219,11 @@ def get_kv_cache_spec(vllm_config: VllmConfig) -> dict[str, KVCacheSpec]:
             mamba_specs[layer_name] = spec
             continue
 
-        if isinstance(attn_module, MLAAttention) and vllm_config.attention_config.hisparse_config is not None:
+        if (
+            isinstance(attn_module, MLAAttention)
+            and not isinstance(spec, Glm54WindowCacheSpec)
+            and vllm_config.attention_config.hisparse_config is not None
+        ):
             # Keep Core's row-packed source spec and actual index-group ownership.
             source_layout: dict[str, Any] = {}
             if getattr(attn_module.impl, "enable_sparse_sfa_c8", False):
