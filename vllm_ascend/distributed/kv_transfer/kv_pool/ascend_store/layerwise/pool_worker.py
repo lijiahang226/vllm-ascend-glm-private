@@ -425,7 +425,11 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             layer_byte_offset = 0
             gbl = self.group_block_len.get(group_id) or []
             if not self.use_block_key_layerwise and gbl and group_num_layers > 0:
-                if self.dcp_size > 1 and self.put_step > 1:
+                if (
+                    self.dcp_size > 1
+                    and self.put_step > 1
+                    and group_id not in getattr(self, "dcp_replicated_group_ids", ())
+                ):
                     # Derive shard origins from the same aligned allocation size.
                     shard_stride = group_page_size // self.dcp_size
                     shard_idx = self.dcp_rank
@@ -725,6 +729,10 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         # Each rank must save its own Mamba state shard.
         if group_id in self.sharded_mamba_group_ids:
             return True
+
+        if group_id in getattr(self, "dcp_replicated_group_ids", ()) and self.use_layerwise_transfer:
+            # Replicated windows need one writer per head, across TP/PCP replicas.
+            return self.tp_rank % self.put_step == 0 and self.pcp_rank == 0
 
         # Deduplicate PCP replicas only when DCP does not shard their KV.
         if self.dcp_size == 1 and self.pcp_rank != 0:

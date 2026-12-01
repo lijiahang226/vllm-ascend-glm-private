@@ -1,12 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import ctypes
 from threading import Event, Lock
 from types import SimpleNamespace as NS
+from unittest import TestCase
 from unittest.mock import Mock
 
 import numpy as np
 import pytest
+import torch
+from vllm.v1.kv_cache_interface import KVCacheGroupSpec
 
+from tests.ut.distributed.ascend_store.test_pool_worker import make_worker
+from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.memcache_backend import MemcacheBackend
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise import pool_worker
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.kv_transfer import (
@@ -14,7 +20,111 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.kv_trans
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata import LayerBatchReqMeta
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes.gva import GvaDataPlane
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_scheduler import LayerwiseKVPoolScheduler
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_worker import LayerwiseKVPoolWorker
+from vllm_ascend.models.glm54.cache_config import Glm54WindowCacheSpec
+
+
+@pytest.mark.parametrize("dcp_size", [1, 2, 8])
+def test_dcp_windows_keep_one_copy_and_main_keeps_shared_region(monkeypatch, dcp_size):
+    plan = NS(
+        num_blocks=32,
+        hash_block_size=128,
+        cache_hit_alignment_tokens=128 * dcp_size,
+        prefix_cache_retention_interval=1,
+        kv_cache_groups=[
+            KVCacheGroupSpec(
+                ["model.layers.0.attn"],
+                AscendMLAAttentionSpec(
+                    block_size=128,
+                    num_kv_heads=1,
+                    head_size=2,
+                    dtype=torch.bfloat16,
+                    dcp_sharded=True,
+                ),
+            ),
+            KVCacheGroupSpec(
+                ["model.layers.1.window"],
+                Glm54WindowCacheSpec(
+                    block_size=128,
+                    num_kv_heads=1,
+                    head_size=2,
+                    dtype=torch.bfloat16,
+                    sliding_window=128,
+                    dcp_sharded=False,
+                ),
+            ),
+        ],
+    )
+    keys_by_group = [set(), set()]
+    owners = [[], []]
+    regions = {}
+    snapshots = []
+    for tp_rank in range(8):
+        owner = TestCase()
+        try:
+            worker = make_worker(
+                owner,
+                use_layerwise=True,
+                use_mla=True,
+                tp_size=8,
+                tp_rank=tp_rank,
+                dcp_size=dcp_size,
+                dcp_rank=tp_rank % dcp_size,
+                cache_block_size=128,
+                kv_cache_config=plan,
+                extra_config={"backend": "memcache"},
+            )
+            assert worker.grouped_block_size == [128 * dcp_size, 128]
+            assert worker.group_tp_replication_factors == ((8, 8) if dcp_size == 1 else (1, 8))
+            worker.group_block_len = {0: [64, 32], 1: [48]}
+            worker.group_num_layers = {0: 1, 1: 1}
+            worker.total_layers = 2
+            worker.token_database.group_block_len = worker.group_block_len
+            worker.token_database.group_block_stride = worker.group_block_len
+            worker.token_database.group_layer_cache_entry_offsets = {0: [0, 2], 1: [0, 1]}
+            sources = [
+                np.full(128, worker.dcp_rank + 1, dtype=np.uint8),
+                np.full(64, worker.dcp_rank + 11, dtype=np.uint8),
+                np.full(96, 42, dtype=np.uint8),
+            ]
+            worker.token_database.group_kv_caches_base_addr = {
+                0: [sources[0].ctypes.data, sources[1].ctypes.data],
+                1: [sources[2].ctypes.data],
+            }
+            main_size = 96 if dcp_size == 1 else 2 * 1024 * 1024 * dcp_size
+            builders = worker._build_group_layer_builders()
+            assert [b.page_size_bytes for b in builders] == [main_size, 48]
+            expected_offset = 0 if dcp_size == 1 else worker.dcp_rank * 2 * 1024 * 1024
+            assert [b.layer_byte_offset for b in builders] == [expected_offset, 0]
+            for group_id, builder in enumerate(builders):
+                key = worker._make_layerwise_full_key(group_id, "hash")
+                keys_by_group[group_id].add(key)
+                assert "@dcp_rank:" not in key
+                if worker._is_layerwise_save_owner(group_id):
+                    owners[group_id].append(tp_rank)
+                    region = regions.setdefault(key, ctypes.create_string_buffer(builder.page_size_bytes))
+                    addresses, sizes, targets = builder._build_transfer_arrays(
+                        np.array([1]), np.array([ctypes.addressof(region)]), 0
+                    )
+                    for source, size, target in zip(addresses, sizes, targets):
+                        payload = ctypes.string_at(int(source), int(size))
+                        ctypes.memmove(int(target), int(source), int(size))
+                        snapshots.append((int(target), int(size), payload))
+            monkeypatch.setattr(MemcacheBackend, "create_scheduler_client", Mock())
+            scheduler = LayerwiseKVPoolScheduler(worker.vllm_config, True, plan)
+            assert scheduler.grouped_block_size == worker.grouped_block_size
+            for group_id in range(2):
+                assert scheduler.layerwise_keys.make_hit_check_keys(group_id, "hash", 1) == [
+                    worker._make_layerwise_full_key(group_id, "hash")
+                ]
+        finally:
+            owner.doCleanups()
+    assert [len(keys) for keys in keys_by_group] == [1, 1]
+    assert owners == [list(range(dcp_size)), [0]]
+    # Every SFA shard survives writes from other ranks; SWA keeps one full copy.
+    for target, size, payload in snapshots:
+        assert ctypes.string_at(target, size) == payload
 
 
 def setup_worker(num_layers=6):

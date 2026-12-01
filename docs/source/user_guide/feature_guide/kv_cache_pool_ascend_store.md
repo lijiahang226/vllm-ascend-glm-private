@@ -1051,6 +1051,13 @@ The `kv_connector_extra_config` fields used in the scripts above are documented 
 
 ##### GLM-5.4 layerwise pooling
 
+For DCP, the pool derives each group's logical block size from its cache spec.
+Sharded attention KV keeps the existing shared GVA object and per-DCP-rank
+offsets. Replicated sliding-window KV uses its original block size, one local
+payload per object, zero DCP offset and one writer per KV head across TP/PCP
+replicas. Both groups retain the existing Memcache key format. DCP hardware
+validation remains pending; the deployment examples below use DCP1.
+
 Run GLM-5.4 with `--enforce-eager` and this `--kv-transfer-config`:
 
 ```json
