@@ -3,6 +3,7 @@ import os
 import subprocess
 import sys
 import textwrap
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -220,10 +221,16 @@ def test_partial_transfer_failure_cannot_publish_residency(
 
 
 def test_graph_callback_failure_exits_even_if_callback_exceptions_are_swallowed():
+    cpu_conftest = Path(__file__).resolve().parents[2] / "conftest.py"
     program = textwrap.dedent("""
+        import runpy
         import sys
         from contextlib import nullcontext
         from types import SimpleNamespace
+
+        # A fresh interpreter does not inherit pytest's CPU mocks.
+        runpy.run_path(sys.argv[1])
+
         import torch
         from vllm_ascend.distributed.expert_transfer.expert_offload_manager import LayerOffloadBinding
 
@@ -243,6 +250,8 @@ def test_graph_callback_failure_exits_even_if_callback_exceptions_are_swallowed(
             pass  # Model torch_npu clearing callback exceptions before continuing the graph.
         raise SystemExit(99)
     """)
-    result = subprocess.run([sys.executable, "-c", program], capture_output=True, text=True, timeout=30)
+    result = subprocess.run(
+        [sys.executable, "-c", program, str(cpu_conftest)], capture_output=True, text=True, timeout=30
+    )
     assert result.returncode == 1, result.stdout + result.stderr
     assert "terminating worker" in result.stdout + result.stderr
