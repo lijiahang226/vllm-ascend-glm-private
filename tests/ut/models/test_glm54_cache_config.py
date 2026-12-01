@@ -49,6 +49,20 @@ from vllm_ascend.worker.v2 import attn_utils
 from vllm_ascend.worker.worker import NPUWorker
 
 
+@pytest.mark.parametrize("packed", [False, True])
+def test_window_cache_merge_preserves_packed_layout(packed):
+    spec = Glm54WindowCacheSpec(
+        block_size=128,
+        num_kv_heads=1,
+        head_size=656 if packed else 576,
+        dtype=torch.float8_e4m3fn if packed else torch.bfloat16,
+        sliding_window=128,
+        uses_packed_sfa_main_cache=packed,
+    )
+    merged = Glm54WindowCacheSpec.merge([spec, replace(spec, source_layer_index=1)])
+    assert merged.uses_packed_sfa_main_cache is packed
+
+
 def make_specs(layers=6, index_stride=2, loop_layers=(2, 3)):
     specs = {}
     for index in range(layers):

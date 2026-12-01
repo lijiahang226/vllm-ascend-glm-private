@@ -212,7 +212,8 @@ def shared_offload_sdk(monkeypatch):
     group.broadcast_object = broadcast
     sdk = NS(
         OffloadConfig=NS,
-        Scene=NS(SHARED="shared"),
+        Scene=NS(LOCAL="local", SHARED="shared"),
+        OFFLOAD_FLAG_GIANT_PAGE=1 << 12,
         initialize=initialize,
         empty=allocate,
         get_dva=get_dva,
@@ -224,13 +225,15 @@ def shared_offload_sdk(monkeypatch):
     return sdk, group, configs, allocations, dva_queries
 
 
-def test_single_rank_memfabric_offload_uses_shared_scene(shared_offload_sdk):
-    _, _, configs, allocations, dva_queries = shared_offload_sdk
+def test_single_rank_memfabric_offload_uses_local_giant_pages(shared_offload_sdk):
+    sdk, _, configs, allocations, dva_queries = shared_offload_sdk
     region = host_pool.MemFabricSharedHostRegion([4096])
 
     assert allocations == [1024**3]
     (config,) = configs
-    assert config.scene == "shared"
+    assert config.scene == "local"
+    assert config.flags == sdk.OFFLOAD_FLAG_GIANT_PAGE
+    assert not hasattr(config, "store_url")
     assert (config.world_size, config.rank_id) == (1, 0)
     assert config.alloc_size == config.reserve_size == allocations[0]
     assert dva_queries == [0]

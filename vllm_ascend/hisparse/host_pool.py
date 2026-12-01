@@ -87,8 +87,12 @@ class MemFabricSharedHostRegion:
         config.alloc_size = pool_size if leader else 0
         config.world_size = group.world_size if group is not None else 1
         config.rank_id = rank
-        config.scene = offload.Scene.SHARED
-        config.store_url = f"tcp://127.0.0.1:{port}"
+        if config.world_size == 1:
+            config.scene = offload.Scene.LOCAL
+            config.flags = offload.OFFLOAD_FLAG_GIANT_PAGE
+        else:
+            config.scene = offload.Scene.SHARED
+            config.store_url = f"tcp://127.0.0.1:{port}"
         # The SDK owns both the shared storage and its per-device mappings.
         try:
             status = offload.initialize(config)

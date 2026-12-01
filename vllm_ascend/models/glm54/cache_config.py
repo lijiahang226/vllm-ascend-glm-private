@@ -26,6 +26,12 @@ class Glm54WindowCacheSpec(AscendSlidingWindowMLASpec):
     uses_packed_sfa_main_cache: bool = False
     source_layer_index: int | None = field(default=None, compare=False)
 
+    @classmethod
+    def merge(cls, specs: list["Glm54WindowCacheSpec"]) -> "Glm54WindowCacheSpec":
+        packed = specs[0].uses_packed_sfa_main_cache
+        assert all(spec.uses_packed_sfa_main_cache == packed for spec in specs)
+        return replace(super().merge(specs), uses_packed_sfa_main_cache=packed)
+
 
 def is_glm54_model(config):
     model = getattr(config, "model_config", None)
