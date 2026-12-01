@@ -1,0 +1,6 @@
+pr: 102
+entries:
+  - category: feature
+    text: >-
+      Added an opt-in CATLASS MXFP8 indexer for GLM-5.4 decode on Ascend 950, including full decode graphs.
+      Set `ascend_fusion_config.fusion_ops_catlass_qli` to `true` and select the `mxfp8` indexer KV dtype.
