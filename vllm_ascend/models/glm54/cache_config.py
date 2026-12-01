@@ -4,6 +4,7 @@ from collections import defaultdict
 from dataclasses import dataclass, field, replace
 
 from vllm.model_executor.models.utils import extract_layer_index
+from vllm.v1.core.kv_cache_planning import may_override_num_blocks
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroupSpec, KVCacheTensor, UniformTypeKVCacheSpecs
 
 from vllm_ascend.core.kv_cache_interface import (
@@ -94,8 +95,9 @@ def glm54_pool_bytes(groups):
     return sum(page_bytes for _, page_bytes, _ in glm54_cache_slots(groups))
 
 
-def glm54_cache_config(config, groups, num_blocks):
+def glm54_cache_config(config, groups, available_memory):
     slots = glm54_cache_slots(groups)
+    num_blocks = may_override_num_blocks(config, available_memory // glm54_pool_bytes(groups))
     tensors = [
         KVCacheTensor(size=num_blocks * page_bytes, layers=names, block_stride=page_bytes, layer_stride=0)
         for (_, page_bytes, _), names in slots.items()
@@ -126,6 +128,7 @@ def allocate_glm54_cache(config, cache_config, allocate):
         elif isinstance(spec, AscendSFAIndexerCacheSpec):
             scale_bytes = (
                 cache_config.num_blocks
+                * spec.sfa_dcp_replicated_indexer_size
                 * spec.block_size
                 * spec.num_kv_heads
                 * spec.scale_dim

@@ -25,7 +25,6 @@ Read linked documentation when it applies to the current task, using the relevan
     - [Model Runner Changes](#model-runner-changes)
 - [Release Notes](#release-notes)
 - [Commit Messages and Pull Requests](#commit-messages-and-pull-requests)
-    - [Duplicate-work checks](#duplicate-work-checks)
     - [Commit Message Format](#commit-message-format)
 - [Quick Start for Contributors](#quick-start-for-contributors)
 - [References](#references)
@@ -260,19 +259,6 @@ For release management workflows (release checklist issues, critical bug triage,
 
 ## Commit Messages and Pull Requests
 
-### Duplicate-work checks
-
-Before proposing a PR, run these checks:
-
-```bash
-gh issue view <issue_number> --repo vllm-project/vllm-ascend --comments
-gh pr list --repo vllm-project/vllm-ascend --state open --search "<issue_number> in:body"
-gh pr list --repo vllm-project/vllm-ascend --state open --search "<short area keywords>"
-```
-
-- If an open PR already addresses the same fix, do not open another.
-- If your approach is materially different, explain the difference in the issue.
-
 ### Commit Message Format
 
 Follow the [Conventional Commits](https://www.conventionalcommits.org/) format and **must include a sign-off**:
@@ -304,7 +290,7 @@ When creating a PR, please follow the template in `.github/PULL_REQUEST_TEMPLATE
 
     **Only report test runs you actually performed.** Without NPU hardware, write "CI testing only" and let CI produce the hardware evidence — never claim NPU or performance results that were not produced.
 
-If the change renames or deletes files, update `.github/CODEOWNERS` in the same PR; entries pointing at removed paths fail the CI gate for everyone (see the [CODEOWNERS approval gate](docs/source/developer_guide/contribution/testing.md#codeowners-approval-gate)).
+If the change renames or deletes files, update `.github/path-owners.txt` in the same PR; entries pointing at removed paths fail the CI gate for everyone (see the [CODEOWNERS approval gate](docs/source/developer_guide/contribution/testing.md#codeowners-approval-gate)).
 
 Document public APIs and reflect user-facing behavior changes in the project docs.
 

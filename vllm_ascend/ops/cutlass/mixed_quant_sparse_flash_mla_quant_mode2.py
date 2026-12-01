@@ -12,7 +12,9 @@ from dataclasses import dataclass
 import catlass.tla as tla
 import torch
 import torch_npu
+from catlass.execution import compile_option_for_launch, compile_option_from_kwargs
 from catlass.tla.runtime import from_dlpack
+from filelock import FileLock
 
 
 def _vector_layout(count, stride):
@@ -1119,7 +1121,8 @@ _MODE2_QUERY_DIM = HEAD_DIM + ROPE_DIM
 _MODE2_RECORD_BYTES = HEAD_DIM + 2 * ROPE_DIM + 4 * 4
 _MODE2_TOPK = 2048
 _MODE2_PAGE_SIZE = 128
-_MODE2_MAX_PAGES_PER_SEQ = 1024
+# Keep the page table within the SIMD UB budget while covering 135K contexts.
+_MODE2_MAX_PAGES_PER_SEQ = 1280
 _MODE2_GATHER_ROWS = 16
 _MODE2_FP8_GROUP = 128
 _MODE2_SCALE_OFFSET = HEAD_DIM + 2 * ROPE_DIM
@@ -2896,7 +2899,7 @@ def _run_quant_mode2(
     _check_tensor("ori_block_table", table, torch.int32, 2)
     batch, width = table.shape
     if not 0 < width <= _MODE2_MAX_PAGES_PER_SEQ:
-        raise ValueError("quant_mode=2 requires 1–1024 page-table columns")
+        raise ValueError(f"quant_mode=2 requires 1–{_MODE2_MAX_PAGES_PER_SEQ} page-table columns")
     _check_tensor("seqused_ori_kv", kv_lengths, torch.int32, 1)
     if kv_lengths.numel() != batch:
         raise ValueError("seqused_ori_kv must have one length per sequence")
@@ -2937,6 +2940,11 @@ def _run_quant_mode2(
     if offsets[0] != 0 or offsets[-1] != rows or any(a > b for a, b in zip(offsets, offsets[1:])):
         raise ValueError("query offsets must be nondecreasing and span all T rows")
     q_span = offsets[1] if batch and all(offset == i * offsets[1] for i, offset in enumerate(offsets)) else 0
+    if torch.npu.is_current_stream_capturing():
+        # MTP and PCP can change request boundaries between graph replays.
+        # Keep those boundaries on device instead of freezing the host's
+        # equally-spaced capture offsets in the scalar launch arguments.
+        q_span = 0
     out = torch.empty((rows, Q_ROWS, HEAD_DIM), dtype=q.dtype, device=device)
     lse = torch.empty((1, rows, Q_ROWS), dtype=torch.float32, device=device) if want_lse else _zero_len(device)
     if rows == 0:
@@ -3015,7 +3023,12 @@ def _run_quant_mode2(
     key = (id(sparse_flash_mla_quant_mode2_kernel), str(device), constants)
     executor = _EXECUTOR_CACHE.get(key)
     if executor is None:
-        executor = tla.compile(sparse_flash_mla_quant_mode2_kernel, *args, *constants, options=NPU_ARCH)
+        # CATLASS 2.2.1 writes shared intermediate files without a process lock.
+        # PCP workers must serialize cold compilation in the same cache root.
+        compile_options = compile_option_for_launch(compile_option_from_kwargs({"options": NPU_ARCH}))
+        compile_options.cache_dir.mkdir(parents=True, exist_ok=True)
+        with FileLock(str(compile_options.cache_dir / "vllm-ascend-qsfa.lock")):
+            executor = tla.compile(sparse_flash_mla_quant_mode2_kernel, *args, *constants, options=NPU_ARCH)
         if len(_EXECUTOR_CACHE) >= _EXECUTOR_CACHE_LIMIT:
             _EXECUTOR_CACHE.clear()
         _EXECUTOR_CACHE[key] = executor

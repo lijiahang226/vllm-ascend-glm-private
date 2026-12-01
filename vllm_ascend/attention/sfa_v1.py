@@ -33,6 +33,7 @@ from vllm_ascend.attention.context_parallel.common_cp import (
 )
 from vllm_ascend.attention.dsa_attn_kv_plan import write_dsa_cache
 from vllm_ascend.attention.glm54_sparse_decode import (
+    CATLASS_QSFA_TABLE_WIDTH,
     QSFA_MAX_BATCH,
     QSFA_QUERY_TOKENS,
     get_catlass_qsfa_query_offsets,
@@ -647,10 +648,13 @@ class AscendSFAMetadataBuilder(MLACommonMetadataBuilder[AscendSFAMetadata]):
             (enable_catlass_qsfa or enable_tilelang_qsfa)
             and getattr(kv_cache_spec, "uses_packed_sfa_main_cache", False)
             and kv_cache_spec.dtype == torch.float8_e4m3fn
-            and supports_glm54_sparse_decode(vllm_config)
         )
-        self._use_catlass_qsfa = enable_catlass_qsfa and supports_qsfa
-        self._use_tilelang_qsfa = enable_tilelang_qsfa and supports_qsfa
+        # PCP exchanges KV before attention, leaving each rank a complete
+        # paged cache and request-local decode queries. DCP stays excluded.
+        self._use_catlass_qsfa = (
+            enable_catlass_qsfa and supports_qsfa and supports_glm54_sparse_decode(vllm_config, allow_pcp=True)
+        )
+        self._use_tilelang_qsfa = enable_tilelang_qsfa and supports_qsfa and supports_glm54_sparse_decode(vllm_config)
         self.nope_states: dict[int | None, SparseMLAMetadataState] = {}
 
         self.use_pcp = vllm_config.parallel_config.prefill_context_parallel_size > 1
@@ -848,11 +852,16 @@ class AscendSFAMetadataBuilder(MLACommonMetadataBuilder[AscendSFAMetadata]):
         common_attn_metadata: AscendCommonAttentionMetadata,
         **kwargs: Any,
     ) -> AscendSFAMetadata:
-        return self.build(
+        metadata = self.build(
             common_prefix_len=0,
             common_attn_metadata=common_attn_metadata,
             **kwargs,
         )
+        # A captured kernel cannot fall back when a later request grows.
+        # Require the full configured page table to fit, not just dummy lengths.
+        if metadata.block_table.shape[1] > CATLASS_QSFA_TABLE_WIDTH:
+            metadata.catlass_qsfa_query_offsets = None
+        return metadata
 
     def build_for_graph_capture(
         self,
@@ -860,8 +869,7 @@ class AscendSFAMetadataBuilder(MLACommonMetadataBuilder[AscendSFAMetadata]):
         attn_state: AscendAttentionState = AscendAttentionState.DecodeOnly,
     ):
         if attn_state in {AscendAttentionState.DecodeOnly, AscendAttentionState.SpecDecoding}:
-            attn_metadata = self.build(
-                common_prefix_len=0,
+            attn_metadata = self.build_for_cudagraph_capture(
                 common_attn_metadata=common_attn_metadata,
             )
         else:

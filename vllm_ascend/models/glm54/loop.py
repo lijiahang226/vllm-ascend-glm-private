@@ -9,7 +9,6 @@ from vllm.forward_context import get_forward_context
 from vllm.model_executor.models.utils import extract_layer_index
 
 from vllm_ascend.ascend_config import get_ascend_config
-from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.context_parallel.sfa_cp import AscendSFADCPImpl, sfa_softmax_lse
 from vllm_ascend.attention.mla_v1 import AscendMLAAttention
 from vllm_ascend.attention.sfa_v1 import (
@@ -418,19 +417,9 @@ class LoopKVCache(AscendMLAAttention):
         return merge_bank_attention(first_output, first_lse, window_output, sfa_softmax_lse(softmax_max, softmax_sum))
 
     def _use_fused_attention(self, metadata: AscendSFAMetadata, q_latent: torch.Tensor, q_rope: torch.Tensor) -> bool:
-        # PCP prefill has sharded query metadata; the fused operator consumes
-        # complete request rows. PCP decode retains the existing eligibility.
         return (
             get_ascend_config().ascend_fusion_config.fusion_ops_two_bank_mla
             and self.impl.enable_sparse_sfa_c8
-            and not metadata.pcp_has_global_prefill
-            and (
-                not self.impl.pcp_enabled
-                or (
-                    metadata.attn_state in (AscendAttentionState.DecodeOnly, AscendAttentionState.SpecDecoding)
-                    and metadata.num_decode_tokens == metadata.num_actual_tokens
-                )
-            )
             and q_latent.shape[-1] == _FUSED_LATENT_DIM
             and q_rope.shape[-1] == _FUSED_ROPE_DIM
         )
@@ -473,6 +462,10 @@ class LoopKVCache(AscendMLAAttention):
             attn_metadata=local_metadata,
         )
         impl._start_o_proj_weight_gather()
+        if gather_kv and isinstance(impl, AscendSFADCPImpl):
+            # Pass 1 consumed its gather. Supply the main history again on every
+            # PCP rank, including ranks that will skip local window attention.
+            impl._record_dcp_kv_gather_context(main_cache, metadata)
         if num_tokens == 0:
             latent_output = torch.zeros_like(q_latent)
             impl._finalize_o_proj(impl._v_up_proj(latent_output), output[:input_tokens])
@@ -501,6 +494,7 @@ class LoopKVCache(AscendMLAAttention):
                 impl.scale,
                 local_block_table=local_metadata.block_table,
                 quant_block_size=quant_block_size,
+                query_positions=metadata.positions[:num_tokens] if gather_kv else None,
             )
         else:
             latent_output = two_bank_mla(

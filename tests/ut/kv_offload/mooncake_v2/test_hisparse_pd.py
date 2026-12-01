@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 import ctypes
+import threading
 from types import SimpleNamespace as NS
 from unittest.mock import MagicMock, patch
 
@@ -14,6 +15,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.hisparse_pd import (
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import pull_worker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_worker import MooncakePullConnectorWorker
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.stats import MooncakeKVConnectorStats
 
 from .helpers import make_full_spec
 
@@ -91,6 +93,8 @@ def test_hisparse_pd_worker_slices_indexer_and_keeps_host_address():
 
 def pull_layout():
     thread = _HiSparsePullThread.__new__(_HiSparsePullThread)
+    thread.transfer_stats = MooncakeKVConnectorStats()
+    thread.transfer_stats_lock = threading.Lock()
     thread.tp_size = 2
     thread.pcp_size = 1
     thread.group_indices = [0]

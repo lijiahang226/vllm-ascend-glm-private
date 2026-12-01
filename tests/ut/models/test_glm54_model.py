@@ -70,7 +70,7 @@ def test_unsupported_execution_is_rejected(field):
     elif field == "mtp":
         value.speculative_config = object()
     elif field == "pd":
-        value.kv_transfer_config = SimpleNamespace(kv_connector="MooncakeConnectorV2")
+        value.kv_transfer_config = SimpleNamespace(kv_connector="OtherConnector")
     elif field == "cache":
         value.cache_config.cache_dtype = "turboquant_4bit_nc"
     elif field == "dbo":
@@ -78,6 +78,42 @@ def test_unsupported_execution_is_rejected(field):
     else:
         value.model_config.dtype = torch.float16
     with pytest.raises(ValueError):
+        validate_glm54_config(value)
+
+
+@pytest.mark.parametrize(
+    ("connector", "use_layerwise", "cache_dtype"),
+    [
+        ("MooncakePullConnector", False, "auto"),
+        ("MooncakeConnectorV2", False, "auto"),
+        ("MooncakeConnectorV2", True, "auto"),
+        ("MooncakePullConnector", False, "int8"),
+        ("MooncakeConnectorV2", False, "int8"),
+    ],
+)
+def test_mooncake_pd_connectors_are_accepted(connector, use_layerwise, cache_dtype):
+    value = config()
+    value.kv_transfer_config = SimpleNamespace(
+        kv_connector=connector,
+        kv_connector_extra_config={"use_layerwise": use_layerwise},
+        is_kv_producer=True,
+        is_kv_consumer=False,
+    )
+    value.cache_config.cache_dtype = cache_dtype
+    assert validate_glm54_config(value) == LoopConfig(2, 4, 128)
+
+
+@pytest.mark.parametrize(
+    ("cache_dtype", "use_layerwise", "message"),
+    [("fp8", False, "PD supports BF16 and INT8 KV cache"), ("int8", True, "requires Mooncake pull mode")],
+)
+def test_mooncake_v2_pd_rejects_unsupported_cache(cache_dtype, use_layerwise, message):
+    value = config()
+    value.kv_transfer_config = SimpleNamespace(
+        kv_connector="MooncakeConnectorV2", kv_connector_extra_config={"use_layerwise": use_layerwise}
+    )
+    value.cache_config.cache_dtype = cache_dtype
+    with pytest.raises(ValueError, match=message):
         validate_glm54_config(value)
 
 
@@ -108,6 +144,37 @@ def test_decode_graph_with_mtp_and_c8_cache_is_accepted(dp_size, cache_dtype, en
     value.cache_config.cache_dtype = cache_dtype
     value.speculative_config = SimpleNamespace(method="mtp")
     assert validate_glm54_config(value) == LoopConfig(2, 4, 128)
+
+
+@pytest.mark.parametrize("connector", ["MooncakePullConnector", "MooncakeConnectorV2"])
+@pytest.mark.parametrize("cache_dtype", ["auto", "bfloat16", "int8"])
+@pytest.mark.parametrize(("producer", "consumer"), [(True, False), (False, True)])
+def test_pd_accepts_mooncake_and_c8_cache_dtypes(connector, cache_dtype, producer, consumer):
+    value = config()
+    value.cache_config.cache_dtype = cache_dtype
+    value.kv_transfer_config = SimpleNamespace(
+        kv_connector=connector,
+        kv_connector_extra_config={"use_layerwise": False},
+        is_kv_producer=producer,
+        is_kv_consumer=consumer,
+    )
+
+    assert validate_glm54_config(value) == LoopConfig(2, 4, 128)
+
+
+@pytest.mark.parametrize(("producer", "consumer"), [(True, True), (False, False)])
+def test_pd_rejects_ambiguous_transfer_role(producer, consumer):
+    value = config()
+    value.cache_config.cache_dtype = "int8"
+    value.kv_transfer_config = SimpleNamespace(
+        kv_connector="MooncakeConnectorV2",
+        kv_connector_extra_config={"use_layerwise": False},
+        is_kv_producer=producer,
+        is_kv_consumer=consumer,
+    )
+
+    with pytest.raises(ValueError, match="exactly one KV transfer role"):
+        validate_glm54_config(value)
 
 
 def test_moe_dispatcher_tracks_invocations_without_duplicating_physical_layers():

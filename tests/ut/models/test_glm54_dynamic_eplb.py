@@ -20,8 +20,10 @@ from vllm_ascend.ops.fused_moe.eplb import record_expert_tokens
     ("connector", "cache_dtype", "dbo", "error"),
     [
         (None, "auto", True, "does not support DBO"),
-        ("MooncakeConnectorV2", "auto", False, "PD requires MooncakePullConnector"),
-        ("MooncakePullConnector", "int8", False, "PD requires BF16 KV cache"),
+        ("OtherConnector", "auto", False, "PD requires MooncakePullConnector or MooncakeConnectorV2"),
+        ("MooncakePullConnector", "fp8", False, "PD supports BF16 and INT8 KV cache"),
+        ("MooncakePullConnector", "int8", False, None),
+        ("MooncakeConnectorV2", "int8", False, None),
         ("MooncakePullConnector", "auto", False, None),
         ("MooncakePullConnector", "bfloat16", False, None),
     ],
@@ -32,7 +34,13 @@ def test_eplb_respects_pd_and_dbo_constraints(connector, cache_dtype, dbo, error
     value.parallel_config.enable_eplb = True
     value.parallel_config.enable_dbo = dbo
     value.cache_config.cache_dtype = cache_dtype
-    value.kv_transfer_config = SimpleNamespace(kv_connector=connector) if connector else None
+    if connector:
+        value.kv_transfer_config = SimpleNamespace(
+            kv_connector=connector,
+            kv_connector_extra_config={"use_layerwise": False},
+            is_kv_producer=True,
+            is_kv_consumer=False,
+        )
     if error is None:
         assert validate_glm54_config(value) == LoopConfig(2, 4, 128)
     else:

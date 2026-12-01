@@ -8,6 +8,7 @@ import pytest
 import torch
 from vllm.v1.worker.utils import AttentionGroup
 
+from vllm_ascend.ascend_config import AscendFusionConfig
 from vllm_ascend.attention.context_parallel.common_cp import DCPMetadataBuilderMixin
 from vllm_ascend.attention.context_parallel.sfa_cp import AscendSFADCPMetadataBuilder
 from vllm_ascend.attention.context_parallel.sfa_dcp_utils import (
@@ -54,6 +55,10 @@ def _create_attention_group(spec, config, indexer):
         ),
         patch("vllm_ascend.attention.indexer.enable_sfa_dcp_replicated_indexer", return_value=True),
         patch("vllm_ascend.attention.indexer.enable_sfa_dcp_sharded_indexer", return_value=False),
+        patch(
+            "vllm_ascend.attention.indexer.get_ascend_config",
+            return_value=SimpleNamespace(ascend_fusion_config=AscendFusionConfig()),
+        ),
     ):
         group.create_metadata_builders(config, torch.device("cpu"), kernel_block_size=128)
     return group

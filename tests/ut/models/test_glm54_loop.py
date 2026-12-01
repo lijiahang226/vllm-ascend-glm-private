@@ -177,7 +177,7 @@ def test_later_slot_dcp_uses_owner_topk_and_live_window_positions(monkeypatch):
     ["prefill", "prefill-no-cache", "prefill-cache-hit", "mixed", "decode", "decode-c16", "spec-decode", "pcp-prefill"],
 )
 def test_loop2_preprocessing_writes_only_window_slots(monkeypatch, attention_update, use_prolog, mode):
-    fused = mode not in ("decode-c16", "pcp-prefill")
+    fused = mode != "decode-c16"
     state = {
         "prefill": AscendAttentionState.ChunkedPrefill,
         "prefill-no-cache": AscendAttentionState.PrefillNoCache,
@@ -309,9 +309,7 @@ def test_loop2_preprocessing_writes_only_window_slots(monkeypatch, attention_upd
         (AscendAttentionState.DecodeOnly, 2),
     ],
 )
-def test_two_bank_fusion_keeps_pcp_prefill_on_original_path(
-    monkeypatch, pcp_enabled, global_prefill, state, decode_tokens
-):
+def test_two_bank_fusion_accepts_pcp_prefill_metadata(monkeypatch, pcp_enabled, global_prefill, state, decode_tokens):
     monkeypatch.setattr(
         loop_module,
         "get_ascend_config",
@@ -326,8 +324,69 @@ def test_two_bank_fusion_keeps_pcp_prefill_on_original_path(
     )
     query = torch.empty(2, 1, 512, dtype=torch.bfloat16)
     rotary = torch.empty(2, 1, 64, dtype=torch.bfloat16)
-    expected = not global_prefill and (not pcp_enabled or decode_tokens == 2)
-    assert loop_module.LoopKVCache._use_fused_attention(cache, metadata, query, rotary) == expected
+    assert loop_module.LoopKVCache._use_fused_attention(cache, metadata, query, rotary)
+
+
+@pytest.mark.parametrize("actual_tokens", [0, 3])
+def test_pcp_loop_preserves_absolute_positions_and_empty_rank_cache_work(monkeypatch, actual_tokens):
+    query = torch.zeros(4, 64, 512, dtype=torch.bfloat16)
+    rotary = torch.zeros(4, 64, 64, dtype=torch.bfloat16)
+    main_cache = (torch.empty(1, 128, 1, 656, dtype=torch.float8_e4m3fn),)
+    window_cache = (torch.empty_like(main_cache[0]),)
+    slots = torch.tensor([0, 1, 2, -1])
+    window = SimpleNamespace(block_table=torch.tensor([[0]]))
+    metadata = SimpleNamespace(
+        num_actual_tokens=actual_tokens,
+        num_input_tokens=4,
+        num_decode_tokens=0,
+        num_prefills=1,
+        uses_pcp_sharded_layout=True,
+        pcp_has_global_prefill=True,
+        positions=torch.tensor([3, 7, 8, 0]),
+        query_start_loc=torch.tensor([0, actual_tokens]),
+        seq_lens=torch.tensor([9]),
+        block_table=torch.tensor([[0]]),
+        cos=torch.ones(4, 1, 1, 64),
+        sin=torch.zeros(4, 1, 1, 64),
+    )
+    impl = SimpleNamespace(
+        pcp_enabled=True,
+        is_pcp_decode_sharded=True,
+        enable_sparse_sfa_c8=True,
+        uses_packed_sfa_main_cache=True,
+        sfa_qsfa_tile_size=128,
+        scale=0.0625,
+        topk_indices_buffer=torch.zeros(4, 1, 2048, dtype=torch.int32),
+        _get_sfa_kv_slot_mapping=Mock(return_value=slots),
+        preprocess_kv_reuse=Mock(return_value=(query, rotary)),
+        _start_o_proj_weight_gather=Mock(),
+        _v_up_proj=Mock(),
+        _finalize_o_proj=Mock(),
+    )
+    source = Mock(impl=impl)
+    config = SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context={}))
+    cache = loop_module.LoopKVCache(source, "loop", 128, config)
+    cache.kv_cache = window_cache
+    fused = Mock(return_value=query[:actual_tokens] + 1)
+    monkeypatch.setattr(tilelang_module, "two_bank_mla_tilelang", fused)
+    monkeypatch.setattr(loop_module, "get_forward_context", lambda: SimpleNamespace(attn_metadata={"loop": window}))
+    monkeypatch.setattr(
+        loop_module,
+        "get_ascend_config",
+        lambda: SimpleNamespace(ascend_fusion_config=SimpleNamespace(fusion_ops_two_bank_mla=True)),
+    )
+    cache.attend(torch.zeros(4, 8), main_cache, metadata, torch.empty(4, 8))
+    impl._get_sfa_kv_slot_mapping.assert_called_once_with(window)
+    assert impl.preprocess_kv_reuse.call_args.kwargs["slot_mapping"] is slots
+    assert impl.preprocess_kv_reuse.call_args.kwargs["target_cache"] is window_cache
+    if actual_tokens:
+        assert fused.call_args.kwargs["query_positions"].data_ptr() == metadata.positions.data_ptr()
+        torch.testing.assert_close(fused.call_args.kwargs["query_positions"], torch.tensor([3, 7, 8]))
+    else:
+        fused.assert_not_called()
+    latent = impl._v_up_proj.call_args.args[0]
+    assert latent.shape == query.shape
+    torch.testing.assert_close(latent[actual_tokens:], torch.zeros_like(query[actual_tokens:]))
 
 
 @pytest.mark.parametrize("window", [1, 3, 128])
@@ -613,6 +672,12 @@ def test_tilelang_requires_npu_for_nonempty_inputs():
         two_bank_mla_tilelang(*tilelang_inputs())
 
 
+@pytest.mark.parametrize("positions", [torch.tensor([[0]]), torch.tensor([0.0])])
+def test_tilelang_rejects_invalid_absolute_positions(positions):
+    with pytest.raises(ValueError, match="query_positions"):
+        two_bank_mla_tilelang(*tilelang_inputs(), query_positions=positions)
+
+
 def test_tilelang_empty_input_requires_no_compiler_or_device():
     inputs = tilelang_inputs()
     inputs[0] = inputs[0][:0]
@@ -624,6 +689,71 @@ def test_tilelang_empty_input_requires_no_compiler_or_device():
     output = two_bank_mla_tilelang(*inputs)
     assert output.shape == inputs[0].shape
     assert output.dtype == inputs[0].dtype
+
+
+@pytest.mark.parametrize("padding_request", [False, True])
+@pytest.mark.parametrize("heads,storage_dtype", [(64, torch.float8_e4m3fn), (8, torch.float8_e4m3fn), (64, torch.int8)])
+def test_tilelang_masks_pcp_graph_padding_with_zero_positions(padding_request, heads, storage_dtype):
+    pytest.importorskip("torch_npu")
+    if not torch.npu.is_available():
+        pytest.skip("requires an Ascend NPU")
+    pytest.importorskip("tilelang")
+    query = torch.zeros(32, heads, 512, device="npu", dtype=torch.bfloat16)
+    rope = query[:, :, :64].contiguous()
+    scales = torch.ones(1, 128, 1, 4, device="npu", dtype=torch.float32)
+    key_rope = torch.zeros(1, 128, 1, 64, device="npu", dtype=torch.bfloat16)
+
+    def bank(value):
+        payload = torch.full((1, 128, 1, 512), value, device="npu", dtype=torch.bfloat16).to(storage_dtype)
+        return (
+            torch.cat((payload.view(torch.uint8), key_rope.view(torch.uint8), scales.view(torch.uint8)), -1).view(
+                storage_dtype
+            ),
+        )
+
+    global_cache, local_cache = bank(1), bank(2)
+    indices = torch.zeros(32, 1, 2048, device="npu", dtype=torch.int32)
+    starts = torch.tensor([0, 1, 32] if padding_request else [0, 1], device="npu", dtype=torch.int32)
+    lengths = torch.tensor([1, 0] if padding_request else [1], device="npu", dtype=torch.int32)
+    table = torch.zeros(lengths.numel(), 1, device="npu", dtype=torch.int32)
+    positions = torch.zeros(32, device="npu", dtype=torch.int64)
+
+    def attend():
+        return two_bank_mla_tilelang(
+            query,
+            rope,
+            global_cache,
+            local_cache,
+            indices,
+            table,
+            starts,
+            lengths,
+            128,
+            0.0625,
+            quant_block_size=128,
+            query_positions=positions,
+        )
+
+    expected = torch.zeros_like(query)
+    expected[0].fill_(1)
+    torch.testing.assert_close(attend(), expected, rtol=0, atol=0)
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        output = attend()
+    if padding_request:
+        lengths[1] = 31
+        positions[1:] = torch.arange(31, device="npu")
+        window_count = (positions.float() + 1)[:, None, None]
+        expected = ((2048 + 2 * window_count) / (2048 + window_count)).to(query.dtype).expand_as(query)
+        graph.replay()
+        torch.npu.synchronize()
+        torch.testing.assert_close(output, expected, rtol=0, atol=0)
+        lengths[1] = 0
+        expected = torch.zeros_like(query)
+        expected[0].fill_(1)
+    graph.replay()
+    torch.npu.synchronize()
+    torch.testing.assert_close(output, expected, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("storage_dtype", [torch.float8_e4m3fn, torch.int8])

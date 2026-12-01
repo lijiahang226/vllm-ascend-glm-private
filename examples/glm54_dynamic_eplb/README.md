@@ -49,7 +49,7 @@ python probe.py compare --off "$run/off.json" --on "$run/on.json" --atol "${ATOL
 
 ## 分离：P/D 各一个单机实例，经代理访问
 
-本分支合入的上游 `6504c627` 已支持 [Mooncake Pull + BF16 KV](../../vllm_ascend/models/glm54/config.py)；`auto` 或 `bfloat16` 可过模型校验，本例显式选后者。配置能过不等于硬件验收。使用同一套 native block-FP8 权重、BF16 activation、MRv2 和混部通用参数；每个角色单机 TP8（开 EPLB 的每卡增加 2 个冗余专家槽）。**每台机器都必须装得下一个完整模型**，不能把两机显存相加。检查目标镜像含 Mooncake NPU transfer engine、HIXL 及[代理](../disaggregated_prefill_v1/load_balance_proxy_server_example.py)依赖，并按[多机部署指南](../../docs/source/tutorials/features/pd_disaggregation_mooncake_multi_node.md)确认容器设备和跨机数据网络；仅在可信测试网络开放后端。
+本例固定使用 `MooncakePullConnector`、`bfloat16` KV，每个实例仅指定一个 P 或 D 角色。上游 [GLM-5.4 模型校验](../../vllm_ascend/models/glm54/config.py)还允许其他组合，本例不验证那些组合。配置能过不等于硬件验收。使用同一套 native block-FP8 权重、BF16 activation、MRv2 和混部通用参数；每个角色单机 TP8（开 EPLB 的每卡增加 2 个冗余专家槽）。**每台机器都必须装得下一个完整模型**，不能把两机显存相加。检查目标镜像含 Mooncake NPU transfer engine、HIXL 及[代理](../disaggregated_prefill_v1/load_balance_proxy_server_example.py)依赖，并按[多机部署指南](../../docs/source/tutorials/features/pd_disaggregation_mooncake_multi_node.md)确认容器设备和跨机数据网络；仅在可信测试网络开放后端。
 
 按表顺序，每轮重新启动 P、D、代理；第一组是其余三组唯一的分离数值基线。每个终端从本目录执行，使用相同的 `model`、共享 `run` 和本轮 `pair`（无共享盘时将本轮原始日志同步到客户端）。
 

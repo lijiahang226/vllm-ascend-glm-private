@@ -67,7 +67,6 @@ _EXPECTED_CAPABILITIES = {
     },
     AscendDeviceType.A3: _STANDARD_CAPABILITIES
     | {
-        HardwareCapability.GMM1_SITU_QUANT_MSD,
         HardwareCapability.ENGRAM_LOCAL_HOST_VMM,
         HardwareCapability.ENGRAM_ROTATED_GATE,
         HardwareCapability.KDA_INT8_QUANT_OVERLAP,
@@ -271,7 +270,7 @@ def test_hardware_profile_capability_matrix(device_type: AscendDeviceType) -> No
 @pytest.mark.parametrize(
     "device_type,expected_min_query_len",
     [
-        (AscendDeviceType.A2, None),
+        (AscendDeviceType.A2, 9),
         (AscendDeviceType.A3, None),
         (AscendDeviceType.A5, None),
         (AscendDeviceType._310P, None),

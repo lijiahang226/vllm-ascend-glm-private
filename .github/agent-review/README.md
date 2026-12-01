@@ -1,14 +1,14 @@
 # AI Review Knowledge Base (vllm-ascend, RFC #21451)
 
 Review rules fed to the AI review agent. Structure mirrors the domain
-ownership already encoded in `.github/CODEOWNERS`, so the people who own a
+ownership already encoded in `.github/path-owners.txt`, so the people who own a
 module own the review rules for it.
 
 ## Layout
 
 ```text
 instructions.md        # output protocol; maintained by all maintainers
-allowlist.txt          # operators allowed to start reviews and use review commands
+allowlist.txt          # operators allowed to apply the label; maintainers
 L1/checklist.md        # cross-domain global rules; all maintainers
 domains.yaml           # coarse registry: path globs -> domain; maintainers
 L2/<domain>/           # ONE directory per domain; owned by that domain's

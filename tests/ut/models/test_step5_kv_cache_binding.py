@@ -101,7 +101,7 @@ def _plan(num_blocks: int = 3):
             )
         ),
         groups,
-        num_blocks=num_blocks,
+        10**9,
     )
     return vllm_config, groups, config
 
