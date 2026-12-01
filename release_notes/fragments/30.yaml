@@ -1,0 +1,7 @@
+pr: 30
+entries:
+  - category: feature
+    text: >-
+      GLM-5.4 can reuse prompt prefixes from a layerwise Memcache pool with PCP.
+      For disaggregated prefill, configure MooncakeConnectorV2 and AscendStoreConnector
+      under MultiConnector with eager execution, BF16 KV and PP1.

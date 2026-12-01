@@ -28,6 +28,16 @@ def is_glm54_model(config):
     ]
 
 
+def glm54_pd_child_index(children) -> int | None:
+    """Return the unique PD reader's index in MultiConnector construction order."""
+    matches = [
+        i
+        for i, child in enumerate(children)
+        if child.get("kv_connector") in ("MooncakeConnectorV2", "MooncakePullConnector")
+    ]
+    return matches[0] if len(matches) == 1 else None
+
+
 def is_glm54_cache_groups(groups):
     return any(
         isinstance(spec, Glm54WindowCacheSpec)

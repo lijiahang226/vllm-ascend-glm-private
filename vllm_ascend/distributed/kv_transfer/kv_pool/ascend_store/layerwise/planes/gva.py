@@ -578,6 +578,11 @@ class GvaDataPlane(LayerwiseDataPlane):
                 )
                 return None
 
+            if group_id in getattr(worker, "glm54_window_groups", ()):
+                if any(block_ids_by_group[i] <= 0 for i in block_indices):
+                    logger.error("Missing GLM-5.4 window destination: req=%s group=%d", request.req_id, group_id)
+                    return None
+
             keys: list[str] = []
             snapshot_fallbacks: dict[int, str] = {}
             private_snapshot = (
