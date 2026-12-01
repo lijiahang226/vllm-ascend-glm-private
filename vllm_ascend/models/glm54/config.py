@@ -187,9 +187,7 @@ def validate_glm54_config(vllm_config):
             and transfer.kv_connector_extra_config.get("use_layerwise", False)
         ):
             raise ValueError("GLM-5.4 PD INT8 KV cache requires Mooncake pull mode")
-        if bool(getattr(transfer, "is_kv_producer", False)) == bool(
-            getattr(transfer, "is_kv_consumer", False)
-        ):
+        if bool(getattr(transfer, "is_kv_producer", False)) == bool(getattr(transfer, "is_kv_consumer", False)):
             raise ValueError("GLM-5.4 PD requires exactly one KV transfer role")
     if getattr(parallel, "enable_dbo", False):
         raise ValueError("GLM-5.4 does not support DBO")
