@@ -1216,10 +1216,7 @@ class AscendSFAImpl(MLAAttentionImpl):
 
     @staticmethod
     def _get_layer_quant_method(layer: torch.nn.Module | None):
-        method = getattr(getattr(layer, "quant_method", None), "quant_method", None)
-        if isinstance(method, AscendFp8BlockLinearMethod) and method.use_mxfp8:
-            return method.mxfp8_method
-        return method
+        return getattr(getattr(layer, "quant_method", None), "quant_method", None)
 
     def _prepare_kv_reuse_prolog(self) -> None:
         self.kv_reuse_prolog_weight_uk = None
@@ -1234,6 +1231,8 @@ class AscendSFAImpl(MLAAttentionImpl):
             return
         for layer in (self.fused_qkv_a_proj, self.q_proj):
             method = self._get_layer_quant_method(layer)
+            if isinstance(method, AscendFp8BlockLinearMethod) and method.use_mxfp8:
+                method = method.mxfp8_method
             if type(method) is not AscendW8A8MXFP8DynamicLinearMethod:
                 return
 
@@ -1254,6 +1253,8 @@ class AscendSFAImpl(MLAAttentionImpl):
         """Return the enabled fused preprocess type, or None if it cannot run."""
         quant_method = self._get_layer_quant_method(self.fused_qkv_a_proj)
         qt = type(quant_method) if quant_method is not None else None
+        if getattr(quant_method, "use_mxfp8", False):
+            qt = type(quant_method.mxfp8_method)
 
         # PROLOG_V3 takes precedence over MLAPO and is the default fused
         # preprocessing for quantized SFA layers in every deployment (plain
@@ -1287,6 +1288,9 @@ class AscendSFAImpl(MLAAttentionImpl):
             self._nope_native_indexer_query = (
                 self.qk_rope_head_dim == 0 and self.has_indexer and not hasattr(self.indexer.wq_b, "weight_scale")
             )
+            if getattr(self._get_layer_quant_method(self.fused_qkv_a_proj), "use_mxfp8", False):
+                self._prepare_kv_reuse_prolog()
+                return self.kv_reuse_prolog_weight_uk is not None
             self._process_weights_for_fused_prolog_v3()
         else:
             self._process_weights_for_fused_mlapo(act_dtype)
@@ -1304,11 +1308,6 @@ class AscendSFAImpl(MLAAttentionImpl):
         quant_method = self._get_layer_quant_method(self.fused_qkv_a_proj)
         qt = type(quant_method) if quant_method is not None else None
         if pp_type is PreprocessType.PROLOG_V3:
-            if (
-                qt in (AscendW8A8DynamicLinearMethod, AscendW8A8MXFP8DynamicLinearMethod)
-                and type(self._get_layer_quant_method(self.q_proj)) is not qt
-            ):
-                reasons.append("PROLOG_V3 requires matching quantization for Q/KV projections.")
             # Prolog's indexer query can carry quantization scales independently
             # of the MLA weight type. Preserve the native query for an
             # unquantized indexer, including layers that later toggle skip_topk.
@@ -1365,16 +1364,14 @@ class AscendSFAImpl(MLAAttentionImpl):
             self.fused_qkv_a_proj.weight.data = self.fused_qkv_a_proj.weight.data.T
 
         fused_weight = self.fused_qkv_a_proj.weight.data
-        if (
-            keep_native
-            or qt is AscendW8A8MXFP8DynamicLinearMethod
-            or (qt is AscendW8A8DynamicLinearMethod and self.enable_sparse_sfa_c8 and self.c8_cache_dtype == torch.int8)
+        if keep_native or (
+            qt is AscendW8A8DynamicLinearMethod and self.enable_sparse_sfa_c8 and self.c8_cache_dtype == torch.int8
         ):
             # Native matmuls can retain NZ weights. Slice the logical ND matrix for Prolog.
             fused_weight = torch_npu.npu_format_cast(fused_weight, ACL_FORMAT_FRACTAL_ND)
         weight_dq = fused_weight[..., : self.q_lora_rank].contiguous()
         weight_dkv_kr = fused_weight[..., self.q_lora_rank :].contiguous()
-        if keep_native or qt is AscendW8A8MXFP8DynamicLinearMethod:
+        if keep_native:
             weight_uq_qr = torch_npu.npu_format_cast(self.q_proj.weight.data, ACL_FORMAT_FRACTAL_ND)
         elif qt is not None:
             weight_uq_qr = self.q_proj.weight.data.contiguous()

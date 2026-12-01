@@ -69,7 +69,7 @@ def state(monkeypatch):
         kv_lora_rank=512,
         local_num_heads=2,
         fused_qkv_a_proj=SimpleNamespace(quant_method=SimpleNamespace(quant_method=dynamic())),
-        q_proj=SimpleNamespace(_chunk_size=0, quant_method=SimpleNamespace(quant_method=dynamic())),
+        q_proj=SimpleNamespace(_chunk_size=0),
         o_proj=Mock(custom_op=None),
         enable_sparse_sfa_c8=True,
         enable_sparse_sfa_turboquant=False,

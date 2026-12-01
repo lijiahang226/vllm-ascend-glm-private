@@ -1176,12 +1176,16 @@ class TestAscendSFAImpl(TestBase):
                     impl.fused_qkv_a_proj.quant_method = SimpleNamespace(quant_method=method)
                     impl.q_proj.quant_method = SimpleNamespace(quant_method=method)
                     impl.q_proj._chunk_size = 0
+                    impl.W_UK_T = torch.empty(0)
                     impl.has_indexer = True
                     impl.indexer = SimpleNamespace(wq_b=SimpleNamespace(weight_scale=torch.ones(1)))
                     with patch.object(impl, "_process_weights_for_fused_prolog_v3") as prepare:
                         self.assertEqual(impl._resolve_preprocess_type(torch.bfloat16), PreprocessType.PROLOG_V3)
                     self.assertIs(impl._quant_type, AscendW8A8MXFP8DynamicLinearMethod)
-                    prepare.assert_called_once()
+                    if block_fp8:
+                        prepare.assert_called_once_with(keep_native=True)
+                    else:
+                        prepare.assert_called_once_with()
 
     def test_kvpp_waits_before_native_and_fused_cache_access(self):
         from vllm_ascend.attention import sfa_v1
@@ -1584,7 +1588,6 @@ class TestAscendSFAImpl(TestBase):
         patcher_cfg.start()
         self.addCleanup(patcher_cfg.stop)
         self.impl.q_proj = MagicMock()
-        self.impl.q_proj.quant_method = SimpleNamespace(quant_method=quant_method)
         self.impl.q_proj._chunk_size = 0
         self.impl.kv_a_proj_with_mqa = None
         # Path resolution tests: mock weight processing so only the routing
@@ -1734,7 +1737,8 @@ class TestAscendSFAImpl(TestBase):
         method.use_mxfp8 = True
         method.mxfp8_method = AscendW8A8MXFP8DynamicLinearMethod.__new__(AscendW8A8MXFP8DynamicLinearMethod)
         self.impl.q_proj.quant_method = SimpleNamespace(quant_method=None)
-        self.assertEqual(self.impl._resolve_preprocess_type(torch.bfloat16), PreprocessType.NATIVE)
+        with patch.object(self.impl, "_try_enable_type", AscendSFAImpl._try_enable_type.__get__(self.impl)):
+            self.assertEqual(self.impl._resolve_preprocess_type(torch.bfloat16), PreprocessType.NATIVE)
 
     def test_resolve_path_non_pd_unquantized_stays_native(self):
         """Non-PD unquantized keeps the NATIVE chain: the unquantized weight
