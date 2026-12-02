@@ -1,0 +1,5 @@
+pr: 109
+entries:
+  - category: feature
+    text: >-
+      GLM-5.4 on Ascend 950DT can use CATLASS QSMLA CSA for Pass2 with native FP8 attention KV, including FULL_DECODE_ONLY replay. Set ascend_fusion_config.fusion_ops_catlass_qsmla_csa to true to enable it.
