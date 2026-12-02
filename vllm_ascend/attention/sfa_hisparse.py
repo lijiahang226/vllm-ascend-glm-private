@@ -3,6 +3,7 @@
 """Ascend SFA execution over upstream HiSparse's resident and hot cache pool."""
 
 import math
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import cast
 
@@ -211,6 +212,8 @@ class AscendHiSparseMetadataBuilder(AscendSFAMetadataBuilder):
 class AscendHiSparseImpl(AscendSFAImpl):
     """Keep HiSparse residency decisions on device, with an SFA layout bridge."""
 
+    on_hisparse_decode_selected: Callable[[torch.Tensor, bool], None] | None = None
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         if self.enable_sparse_sfa_turboquant:
@@ -416,6 +419,10 @@ class AscendHiSparseImpl(AscendSFAImpl):
         finish_hisparse_kv_update(cache, attn_metadata)
 
     def forward(self, layer_name, hidden_states, kv_cache, attn_metadata, output=None):
+        if self.kv_reuse_forward is not None:
+            # A second pass owns its Window writes and reuses the first pass's
+            # physical selection. Do not reset the shared index-group state.
+            return super().forward(layer_name, hidden_states, kv_cache, attn_metadata, output)
         if self.enable_sparse_sfa_c8:
             self._c8_length_workspace()
             if self.pcp_enabled:
@@ -464,6 +471,8 @@ class AscendHiSparseImpl(AscendSFAImpl):
         return finish if defer_wait else finish()
 
     def _exec_kv_local(self, kv_no_split, cos, sin, kv_cache, slots, attn_metadata):
+        if self.kv_reuse_forward is not None:
+            return super()._exec_kv_local(kv_no_split, cos, sin, kv_cache, slots, attn_metadata)
         from vllm_ascend.hisparse.cache_ops import scatter_packed_kv
 
         assert self.kv_a_layernorm is not None
@@ -503,12 +512,16 @@ class AscendHiSparseImpl(AscendSFAImpl):
         return rope, latent
 
     def _store_packed_kv_cache(self, k_pe, k_nope, knope_scale, kv_cache, slot_mapping_sfa, attn_metadata) -> None:
+        if self.kv_reuse_forward is not None:
+            return super()._store_packed_kv_cache(k_pe, k_nope, knope_scale, kv_cache, slot_mapping_sfa, attn_metadata)
         # exec_kv has already written through the current HiSparse destination
         # and row mapping. The ordinary C8 store uses source slots instead,
         # which would duplicate the write and can overwrite unrelated slab rows.
         return
 
-    def _c8_physical_attention(self, query, query_rope, cache, indices, *, indices_are_mapped=False, lengths=None):
+    def _c8_physical_attention(
+        self, query, query_rope, cache, indices, *, indices_are_mapped=False, lengths=None, return_lse=False
+    ):
         """Adapt native packed rows to the existing quantized SFA operation.
 
         Keep compaction stable, including duplicates. Decode lengths describe
@@ -562,9 +575,9 @@ class AscendHiSparseImpl(AscendSFAImpl):
             key_quant_mode=2,
             value_quant_mode=2,
             rope_head_dim=64,
-            return_softmax_lse=False,
+            return_softmax_lse=return_lse,
         )
-        if isinstance(result, tuple):
+        if isinstance(result, tuple) and not return_lse:
             result = result[0]
         # Native C8 clears empty query/head ranges, including graph padding.
         # Avoid rescanning indices and allocating a second masked output.
@@ -733,6 +746,8 @@ class AscendHiSparseImpl(AscendSFAImpl):
                 block_size=metadata.block_size,
                 num_valid_rows=metadata.query_start_loc[-1:],
             )
+            if self.on_hisparse_decode_selected is not None:
+                self.on_hisparse_decode_selected(physical, cache.runtime.cache_ops.attention_capacity > 0)
             lengths = None
             if self.enable_sparse_sfa_c8:
                 query_lengths, key_length = cache.runtime.cache_ops.attention_lengths

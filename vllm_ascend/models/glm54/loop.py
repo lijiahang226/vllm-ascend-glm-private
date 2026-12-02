@@ -289,6 +289,15 @@ class LoopAttentionImpl:
 
     forward = AscendSFAImpl.forward
 
+    # Bind ordinary preprocessing to this slot so Window writes cannot
+    # dispatch into the source's HiSparse Main-cache hooks.
+    preprocess_kv_reuse = AscendSFAImpl.preprocess_kv_reuse
+    exec_kv = AscendSFAImpl.exec_kv
+    _exec_kv_local = AscendSFAImpl._exec_kv_local
+    _finish_native_qkv = AscendSFAImpl._finish_native_qkv
+    _store_packed_kv_cache = AscendSFAImpl._store_packed_kv_cache
+    _sfa_preprocess_prolog_v3 = AscendSFAImpl._sfa_preprocess_prolog_v3
+
     def __init__(self, cache):
         self._cache_ref = weakref.ref(cache)
         self.layer_name = cache.layer_name
@@ -350,6 +359,12 @@ class LoopKVCache(AscendMLAAttention):
         self.impl = LoopAttentionImpl(self)
         self.window = window
         self.window_sinks: torch.Tensor | None = None
+        # Window remains device-resident even when Main is offloaded.
+        self.hisparse_cache = None
+        self.hisparse_block_stride = 1
+        self.saved_physical_indices = None
+        if getattr(source.impl, "hisparse_cache", None) is not None:
+            source.impl.on_hisparse_decode_selected = self.save_physical_topk
         context = vllm_config.compilation_config.static_forward_context
         if prefix in context:
             raise ValueError(f"Duplicate loop cache: {prefix}")
@@ -372,6 +387,18 @@ class LoopKVCache(AscendMLAAttention):
 
     def get_kv_cache_spec(self, vllm_config):
         source = self._source_ref().get_kv_cache_spec(vllm_config)
+        if getattr(getattr(vllm_config, "attention_config", None), "hisparse_config", None) is not None:
+            width = self.impl.sfa_qsfa_packed_kv_head_dim
+            return Glm54WindowCacheSpec(
+                block_size=source.block_size,
+                num_kv_heads=1,
+                head_size=width,
+                dtype=self.impl.c8_cache_dtype,
+                cache_dtype_str=source.cache_dtype_str,
+                sliding_window=self.window,
+                uses_packed_sfa_main_cache=True,
+                block_stride_alignment=source.block_size * width,
+            )
         return Glm54WindowCacheSpec(
             block_size=source.block_size,
             num_kv_heads=source.num_kv_heads,
@@ -387,6 +414,9 @@ class LoopKVCache(AscendMLAAttention):
     def process_weights_after_loading(self, act_dtype=None):
         # The physical layer owns projection weights and their postprocessing.
         pass
+
+    def save_physical_topk(self, indices: torch.Tensor, mapped: bool) -> None:
+        self.saved_physical_indices = (indices.clone(), mapped)
 
     def _attend_dcp(self, impl, q_latent, q_rope, main_cache, metadata, window_metadata):
         num_tokens = q_latent.shape[0]
@@ -453,7 +483,15 @@ class LoopKVCache(AscendMLAAttention):
         slots = (
             impl._get_sfa_kv_slot_mapping(local_metadata) if gather_kv else local_metadata.slot_mapping[:input_tokens]
         )
-        q_latent, q_rope = impl.preprocess_kv_reuse(
+        local_table = getattr(local_metadata, "block_table", None)
+        stride = self.hisparse_block_stride
+        if stride != 1:
+            block = self.kv_cache[0].shape[1]
+            slots = torch.where(slots >= 0, slots // block * (block * stride) + slots % block, -1)
+            local_table = local_table * stride
+        hisparse = getattr(impl, "hisparse_cache", None) is not None
+        preprocess_impl = self.impl if hisparse else impl
+        q_latent, q_rope = preprocess_impl.preprocess_kv_reuse(
             hidden_states[:input_tokens],
             metadata.cos[:input_tokens],
             metadata.sin[:input_tokens],
@@ -476,8 +514,53 @@ class LoopKVCache(AscendMLAAttention):
         q_latent, q_rope = q_latent[:num_tokens], q_rope[:num_tokens]
         first_indices = indices[:num_tokens]
         quant_block_size = impl.sfa_qsfa_tile_size if impl.uses_packed_sfa_main_cache else None
-        if isinstance(impl, AscendSFADCPImpl):
+        if hisparse:
+            from vllm_ascend.models.glm54.hisparse import two_bank_mla_hisparse
+
+            latent_output = two_bank_mla_hisparse(
+                q_latent,
+                q_rope,
+                main_cache,
+                self.kv_cache,
+                first_indices,
+                metadata.block_table,
+                metadata.query_start_loc,
+                metadata.seq_lens,
+                self.window,
+                impl.scale,
+                local_block_table=local_table,
+                quant_block_size=quant_block_size,
+                sfa_impl=impl,
+                metadata=metadata,
+                physical_selection=self.saved_physical_indices,
+            )
+            self.saved_physical_indices = None
+        elif isinstance(impl, AscendSFADCPImpl):
             latent_output = self._attend_dcp(impl, q_latent, q_rope, main_cache, metadata, local_metadata)
+        elif (
+            impl.enable_sparse_sfa_c8
+            and main_cache[0].dtype == torch.int8
+            and not gather_kv
+            and not self._use_fused_attention(metadata, q_latent, q_rope)
+            and (q_latent.shape[-1], q_rope.shape[-1]) == (_FUSED_LATENT_DIM, _FUSED_ROPE_DIM)
+        ):
+            from vllm_ascend.models.glm54.attention import two_bank_mla_quant
+
+            latent_output = two_bank_mla_quant(
+                q_latent,
+                q_rope,
+                main_cache,
+                self.kv_cache,
+                first_indices,
+                metadata.block_table,
+                metadata.query_start_loc,
+                metadata.seq_lens,
+                self.window,
+                impl.scale,
+                local_block_table=local_table,
+                quant_block_size=quant_block_size,
+                sfa_impl=impl,
+            )
         elif self._use_fused_attention(metadata, q_latent, q_rope):
             from vllm_ascend.ops.tilelang.two_bank_mla import two_bank_mla_tilelang
 

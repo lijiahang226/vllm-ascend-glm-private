@@ -3,6 +3,8 @@
 from copy import copy
 
 from vllm.config import set_current_vllm_config
+from vllm.model_executor.model_loader.utils import configure_quant_config
+from vllm.model_executor.models.utils import WeightsMapper, get_draft_quant_config
 from vllm.platforms import current_platform
 
 from vllm_ascend.models.deepseek_mtp import AscendDeepSeekMTP
@@ -11,10 +13,24 @@ from vllm_ascend.ops.layernorm import AscendRMSNorm
 
 
 class Glm54MTP(AscendDeepSeekMTP):
+    packed_modules_mapping = {
+        "gate_up_proj": ["gate_proj", "up_proj"],
+        "fused_qkv_a_proj": ["q_a_proj", "kv_a_proj_with_mqa"],
+    }
+    weights_mapper = WeightsMapper(
+        orig_to_new_prefix={"model.language_model.": "model."},
+        orig_to_new_substr={".self_attn.indexers_proj.": ".self_attn.indexer.weights_proj."},
+    )
+
     def __init__(self, *, vllm_config, prefix=""):
         # Target-dependent MTP loading passes the target's multimodal config.
         draft = copy(vllm_config)
         draft.model_config = vllm_config.speculative_config.draft_model_config
+        # The target's quantization keys may already use its multimodal prefix.
+        draft.quant_config = get_draft_quant_config(vllm_config)
+        if draft.quant_config is not None:
+            configure_quant_config(draft.quant_config, type(self))
+            draft.quant_config.apply_vllm_mapper(self.weights_mapper.get_rename_mapper())
         with set_current_vllm_config(draft):
             super().__init__(vllm_config=draft, prefix=prefix)
         register_mrope(self, self.config, current_platform.device_type)
@@ -43,13 +59,7 @@ class Glm54MTP(AscendDeepSeekMTP):
                 impl.position_rope = None
 
     def load_weights(self, weights):
-        def draft_weights():
-            for name, tensor in weights:
-                if name.startswith("model.language_model."):
-                    name = "model." + name[len("model.language_model.") :]
-                yield name.replace(".self_attn.indexers_proj.", ".self_attn.indexer.weights_proj."), tensor
-
-        loaded = super().load_weights(draft_weights())
+        loaded = super().load_weights(self.weights_mapper.apply(weights))
         quant_description = getattr(self.quant_config, "quant_description", None)
         prefix_mapper = getattr(self.quant_config, "quant_prefix_mapper", None)
         if quant_description and prefix_mapper is not None:

@@ -1,0 +1,236 @@
+# SPDX-License-Identifier: Apache-2.0
+
+from types import SimpleNamespace as NS
+from unittest.mock import Mock
+
+import pytest
+import torch
+from vllm.v1.core.kv_cache_planning import _pool_bytes_per_block
+from vllm.v1.kv_cache_interface import MLAAttentionSpec, SparseCacheRole, UniformTypeKVCacheSpecs
+
+from tests.ut.core.test_hisparse_admission import _cache_configs
+from tests.ut.models.test_glm54_model import config
+from vllm_ascend.attention.sfa_hisparse import AscendHiSparseImpl
+from vllm_ascend.attention.sfa_v1 import AscendSFAImpl
+from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
+from vllm_ascend.device.device_op import DeviceOperator
+from vllm_ascend.hisparse.binding import _bind_glm54_window_views
+from vllm_ascend.models.glm54.cache_config import Glm54WindowCacheSpec
+from vllm_ascend.models.glm54.config import Glm54Config, validate_glm54_config
+from vllm_ascend.models.glm54.hisparse import two_bank_mla_hisparse
+
+
+def test_nested_config_exposes_text_topk_for_core_hisparse():
+    value = Glm54Config(text_config={"index_topk": 2048}, index_topk=128)
+    assert value.index_topk == value.text_config.index_topk == 2048
+    restored = Glm54Config(**value.to_dict())
+    assert restored.index_topk == restored.text_config.index_topk == 2048
+    assert not hasattr(Glm54Config(), "index_topk")
+
+
+@pytest.mark.parametrize("dtype", [torch.int8, torch.float8_e4m3fn])
+@pytest.mark.parametrize("stride", [1, 3])
+def test_window_alias_preserves_offset_and_neighbor_bytes(dtype, stride):
+    block, width, pages, offset = 128, 656, 3, 256
+    page = block * width
+    raw = torch.full((offset + pages * stride * page,), 37, dtype=torch.uint8)
+    original = raw.clone()
+    cache = raw.view(dtype).as_strided((pages, 1, block, width), (stride * page, page, width, 1), offset)
+    spec = Glm54WindowCacheSpec(
+        block_size=block,
+        num_kv_heads=1,
+        head_size=width,
+        dtype=dtype,
+        sliding_window=128,
+        uses_packed_sfa_main_cache=True,
+    )
+    layer = NS()
+    caches = {"window": cache}
+    _bind_glm54_window_views(
+        NS(kv_cache_groups=[NS(layer_names=["window"], kv_cache_spec=spec)]), caches, {"window": layer}
+    )
+    (alias,) = caches["window"]
+    assert alias.data_ptr() == cache.data_ptr()
+    assert layer.hisparse_block_stride == stride
+    alias.view(torch.uint8)[stride, 7, 0].fill_(9)
+    original[offset + stride * page + 7 * width : offset + stride * page + 8 * width] = 9
+    torch.testing.assert_close(raw, original, atol=0, rtol=0)
+
+
+def test_second_pass_does_not_prepare_group_or_redirect_window_write(monkeypatch):
+    impl = AscendHiSparseImpl.__new__(AscendHiSparseImpl)
+    impl.kv_reuse_forward = object()
+    impl.index_group = NS(prepare_for_batch=Mock(side_effect=AssertionError("group reset")))
+    impl._scatter_c8_kv = Mock(side_effect=AssertionError("Main write"))
+    for method, args in (
+        ("forward", ("layer", None, None, None, None)),
+        ("_exec_kv_local", (None,) * 6),
+        ("_store_packed_kv_cache", (None,) * 6),
+    ):
+        parent = Mock(return_value=object())
+        monkeypatch.setattr(AscendSFAImpl, method, parent)
+        assert getattr(impl, method)(*args) is parent.return_value
+        parent.assert_called_once_with(*args)
+    impl.index_group.prepare_for_batch.assert_not_called()
+    impl._scatter_c8_kv.assert_not_called()
+
+
+def test_mixed_second_pass_reuses_decode_selection_and_restages_only_prefill(monkeypatch):
+    q = torch.zeros(3, 2, 512, dtype=torch.bfloat16)
+    qr = torch.zeros(3, 2, 64, dtype=torch.bfloat16)
+
+    def stats(query, value):
+        return torch.full_like(query, value), torch.zeros(1, query.shape[0], 2), torch.ones(1, query.shape[0], 2)
+
+    monkeypatch.setattr(DeviceOperator, "execute_sparse_flash_attention_process", Mock(return_value=stats(q, 4)))
+    host = torch.zeros(2, 128, 656, dtype=torch.int8)
+    hot = host.clone()
+    staged = host.clone()
+    group = NS(
+        physical_kv_cache=Mock(return_value=hot),
+        stage_prefill_rows=Mock(return_value=(staged, torch.tensor([[1, 0]]), torch.tensor([0, 0]))),
+    )
+    cache = NS(runtime=NS(host_cache=host), swap_in=Mock(side_effect=AssertionError("second swap")))
+    physical_calls = []
+
+    def physical(query, rope, bank, indices, **kwargs):
+        physical_calls.append((bank, indices.clone(), kwargs))
+        return stats(query, 2 if bank is hot else 6)
+
+    impl = NS(hisparse_cache=cache, index_group=group, index_group_index=1, _c8_physical_attention=physical)
+    metadata = NS(
+        num_decode_tokens=1,
+        num_prefills=1,
+        block_size=128,
+        prefill=NS(host_staging_plan=NS(block_size=128)),
+        prefill_valid_token_mask=None,
+    )
+    saved = torch.tensor([[4, 8, -1]], dtype=torch.int32)
+    selected = torch.tensor([[1, 2, -1], [0, 128, -1], [0, 129, -1]], dtype=torch.int32)
+    result = two_bank_mla_hisparse(
+        q,
+        qr,
+        (),
+        (host,),
+        selected,
+        None,
+        torch.tensor([0, 1, 3]),
+        torch.tensor([9, 130]),
+        3,
+        1,
+        torch.tensor([[0, 1], [1, 0]]),
+        quant_block_size=128,
+        sfa_impl=impl,
+        metadata=metadata,
+        physical_selection=(saved, True),
+    )
+    torch.testing.assert_close(result[0], torch.full_like(result[0], 3))
+    torch.testing.assert_close(result[1:], torch.full_like(result[1:], 5))
+    torch.testing.assert_close(physical_calls[0][1], saved)
+    assert physical_calls[0][2]["indices_are_mapped"] is True
+    assert all(call[2]["return_lse"] for call in physical_calls)
+    torch.testing.assert_close(physical_calls[1][1], torch.tensor([[128, 0, -1], [128, 1, -1]], dtype=torch.int32))
+    cache.swap_in.assert_not_called()
+    group.stage_prefill_rows.assert_called_once()
+    args = group.stage_prefill_rows.call_args.args
+    assert args[0] == 1 and args[2] is metadata
+    assert args[1].data_ptr() == host.data_ptr()
+
+
+def test_hisparse_configuration_retains_transfer_boundary():
+    value = config()
+    value.cache_config.cache_dtype = "fp8"
+    value.attention_config = NS(hisparse_config=NS())
+    value.kv_transfer_config = NS(kv_connector="HiSparseConnector")
+    validate_glm54_config(value)
+    value.kv_transfer_config.kv_connector = "MultiConnector"
+    with pytest.raises(ValueError, match="local HiSparse"):
+        validate_glm54_config(value)
+
+
+def test_hisparse_planner_keeps_source_hot_and_window_owners():
+    value, original = _cache_configs(pool_connector=None, block_size=128)
+    value.model_config.hf_config.model_type = "glm_loop_text"
+    specs = {}
+    for group in original.kv_cache_groups:
+        for name in group.layer_names:
+            spec = group.kv_cache_spec
+            specs[name] = spec.kv_cache_specs[name] if isinstance(spec, UniformTypeKVCacheSpecs) else spec
+    specs["window"] = Glm54WindowCacheSpec(
+        block_size=128,
+        num_kv_heads=1,
+        head_size=656,
+        dtype=torch.int8,
+        sliding_window=128,
+        uses_packed_sfa_main_cache=True,
+        block_stride_alignment=128 * 656,
+    )
+    builder = AscendKVCacheConfigBuilder()
+    groups = builder.get_kv_cache_groups(value, specs)
+    assert set(specs) == {name for group in groups for name in group.layer_names}
+    window = next(group for group in groups if "window" in group.layer_names)
+    assert not window.host_resident
+    assert window.kv_cache_spec.uses_packed_sfa_main_cache
+    result = builder.get_kv_cache_config_from_groups(value, groups, num_blocks=14)
+    assert any(t.host_resident for t in result.kv_cache_tensors)
+    window_tensor = next(t for t in result.kv_cache_tensors if "window" in t.layers)
+    assert not window_tensor.host_resident
+    assert window_tensor.block_stride % (128 * 656) == 0
+
+
+@pytest.mark.parametrize("dtype", [torch.int8, torch.float8_e4m3fn])
+def test_window_layers_do_not_inflate_shared_hisparse_pages(dtype):
+    value, _ = _cache_configs(pool_connector=None, block_size=128)
+    value.model_config.hf_config.model_type = "glm_loop_text"
+    leaders = {0, 1, *range(2, 78, 4)}
+    specs = {
+        f"layers.{layer}.main": MLAAttentionSpec(
+            block_size=128,
+            num_kv_heads=1,
+            head_size=656,
+            dtype=dtype,
+            is_index_group_leader=layer in leaders,
+        )
+        for layer in range(78)
+    }
+    specs.update(
+        {
+            f"layers.{layer}.indexer": MLAAttentionSpec(
+                block_size=128,
+                num_kv_heads=1,
+                head_size=130,
+                dtype=torch.int8,
+                cache_role=SparseCacheRole.INDEXER,
+            )
+            for layer in sorted(leaders)
+        }
+    )
+    specs.update(
+        {
+            f"layers.{layer}.window": Glm54WindowCacheSpec(
+                block_size=128,
+                num_kv_heads=1,
+                head_size=656,
+                dtype=dtype,
+                sliding_window=128,
+                uses_packed_sfa_main_cache=True,
+                block_stride_alignment=128 * 656,
+            )
+            for layer in range(26, 54)
+        }
+    )
+    builder = AscendKVCacheConfigBuilder()
+    groups = builder.get_kv_cache_groups(value, specs)
+    windows = [group for group in groups if isinstance(group.kv_cache_spec, Glm54WindowCacheSpec)]
+    others = [group for group in groups if not isinstance(group.kv_cache_spec, Glm54WindowCacheSpec)]
+    names = [name for group in windows for name in group.layer_names]
+    assert len(names) == len(set(names)) == 28
+    assert set(names) == {name for name in specs if name.endswith(".window")}
+    assert all(not group.host_resident and group.kv_cache_spec.uses_packed_sfa_main_cache for group in windows)
+    # Window pages may add alignment, but must not multiply the page width
+    # of the full-length Indexer or the existing Resident/Hot groups.
+    assert _pool_bytes_per_block(value, groups) <= 2 * _pool_bytes_per_block(value, others)
+    cache = builder.get_kv_cache_config_from_groups(value, groups, num_blocks=14)
+    tensors = [tensor for tensor in cache.kv_cache_tensors if set(tensor.layers) & set(names)]
+    assert sum(len(tensor.layers) for tensor in tensors) == 28
+    assert all(not tensor.host_resident and tensor.block_stride % (128 * 656) == 0 for tensor in tensors)
