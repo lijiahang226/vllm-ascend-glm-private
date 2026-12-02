@@ -422,10 +422,6 @@ class AscendHiSparseImpl(AscendSFAImpl):
         finish_hisparse_kv_update(cache, attn_metadata)
 
     def forward(self, layer_name, hidden_states, kv_cache, attn_metadata, output=None):
-        if self.kv_reuse_forward is not None:
-            # A second pass owns its Window writes and reuses the first pass's
-            # physical selection. Do not reset the shared index-group state.
-            return super().forward(layer_name, hidden_states, kv_cache, attn_metadata, output)
         if self.has_kv_reuse_cache:
             self._loop_decode_kv = None
         if self.enable_sparse_sfa_c8:
@@ -476,8 +472,6 @@ class AscendHiSparseImpl(AscendSFAImpl):
         return finish if defer_wait else finish()
 
     def _exec_kv_local(self, kv_no_split, cos, sin, kv_cache, slots, attn_metadata):
-        if self.kv_reuse_forward is not None:
-            return super()._exec_kv_local(kv_no_split, cos, sin, kv_cache, slots, attn_metadata)
         from vllm_ascend.hisparse.cache_ops import scatter_packed_kv
 
         assert self.kv_a_layernorm is not None
@@ -517,8 +511,6 @@ class AscendHiSparseImpl(AscendSFAImpl):
         return rope, latent
 
     def _store_packed_kv_cache(self, k_pe, k_nope, knope_scale, kv_cache, slot_mapping_sfa, attn_metadata) -> None:
-        if self.kv_reuse_forward is not None:
-            return super()._store_packed_kv_cache(k_pe, k_nope, knope_scale, kv_cache, slot_mapping_sfa, attn_metadata)
         # exec_kv has already written through the current HiSparse destination
         # and row mapping. The ordinary C8 store uses source slots instead,
         # which would duplicate the write and can overwrite unrelated slab rows.

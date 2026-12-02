@@ -18,6 +18,7 @@ from vllm_ascend.hisparse.binding import _bind_glm54_window_views
 from vllm_ascend.models.glm54.cache_config import Glm54WindowCacheSpec
 from vllm_ascend.models.glm54.config import Glm54Config, validate_glm54_config
 from vllm_ascend.models.glm54.hisparse import two_bank_mla_hisparse
+from vllm_ascend.models.glm54.loop import LoopAttentionImpl
 
 
 def test_nested_config_exposes_text_topk_for_core_hisparse():
@@ -57,22 +58,10 @@ def test_window_alias_preserves_offset_and_neighbor_bytes(dtype, stride):
     torch.testing.assert_close(raw, original, atol=0, rtol=0)
 
 
-def test_second_pass_does_not_prepare_group_or_redirect_window_write(monkeypatch):
-    impl = AscendHiSparseImpl.__new__(AscendHiSparseImpl)
-    impl.kv_reuse_forward = object()
-    impl.index_group = NS(prepare_for_batch=Mock(side_effect=AssertionError("group reset")))
-    impl._scatter_c8_kv = Mock(side_effect=AssertionError("Main write"))
-    for method, args in (
-        ("forward", ("layer", None, None, None, None)),
-        ("_exec_kv_local", (None,) * 6),
-        ("_store_packed_kv_cache", (None,) * 6),
-    ):
-        parent = Mock(return_value=object())
-        monkeypatch.setattr(AscendSFAImpl, method, parent)
-        assert getattr(impl, method)(*args) is parent.return_value
-        parent.assert_called_once_with(*args)
-    impl.index_group.prepare_for_batch.assert_not_called()
-    impl._scatter_c8_kv.assert_not_called()
+def test_second_pass_uses_slot_local_forward_and_window_writes():
+    assert LoopAttentionImpl.forward is AscendSFAImpl.forward
+    assert LoopAttentionImpl._exec_kv_local is AscendSFAImpl._exec_kv_local
+    assert LoopAttentionImpl._store_packed_kv_cache is AscendSFAImpl._store_packed_kv_cache
 
 
 def test_mixed_second_pass_reuses_decode_selection_and_restages_only_prefill(monkeypatch):
