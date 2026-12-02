@@ -1,0 +1,7 @@
+pr: 107
+entries:
+  - category: feature
+    text: >-
+      GLM-5.4 now supports ModelOpt MXFP8 checkpoints and configurations with
+      more than two loop cycles.
+    model: glm-5.4
