@@ -38,6 +38,7 @@ from vllm_ascend.ascend_config import (
     get_ascend_config,
     init_ascend_config,
     is_draft_config_context,
+    validate_additional_config_bool,
     validate_expert_placement_path,
 )
 from vllm_ascend.device.hardware_profile import (
@@ -110,7 +111,9 @@ QWEN_FA3_TARGETS = frozenset(
         "Qwen3_5MoeForConditionalGeneration",
     }
 )
-_V2_EPLB_CONFIG_FIELDS = frozenset({"load_collection_phase", "mode", "expert_placement_path", "stair_config"})
+_V2_EPLB_CONFIG_FIELDS = frozenset(
+    {"load_collection_phase", "mode", "expert_placement_path", "skip_first_loop_pass", "stair_config"}
+)
 _V2_STAIR_CONFIG_FIELDS = frozenset(StairConfig.__dataclass_fields__)
 
 _DEVICE_VISIBILITY_ENV_VAR = "ASCEND_RT_VISIBLE_DEVICES"
@@ -1310,6 +1313,12 @@ def _validate_eplb_config(vllm_config: VllmConfig) -> None:
     # EPLB load. Keep target validation strict and preserve other checks.
     if load_collection_phase != "all" and not vllm_config.parallel_config.enable_eplb and not is_draft_config_context():
         raise ValueError("additional_config.eplb_config.load_collection_phase requires --enable-eplb.")
+    skip_first_loop_pass = validate_additional_config_bool(
+        eplb_config.get("skip_first_loop_pass", False),
+        "additional_config.eplb_config.skip_first_loop_pass",
+    )
+    if skip_first_loop_pass and not vllm_config.parallel_config.enable_eplb and not is_draft_config_context():
+        raise ValueError("additional_config.eplb_config.skip_first_loop_pass requires --enable-eplb.")
     expert_placement_path = eplb_config.get("expert_placement_path")
     if expert_placement_path is not None:
         eplb_config["expert_placement_path"] = validate_expert_placement_path(

@@ -301,6 +301,10 @@ class EplbConfig:
     mode: Literal["dynamic", "static"] = "dynamic"
     stair_config: StairConfig = dataclasses.field(default_factory=StairConfig)
     expert_placement_path: str | None = None
+    # Excludes the loop block's first forward pass from the Ascend EPLB load
+    # window. Only load statistics change; model output is unaffected. Requires
+    # --enable-eplb and a model with a loop block (for example GLM-5.4).
+    skip_first_loop_pass: bool = False
 
     @model_validator(mode="after")
     def _validate_config(self):
