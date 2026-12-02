@@ -313,6 +313,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
     """
 
     accept_output_buffer: bool = True
+    enable_sparse_li_mxfp8: bool = False
 
     # Bare annotations only: the buffers themselves are registered per instance
     # in ``__init__`` and stay ``None`` until ``process_weights_after_loading``
