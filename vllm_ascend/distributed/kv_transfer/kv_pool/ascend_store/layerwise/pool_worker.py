@@ -414,22 +414,17 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             )
             # Byte offsets within each GVA object:
             #   PP: stages have distinct keys, so no PP byte offset is added.
-            #   DCP (shard-major): ranks sharing head_or_tp_rank (put_step>1)
-            #       hold different context shards of the same logical block
+            #   DCP (shard-major): ranks sharing a key, including TP1 MLA
+            #       across PCP ranks, hold shards of the same logical block
             #       and share ONE region; shard d's payload starts at d * shard_stride
             #       within [d * shard_stride, (d+1) * shard_stride), where the stride
             #       is the group byte total aligned up to the GVA hugepage
             #       size (unaligned strides yield misaligned GVA addresses).
-            #       With put_step == 1 every rank owns a distinct region key
-            #       and no shard separation is needed.
+            #       Independent head keys need no shard separation.
             layer_byte_offset = 0
             gbl = self.group_block_len.get(group_id) or []
             if not self.use_block_key_layerwise and gbl and group_num_layers > 0:
-                if (
-                    self.dcp_size > 1
-                    and self.put_step > 1
-                    and group_id not in getattr(self, "dcp_replicated_group_ids", ())
-                ):
+                if self._uses_shared_dcp_region(group_id):
                     # Derive shard origins from the same aligned allocation size.
                     shard_stride = group_page_size // self.dcp_size
                     shard_idx = self.dcp_rank
@@ -711,8 +706,13 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         if self.dcp_size <= 1:
             return self.tp_rank % self.put_step == 0
         head = self.tp_rank // self.put_step
+        # DCP spans PCP first, then TP. Ranks with the same PCP coordinate
+        # and TP position inside a DCP group hold the same context shard.
+        dcp_tp_size = max(1, self.dcp_size // getattr(self, "pcp_size", 1))
         peers = [
-            t for t in range(head * self.put_step, (head + 1) * self.put_step) if t % self.dcp_size == self.dcp_rank
+            t
+            for t in range(head * self.put_step, (head + 1) * self.put_step)
+            if t % dcp_tp_size == self.tp_rank % dcp_tp_size
         ]
         if not peers:
             return True

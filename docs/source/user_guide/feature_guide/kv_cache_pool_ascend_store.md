@@ -1051,6 +1051,12 @@ The `kv_connector_extra_config` fields used in the scripts above are documented 
 
 ##### GLM-5.4 layerwise pooling
 
+MLA Layerwise Memcache pooling keeps DCP shards in one object per block and head.
+This also applies with TP1 when DCP spans PCP ranks. Each shard uses a distinct
+2 MiB-aligned region for both saving and loading. One writer is selected per
+context shard. Replicated cache groups retain one payload and zero DCP offset.
+This does not change Mooncake block-key layouts or independent GQA/MHA head keys.
+
 For DCP, the pool derives each group's logical block size from its cache spec.
 Sharded attention KV keeps the existing shared GVA object and per-DCP-rank
 offsets. Replicated sliding-window KV uses its original block size, one local
