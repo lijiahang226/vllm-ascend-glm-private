@@ -781,7 +781,7 @@ def qli_v2_scores_6q256(
     dtype_a = q.ptr.dtype
     dtype_b = k.ptr.dtype
 
-    _tile_m = tile_rows * query_heads  # 192
+    tile_rows * query_heads  # 192
     micro_m = _SIXQ256_MICRO_M  # 96 = three query rows
     tile_k = _SIXQ256_TILE_K  # 256
     strict_scale = STRICT_S2_TILE_TOKENS // tile_k
@@ -1389,7 +1389,7 @@ def qli_v2_scores_6q256(
                         tla.make_stride(1),
                     ),
                 )
-                _w_brc = tla.params.NormalLoadParams(load_dist=tla.params.LoadDist.DIST_BRC_B16)
+                tla.params.NormalLoadParams(load_dist=tla.params.LoadDist.DIST_BRC_B16)
 
                 for tile in tla.range(tile_begin, tile_end, 1):
                     if sub == 0:
@@ -1597,6 +1597,8 @@ def build_qli_v2_6q_task_metadata(batches, device) -> torch.Tensor:
     only converts caller-provided Python values; it never reads device sequence
     tensors.
     """
+    import torch
+
     rows = []
     for default_batch, batch in enumerate(batches):
         if len(batch) not in (4, 5):
@@ -1627,6 +1629,8 @@ def build_qli_v2_6q_task_metadata(batches, device) -> torch.Tensor:
 
 
 def _as_uint8(tensor: torch.Tensor) -> torch.Tensor:
+    import torch
+
     return tensor if tensor.dtype == torch.uint8 else tensor.view(torch.uint8)
 
 
@@ -1682,6 +1686,8 @@ def qli_v2_6q_views(
     ``task_metadata``; their reads are removed by constexpr branches.  No device
     tensor is copied or synchronized by this function.
     """
+    import torch
+
     q = _as_uint8(q)
     k = _as_uint8(k)
     sq = _as_uint8(sq)
@@ -1887,6 +1893,8 @@ def run_qli_v2_scores_6q128(
     stream=None,
 ) -> None:
     """Run a compiled plan; every tensor may have a new device pointer."""
+    import torch
+
     strict_tasks, worker_count, block_num = _resolve_schedule(strict_tasks, worker_count, control, block_num, 28)
     views = qli_v2_6q_views(
         q,
@@ -2067,6 +2075,8 @@ def run_qli_v2_scores_6q256(
     stream=None,
 ) -> None:
     """Run a compiled 6Qx256 plan with fresh tensor pointers."""
+    import torch
+
     strict_tasks, worker_count, block_num = _resolve_schedule(strict_tasks, worker_count, control, block_num, 28)
     views = qli_v2_6q_views(
         q,

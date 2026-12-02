@@ -4,8 +4,7 @@ from __future__ import annotations
 
 import catlass.tla as tla
 
-from .quant_lightning_indexer_v2_scores_6q import STRICT_S2_TILE_TOKENS
-from .quant_lightning_indexer_v2_single_s1 import (
+from .s1 import (
     S1_ARENA_BYTES,
     S1_ARENA_KEY_OFFSET,
     S1_ARENA_RAW_BYTES,
@@ -17,13 +16,81 @@ from .quant_lightning_indexer_v2_single_s1 import (
     S1_QUERY_HEADS,
     S1_TILE_K,
 )
-from .quant_lightning_indexer_v2_single_topk import qli_v2_topk_body
+from .scores_6q import STRICT_S2_TILE_TOKENS
+from .topk import qli_v2_topk_body
 
 # AIV0 owns both raw slots; AIV1 uses its own UB from offset zero for TopK.
 ROLE_S1_ARENA_BYTES = S1_ARENA_BYTES + S1_ARENA_RAW_BYTES
 _KEY_OFFSET = S1_ARENA_KEY_OFFSET + S1_ARENA_RAW_BYTES
 _W_F32_OFFSET = S1_ARENA_W_F32_OFFSET + S1_ARENA_RAW_BYTES
 _W_BF_OFFSET = S1_ARENA_W_BF_OFFSET + S1_ARENA_RAW_BYTES
+_PA128_NATIVE = False
+
+
+@tla.jit
+def _copy_pa128_page(
+    k,
+    sk,
+    block_table,
+    l1_k_t,
+    l1_sk_t,
+    batch_index,
+    logical_page,
+    tile_valid,
+    page_in_tile: tla.Constexpr[int],
+    implicit_pa: tla.Constexpr[bool],
+    data_stride: tla.Constexpr[int],
+    sk_cols: tla.Constexpr[int],
+    head_dim: tla.Constexpr[int],
+):
+    """Copy one page of a page-aligned 256-token tile without segment search."""
+    physical_page = logical_page
+    if tla.const_expr(not implicit_pa):
+        physical_page = block_table[batch_index, logical_page]
+    global_token = physical_page.to(tla.Int64) * tla.Int64(128)
+    chunk = tile_valid - page_in_tile * 128
+    if chunk > 128:
+        chunk = 128
+    gm_k = tla.make_tensor(
+        tla.recast_ptr(
+            tla.recast_ptr(k.ptr, dtype=tla.UInt8) + global_token * tla.Int64(data_stride),
+            dtype=k.ptr.dtype,
+        ),
+        tla.make_layout(
+            tla.make_shape(head_dim, chunk),
+            tla.make_stride(1, head_dim),
+            origin_shape=tla.make_shape(head_dim, chunk),
+            layoutTag=tla.arch.ColumnMajor,
+        ),
+    )
+    gm_sk = tla.make_tensor(
+        tla.recast_ptr(
+            tla.recast_ptr(sk.ptr, dtype=tla.UInt8) + global_token * tla.Int64(sk_cols),
+            dtype=tla.Float8E8M0,
+        ),
+        tla.make_layout(
+            tla.make_shape((2, sk_cols // 2), (1, chunk)),
+            tla.make_stride((1, 2), (tile_valid - tile_valid, sk_cols)),
+            origin_shape=tla.make_shape(sk_cols, chunk),
+            layoutTag=tla.arch.ColMajorMxScaleB,
+        ),
+    )
+    tla.copy(
+        tla.get_tile(
+            l1_k_t,
+            tla.make_coord(0, page_in_tile * 128),
+            tla.make_shape(head_dim, chunk),
+        ),
+        gm_k,
+    )
+    tla.copy(
+        tla.get_tile(
+            l1_sk_t,
+            tla.make_coord(0, page_in_tile * 128),
+            tla.make_shape(sk_cols, chunk),
+        ),
+        gm_sk,
+    )
 
 
 @tla.jit
@@ -65,6 +132,9 @@ def qli_v2_s1_role_body(
     has_offset: tla.Constexpr[bool],
     data_stride: tla.Constexpr[int],
     k_prefetch: tla.Constexpr[bool],
+    implicit_pa: tla.Constexpr[bool],
+    direct_single: tla.Constexpr[bool],
+    key_prefetch: tla.Constexpr[bool],
 ) -> None:
     dtype_a = q.ptr.dtype
     dtype_b = k.ptr.dtype
@@ -380,6 +450,27 @@ def qli_v2_s1_role_body(
                             ),
                             gm_sk,
                         )
+                    elif tla.const_expr(page_size == 128 and _PA128_NATIVE):
+                        # PA128: every 256-token tile starts at a page boundary.
+                        # Emit the two physical-page copies directly; only the
+                        # final partial page needs a runtime width check.
+                        for page_in_tile in tla.range_constexpr(0, 2, 1):
+                            if page_in_tile * 128 < tile_valid:
+                                _copy_pa128_page(
+                                    k,
+                                    sk,
+                                    block_table,
+                                    l1_k_t,
+                                    l1_sk_t,
+                                    batch_index,
+                                    tile * 2 + page_in_tile,
+                                    tile_valid,
+                                    page_in_tile,
+                                    implicit_pa,
+                                    data_stride,
+                                    sk_cols,
+                                    head_dim,
+                                )
                     else:
                         # A 256-token logical tile can cover several physical
                         # pages.  Copy page-bounded segments into the
@@ -390,7 +481,9 @@ def qli_v2_s1_role_body(
                                 logical = logical_token + seg_start
                                 logical_page = logical // page_size
                                 page_offset = logical % page_size
-                                physical_page = block_table[batch_index, logical_page]
+                                physical_page = logical_page
+                                if tla.const_expr(not implicit_pa):
+                                    physical_page = block_table[batch_index, logical_page]
                                 global_token = physical_page.to(tla.Int64) * tla.Int64(page_size) + page_offset.to(
                                     tla.Int64
                                 )
@@ -571,6 +664,8 @@ def qli_v2_s1_role_body(
                     vector_qt1,
                     True,
                     True,
+                    direct_single,
+                    key_prefetch,
                 )
                 tla.cross_core_set_flag(topk_done, tla.pipes.VECTOR, aiv_id=1)
         if sub == 0:

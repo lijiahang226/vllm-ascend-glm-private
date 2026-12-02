@@ -1,6 +1,6 @@
 """Segment-driven per-row AIV radix TopK core for strict LI/LD scheduling.
 
-This module is additive: the existing ``quant_lightning_indexer_v2_local_topk``
+This module is additive: the existing ``kernels.topk_sizing``
 module, the public QLI v2 host entry and the legacy ``quant_lightning_indexer``
 tree are untouched.
 
@@ -79,7 +79,7 @@ from __future__ import annotations
 
 import catlass.tla as tla
 
-from .quant_lightning_indexer_v2_local_topk import (
+from .topk_sizing import (
     DEFAULT_TRUNK,
     MAX_TOPK,
     UB_LIMIT_BYTES,
@@ -199,13 +199,11 @@ def _serial_select(merge_t, hist_t, cdf_t, selected_t, merge_len, topk):
             sel_lorun = tla.Int32(0)
             sel_lorank = sel_rank - sel_prev
             sel_low = tla.Int32(-1)
-            _sel_loprev = tla.Int32(0)
             sel_locdf = tla.Int32(0)
             for sel_bin5 in tla.range(0, N_BINS, 1):
                 sel_lorun = sel_lorun + hist_t[sel_bin5]
                 if sel_low < 0 and sel_lorun >= sel_lorank:
                     sel_low = sel_bin5
-                    _sel_loprev = sel_lorun - hist_t[sel_bin5]
                     sel_locdf = sel_lorun
             sel_gt = sel_total - (sel_prev + sel_htotal) + (sel_htotal - sel_locdf)
             sel_kth = (sel_target << 8) | sel_low
@@ -501,7 +499,7 @@ def _hw_select_legacy(
     hw_target_i8 = par_scal_t[PAR_TARGET].to(tla.Int8)
     with tla.vec.func(mode="simd"):
         hw_low_half2 = tla.create_mask(pattern=tla.mask.H, dtype=tla.UInt8)
-        hw_target8 = tla.full(hw_target_i8, tla.Int8).bitcast(tla.UInt8)
+        hw_target8 = tla.full(hw_target_i8, tla.UInt8)
         hw_acc_lo2 = tla.params.HistogramsParams(
             mode=tla.params.HistogramsBinType.BIN0,
             type=tla.params.HistogramsType.ACCUMULATE,
@@ -567,7 +565,7 @@ def _hw_select_legacy(
 
 
 @tla.jit
-def _hw_radix_select_native(
+def _hw_radix_select(
     merge_t,
     cdf16_t,
     selected_t,
@@ -883,7 +881,6 @@ def _hw_radix_select_native(
         lane2 = tla.arange(0, order="increase", dtype=tla.Int16)
         mask_i16b, _ = tla.update_mask(128, tla.Int16)
         all_ones2 = tla.full(32767, tla.Int16)
-        zero_i16b = tla.full(0, tla.Int16)
         cand_l0 = tla.where(tla.cmp(cdf_l0, lorank_v, "ge"), lane2, all_ones2)
         cand_l1 = tla.where(
             tla.cmp(cdf_l1, lorank_v, "ge"),
@@ -891,17 +888,6 @@ def _hw_radix_select_native(
             all_ones2,
         )
         low_target_frag = tla.min(cand_l0, cand_l1, mask=mask_i16b).reduce(tla.ReductionOp.MIN, mask=mask_i16b)
-        low_target_v = tla.full(low_target_frag, tla.Int16)
-        c128b = tla.full(128, tla.Int16)
-        locdf0 = tla.where(tla.cmp(lane2, low_target_v, "eq"), cdf_l0, zero_i16b).reduce(
-            tla.ReductionOp.ADD, mask=mask_i16b
-        )
-        locdf1 = tla.where(
-            tla.cmp(lane2, tla.sub(low_target_v, c128b, mask=mask_i16b), "eq"),
-            cdf_l1,
-            zero_i16b,
-        ).reduce(tla.ReductionOp.ADD, mask=mask_i16b)
-        _locdf = tla.add(locdf0, locdf1)
         kth_vec = tla.bitwise_or(
             tla.shift_left(target_v, 8),
             tla.full(low_target_frag, tla.Int16),
@@ -947,42 +933,6 @@ def _hw_radix_select_native(
             )
         tla.local_mem_bar(tla.params.MemType.VEC_ALL, tla.params.MemType.VEC_ALL)
     tla.pipe_barrier(tla.pipes.ALL)
-
-
-# The public 2.2.1 DSL lacks the hardware selector's byte cursor and
-# histogram linkage. Both paths keep radix ordering and the same tie rule.
-HAS_RADIX_BYTE_CURSOR = hasattr(tla.arch, "clear_ar")
-
-
-@tla.jit
-def select_radix(
-    merge_t,
-    cdf16_t,
-    selected_t,
-    hist_t,
-    cdf_t,
-    par_hist_t,
-    cnt_gt_t,
-    cnt_eq_t,
-    par_scal_t,
-    merge_len,
-    topk,
-):
-    if tla.const_expr(HAS_RADIX_BYTE_CURSOR):
-        _hw_radix_select_native(merge_t, cdf16_t, selected_t, merge_len, topk)
-    else:
-        _par_select(
-            merge_t,
-            hist_t,
-            cdf_t,
-            selected_t,
-            par_hist_t,
-            cnt_gt_t,
-            cnt_eq_t,
-            par_scal_t,
-            merge_len,
-            topk,
-        )
 
 
 @tla.kernel
@@ -1158,7 +1108,7 @@ def qli_v2_local_topk_seg(
                         tla.pipe_barrier(tla.pipes.ALL)
 
                         if tla.const_expr(select_mode == SELECT_MODE_HW):
-                            _hw_radix_select_native(
+                            _hw_radix_select(
                                 merge_t,
                                 cdf16_t,
                                 selected_t,
@@ -1226,7 +1176,7 @@ def qli_v2_local_topk_seg(
                             tla.pipe_barrier(tla.pipes.ALL)
 
                             if tla.const_expr(select_mode == SELECT_MODE_HW):
-                                _hw_radix_select_native(
+                                _hw_radix_select(
                                     merge_t,
                                     cdf16_t,
                                     selected_t,

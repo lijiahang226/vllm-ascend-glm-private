@@ -179,13 +179,11 @@ def qli_v2_local_topk(
                         first_lorun = tla.Int32(0)
                         first_lorank = first_rank - first_prev
                         first_low = tla.Int32(-1)
-                        _first_loprev = tla.Int32(0)
                         first_locdf = tla.Int32(0)
                         for first_bin5 in tla.range(0, N_BINS, 1):
                             first_lorun = first_lorun + hist_t[first_bin5]
                             if first_low < 0 and first_lorun >= first_lorank:
                                 first_low = first_bin5
-                                _first_loprev = first_lorun - hist_t[first_bin5]
                                 first_locdf = first_lorun
                         first_gt = first_total - (first_prev + first_htotal) + (first_htotal - first_locdf)
                         first_kth = (first_target << 8) | first_low
@@ -272,13 +270,11 @@ def qli_v2_local_topk(
                             next_lorun = tla.Int32(0)
                             next_lorank = next_rank - next_prev
                             next_low = tla.Int32(-1)
-                            _next_loprev = tla.Int32(0)
                             next_locdf = tla.Int32(0)
                             for next_bin5 in tla.range(0, N_BINS, 1):
                                 next_lorun = next_lorun + hist_t[next_bin5]
                                 if next_low < 0 and next_lorun >= next_lorank:
                                     next_low = next_bin5
-                                    _next_loprev = next_lorun - hist_t[next_bin5]
                                     next_locdf = next_lorun
                             next_gt = next_total - (next_prev + next_htotal) + (next_htotal - next_locdf)
                             next_kth = (next_target << 8) | next_low

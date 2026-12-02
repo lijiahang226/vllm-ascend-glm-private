@@ -39,16 +39,16 @@ from __future__ import annotations
 
 import catlass.tla as tla
 
-from .quant_lightning_indexer_v2_scores_6q import (
+from .scores_6q import (
     STRICT_S2_TILE_TOKENS,
     _as_uint8,
     _layout_and_page,
     _tensor,
     qli_v2_6q_views,
 )
-from .quant_lightning_indexer_v2_single_topk import qli_v2_topk_body
+from .topk import qli_v2_topk_body
 
-# --- Static geometry (mirrors quant_lightning_indexer_v2_scores_6q.py) ------
+# --- Static geometry (mirrors kernels.scores_6q.py) ------
 S1_MICRO_M = 96
 S1_TILE_K = 256
 S1_TILE_ROWS = 6
@@ -189,6 +189,7 @@ def qli_v2_s1_6q256_arena_body(
     has_offset: tla.Constexpr[bool],
     local_topk: tla.Constexpr[bool],
     data_stride: tla.Constexpr[int],
+    implicit_pa: tla.Constexpr[bool] = False,
 ) -> None:
     dtype_a = q.ptr.dtype
     dtype_b = k.ptr.dtype
@@ -491,7 +492,9 @@ def qli_v2_s1_6q256_arena_body(
                                 logical = logical_token + seg_start
                                 logical_page = logical // page_size
                                 page_offset = logical % page_size
-                                physical_page = block_table[batch_index, logical_page]
+                                physical_page = logical_page
+                                if tla.const_expr(not implicit_pa):
+                                    physical_page = block_table[batch_index, logical_page]
                                 global_token = physical_page.to(tla.Int64) * tla.Int64(page_size) + page_offset.to(
                                     tla.Int64
                                 )
@@ -815,7 +818,7 @@ def qli_v2_s1_6q256_arena_body(
                         tla.make_stride(1),
                     ),
                 )
-                _w_brc = tla.params.NormalLoadParams(load_dist=tla.params.LoadDist.DIST_BRC_B16)
+                tla.params.NormalLoadParams(load_dist=tla.params.LoadDist.DIST_BRC_B16)
 
                 for tile in tla.range(tile_begin, tile_end, 1):
                     if sub == 0:
