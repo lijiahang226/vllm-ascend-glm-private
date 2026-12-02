@@ -76,7 +76,7 @@ def test_dcp_windows_keep_one_copy_and_main_keeps_shared_region(monkeypatch, dcp
                 extra_config={"backend": "memcache"},
             )
             assert worker.grouped_block_size == [128 * dcp_size, 128]
-            assert worker.group_tp_replication_factors == ((8, 8) if dcp_size == 1 else (1, 8))
+            assert worker.group_tp_replication_factors == (8 // dcp_size, 8)
             worker.group_block_len = {0: [64, 32], 1: [48]}
             worker.group_num_layers = {0: 1, 1: 1}
             worker.total_layers = 2

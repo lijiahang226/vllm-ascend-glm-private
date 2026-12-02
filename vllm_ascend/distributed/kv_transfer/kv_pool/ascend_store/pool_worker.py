@@ -630,6 +630,19 @@ class BaseKVPoolWorker(ABC):
         )
         return get_physical_layer_index(layer_name, base_layers)
 
+    def _uses_shared_dcp_region(self, group_id: int) -> bool:
+        """Whether a GVA key contains more than one context shard.
+
+        Head replicas share a key. MLA also shares a key with TP1 when DCP
+        spans PCP ranks: every rank still has head_or_tp_rank=0.
+        Replicated groups, such as GLM-5.4 windows, need only one payload.
+        """
+        return (
+            self.dcp_size > 1
+            and group_id not in getattr(self, "dcp_replicated_group_ids", ())
+            and (self.put_step > 1 or (getattr(self, "use_mla", False) and self.tp_size == 1))
+        )
+
     def _global_group_alloc_size(self, group_id: int) -> int:
         gbl = self.group_block_len.get(group_id) or []
         if not gbl:
@@ -643,15 +656,14 @@ class BaseKVPoolWorker(ABC):
         if n_local <= 0:
             return sum(gbl)
         shard_bytes = sum(gbl)
-        # DCP shard-major layout: ranks sharing head_or_tp_rank (put_step>1,
-        # e.g. MLA) hold different context shards of the same logical block
+        # DCP shard-major layout: ranks sharing a key, including TP1 MLA
+        # across PCP ranks, hold context shards of the same logical block
         # and share ONE region, so the region must cover all shards. The
         # per-shard stride covers the stage-local group payload, aligned
         # up to the GVA hugepage size. Hybrid DSA groups have non-uniform
         # per-layer bytes, and an unaligned stride yields GVA addresses that
-        # SDMA rejects. With put_step == 1 every rank owns a distinct region
-        # key and no shard separation is needed.
-        if self.put_step > 1 and self.dcp_size > 1 and group_id not in getattr(self, "dcp_replicated_group_ids", ()):
+        # SDMA rejects. Independent head keys need no shard separation.
+        if self._uses_shared_dcp_region(group_id):
             gva_align = 2 * 1024 * 1024
             shard_stride = (shard_bytes + gva_align - 1) // gva_align * gva_align
             return shard_stride * self.dcp_size
@@ -1156,6 +1168,10 @@ class BaseKVPoolWorker(ABC):
         align_state = group_id < len(self.group_uses_align_state) and self.group_uses_align_state[group_id]
         if getattr(self, "use_layerwise_transfer", False) and group_id in getattr(self, "dcp_replicated_group_ids", ()):
             return max(1, self.put_step) * pcp_size
+        if getattr(self, "use_layerwise_transfer", False) and self._uses_shared_dcp_region(group_id):
+            # DCP reuses PCP/TP ranks. Only duplicates of the same shard
+            # may be folded out of the number of required writer reports.
+            return max(1, self.put_step * pcp_size // self.dcp_size)
         if self.dcp_size > 1 or align_state:
             return pcp_size
         return max(1, self.put_step) * pcp_size
