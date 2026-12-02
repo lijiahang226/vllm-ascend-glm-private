@@ -59,7 +59,6 @@ def two_bank_mla_hisparse(
         return_lse=True,
         packed_query=torch.cat((q_latent, q_rope), dim=-1),
     )
-    cache = sfa_impl.hisparse_cache
     group = sfa_impl.index_group
     layer = sfa_impl.index_group_index
     decode = metadata.num_decode_tokens
@@ -79,16 +78,10 @@ def two_bank_mla_hisparse(
             )
         )
     if metadata.num_prefills:
-        host = cache.runtime.host_cache
-        host = host.view(-1, metadata.prefill.host_staging_plan.block_size, host.shape[-1])
-        staged, table, req_ids = group.stage_prefill_rows(layer, host, metadata)
         indices = selected[decode:]
         if metadata.prefill_valid_token_mask is not None:
             indices = torch.where(metadata.prefill_valid_token_mask[decode:tokens], indices, -1)
-        safe = indices.clamp_min(0).to(torch.int64)
-        request_tables = table[req_ids.to(torch.int64)]
-        physical = torch.gather(request_tables, 1, safe // metadata.block_size) * metadata.block_size
-        physical = (physical + safe % metadata.block_size).masked_fill(indices < 0, -1).to(torch.int32)
+        staged, physical = sfa_impl._stage_prefill_topk(indices, metadata)
         results.append(
             sfa_impl._c8_physical_attention(q_latent[decode:], q_rope[decode:], staged, physical, return_lse=True)
         )

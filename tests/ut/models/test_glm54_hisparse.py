@@ -98,6 +98,7 @@ def test_mixed_second_pass_reuses_decode_selection_and_restages_only_prefill(mon
         return stats(query, 2 if bank is hot else 6)
 
     impl = NS(hisparse_cache=cache, index_group=group, index_group_index=1, _c8_physical_attention=physical)
+    impl._stage_prefill_topk = AscendHiSparseImpl._stage_prefill_topk.__get__(impl)
     metadata = NS(
         num_decode_tokens=1,
         num_prefills=1,
