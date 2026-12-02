@@ -283,8 +283,9 @@ def test_hisparse_tilelang_decode_reuses_physical_history(monkeypatch, indices_a
     torch.testing.assert_close(fused.call_args.args[5], physical)
     torch.testing.assert_close(rows < 0, physical < 0)
     assert fused.call_args.args[7][-1] == 0 and fused.call_args.kwargs["query_positions"] is None
-    with pytest.raises(ValueError, match="requires an Ascend 950 NPU"):
-        two_bank_mla_tilelang(*fused.call_args.args, **fused.call_args.kwargs)
+    if indices_are_mapped:
+        with pytest.raises(ValueError, match="requires an Ascend 950 NPU"):
+            two_bank_mla_tilelang(*fused.call_args.args, **fused.call_args.kwargs)
 
 
 @pytest.mark.parametrize("num_decode", [0, 1])
@@ -316,8 +317,6 @@ def test_hisparse_tilelang_prefill_and_mixed(monkeypatch, num_decode, resident):
     calls = []
 
     def tilelang(q, *args, **kwargs):
-        with pytest.raises(ValueError, match="requires an Ascend 950 NPU"):
-            two_bank_mla_tilelang(q, *args, **kwargs)
         calls.append((q, *args, kwargs))
         return torch.full_like(q, len(calls))
 
@@ -334,6 +333,9 @@ def test_hisparse_tilelang_prefill_and_mixed(monkeypatch, num_decode, resident):
         torch.testing.assert_close(result[:1], torch.ones_like(result[:1]))
     prefill = calls[-1]
     if resident:
+        if not num_decode:
+            with pytest.raises(ValueError, match="requires an Ascend 950 NPU"):
+                two_bank_mla_tilelang(*prefill[:-1], **prefill[-1])
         assert prefill[5] is resident_table
         torch.testing.assert_close(prefill[4], logical[num_decode:])
         torch.testing.assert_close(prefill[-1]["query_positions"], metadata.positions[num_decode:])

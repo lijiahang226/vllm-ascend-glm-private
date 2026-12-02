@@ -28,6 +28,8 @@ from vllm_ascend.utils import get_kv_cache_tensor_layers
 
 
 def _is_packed_c8_window(spec) -> bool:
+    if isinstance(spec, UniformTypeKVCacheSpecs):
+        return all(_is_packed_c8_window(layer) for layer in spec.kv_cache_specs.values())
     return (
         isinstance(spec, AscendSlidingWindowMLASpec)
         and getattr(spec, "uses_packed_sfa_main_cache", False)
@@ -268,9 +270,7 @@ class _HiSparsePDWorker(_MemFabricPullWorker):
         }
         for group_id in transfer_group_ids:
             group = config.kv_cache_groups[group_id]
-            spec = group.kv_cache_spec
-            specs = spec.kv_cache_specs.values() if isinstance(spec, UniformTypeKVCacheSpecs) else (spec,)
-            if group.role != "hisparse_indexer" and not all(_is_packed_c8_window(spec) for spec in specs):
+            if group.role != "hisparse_indexer" and not _is_packed_c8_window(group.kv_cache_spec):
                 continue
             for name in group.layer_names:
                 stride = getattr(context[name], "hisparse_block_stride", 1)
@@ -302,9 +302,7 @@ def validate_hisparse_pd_config(transfer, kv_cache_config: KVCacheConfig) -> Non
         if len(transferable) < 2 or not transferable[0].host_resident or transferable[1].role != "hisparse_indexer":
             raise ValueError("Mooncake memfabric requires Host Source and NPU Indexer transfer groups")
         for group in transferable[2:]:
-            spec = group.kv_cache_spec
-            windows = spec.kv_cache_specs.values() if isinstance(spec, UniformTypeKVCacheSpecs) else (spec,)
-            if group.host_resident or not all(_is_packed_c8_window(window) for window in windows):
+            if group.host_resident or not _is_packed_c8_window(group.kv_cache_spec):
                 raise ValueError("Mooncake memfabric supports only packed C8 window transfer groups after Indexer")
     elif kv_cache_config.hisparse_host_num_blocks is not None:
         raise ValueError("Mooncake memfabric producer must use ordinary Prefill KV")
