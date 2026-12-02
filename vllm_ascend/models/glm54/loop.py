@@ -10,6 +10,7 @@ from vllm.model_executor.models.utils import extract_layer_index
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.context_parallel.sfa_cp import AscendSFADCPImpl, sfa_softmax_lse
+from vllm_ascend.attention.glm54_qsmla_csa import try_catlass_csa
 from vllm_ascend.attention.mla_v1 import AscendMLAAttention
 from vllm_ascend.attention.sfa_v1 import (
     AscendSFABackend,
@@ -476,9 +477,23 @@ class LoopKVCache(AscendMLAAttention):
         q_latent, q_rope = q_latent[:num_tokens], q_rope[:num_tokens]
         first_indices = indices[:num_tokens]
         quant_block_size = impl.sfa_qsfa_tile_size if impl.uses_packed_sfa_main_cache else None
+        latent_output = None
         if isinstance(impl, AscendSFADCPImpl):
             latent_output = self._attend_dcp(impl, q_latent, q_rope, main_cache, metadata, local_metadata)
-        elif self._use_fused_attention(metadata, q_latent, q_rope):
+        elif getattr(metadata, "catlass_csa_batch", None) is not None:
+            latent_output = try_catlass_csa(
+                q_latent,
+                q_rope,
+                main_cache,
+                self.kv_cache,
+                first_indices,
+                metadata,
+                local_metadata,
+                self.window,
+                impl.scale,
+                quant_block_size,
+            )
+        if latent_output is None and self._use_fused_attention(metadata, q_latent, q_rope):
             from vllm_ascend.ops.tilelang.two_bank_mla import two_bank_mla_tilelang
 
             latent_output = two_bank_mla_tilelang(
@@ -496,7 +511,7 @@ class LoopKVCache(AscendMLAAttention):
                 quant_block_size=quant_block_size,
                 query_positions=metadata.positions[:num_tokens] if gather_kv else None,
             )
-        else:
+        elif latent_output is None:
             latent_output = two_bank_mla(
                 q_latent,
                 q_rope,
