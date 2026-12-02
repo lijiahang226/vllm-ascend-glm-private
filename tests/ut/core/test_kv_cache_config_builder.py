@@ -39,6 +39,7 @@ from vllm_ascend.core.kv_cache_interface import (
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise import cache_planner
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
     LAYERWISE_REUSE_BACKING_BYTES,
+    ModelReusePolicy,
     get_layerwise_reuse_backing_bytes,
 )
 from vllm_ascend.quantization.methods.kv_cache.turboquant import (
@@ -144,9 +145,8 @@ def test_layerwise_offload_budget_uses_one_block_backing(monkeypatch):
     builder = AscendKVCacheConfigBuilder()
     spec = generic_specs()["layer.a"]
     groups = [KVCacheGroupSpec([f"model.layers.{layer}.attn" for layer in range(4)], spec)]
-    rules = {FullAttentionSpec: True}
-    monkeypatch.setattr(builder_module, "get_spec_reuse_rules", lambda _: rules)
-    monkeypatch.setattr(cache_planner, "get_spec_reuse_rules", lambda _: rules)
+    policy = ModelReusePolicy(spec_rules={FullAttentionSpec: True})
+    monkeypatch.setattr(cache_planner, "_model_reuse_policy", lambda _: policy)
 
     backing_bytes_per_block = builder._get_pool_bytes_per_block(runtime, groups)
     assert backing_bytes_per_block is not None and backing_bytes_per_block == 2 * spec.page_size_bytes

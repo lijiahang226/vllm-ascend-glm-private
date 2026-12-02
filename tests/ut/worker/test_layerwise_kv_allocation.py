@@ -11,6 +11,7 @@ from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroupSpec, KVCacheT
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_planner import LayerwiseCachePlanner
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
+    ModelReusePolicy,
     apply_layerwise_kv_cache_plan,
 )
 
@@ -58,7 +59,7 @@ def test_layerwise_plan_shares_each_physical_slot(reuse, indexer_c8):
     )
     runtime = SimpleNamespace(model_config=SimpleNamespace(get_total_num_hidden_layers=lambda: 4))
     layout = LayerwiseCachePlanner(
-        config, runtime, extra_config, spec_reuse_rules={AscendMLAAttentionSpec: True}
+        config, runtime, extra_config, reuse_policy=ModelReusePolicy(spec_rules={AscendMLAAttentionSpec: True})
     ).build()
     original_tensors = list(config.kv_cache_tensors)
     assert layout.has_layer_reuse is reuse
