@@ -4,6 +4,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 
 import regex as re
+import torch
 
 
 @dataclass(frozen=True)
@@ -80,6 +81,16 @@ def expand_glm54_config(config):
             physical[: layout.first_loop_end] + "S" * layout.coda_shift + physical[layout.first_loop_end :]
         )
     return layout
+
+
+def remap_mxfp8_scales(weights, quant_config):
+    if quant_config is None or quant_config.get_name() != "modelopt_mxfp8":
+        yield from weights
+        return
+    for name, tensor in weights:
+        if name.endswith(".weight_scale_inv") and tensor.dtype == torch.uint8:
+            name = name.removesuffix("_inv")
+        yield name, tensor
 
 
 def remap_glm54_weight_name(name, layout):

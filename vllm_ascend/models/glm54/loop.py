@@ -84,8 +84,12 @@ def _merge_bank_lse(
 ) -> torch.Tensor:
     # Update needs a finite LSE on fully padded rows. Give the main bank unit
     # weight there to preserve the reference merge's both-empty behavior.
-    both_empty = (main_lse == -torch.inf) & (window_lse == -torch.inf)
-    main_lse = main_lse.masked_fill(both_empty, 0)
+    main_empty = ~torch.isfinite(main_lse)
+    window_empty = ~torch.isfinite(window_lse)
+    main = main.masked_fill(main_empty.unsqueeze(-1), 0)
+    window = window.masked_fill(window_empty.unsqueeze(-1), 0)
+    main_lse = main_lse.masked_fill(main_empty, -torch.inf).masked_fill(main_empty & window_empty, 0)
+    window_lse = window_lse.masked_fill(window_empty, -torch.inf)
     merged, _, _ = merge_prefill_chunks(
         [main.flatten(0, -2).float(), window.flatten(0, -2).float()],
         [main_lse.flatten(), window_lse.flatten()],
@@ -339,7 +343,7 @@ class Glm54WindowSFABackend(AscendSFABackend):
 
 
 class LoopKVCache(AscendMLAAttention):
-    """An independently managed window cache for the second loop pass."""
+    """An independently managed window cache for each later loop pass."""
 
     def __init__(self, source: AscendMLAAttention, prefix: str, window: int, vllm_config):
         nn.Module.__init__(self)

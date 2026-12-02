@@ -493,6 +493,15 @@ def test_split_lse_merge_matches_union(attention_update):
     torch.testing.assert_close(merged, scores.softmax(-1) @ values)
 
 
+def test_split_lse_merge_ignores_undefined_empty_bank_outputs(attention_update):
+    main = torch.tensor([[2.0], [torch.nan], [torch.nan]])
+    window = torch.tensor([[torch.nan], [6.0], [torch.nan]])
+    merged = loop_module._merge_bank_lse(
+        main, torch.tensor([0, -torch.inf, -torch.inf]), window, torch.tensor([-torch.inf, 0, -torch.inf])
+    )
+    torch.testing.assert_close(merged.flatten(), torch.tensor([2.0, 6.0, 0.0]))
+
+
 def test_split_lse_treats_empty_banks_and_padded_rows_as_absent(attention_update):
     main = (torch.tensor([2.0, float("nan")], dtype=torch.bfloat16).view(1, 2, 1, 1),)
     local = (torch.tensor([6.0, float("nan")], dtype=torch.bfloat16).view(1, 2, 1, 1),)
@@ -603,7 +612,9 @@ def test_physical_loop_layout_from_full_checkpoint():
     )
     assert LoopConfig.from_hf_config(config) == LoopConfig(26, 54, 128)
     config.loop_cycles = 3
-    with pytest.raises(ValueError, match="two loop cycles"):
+    assert LoopConfig.from_hf_config(config).cycles == 3
+    config.loop_cycles = 1
+    with pytest.raises(ValueError, match="at least two loop cycles"):
         LoopConfig.from_hf_config(config)
 
 

@@ -21,6 +21,7 @@ class LoopConfig:
     start: int
     end: int
     window: int
+    cycles: int = 2
 
     @classmethod
     def from_hf_config(cls, config):
@@ -28,8 +29,8 @@ class LoopConfig:
         if hasattr(config, "loop_prelude_layers"):
             start = config.loop_prelude_layers
             end = start + config.loop_layers
-            if config.loop_cycles != 2:
-                raise ValueError("GLM-5.4 currently requires two loop cycles")
+            if type(config.loop_cycles) is not int or config.loop_cycles < 2:
+                raise ValueError("GLM-5.4 requires at least two loop cycles")
             if end + config.loop_coda_layers != physical_layers:
                 raise ValueError("GLM-5.4 physical layers must equal prelude + loop + coda")
             values = (start, end, config.loop_swa_window)
@@ -44,7 +45,7 @@ class LoopConfig:
             raise ValueError(
                 "Expected 0 <= loop_start_layer < loop_end_layer <= num_hidden_layers and a positive window"
             )
-        return cls(start, end, window)
+        return cls(start, end, window, getattr(config, "loop_cycles", 2))
 
 
 class Glm54TextConfig(PretrainedConfig):
@@ -128,6 +129,14 @@ def _map_quantization_config(quant, language_prefix):
                         break
                 names.append(name.replace(".self_attn.indexers_proj.", ".self_attn.indexer.weights_proj."))
             quant[key] = names
+    if (
+        quant.get("quant_method") in ("mxfp8", "modelopt_mxfp8")
+        and "quantization" not in quant
+        and not quant.get("quant_algo")
+        and not quant.get("ignored_layers")
+        and quant.get("modules_to_not_convert")
+    ):
+        quant["ignored_layers"] = list(dict.fromkeys([*quant["modules_to_not_convert"], "lm_head", "*.head"]))
     return quant
 
 
@@ -164,8 +173,10 @@ def validate_glm54_config(vllm_config):
     if not model.enforce_eager and vllm_config.compilation_config.cudagraph_mode != CUDAGraphMode.FULL_DECODE_ONLY:
         raise ValueError("GLM-5.4 supports eager and FULL_DECODE_ONLY execution")
     quant = vllm_config.quant_config
-    if quant is not None and getattr(quant, "get_name", lambda: "")() not in ("fp8", "ascend"):
-        raise ValueError("GLM-5.4 supports native FP8 or Ascend quantization")
+    if quant is not None and getattr(quant, "get_name", lambda: "")() not in ("fp8", "ascend", "modelopt_mxfp8"):
+        raise ValueError("GLM-5.4 supports native FP8, ModelOpt MXFP8 or Ascend quantization")
+    if str(getattr(quant, "moe_quant_algo", "")).upper() == "NVFP4":
+        raise ValueError("GLM-5.4 NVFP4 routed experts require an Ascend NVFP4 expert method")
     cache_dtype = vllm_config.cache_config.cache_dtype
     if cache_dtype not in ("auto", "bfloat16", "fp8", "int8"):
         raise ValueError("GLM-5.4 two-bank attention supports BF16, FP8 and INT8 KV")

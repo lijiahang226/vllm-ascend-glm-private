@@ -12,7 +12,7 @@ from vllm.model_executor.models.utils import extract_layer_index
 from vllm_ascend.attention.sfa_v1 import AscendSFAImpl
 from vllm_ascend.models.deepseek_mtp import AscendGlmMoeDsaForCausalLM
 from vllm_ascend.models.glm54.config import validate_glm54_config
-from vllm_ascend.models.glm54.layout import expand_glm54_config, remap_glm54_weight_name
+from vllm_ascend.models.glm54.layout import expand_glm54_config, remap_glm54_weight_name, remap_mxfp8_scales
 from vllm_ascend.models.glm54.loop import DampGate, LoopAttention, interleaved_rope, register_mrope
 
 
@@ -37,7 +37,7 @@ def expand_loop_moe_calls(compilation_config, first_owned_entry, loop):
     repeated = [name for name in owned if loop.start <= extract_layer_index(name) < loop.end]
     coda = [name for name in owned if extract_layer_index(name) >= loop.end]
     # The dispatcher consumes an entry per invocation, including reused layers.
-    registered[first_owned_entry:] = prelude + repeated + repeated + coda
+    registered[first_owned_entry:] = prelude + repeated * loop.cycles + coda
 
 
 @ignore_torch_compile
@@ -103,7 +103,7 @@ class Glm54Model(DeepseekV2Model):
         )
         self.aux_hidden_state_layers = ()
         expand_loop_moe_calls(vllm_config.compilation_config, first_moe_entry, self.loop_config)
-        self.damp_gates = nn.ModuleList(DampGate(self.hidden_size) for _ in range(2))
+        self.damp_gates = nn.ModuleList(DampGate(self.hidden_size) for _ in range(layout.cycles))
         self.attention_impls = [layer.self_attn.mla_attn.mla_attn.impl for layer in self.layers]
         register_mrope(self, self.config, self.device)
         if any(not isinstance(layer.self_attn.mla_attn.mla_attn.impl, AscendSFAImpl) for layer in sources.values()):
@@ -161,9 +161,9 @@ class Glm54Model(DeepseekV2Model):
                 impl.position_rope = None
 
 
-def check_cycle_gate_weights(loaded: set[str], prefix: str = "") -> None:
+def check_cycle_gate_weights(loaded: set[str], cycles: int) -> None:
     required = {
-        f"{prefix}model.damp_gates.{cycle}.proj.{parameter}" for cycle in range(2) for parameter in ("weight", "bias")
+        f"model.damp_gates.{cycle}.proj.{parameter}" for cycle in range(cycles) for parameter in ("weight", "bias")
     }
     if missing := required - loaded:
         raise ValueError(f"GLM-5.4 checkpoint is missing cycle gate tensors: {sorted(missing)}")
@@ -171,7 +171,7 @@ def check_cycle_gate_weights(loaded: set[str], prefix: str = "") -> None:
 
 class Glm54ForCausalLM(AscendGlmMoeDsaForCausalLM, SupportsMRoPE):
     model_cls = Glm54Model
-    validate_gate_weights_on_load = True
+    _loaded_gate_names: set[str] | None = None
 
     def set_moe_parameters(self):
         super().set_moe_parameters()
@@ -188,7 +188,7 @@ class Glm54ForCausalLM(AscendGlmMoeDsaForCausalLM, SupportsMRoPE):
         layout = self.model.loop_layout
 
         def physical_weights():
-            for name, tensor in weights:
+            for name, tensor in remap_mxfp8_scales(weights, self.quant_config):
                 if name.startswith("model.language_model."):
                     name = "model." + name[len("model.language_model.") :]
                 name = remap_glm54_weight_name(name, layout)
@@ -200,10 +200,24 @@ class Glm54ForCausalLM(AscendGlmMoeDsaForCausalLM, SupportsMRoPE):
                     name = f"model.damp_gates.{cycle}.proj.{parameter}"
                 yield name.replace(".self_attn.indexers_proj.", ".self_attn.indexer.weights_proj."), tensor
 
-        loaded = super().load_weights(physical_weights())
-        if self.validate_gate_weights_on_load:
-            check_cycle_gate_weights(loaded)
+        try:
+            loaded = super().load_weights(physical_weights())
+        except BaseException:
+            self._loaded_gate_names = None
+            raise
+        self.begin_gate_weight_load().update(name for name in loaded if name.startswith("model.damp_gates."))
         return loaded
+
+    def begin_gate_weight_load(self):
+        if self._loaded_gate_names is None:
+            self._loaded_gate_names = set()
+        return self._loaded_gate_names
+
+    def process_weights_after_loading(self):
+        loaded = self._loaded_gate_names
+        self._loaded_gate_names = None
+        if loaded is not None:
+            check_cycle_gate_weights(loaded, self.model.loop_layout.cycles)
 
 
 Glm54DummyModel = Glm54Model

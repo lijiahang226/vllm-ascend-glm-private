@@ -2,7 +2,15 @@
 
 from types import SimpleNamespace
 
-from vllm_ascend.models.glm54.layout import expand_glm54_config, map_quantization_layers, remap_glm54_weight_name
+import pytest
+import torch
+
+from vllm_ascend.models.glm54.layout import (
+    expand_glm54_config,
+    map_quantization_layers,
+    remap_glm54_weight_name,
+    remap_mxfp8_scales,
+)
 
 
 def test_checkpoint_layout_expands_idempotently_and_keeps_mtp_out_of_target():
@@ -55,3 +63,19 @@ def test_quantization_exclusions_expand_shared_slots_and_restore_physical_draft_
     expand_glm54_config(config)
     assert config.quantization_config == expanded
     assert map_quantization_layers(expanded, layout, expand=False) == original
+
+
+@pytest.mark.parametrize(
+    "method, dtype, renamed",
+    [
+        ("modelopt_mxfp8", torch.uint8, True),
+        ("modelopt_mxfp8", torch.float32, False),
+        ("fp8", torch.uint8, False),
+    ],
+)
+def test_only_mxfp8_exponents_use_modelopt_scale_names(method, dtype, renamed):
+    tensor = torch.zeros(2, dtype=dtype)
+    quant = SimpleNamespace(get_name=lambda: method)
+    [(name, scale)] = remap_mxfp8_scales([("linear.weight_scale_inv", tensor)], quant)
+    assert name == ("linear.weight_scale" if renamed else "linear.weight_scale_inv")
+    assert scale is tensor

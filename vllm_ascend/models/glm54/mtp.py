@@ -6,6 +6,7 @@ from vllm.config import set_current_vllm_config
 from vllm.platforms import current_platform
 
 from vllm_ascend.models.deepseek_mtp import AscendDeepSeekMTP
+from vllm_ascend.models.glm54.layout import remap_mxfp8_scales
 from vllm_ascend.models.glm54.loop import interleaved_rope, register_mrope
 from vllm_ascend.ops.layernorm import AscendRMSNorm
 
@@ -44,7 +45,7 @@ class Glm54MTP(AscendDeepSeekMTP):
 
     def load_weights(self, weights):
         def draft_weights():
-            for name, tensor in weights:
+            for name, tensor in remap_mxfp8_scales(weights, self.quant_config):
                 if name.startswith("model.language_model."):
                     name = "model." + name[len("model.language_model.") :]
                 yield name.replace(".self_attn.indexers_proj.", ".self_attn.indexer.weights_proj."), tensor

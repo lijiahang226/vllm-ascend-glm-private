@@ -8,6 +8,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 from torch import nn
+from vllm.model_executor.model_loader.weight_utils import finalize_model_weights
 
 from vllm_ascend.models.glm54 import multimodal
 from vllm_ascend.models.glm54.config import (
@@ -106,6 +107,7 @@ def test_modelslim_looks_up_physical_checkpoint_layers_for_expanded_slots(monkey
 def checkpoint_language_model():
     model = Glm54ForCausalLM.__new__(Glm54ForCausalLM)
     nn.Module.__init__(model)
+    model.quant_config = None
     model.config = SimpleNamespace(num_hidden_layers=3)
     model.model = nn.Module()
     model.model.loop_layout = Glm54Layout(1, 1, 2, 3)
@@ -128,7 +130,9 @@ def test_checkpoint_loader_maps_cycle_gates_and_coda_without_loading_mtp_as_targ
             (f"loop_region_gate_1_{cycle}.weight", torch.full((1, 4), cycle + 2.0)),
             (f"loop_region_gate_1_{cycle}.bias", torch.tensor([cycle + 0.25])),
         ]
-    loaded = model.load_weights(iter(weights))
+    loaded = model.load_weights(iter(weights[:2]))
+    loaded.update(model.load_weights(iter(weights[2:])))
+    finalize_model_weights(model)
     assert loaded == {
         "model.layers.3.weight",
         *(f"model.damp_gates.{cycle}.proj.{param}" for cycle in range(2) for param in ("weight", "bias")),
@@ -137,8 +141,9 @@ def test_checkpoint_loader_maps_cycle_gates_and_coda_without_loading_mtp_as_targ
     for cycle in range(2):
         assert torch.all(model.model.damp_gates[cycle].proj.weight == cycle + 2)
         assert model.model.damp_gates[cycle].proj.bias[0] == cycle + 0.25
+    model.load_weights(iter(weights[:-1]))
     with pytest.raises(ValueError, match="missing cycle gate tensors"):
-        model.load_weights(iter(weights[:-1]))
+        finalize_model_weights(model)
 
 
 @pytest.fixture
@@ -183,7 +188,9 @@ def test_multimodal_loader_checks_cycle_gates_after_interleaved_weight_groups(ch
         ("loop_region_gate_1_1.weight", torch.full((1, 4), 3.0)),
         ("loop_region_gate_1_1.bias", torch.tensor([1.25])),
     ]
-    loaded = model.load_weights(iter(weights))
+    loaded = model.load_weights(iter(weights[:2]))
+    loaded.update(model.load_weights(iter(weights[2:])))
+    finalize_model_weights(model)
     assert loaded == {
         "visual.weight",
         *(
@@ -196,8 +203,9 @@ def test_multimodal_loader_checks_cycle_gates_after_interleaved_weight_groups(ch
     for cycle, gate in enumerate(model.language_model.model.damp_gates):
         assert torch.all(gate.proj.weight == cycle + 2)
         assert gate.proj.bias[0] == cycle + 0.25
+    model.load_weights(iter(weights[:-1]))
     with pytest.raises(ValueError, match=r"missing cycle gate tensors.*damp_gates\.1\.proj\.bias"):
-        model.load_weights(iter(weights[:-1]))
+        finalize_model_weights(model)
 
 
 def test_config_registration_loads_nested_checkpoint_types(tmp_path):
