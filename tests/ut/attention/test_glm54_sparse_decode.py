@@ -106,7 +106,8 @@ def test_catlass_accepts_135k_but_preserves_tilelang_capacity():
     metadata = _metadata(6, 135000)
     assert get_catlass_qsfa_query_offsets(metadata, 1055) == (0, 6, 12)
     assert not qsfa_fits_page_table(metadata, 1055)
-    assert get_catlass_qsfa_query_offsets(_metadata(6, 163841), 1281) is None
+    assert get_catlass_qsfa_query_offsets(_metadata(6, 163841), 1281) == (0, 6, 12)
+    assert get_catlass_qsfa_query_offsets(_metadata(6, 1048577), 8193) is None
 
 
 @pytest.mark.parametrize("width", [1055, CATLASS_QSFA_TABLE_WIDTH + 1])
@@ -118,19 +119,20 @@ def test_catlass_graph_capture_checks_full_table_capacity(width):
 
 
 @pytest.mark.parametrize("eager", [True, False])
-def test_pass1_routes_catlass_qsfa_in_eager_and_graph_modes(monkeypatch, eager):
+@pytest.mark.parametrize("heads", [8, 64])
+def test_pass1_routes_catlass_qsfa_in_eager_and_graph_modes(monkeypatch, eager, heads):
     monkeypatch.setattr(glm54_sparse_decode, "_is_npu", lambda _: True)
     monkeypatch.setattr(glm54_sparse_decode, "_is_eager_npu", lambda _: eager)
     output = torch.empty(3, 64, 512, dtype=torch.bfloat16)
-    module_name = "vllm_ascend.ops.cutlass.mixed_quant_sparse_flash_mla_quant_mode2"
+    module_name = "vllm_ascend.ops.cutlass.qsfa.qsfa"
     kernel = ModuleType(module_name)
     kernel.run = Mock(return_value=(output, None))
     monkeypatch.setitem(sys.modules, module_name, kernel)
     fallback = Mock(return_value=output)
     monkeypatch.setattr("vllm_ascend.attention.sfa_v1.DeviceOperator.execute_sparse_flash_attention_process", fallback)
     impl = SimpleNamespace(enable_sparse_sfa_turboquant=False, qk_rope_head_dim=64, scale=0.0625)
-    q_latent = torch.randn_like(output)
-    q_rope = torch.randn(3, 64, 64, dtype=torch.bfloat16)
+    q_latent = torch.randn(3, heads, 512, dtype=torch.bfloat16)
+    q_rope = torch.randn(3, heads, 64, dtype=torch.bfloat16)
     cache = torch.empty(2, 128, 1, 656, dtype=torch.float8_e4m3fn)
     indices = torch.zeros(3, 1, 2048, dtype=torch.int32)
     lengths = torch.tensor([128, 256], dtype=torch.int32)
@@ -146,10 +148,12 @@ def test_pass1_routes_catlass_qsfa_in_eager_and_graph_modes(monkeypatch, eager):
         impl, q_latent, q_rope, (cache,), indices, metadata, metadata.query_start_loc[1:], lengths
     )
 
-    assert result is output
+    torch.testing.assert_close(result, output[:, :heads])
     kernel.run.assert_called_once()
     args, kwargs = kernel.run.call_args
-    torch.testing.assert_close(args[0], torch.cat((q_latent, q_rope), dim=-1))
+    torch.testing.assert_close(args[0][:, :heads], torch.cat((q_latent, q_rope), dim=-1))
+    assert args[0].shape == (3, 64, 576)
+    assert not args[0][:, heads:].count_nonzero()
     assert args[1] == 2
     assert kwargs["ori_kv"] is cache
     assert kwargs["ori_sparse_indices"] is indices

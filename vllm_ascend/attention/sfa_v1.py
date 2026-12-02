@@ -652,7 +652,9 @@ class AscendSFAMetadataBuilder(MLACommonMetadataBuilder[AscendSFAMetadata]):
         # PCP exchanges KV before attention, leaving each rank a complete
         # paged cache and request-local decode queries. DCP stays excluded.
         self._use_catlass_qsfa = (
-            enable_catlass_qsfa and supports_qsfa and supports_glm54_sparse_decode(vllm_config, allow_pcp=True)
+            enable_catlass_qsfa
+            and supports_qsfa
+            and supports_glm54_sparse_decode(vllm_config, allow_pcp=True, allow_tp8=True)
         )
         self._use_tilelang_qsfa = enable_tilelang_qsfa and supports_qsfa and supports_glm54_sparse_decode(vllm_config)
         self.nope_states: dict[int | None, SparseMLAMetadataState] = {}
