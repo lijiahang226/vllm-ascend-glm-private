@@ -69,7 +69,10 @@ def _runtime(num_layers, num_buffers, model_type="glm5_next_text", **extra):
 
 def _plan(config, runtime, rules):
     return LayerwiseCachePlanner(
-        config, runtime, runtime.kv_transfer_config.kv_connector_extra_config, spec_reuse_rules=rules
+        config,
+        runtime,
+        runtime.kv_transfer_config.kv_connector_extra_config,
+        spec_reuse_rules=rules,
     ).build()
 
 
