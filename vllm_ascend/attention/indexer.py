@@ -710,6 +710,29 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
                 cache_scatter_indices,
             )
 
+    def _apply_rope(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+        if not self.qk_rope_head_dim:
+            return x
+        if HAS_TRITON:
+            cos = cos.view(-1, self.qk_rope_head_dim)
+            sin = sin.view(-1, self.qk_rope_head_dim)
+            return rope_forward_triton_siso(
+                x, cos, sin, rope_dim=self.qk_rope_head_dim, is_neox_style=self.is_rope_neox_style
+            )
+
+        x_pe, x_nope = torch.split(x, [self.qk_rope_head_dim, self.head_dim - self.qk_rope_head_dim], dim=-1)
+        cos = cos.view(-1, 1, 1, self.qk_rope_head_dim)
+        sin = sin.view(-1, 1, 1, self.qk_rope_head_dim)
+        if self.is_rope_neox_style:
+            rotary_mode = "half"
+        else:
+            half = self.qk_rope_head_dim // 2
+            cos = cos[..., :half].repeat_interleave(2, dim=-1)
+            sin = sin[..., :half].repeat_interleave(2, dim=-1)
+            rotary_mode = "interleave"
+        x_pe = torch_npu.npu_rotary_mul(x_pe.unsqueeze(2), cos, sin, rotary_mode=rotary_mode).squeeze(2)
+        return torch.cat([x_pe, x_nope], dim=-1)
+
     def _project_k(
         self,
         hidden_states: torch.Tensor,
@@ -729,26 +752,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         indexer_weights = kw[:, self.head_dim :]
         k_li = self.k_norm(k_li).unsqueeze(1)
         k_li = k_li.view(-1, 1, self.head_dim)
-
-        if self.qk_rope_head_dim and HAS_TRITON:
-            cos = cos.view(-1, self.qk_rope_head_dim)
-            sin = sin.view(-1, self.qk_rope_head_dim)
-            k_li = rope_forward_triton_siso(
-                k_li, cos, sin, rope_dim=self.qk_rope_head_dim, is_neox_style=self.is_rope_neox_style
-            )
-        elif self.qk_rope_head_dim:
-            k_li_pe, k_li_nope = torch.split(
-                k_li, [self.qk_rope_head_dim, self.head_dim - self.qk_rope_head_dim], dim=-1
-            )
-
-            cos = cos.view(-1, 1, 1, self.qk_rope_head_dim)
-            sin = sin.view(-1, 1, 1, self.qk_rope_head_dim)
-
-            k_li_pe = k_li_pe.unsqueeze(2)
-            k_li_pe = torch_npu.npu_rotary_mul(k_li_pe, cos, sin)
-            k_li_pe = k_li_pe.squeeze(2)
-
-            k_li = torch.cat([k_li_pe, k_li_nope], dim=-1)  # [b*s,128]
+        k_li = self._apply_rope(k_li, cos, sin)
 
         return k_li, indexer_weights
 
@@ -913,19 +917,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         else:
             q_li, _ = self.wq_b(q_c)
         q_li = q_li.view(-1, self.n_head, self.head_dim)
-        if self.qk_rope_head_dim and HAS_TRITON:
-            q_li = rope_forward_triton_siso(
-                q_li, cos, sin, rope_dim=self.qk_rope_head_dim, is_neox_style=self.is_rope_neox_style
-            )
-        elif self.qk_rope_head_dim:
-            q_li_pe, q_li_nope = torch.split(
-                q_li, [self.qk_rope_head_dim, self.head_dim - self.qk_rope_head_dim], dim=-1
-            )
-
-            q_li_pe = q_li_pe.unsqueeze(2)
-            q_li_pe = torch_npu.npu_rotary_mul(q_li_pe, cos, sin)
-            q_li_pe = q_li_pe.squeeze(2)
-            q_li = torch.cat([q_li_pe, q_li_nope], dim=-1)
+        q_li = self._apply_rope(q_li, cos, sin)
 
         return q_li
 
