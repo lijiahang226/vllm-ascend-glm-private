@@ -97,6 +97,10 @@ class _LayerRevokeTask:
     keys: tuple[str, ...]
 
 
+# GET_DATA_FOR_LAYER_WISE in the Memcache batch_copy API.
+MEMCACHE_LAYERWISE_G2L = 1
+
+
 class LayerBatchBuilder:
     def __init__(
         self,
@@ -161,9 +165,13 @@ class LayerBatchBuilder:
         block_ids_arr: np.ndarray,
         base_gvas_arr: np.ndarray,
         layer_id: int,
+        entry_span: tuple[int, int] | None = None,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        base_offset = int(self._layer_cache_entry_offsets_np[layer_id])
-        end_offset = int(self._layer_cache_entry_offsets_np[layer_id + 1])
+        if entry_span is None:
+            base_offset = int(self._layer_cache_entry_offsets_np[layer_id])
+            end_offset = int(self._layer_cache_entry_offsets_np[layer_id + 1])
+        else:
+            base_offset, end_offset = entry_span
         layer_base_addrs = self._kv_caches_base_addr_np[base_offset:end_offset]
         layer_block_len = self._block_len_np[base_offset:end_offset]
         layer_block_stride = self._block_stride_np[base_offset:end_offset]
@@ -478,7 +486,7 @@ class LayerBatchBuilder:
 
         assert shared.block_gvas_arr is not None
         addr_array, size_array, gvas_array = self._build_transfer_arrays(
-            shared.block_ids_arr, shared.block_gvas_arr, layer_id
+            shared.block_ids_arr, shared.block_gvas_arr, layer_id, shared.entry_span
         )
 
         return LayerBatchReqMeta(
@@ -1110,42 +1118,41 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
 
         all_req_ids: set[str] = set()
         last_chunk_req_ids: set[str] = set()
-        all_gvas = []
-        all_addrs = []
-        all_sizes = []
+        copies: dict[float | None, list[LayerBatchReqMeta]] = defaultdict(list)
         for task, req_meta in task_metas:
             for req_id, is_last_chunk in zip(req_meta.req_ids, req_meta.is_last_chunks):
                 all_req_ids.add(req_id)
                 if is_last_chunk:
                     last_chunk_req_ids.add(req_id)
-            all_gvas.append(req_meta.gvas_array)
-            all_addrs.append(req_meta.addr_array)
-            all_sizes.append(req_meta.size_array)
+            shared = task.shared_block_data
+            copies[shared.write_lease_deadline if shared is not None else None].append(req_meta)
 
         self._stagger_h2d_submit(layer_id)
-        gvas_array = np.concatenate(all_gvas) if len(all_gvas) > 1 else all_gvas[0]
-        addr_array = np.concatenate(all_addrs) if len(all_addrs) > 1 else all_addrs[0]
-        size_array = np.concatenate(all_sizes) if len(all_sizes) > 1 else all_sizes[0]
         if self.external_slot_release_waiter is not None:
             self.external_slot_release_waiter(layer_id)
-        res = self._batch_copy_with_limits(
-            gvas_array,
-            addr_array,
-            size_array,
-            1,
-            self.max_transfer_blocks,
-            self.max_transfer_bytes,
-        )
-        if layer_id <= 2 or res != 0:
-            logger.debug(
-                "load_thread: layer=%d groups=%d blocks=%d res=%d",
-                layer_id,
-                len(all_gvas),
-                len(gvas_array),
-                res,
+        for deadline, metas in copies.items():
+            if deadline is not None and (self.save_disabled.is_set() or time.monotonic() >= deadline):
+                return False
+            if len(metas) == 1:
+                meta = metas[0]
+                gvas, addrs, sizes = meta.gvas_array, meta.addr_array, meta.size_array
+            else:
+                gvas = np.concatenate([meta.gvas_array for meta in metas])
+                addrs = np.concatenate([meta.addr_array for meta in metas])
+                sizes = np.concatenate([meta.size_array for meta in metas])
+            res = self._batch_copy_with_limits(
+                gvas,
+                addrs,
+                sizes,
+                1,
+                self.max_transfer_blocks,
+                self.max_transfer_bytes,
+                **({"copy_flag": MEMCACHE_LAYERWISE_G2L} if deadline is not None else {}),
             )
-        if res != 0:
-            return False
+            if layer_id <= 2 or res != 0:
+                logger.debug("load_thread: layer=%d groups=%d blocks=%d res=%d", layer_id, len(metas), len(gvas), res)
+            if res != 0 or (deadline is not None and time.monotonic() >= deadline):
+                return False
 
         if layer_id == self.final_layer_id:
             for req_id in all_req_ids:
