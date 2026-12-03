@@ -7,9 +7,10 @@ from .qli_nz import compile_nz
 from .qli_pivot import PivotSelect
 from .qli_row import RowSelect
 from .qli_row_small import RowSelect as SingleRequestSelect
+from .varlen import VarlenIndexer
 
 
-class Indexer:
+class _FixedLengthIndexer:
     """Single-stream FP8 decode indexer. Returned indices alias the reusable output buffer."""
 
     def __init__(self, batch, length):
@@ -41,3 +42,35 @@ class Indexer:
         if batch == 1 and self.scores.shape[1] == 16384:
             return self.single(scores)
         return self.select(scores)
+
+
+class Indexer(VarlenIndexer):
+    """Variable-length QLI with compatibility for the original fixed-shape API.
+
+    Pass device query offsets and sequence lengths for variable-length calls.
+    Omitting both retains the original five-queries-per-request convention.
+    """
+
+    def __init__(self, batch, length):
+        super().__init__(batch, length)
+        self._fixed = None
+        self._fixed_shape = None
+
+    def __call__(self, q, k, qs, w, ks, table, *, query_start_loc=None, seq_lens=None):
+        if (query_start_loc is None) != (seq_lens is None):
+            raise ValueError("Pass both query_start_loc and seq_lens")
+        if query_start_loc is None:
+            batch = table.shape[0]
+            if q.shape != (batch * 5, 32, 128):
+                raise ValueError("Calls without metadata require five queries per request and 32 heads of width 128")
+            if batch > self.batch:
+                raise ValueError("Page-table batch exceeds indexer capacity")
+            if self.length in (16384, 921600) and batch <= 64:
+                shape = (batch, self.length)
+                if self._fixed_shape != shape:
+                    self._fixed = _FixedLengthIndexer(*shape)
+                    self._fixed_shape = shape
+                return self._fixed(q, k, qs, w, ks, table)
+            query_start_loc = torch.arange(batch + 1, dtype=torch.int32, device=q.device) * 5
+            seq_lens = torch.full((batch,), self.length, dtype=torch.int32, device=q.device)
+        return super().__call__(q, k, qs, w, ks, table, query_start_loc=query_start_loc, seq_lens=seq_lens)

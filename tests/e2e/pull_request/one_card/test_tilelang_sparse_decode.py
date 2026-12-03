@@ -68,6 +68,6 @@ def test_unsupported_shapes():
     from vllm_ascend.ops.tilelang.qsfa import QSFA
 
     with pytest.raises(ValueError, match="KV length"):
-        Indexer(1, 16385)
+        Indexer(1, -1)
     with pytest.raises(ValueError, match="six queries"):
         QSFA(torch.empty(5, 64, 576), torch.empty(5, 1, 2048))

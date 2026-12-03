@@ -14,7 +14,7 @@ from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.glm54_sparse_decode import (
     CATLASS_QSFA_TABLE_WIDTH,
     get_catlass_qsfa_query_offsets,
-    get_fixed_qli_length,
+    get_qli_capacity,
     is_uniform_decode,
     qsfa_fits_page_table,
     supports_glm54_sparse_decode,
@@ -173,14 +173,89 @@ def test_pass1_routes_catlass_qsfa_in_eager_and_graph_modes(monkeypatch, eager):
         fallback.assert_called_once()
 
 
-@pytest.mark.parametrize("length", [16384, 921600])
-def test_qli_requires_matching_exact_kv_lengths(length):
-    metadata = _metadata(5, length)
-    assert get_fixed_qli_length(metadata) == length
-    assert get_fixed_qli_length(replace(metadata, seq_lens_cpu_is_exact=False)) is None
-    assert get_fixed_qli_length(replace(metadata, seq_lens_cpu=torch.tensor([length, length - 1]))) is None
-    assert get_fixed_qli_length(replace(metadata, num_input_tokens=15)) is None
-    assert get_fixed_qli_length(_metadata(6, length)) is None
+@pytest.mark.parametrize("length", [0, 1, 127, 2047, 2048, 16383, 16384, 16385, 921600, 921601])
+@pytest.mark.parametrize("query_tokens", [1, 5, 6, 8])
+def test_qli_accepts_variable_history_and_query_counts(length, query_tokens):
+    metadata = _metadata(query_tokens, length)
+    assert get_qli_capacity(metadata) == length
+    # An async scheduler's CPU upper bound need not be the exact device length.
+    assert get_qli_capacity(replace(metadata, seq_lens_cpu_is_exact=False)) == length
+    assert get_qli_capacity(replace(metadata, seq_lens_cpu_upper_bound=torch.tensor([0, length]))) == length
+    ragged = replace(metadata, query_start_loc_cpu=torch.tensor([0, 1, query_tokens * 2]))
+    assert get_qli_capacity(ragged) == length
+
+
+@pytest.mark.parametrize("batch", [1, 64, 65, 100, 101])
+def test_qli_batch_capacity(batch):
+    metadata = replace(
+        _metadata(1, 257),
+        num_reqs=batch,
+        num_actual_tokens=batch,
+        num_input_tokens=batch,
+        query_start_loc_cpu=torch.arange(batch + 1),
+        seq_lens_cpu_upper_bound=torch.full((batch,), 257),
+    )
+    assert get_qli_capacity(metadata) == (257 if batch <= 100 else None)
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"num_input_tokens": 15},
+        {"attn_state": AscendAttentionState.ChunkedPrefill},
+        {"causal": False},
+        {"is_prefilling": torch.tensor([True, False])},
+        {"seq_lens_cpu_upper_bound": None, "seq_lens_cpu_is_exact": False},
+        {"seq_lens_cpu_upper_bound": torch.tensor([1, -1])},
+        {"query_start_loc_cpu": torch.tensor([0, 11, 10])},
+        {"query_start_loc_cpu": torch.tensor([1, 5, 10])},
+        {"query_start_loc_cpu": torch.tensor([0, 5, 9])},
+    ],
+)
+def test_qli_rejects_incompatible_metadata(changes):
+    assert get_qli_capacity(replace(_metadata(5, 2049), **changes)) is None
+
+
+def test_qli_routes_live_metadata_and_shrinks_active_capacity(monkeypatch):
+    monkeypatch.setattr(glm54_sparse_decode, "_is_eager_npu", lambda _: True)
+    monkeypatch.setattr(torch.npu, "current_stream", lambda _: None)
+    workspace = SimpleNamespace(qli=None)
+    monkeypatch.setattr(glm54_sparse_decode, "_workspace", lambda _: workspace)
+    module_name = "vllm_ascend.ops.tilelang.qli"
+    module = ModuleType(module_name)
+    output = torch.empty(4, 1, 2048, dtype=torch.int32)
+    module.Indexer = Mock(side_effect=lambda batch, length: Mock(length=length, return_value=output))
+    monkeypatch.setitem(sys.modules, module_name, module)
+    q = torch.empty(4, 32, 128, dtype=torch.float8_e4m3fn)
+    scales, weights = torch.ones(4, 32), torch.ones(4, 32)
+    key = torch.empty(8, 128, 1, 128, dtype=torch.float8_e4m3fn)
+    key_scale = torch.ones(8, 128, 1, 1)
+    table = torch.zeros(2, 129, dtype=torch.int32)
+    starts = torch.tensor([0, 1, 4], dtype=torch.int64)
+    for length in [16385, 129, 4097]:
+        lengths = torch.tensor([7, length], dtype=torch.int64)
+        result = glm54_sparse_decode.try_qli(
+            q,
+            scales,
+            q.shape,
+            weights,
+            key,
+            key_scale,
+            table,
+            length,
+            2048,
+            query_start_loc=starts,
+            seq_lens=lengths,
+        )
+        assert result is output and workspace.qli.length == length
+        _, kwargs = workspace.qli.call_args
+        torch.testing.assert_close(kwargs["query_start_loc"], starts.int())
+        torch.testing.assert_close(kwargs["seq_lens"], lengths.int())
+    module.Indexer.assert_called_once_with(100, 16385)
+
+
+def test_qli_uses_exact_cpu_lengths_when_no_upper_bound_is_available():
+    assert get_qli_capacity(replace(_metadata(1, 257), seq_lens_cpu_upper_bound=None)) == 257
 
 
 @pytest.mark.parametrize(

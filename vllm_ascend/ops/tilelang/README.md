@@ -33,12 +33,76 @@ of 0.0625 and returns `[6B, 64, 512]` in BF16.
 ```python
 from vllm_ascend.ops.tilelang.qli import Indexer
 
-indexer = Indexer(batch=capacity, length=kv_tokens)
-indices = indexer(query, paged_keys, query_scales, head_weights, key_scales, block_table)
+indexer = Indexer(batch=100, length=kv_length_upper_bound)
+indices = indexer(
+    query, paged_keys, query_scales, head_weights, key_scales, block_table,
+    query_start_loc=query_offsets, seq_lens=kv_lengths,
+)
 ```
 
-Choose capacity 1–64 and a fixed KV length of 16,384 or 921,600. Each call accepts a batch up to that capacity,
-with five query tokens per request. Supply FP8 E4M3FN queries `[5B, 32, 128]` and keys `[pages, 128, 1, 128]`,
-FP32 query scales and head weights `[5B, 32]`, FP32 key scales `[pages, 128, 1]`, and an INT32 page table
-`[B, kv_tokens / 128]`. The result contains 2,048 causal logical token indices per query in descending score order,
-shaped `[5B, 1, 2048]` with dtype INT32. Equal scores may produce different valid index orders.
+The variable-length path accepts 1–100 requests and independently varying query counts and KV lengths.
+`length` is a host-known **upper bound** in tokens, not one of two required exact lengths. It must cover
+every device KV length in the call. A changing history, partial last page, or mixed-length batch does
+not require a new kernel. Geometry (head count, head dimension and page size) is JIT-specialized.
+The standard GLM-5.4 geometry scores 512-key tiles, caches query data and pipelines matrix multiplication
+with vector reduction. Four consecutive physical pages use a combined DMA; fragmented pages retain paged gathers.
+Other supported geometries use the general paged scorer; batch sizes do not select a tuning lookup table.
+
+Supply these contiguous tensors on the same NPU:
+
+| Input | Shape | Dtype |
+| --- | --- | --- |
+| Query | `[T, H, D]` | FP8 E4M3FN |
+| Paged keys | `[pages, P, 1, D]` | FP8 E4M3FN |
+| Query scales and head weights | `[T, H]` | FP32 |
+| Key scales | `[pages, P, 1]` | FP32 |
+| Page table | `[B, table_width]` | INT32 |
+| Query offsets | `[B+1]` | INT32 |
+| KV lengths | `[B]` | INT32 |
+
+`H` is 1–128, `D` is 64, 128 or 256, and `P` is 64, 128 or 256. GLM-5.4's TP1 indexer uses
+`H=32, D=128, P=128`. `T` is the sum of query counts. Offsets must start at zero, be nondecreasing,
+and end at `T`. For query `t` in request `r`, the visible prefix is
+`max(0, kv_lengths[r] - query_offsets[r+1] + t + 1)`. Live page-table entries must identify allocated
+cache pages and the table must cover each request's length. Unused entries are never dereferenced.
+The caller supplies valid metadata; the operator does not synchronize device lengths to the CPU to validate them.
+
+The output is `[T, 1, 2048]` INT32, containing causal logical token indices in descending score order.
+When fewer than 2048 keys are visible, remaining entries are `-1`. Equal scores may select different
+valid indices. Scoring uses FP32 accumulation and selection remains exact. Short histories combine sorting and output
+in one launch. Larger workloads sample a threshold and filter candidates; candidate underflow triggers
+full exact selection, and overflowing partitions contribute their exact Top-2048. Remaining shapes use
+partition Top-2048 and four-way merging. Sampling never silently truncates candidates. Dispatch uses
+history capacity and total query work, without a table of individual batch IDs.
+
+Scores, candidates, threshold/filter metadata and merge scratch share one reusable workspace with a
+512 MiB target, processing query rows in chunks. This larger target reduces repeated launches for large
+batches; small calls allocate only the required storage. For example, B100/L131073/Q6 uses about 423 MiB.
+At least one padded score row and its candidates must fit, so extremely large contexts can exceed that target.
+The output buffer is separate. A workspace belongs to one execution stream and its returned output aliases
+reusable storage; clone it if it must survive the next call.
+
+The model integration uses existing CPU upper bounds to choose the active capacity and device lengths
+for masking. It shrinks the scan range after long requests finish while retaining allocated workspace.
+It remains opt-in, eager-only, Ascend 950, TP1/PCP1/DCP1, FP8 cache and Top-2048. Unsupported configurations
+use the existing backend. This change does not enable TileLang QLI for prefill, graph replay or distributed KV caches.
+
+For compatibility, omitting both metadata arguments retains the five-queries-per-request convention
+with `[5B,32,128]` queries. The original tuned kernels remain available through this legacy call for
+exact lengths 16384 and 921600 with `B<=64`; explicit metadata always uses the variable-length path.
+
+Prepared launchers cache argument descriptors and workspace views, while tensor addresses, device
+metadata and the current stream remain live on every call. No device-to-host metadata synchronization
+is added. Unsupported TileLang adapter ABIs retain the normal launcher.
+
+Run the accuracy matrix on Ascend 950 with:
+
+```bash
+pytest -q tests/e2e/pull_request/one_card/test_tilelang_qli_varlen.py tests/e2e/pull_request/one_card/test_tilelang_qli_selection.py
+```
+
+It covers every batch size 1–100, ragged queries, causal and page boundaries, lengths through 1,048,576,
+the supported geometry combinations, equal scores, signed weights and workspace reuse. Reference scores
+are calculated independently in FP32; tests also reject duplicate/out-of-range indices and invalid padding.
+Additional tests exercise in-place device metadata updates, separate streams, chunk-workspace aliasing,
+and selection overflow/underflow, negative scores and sentinel padding through 4,194,304 score positions.

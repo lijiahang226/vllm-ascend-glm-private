@@ -26,9 +26,7 @@ QSFA_MAX_BATCH = 50
 QSFA_TABLE_WIDTH = 1024
 CATLASS_QSFA_TABLE_WIDTH = 1280
 QSFA_SCALE = 0.0625
-QLI_QUERY_TOKENS = 5
-QLI_MAX_BATCH = 64
-QLI_KV_LENGTHS = (16384, 921600)
+QLI_MAX_BATCH = 100
 
 
 def supports_glm54_sparse_decode(vllm_config: "VllmConfig", *, allow_pcp: bool = False) -> bool:
@@ -94,25 +92,31 @@ def get_catlass_qsfa_query_offsets(
     return None
 
 
-def get_fixed_qli_length(metadata: "AscendCommonAttentionMetadata") -> int | None:
-    if not (
-        metadata.seq_lens_cpu_is_exact
-        and metadata.seq_lens_cpu is not None
-        and is_uniform_decode(metadata, QLI_QUERY_TOKENS, QLI_MAX_BATCH)
+def get_qli_capacity(metadata: "AscendCommonAttentionMetadata") -> int | None:
+    """Use an existing CPU upper bound; actual causal lengths stay on device."""
+    batch = metadata.num_reqs
+    if batch > QLI_MAX_BATCH or not _is_unpadded_causal_decode(metadata):
+        return None
+    starts = metadata.query_start_loc_cpu[: batch + 1]
+    if (
+        starts.numel() != batch + 1
+        or int(starts[0]) != 0
+        or int(starts[-1]) != metadata.num_actual_tokens
+        or bool((starts.diff() < 0).any())
     ):
         return None
-    lengths = metadata.seq_lens_cpu[: metadata.num_reqs]
-    length = int(lengths[0])
-    if length in QLI_KV_LENGTHS and bool((lengths == length).all()):
-        return length
-    return None
+    lengths = metadata.seq_lens_cpu_upper_bound
+    if lengths is None and metadata.seq_lens_cpu_is_exact:
+        lengths = metadata.seq_lens_cpu
+    if lengths is None or lengths.numel() < batch or bool((lengths[:batch] < 0).any()):
+        return None
+    return int(lengths[:batch].max())
 
 
 class _SparseDecodeWorkspace:
     def __init__(self) -> None:
         self.qsfa: QSFA | None = None
         self.qli: Indexer | None = None
-        self.qli_shape: tuple[int, int] | None = None
 
 
 @lru_cache(maxsize=1)
@@ -265,40 +269,66 @@ def try_qli(
     table: torch.Tensor,
     length: int,
     topk: int,
+    *,
+    query_start_loc: torch.Tensor | None,
+    seq_lens: torch.Tensor | None,
 ) -> torch.Tensor | None:
+    if query_shape is None or len(query_shape) != 3 or key.ndim != 4 or table.ndim != 2:
+        return None
+    rows, heads, head_dim = query_shape
     batch = table.shape[0]
-    rows = batch * QLI_QUERY_TOKENS
-    width = length // PAGE_SIZE
+    page_size = key.shape[1]
     if (
         topk != TOPK
-        or query_shape != (rows, 32, 128)
+        or not 1 <= batch <= QLI_MAX_BATCH
+        or not 1 <= heads <= 128
+        or head_dim not in (64, 128, 256)
+        or page_size not in (64, 128, 256)
+        or rows == 0
+        or query.numel() != rows * heads * head_dim
         or query.dtype != torch.float8_e4m3fn
         or query_scale is None
         or query_scale.dtype != torch.float32
-        or weights.shape != (rows, 32)
-        or key.shape[1:] != (PAGE_SIZE, 1, 128)
+        or query_scale.numel() != rows * heads
+        or weights.shape != (rows, heads)
+        or key.shape[2:] != (1, head_dim)
         or key.dtype != torch.float8_e4m3fn
         or not key.is_contiguous()
         or key_scale.shape != (*key.shape[:-1], 1)
         or key_scale.dtype != torch.float32
         or not key_scale.is_contiguous()
-        or table.shape[1] < width
+        or not 0 <= length <= table.shape[1] * page_size
         or table.dtype != torch.int32
+        or query_start_loc is None
+        or query_start_loc.shape != (batch + 1,)
+        or seq_lens is None
+        or seq_lens.shape != (batch,)
+        or query_start_loc.dtype not in (torch.int32, torch.int64)
+        or seq_lens.dtype not in (torch.int32, torch.int64)
         or not _is_eager_npu(query)
     ):
         return None
+    tensors = (query_scale, weights, key, key_scale, table, query_start_loc, seq_lens)
+    if any(value.device != query.device for value in tensors):
+        return None
     workspace = _workspace(torch.npu.current_stream(query.device))
-    if workspace.qli is None or workspace.qli_shape != (batch, length):
+    # The wrapper rounds storage to partition boundaries. Kernel dimensions are
+    # dynamic, so a changing host upper bound does not trigger recompilation.
+    if workspace.qli is None:
         from vllm_ascend.ops.tilelang.qli import Indexer
 
-        workspace.qli = None
-        workspace.qli = Indexer(batch, length)
-        workspace.qli_shape = (batch, length)
+        workspace.qli = Indexer(QLI_MAX_BATCH, length)
+    else:
+        # Shrink the active range after long requests leave the batch, retaining
+        # allocated storage. This avoids scanning a stale million-token capacity.
+        workspace.qli.length = length
     return workspace.qli(
-        query.reshape(rows, 32, 128).contiguous(),
+        query.reshape(rows, heads, head_dim).contiguous(),
         key,
-        query_scale.reshape(rows, 32).contiguous(),
+        query_scale.reshape(rows, heads).contiguous(),
         weights.to(torch.float32).contiguous(),
         key_scale.squeeze(-1),
-        table[:, :width].contiguous(),
+        table.contiguous(),
+        query_start_loc=query_start_loc.to(torch.int32).contiguous(),
+        seq_lens=seq_lens.to(torch.int32).contiguous(),
     )

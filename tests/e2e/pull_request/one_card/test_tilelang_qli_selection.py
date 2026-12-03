@@ -1,0 +1,63 @@
+# SPDX-License-Identifier: Apache-2.0
+
+"""Adversarial score distributions for exact speculative QLI selection."""
+
+import pytest
+import torch
+
+
+@pytest.fixture(autouse=True)
+def require_950():
+    pytest.importorskip("torch_npu")
+    if not torch.npu.is_available() or "950" not in torch.npu.get_device_name(0):
+        pytest.skip("Requires Ascend 950")
+    pytest.importorskip("tilelang.ascend.language")
+
+
+@pytest.mark.parametrize("length", [65536, 131073, 262145, 921601, 1048576, 4194304])
+@pytest.mark.parametrize(
+    "mode",
+    ["random", "negative", "ties", "empty", "partial", "underflow", "overflow", "clustered", "negative_overflow"],
+)
+def test_exact_candidate_fallback(length, mode):
+    from vllm_ascend.ops.tilelang.qli.varlen import PIVOT_WORKSPACE_FLOATS
+    from vllm_ascend.ops.tilelang.qli.varlen_select import PivotSelection
+
+    rng = torch.Generator().manual_seed(54)
+    capacity = (length + 16383) // 16384 * 16384
+    scores = torch.randn(3, capacity, generator=rng)
+    scores[:, length:] = -float("inf")
+    if mode == "negative":
+        scores = -scores.abs()
+    elif mode == "ties":
+        scores.zero_()
+    elif mode == "empty":
+        scores.fill_(-float("inf"))
+    elif mode == "partial":
+        scores[:, 129:] = -float("inf")
+    elif mode == "underflow":
+        scores[:, :16384] += 10
+    elif mode == "overflow":
+        scores[:, 16384:32768] += 10
+    elif mode == "clustered":
+        scores[:, ::2] += 5
+    elif mode == "negative_overflow":
+        scores.fill_(-100)
+        scores[:, 16384:32768] = -1
+    scores[1, 2047:] = -float("inf")
+    scores[2, 2048:] = -float("inf")
+    device_scores = scores.npu()
+    workspace = torch.empty((3, PIVOT_WORKSPACE_FLOATS), device="npu")
+    output = torch.empty((3, 1, 2048), device="npu", dtype=torch.int32)
+    select = PivotSelection(device_scores, workspace)
+    # Reuse all buffers; sentinel indices must never become gather addresses.
+    for _ in range(2):
+        select(output, 0)
+        actual = output.cpu()
+        for row in range(3):
+            count = min(2048, int(torch.isfinite(scores[row]).sum()))
+            indices = actual[row, 0, :count].long()
+            assert (actual[row, 0, count:] == -1).all()
+            assert indices.unique().numel() == count
+            assert (indices >= 0).all() and (indices < capacity).all()
+            torch.testing.assert_close(scores[row, indices], scores[row].topk(count).values, rtol=0, atol=0)
