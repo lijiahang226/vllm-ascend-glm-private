@@ -1401,7 +1401,16 @@ class AscendConfig:
         if layer_name is None:
             return False
 
+        from vllm.config import get_current_vllm_config_or_none
+
         normalized_layer_name = layer_name.rstrip(".")
+        vllm_config = get_current_vllm_config_or_none()
+        model_config = getattr(vllm_config, "model_config", None)
+        model_type = getattr(getattr(model_config, "hf_config", None), "model_type", None)
+        mapper = getattr(getattr(vllm_config, "quant_config", None), "quant_prefix_mapper", None)
+        if model_type is not None and callable(mapper):
+            # Use the same checkpoint namespace as weight quantization.
+            normalized_layer_name = mapper(model_type, normalized_layer_name)
         if any(
             normalized_layer_name == candidate or normalized_layer_name.startswith(f"{candidate}.")
             for candidate in layer_names

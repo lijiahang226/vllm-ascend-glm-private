@@ -9,6 +9,9 @@ import pytest
 import torch
 from torch import nn
 
+from vllm_ascend.ascend_config import AscendConfig
+from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.models.glm54 import multimodal
 from vllm_ascend.models.glm54.config import (
     Glm54Architecture,
@@ -140,6 +143,51 @@ def test_modelslim_looks_up_physical_checkpoint_layers_for_expanded_slots(monkey
     assert quant.quant_prefix_mapper("glm_loop", "language_model.model.layers.82.self_attn.q_b_proj") == (
         "model.language_model.layers.54.self_attn.q_b_proj"
     )
+
+
+@pytest.mark.parametrize("runtime_root", ["model", "language_model.model"])
+@pytest.mark.parametrize("rollback_layer", [None, 26, 54])
+@pytest.mark.parametrize("model_type", ["glm_loop", "glm_loop_text", "glm_loop_mtp", "glm_moe_dsa"])
+def test_indexer_cache_filter_uses_modelslim_physical_layer_mapping(
+    monkeypatch, runtime_root, rollback_layer, model_type
+):
+    if model_type in ("glm_loop", "glm_loop_text"):
+        owners = [(26, 26), (26, 54), (54, 82), (58, 86), (62, 90), (66, 94), (70, 98), (74, 102)]
+    else:
+        owners = [(26, 26), (54, 54), (78, 78)]
+    description = {
+        f"model.language_model.layers.{physical}.self_attn.indexer.wq_b.weight": "W8A8_DYNAMIC"
+        for physical, _ in owners
+    }
+    if rollback_layer is not None:
+        description[f"model.language_model.layers.{rollback_layer}.self_attn.indexer.quant_type"] = "FLOAT"
+    quant = modelslim_config.AscendModelSlimConfig(description)
+    text = SimpleNamespace(
+        model_type="glm_loop_text",
+        num_hidden_layers=106,
+        loop_physical_num_hidden_layers=78,
+        loop_prelude_layers=26,
+        loop_layers=28,
+        loop_cycles=2,
+    )
+    current = SimpleNamespace(
+        model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type=model_type), hf_text_config=text),
+        quant_config=quant,
+    )
+    monkeypatch.setattr(modelslim_config, "get_current_vllm_config_or_none", lambda: current)
+    monkeypatch.setattr("vllm.config.get_current_vllm_config_or_none", lambda: current)
+    monkeypatch.setattr(
+        "vllm_ascend.ascend_config.get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A3)
+    )
+    selection = object.__new__(AscendConfig)
+    selection.enable_sparse_li_c8 = True
+    selection._sparse_li_c8_layer_ids, selection._sparse_li_c8_layer_names = (
+        AscendConfig._parse_sparse_li_layers_from_quant_config(quant, ("INT8_DYNAMIC", "W8A8_DYNAMIC"))
+    )
+    selection._sparse_li_layer_filter_enabled = AscendConfig._has_sparse_li_layer_config(quant)
+    for physical, runtime in owners:
+        prefix = f"{runtime_root}.layers.{runtime}.self_attn.indexer.k_cache"
+        assert selection.is_sparse_li_c8_layer(prefix) == (physical != rollback_layer)
 
 
 @pytest.fixture
