@@ -461,7 +461,71 @@ def test_two_bank_fusion_accepts_pcp_prefill_metadata(monkeypatch, pcp_enabled, 
     )
     query = torch.empty(2, 1, 512, dtype=torch.bfloat16)
     rotary = torch.empty(2, 1, 64, dtype=torch.bfloat16)
-    assert loop_module.LoopKVCache._use_fused_attention(cache, metadata, query, rotary)
+    assert loop_module.LoopKVCache._use_fused_attention(cache, metadata, query, rotary, (), torch.empty(0))
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "decode",
+        "kv-head-indices",
+        "off",
+        "a3",
+        "cpu",
+        "pcp",
+        "prefill",
+        "spec",
+        "chunk",
+        "window",
+        "page",
+        "small-k",
+        "packed",
+        "packed-window",
+        "fp16",
+        "fp16-kv",
+        "rope-dim",
+    ],
+)
+def test_two_bank_bf16_decode_opt_in(monkeypatch, case):
+    monkeypatch.setattr(
+        loop_module,
+        "get_ascend_config",
+        lambda: SimpleNamespace(ascend_fusion_config=SimpleNamespace(fusion_ops_two_bank_mla=case != "off")),
+    )
+    monkeypatch.setattr(
+        loop_module,
+        "get_ascend_device_type",
+        lambda: (loop_module.AscendDeviceType.A3 if case == "a3" else loop_module.AscendDeviceType.A5),
+    )
+    state = {"prefill": AscendAttentionState.ChunkedPrefill, "spec": AscendAttentionState.SpecDecoding}
+    meta = SimpleNamespace(
+        attn_state=state.get(case, AscendAttentionState.DecodeOnly), max_query_len=2 if case == "chunk" else 1
+    )
+    query = SimpleNamespace(
+        device=SimpleNamespace(type="cpu" if case == "cpu" else "npu"),
+        shape=(3, 4, 512),
+        dtype=torch.float16 if case == "fp16" else torch.bfloat16,
+    )
+    rope = torch.empty(3, 4, 32 if case == "rope-dim" else 64, device="meta", dtype=query.dtype)
+    main = tuple(
+        torch.empty(3, 64 if case == "page" else 128, 1, dim, device="meta", dtype=torch.bfloat16) for dim in (512, 64)
+    )
+    local = tuple(
+        torch.empty(4, 128, 1, dim, device="meta", dtype=torch.float16 if case == "fp16-kv" else torch.bfloat16)
+        for dim in (512, 64)
+    )
+    impl = SimpleNamespace(
+        enable_sparse_sfa_c8=False, pcp_enabled=case == "pcp", uses_packed_sfa_main_cache=case == "packed"
+    )
+    cache = SimpleNamespace(
+        impl=impl, kv_cache=local[:1] if case == "packed-window" else local, window=64 if case == "window" else 128
+    )
+    indices = torch.empty(3, 64 if case == "small-k" else 2048, dtype=torch.int32)
+    if case == "kv-head-indices":
+        indices = indices.unsqueeze(1)
+    assert loop_module.LoopKVCache._use_fused_attention(cache, meta, query, rope, main, indices) == (
+        case in ("decode", "kv-head-indices")
+    )
 
 
 @pytest.mark.parametrize("actual_tokens", [0, 3])

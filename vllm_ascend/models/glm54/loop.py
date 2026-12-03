@@ -80,7 +80,7 @@ _FUSED_LATENT_DIM = 512
 _FUSED_ROPE_DIM = 64
 _CANN_SWA_WINDOW = 128
 _A3_DECODE_HEADS = 4
-_A3_DECODE_TOPK = 2048
+_GLM_DECODE_TOPK = 2048
 
 
 def _merge_bank_lse(
@@ -480,12 +480,37 @@ class LoopKVCache(AscendMLAAttention):
         )
         return merge_bank_attention(first_output, first_lse, window_output, sfa_softmax_lse(softmax_max, softmax_sum))
 
-    def _use_fused_attention(self, metadata: AscendSFAMetadata, q_latent: torch.Tensor, q_rope: torch.Tensor) -> bool:
+    def _use_fused_attention(
+        self, metadata: AscendSFAMetadata, q_latent: torch.Tensor, q_rope: torch.Tensor, main_cache, indices
+    ) -> bool:
+        if (
+            not get_ascend_config().ascend_fusion_config.fusion_ops_two_bank_mla
+            or q_latent.shape[-1] != _FUSED_LATENT_DIM
+            or q_rope.shape[-1] != _FUSED_ROPE_DIM
+        ):
+            return False
+        if self.impl.enable_sparse_sfa_c8:
+            return True  # Preserve the existing packed-KV path, including PCP prefill.
+        # The Ascend 950 TileLang operator can also stream two unpacked BF16 banks.
+        # Opt in only for ordinary decode; select by static metadata, not device values.
         return (
-            get_ascend_config().ascend_fusion_config.fusion_ops_two_bank_mla
-            and self.impl.enable_sparse_sfa_c8
-            and q_latent.shape[-1] == _FUSED_LATENT_DIM
-            and q_rope.shape[-1] == _FUSED_ROPE_DIM
+            q_latent.device.type == "npu"
+            and get_ascend_device_type() == AscendDeviceType.A5
+            and not self.impl.pcp_enabled
+            and not self.impl.uses_packed_sfa_main_cache
+            and metadata.attn_state == AscendAttentionState.DecodeOnly
+            and metadata.max_query_len == 1
+            and self.window == _CANN_SWA_WINDOW
+            and q_latent.dtype == q_rope.dtype == torch.bfloat16
+            and indices.shape in ((q_latent.shape[0], _GLM_DECODE_TOPK), (q_latent.shape[0], 1, _GLM_DECODE_TOPK))
+            and all(
+                len(bank) == 2
+                and all(
+                    kv.dtype == torch.bfloat16 and kv.shape[1:] == (_CANN_SWA_WINDOW, 1, dim)
+                    for kv, dim in zip(bank, (_FUSED_LATENT_DIM, _FUSED_ROPE_DIM))
+                )
+                for bank in (main_cache, self.kv_cache)
+            )
         )
 
     def _use_a3_main_sfa(self, metadata, q_latent, q_rope, main_cache, indices):
@@ -503,7 +528,7 @@ class LoopKVCache(AscendMLAAttention):
             and q_latent.shape[1:] == (_A3_DECODE_HEADS, _FUSED_LATENT_DIM)
             and q_rope.shape == (*q_latent.shape[:2], _FUSED_ROPE_DIM)
             and q_latent.dtype == q_rope.dtype == torch.bfloat16
-            and indices.shape in ((q_latent.shape[0], _A3_DECODE_TOPK), (q_latent.shape[0], 1, _A3_DECODE_TOPK))
+            and indices.shape in ((q_latent.shape[0], _GLM_DECODE_TOPK), (q_latent.shape[0], 1, _GLM_DECODE_TOPK))
             and indices.dtype == metadata.block_table.dtype == metadata.seq_lens.dtype == torch.int32
             and metadata.query_start_loc.dtype == torch.int32
             and len(main_cache) == 2
@@ -567,7 +592,7 @@ class LoopKVCache(AscendMLAAttention):
         quant_block_size = impl.sfa_qsfa_tile_size if impl.uses_packed_sfa_main_cache else None
         if isinstance(impl, AscendSFADCPImpl):
             latent_output = self._attend_dcp(impl, q_latent, q_rope, main_cache, metadata, local_metadata)
-        elif self._use_fused_attention(metadata, q_latent, q_rope):
+        elif self._use_fused_attention(metadata, q_latent, q_rope, main_cache, first_indices):
             from vllm_ascend.ops.tilelang.two_bank_mla import two_bank_mla_tilelang
 
             latent_output = two_bank_mla_tilelang(
