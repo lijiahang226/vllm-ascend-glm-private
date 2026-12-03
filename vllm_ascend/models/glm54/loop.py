@@ -11,6 +11,7 @@ from vllm.model_executor.models.utils import extract_layer_index
 
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.context_parallel.sfa_cp import AscendSFADCPImpl, sfa_softmax_lse
+from vllm_ascend.attention.glm54_qsmla_csa import try_catlass_csa
 from vllm_ascend.attention.mla_v1 import AscendMLAAttention
 from vllm_ascend.attention.sfa_hisparse import AscendHiSparseImpl
 from vllm_ascend.attention.sfa_v1 import (
@@ -645,6 +646,7 @@ class LoopKVCache(AscendMLAAttention):
         q_latent, q_rope = q_latent[:num_tokens], q_rope[:num_tokens]
         first_indices = indices[:num_tokens]
         quant_block_size = impl.sfa_qsfa_tile_size if impl.uses_packed_sfa_main_cache else None
+        latent_output = None
         if int8_hisparse:
             from vllm_ascend.models.glm54.hisparse import two_bank_mla_hisparse
 
@@ -693,7 +695,20 @@ class LoopKVCache(AscendMLAAttention):
                 quant_block_size=quant_block_size,
                 sfa_impl=impl,
             )
-        else:
+        elif not hisparse and getattr(metadata, "catlass_csa_batch", None) is not None:
+            latent_output = try_catlass_csa(
+                q_latent,
+                q_rope,
+                main_cache,
+                local_cache,
+                first_indices,
+                metadata,
+                local_metadata,
+                self.window,
+                impl.scale,
+                quant_block_size,
+            )
+        if latent_output is None:
             fused = self._use_fused_attention(metadata, q_latent, q_rope)
             if hisparse:
                 batches = _hisparse_two_bank_batches(

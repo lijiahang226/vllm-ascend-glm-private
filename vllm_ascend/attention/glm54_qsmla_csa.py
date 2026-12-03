@@ -1,0 +1,208 @@
+# SPDX-License-Identifier: Apache-2.0
+
+from dataclasses import dataclass
+from functools import lru_cache
+from importlib.metadata import PackageNotFoundError, version
+from typing import TYPE_CHECKING
+
+import torch
+from vllm.logger import logger
+
+from vllm_ascend.attention.glm54_sparse_decode import (
+    CATLASS_QSFA_HEADS,
+    CATLASS_TP8_HEADS,
+    PAGE_SIZE,
+    TOPK,
+    _is_eager_npu,
+    _is_npu,
+    get_catlass_qsfa_query_offsets,
+    is_unpadded_pcp_decode,
+    pack_catlass_query,
+)
+from vllm_ascend.attention.utils import SFA_QSFA_TILE_SIZE
+
+if TYPE_CHECKING:
+    from vllm_ascend.attention.sfa_v1 import AscendSFAMetadata
+    from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
+
+
+CSA_MAX_TABLE_WIDTH = 8192
+CSA_LATENT_DIM = 512
+CSA_ROPE_DIM = 64
+CSA_RECORD_BYTES = 656
+
+
+@dataclass(frozen=True)
+class CatlassCsaBatch:
+    query_offsets: tuple[int, ...]
+    kv_lengths: tuple[int, ...] | None
+
+
+def get_catlass_csa_batch(
+    metadata: "AscendCommonAttentionMetadata", table_width: int, *, speculative: bool, pcp: bool = False
+) -> CatlassCsaBatch | None:
+    # The normal scheduler lengths are exact without speculative rejection.
+    # Speculative batches need the runner's rejection-corrected CPU snapshot.
+    if (
+        not 1 <= table_width <= CSA_MAX_TABLE_WIDTH
+        or not metadata.causal
+        # During PCP prefill the local queries can include disjoint chunks.
+        # The CSA resolver interprets each query span as a contiguous suffix.
+        or (pcp and not is_unpadded_pcp_decode(metadata))
+        or metadata.num_reqs == 0
+        or metadata.num_actual_tokens != metadata.num_input_tokens
+        or metadata.seq_lens_cpu is None
+        or (speculative and not metadata.seq_lens_cpu_is_exact)
+    ):
+        return None
+
+    batch_size = metadata.num_reqs
+    offsets = tuple(metadata.query_start_loc_cpu[: batch_size + 1].tolist())
+    lengths = tuple(metadata.seq_lens_cpu[:batch_size].tolist())
+    if (
+        len(offsets) != batch_size + 1
+        or len(lengths) != batch_size
+        or offsets[0] != 0
+        or offsets[-1] != metadata.num_actual_tokens
+        or any(
+            not 0 < end - start <= length <= table_width * PAGE_SIZE
+            for start, end, length in zip(offsets, offsets[1:], lengths)
+        )
+    ):
+        return None
+    return CatlassCsaBatch(offsets, lengths)
+
+
+def get_catlass_csa_decode_batch(
+    metadata: "AscendCommonAttentionMetadata", table_width: int, *, pcp: bool = False
+) -> CatlassCsaBatch | None:
+    if not 1 <= table_width <= CSA_MAX_TABLE_WIDTH or (pcp and not is_unpadded_pcp_decode(metadata)):
+        return None
+    offsets = get_catlass_qsfa_query_offsets(metadata, table_width)
+    if offsets is None or any(end - start != offsets[1] for start, end in zip(offsets, offsets[1:])):
+        return None
+    # Uniform query partition is fixed by the decode capture. KV lengths are
+    # read by the resolver from the runner's device buffer on every replay.
+    return CatlassCsaBatch(offsets, None)
+
+
+@lru_cache(maxsize=1)
+def _has_catlass_csa() -> bool:
+    try:
+        installed_version = version("ascend-catlass-dsl")
+    except PackageNotFoundError:
+        installed_version = None
+    if installed_version == "2.2.1":
+        return True
+    logger.warning(
+        "GLM-5.4 Pass2 QSMLA CSA requires ascend-catlass-dsl==2.2.1 and will use the existing attention path."
+    )
+    return False
+
+
+def _supported_cache(cache: tuple[torch.Tensor, ...], device: torch.device) -> bool:
+    return (
+        len(cache) == 1
+        and cache[0].shape[1:] == (PAGE_SIZE, 1, CSA_RECORD_BYTES)
+        and 0 < cache[0].shape[0] < (1 << 25)
+        and cache[0].dtype == torch.float8_e4m3fn
+        and cache[0].device == device
+        and cache[0].is_contiguous()
+    )
+
+
+def try_catlass_csa(
+    q_latent: torch.Tensor,
+    q_rope: torch.Tensor,
+    main_cache: tuple[torch.Tensor, ...],
+    window_cache: tuple[torch.Tensor, ...],
+    first_indices: torch.Tensor,
+    main_metadata: "AscendSFAMetadata",
+    window_metadata: "AscendSFAMetadata",
+    window: int,
+    scale: float,
+    quant_block_size: int | None,
+) -> torch.Tensor | None:
+    batch = main_metadata.catlass_csa_batch
+    window_batch = window_metadata.catlass_csa_batch
+    # Both model passes operate at the same logical position in each request.
+    if batch is None or batch != window_batch:
+        return None
+
+    rows = q_latent.shape[0]
+    heads = q_latent.shape[1]
+    device = q_latent.device
+    graph_decode = batch.kv_lengths is None
+    if (
+        batch.query_offsets[-1] != rows
+        or window != PAGE_SIZE
+        or quant_block_size != SFA_QSFA_TILE_SIZE
+        or heads not in (CATLASS_QSFA_HEADS, CATLASS_TP8_HEADS)
+        or q_latent.shape[1:] != (heads, CSA_LATENT_DIM)
+        or q_rope.shape != (rows, heads, CSA_ROPE_DIM)
+        or q_latent.dtype != torch.bfloat16
+        or q_rope.dtype != torch.bfloat16
+        or q_rope.device != device
+        or main_metadata.block_size != PAGE_SIZE
+        or window_metadata.block_size != PAGE_SIZE
+        or (not _is_npu(q_latent) if graph_decode else not _is_eager_npu(q_latent))
+        or not _supported_cache(main_cache, device)
+        or not _supported_cache(window_cache, device)
+        or first_indices.shape not in ((rows, TOPK), (rows, 1, TOPK))
+        or first_indices.dtype != torch.int32
+        or first_indices.device != device
+        or any(
+            table.dtype != torch.int32 or table.device != device
+            for table in (main_metadata.block_table, window_metadata.block_table)
+        )
+        or not _has_catlass_csa()
+    ):
+        return None
+
+    # The window bank uses Pass2 KV and its page table. The sparse bank uses
+    # Pass1 KV and the logical Top-K indices from the shared index cache.
+    banks = (
+        window_cache[0],
+        window_metadata.block_table.contiguous(),
+        main_cache[0],
+        main_metadata.block_table.contiguous(),
+    )
+    indices = first_indices.contiguous().view(rows, TOPK)
+    if graph_decode:
+        from vllm_ascend.ops.cutlass.qsmla_csa_model_graph import attention
+
+        ori_lengths, cmp_lengths = window_metadata.seq_lens, main_metadata.seq_lens
+        num_requests = len(batch.query_offsets) - 1
+        if any(
+            lengths.shape != (num_requests,) or lengths.device != device or lengths.dtype != torch.int32
+            for lengths in (ori_lengths, cmp_lengths)
+        ) or any(
+            table.ndim != 2 or table.shape[0] != num_requests or not 1 <= table.shape[1] <= CSA_MAX_TABLE_WIDTH
+            for table in (banks[1], banks[3])
+        ):
+            return None
+        output, _ = attention(
+            pack_catlass_query(q_latent, q_rope),
+            banks[0],
+            banks[2],
+            banks[1],
+            banks[3],
+            indices,
+            ori_lengths.contiguous(),
+            cmp_lengths.contiguous(),
+            scale=scale,
+        )
+    else:
+        from vllm_ascend.ops.cutlass.qsmla_csa import run_csa
+
+        output = run_csa(
+            pack_catlass_query(q_latent, q_rope),
+            *banks[:2],
+            batch.kv_lengths,
+            *banks[2:],
+            batch.kv_lengths,
+            indices,
+            batch.query_offsets,
+            scale,
+        )
+    return output if heads == CATLASS_QSFA_HEADS else output[:, :heads].contiguous()

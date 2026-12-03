@@ -388,7 +388,8 @@ def test_hisparse_graph_masks_window_rows_using_live_query_end(attention_update,
     assert torch.all(second[1] == 0)
 
 
-def test_later_slot_dispatches_with_source_bank_and_its_own_metadata(monkeypatch):
+@pytest.mark.parametrize("csa_mode", ["disabled", "available", "unavailable"])
+def test_later_slot_dispatches_with_source_bank_and_its_own_metadata(monkeypatch, csa_mode):
     impl = AscendSFAImpl.__new__(AscendSFAImpl)
     impl._parallel_o_proj = None
     impl.pcp_enabled = False
@@ -413,6 +414,7 @@ def test_later_slot_dispatches_with_source_bank_and_its_own_metadata(monkeypatch
         block_table=torch.tensor([[1]]),
         query_start_loc=torch.tensor([0, 2]),
         seq_lens=torch.tensor([2]),
+        catlass_csa_batch=object() if csa_mode != "disabled" else None,
     )
     window = SimpleNamespace(
         num_input_tokens=2,
@@ -429,14 +431,26 @@ def test_later_slot_dispatches_with_source_bank_and_its_own_metadata(monkeypatch
         lambda: SimpleNamespace(ascend_fusion_config=SimpleNamespace(fusion_ops_two_bank_mla=False)),
     )
     attention = Mock(return_value=query)
+    csa = Mock(return_value=query if csa_mode == "available" else None)
     monkeypatch.setattr(loop_module, "two_bank_mla", attention)
+    monkeypatch.setattr(loop_module, "try_catlass_csa", csa)
     output = torch.empty(2, 4)
     cache.impl.forward(cache.layer_name, torch.ones(2, 4), cache.kv_cache, window, output)
     torch.testing.assert_close(output, torch.ones_like(output))
-    assert attention.call_args.args[2] is source.kv_cache
-    assert attention.call_args.args[3] is cache.kv_cache
-    assert attention.call_args.args[5] is main.block_table
-    assert attention.call_args.kwargs["local_block_table"] is window.block_table
+    if csa_mode == "disabled":
+        csa.assert_not_called()
+    else:
+        assert csa.call_args.args[2] is source.kv_cache
+        assert csa.call_args.args[3] is cache.kv_cache
+        assert csa.call_args.args[5].block_table is main.block_table
+        assert csa.call_args.args[6] is window
+    if csa_mode == "available":
+        attention.assert_not_called()
+    else:
+        assert attention.call_args.args[2] is source.kv_cache
+        assert attention.call_args.args[3] is cache.kv_cache
+        assert attention.call_args.args[5] is main.block_table
+        assert attention.call_args.kwargs["local_block_table"] is window.block_table
     assert impl.preprocess_kv_reuse.call_args.kwargs["attn_metadata"] is window
     assert main.cos is None and main.sin is None
     impl.kv_reuse_prolog_weight_uk = torch.empty(3)
