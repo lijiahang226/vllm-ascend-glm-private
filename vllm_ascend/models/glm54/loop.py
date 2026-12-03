@@ -602,7 +602,7 @@ class LoopKVCache(AscendMLAAttention):
             else:
                 cache = get_forward_context().additional_kwargs.setdefault("glm54_window_tables", {})
                 window_table = scaled_window_table(window_table, stride, cache)
-        if int8_hisparse:
+        if int8_hisparse and not gather_kv:
             q_latent, q_rope = self.impl.preprocess_kv_reuse(
                 hidden_states[:input_tokens],
                 cos,

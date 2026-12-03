@@ -34,12 +34,14 @@ def two_bank_mla_hisparse(
     from vllm_ascend.device.device_op import DeviceOperator
 
     tokens = q_latent.shape[0]
-    query_lens = query_start_loc[1:] - query_start_loc[:-1]
-    requests = torch.repeat_interleave(
-        torch.arange(query_lens.numel(), device=q_latent.device), query_lens, output_size=tokens
-    )
-    positions = seq_lens[requests] - query_lens[requests] + torch.arange(tokens, device=q_latent.device)
-    positions = positions - query_start_loc[requests]
+    rows = torch.arange(tokens, device=q_latent.device)
+    requests = metadata.req_id_per_token[:tokens]
+    if metadata.uses_pcp_sharded_layout:
+        positions = metadata.positions[:tokens]
+    else:
+        positions = seq_lens[requests] - query_start_loc[requests + 1] + rows
+    live = (rows < query_start_loc[-1]) & (seq_lens[requests] > 0)
+    positions = positions.masked_fill(~live, -1)
     selected = first_indices.reshape(tokens, -1)
     selected = selected.masked_fill((selected < 0) | (selected > positions[:, None]), -1)
     local = positions[:, None] - torch.arange(window - 1, -1, -1, device=q_latent.device)
