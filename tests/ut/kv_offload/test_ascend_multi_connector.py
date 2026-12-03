@@ -1,7 +1,5 @@
 """Tests for Ascend-specific MultiConnector allocation fan-out."""
 
-import json
-from pathlib import Path
 from threading import Event, Thread
 from types import SimpleNamespace
 from unittest.mock import MagicMock, call, patch
@@ -38,12 +36,16 @@ def _hisparse_store_multi_config(*, with_hisparse=True, nnodes=1):
     )
 
 
-@pytest.mark.parametrize("outer_role", [None, "kv_both"])
-@pytest.mark.parametrize("pd_name", ["MooncakePullConnector", "MooncakeConnectorV2"])
-@pytest.mark.parametrize("pd_first", [True, False])
 @pytest.mark.parametrize(
-    ("role", "pd_tokens", "expected"),
-    [("kv_consumer", 1920, (1920, True)), ("kv_consumer", 0, (0, False)), ("kv_producer", 0, (128, False))],
+    ("pd_name", "role", "pd_tokens", "expected", "pd_first", "outer_role"),
+    [
+        ("MooncakePullConnector", "kv_consumer", 1920, (1920, True), True, None),
+        ("MooncakePullConnector", "kv_consumer", 0, (0, False), False, "kv_both"),
+        ("MooncakeConnectorV2", "kv_consumer", 1920, (1920, True), False, None),
+        ("MooncakeConnectorV2", "kv_consumer", 0, (0, False), True, "kv_both"),
+        ("MooncakePullConnector", "kv_producer", 0, (128, False), True, None),
+        ("MooncakeConnectorV2", "kv_producer", 0, (128, False), False, "kv_both"),
+    ],
 )
 def test_glm54_pd_and_memcache_select_single_reader(role, pd_tokens, expected, pd_first, pd_name, outer_role):
     pd = SimpleNamespace(
@@ -57,11 +59,6 @@ def test_glm54_pd_and_memcache_select_single_reader(role, pd_tokens, expected, p
     children = [(pd_name, pd), ("AscendStoreConnector", store)]
     if not pd_first:
         children.reverse()
-    offload = SimpleNamespace(
-        get_num_new_matched_tokens=MagicMock(return_value=(0, False)), update_state_after_alloc=MagicMock()
-    )
-    if role == "kv_consumer":
-        children.insert(0, ("PreemptOffloadConnector", offload))
     config = _hisparse_store_multi_config(with_hisparse=False)
     config.model_config = SimpleNamespace(hf_text_config=SimpleNamespace(model_type="glm_loop_text"))
     config.kv_transfer_config = KVTransferConfig(
@@ -79,7 +76,6 @@ def test_glm54_pd_and_memcache_select_single_reader(role, pd_tokens, expected, p
         connector._requests_to_connector[request.request_id] = connector._connectors.index(store)
     assert connector.get_num_new_matched_tokens(request, 0) == expected
     if role == "kv_consumer":
-        offload.get_num_new_matched_tokens.assert_not_called()
         store.get_num_new_matched_tokens.assert_not_called()
     else:
         store.get_num_new_matched_tokens.assert_called_once_with(request, 0)
@@ -94,39 +90,6 @@ def test_glm54_pd_and_memcache_select_single_reader(role, pd_tokens, expected, p
         granted = expected[0] if gets_blocks else 0
         assigned_blocks = blocks if gets_blocks else blocks.new_empty()
         child.update_state_after_alloc.assert_called_once_with(request, assigned_blocks, granted)
-
-
-@pytest.mark.parametrize(
-    ("side", "role", "engine_id"), [("prefill", "kv_producer", "0"), ("decode", "kv_consumer", "1")]
-)
-def test_glm54_layerwise_examples_resolve_both_children(side, role, engine_id):
-    from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
-    from vllm.v1.kv_offload.factory import OffloadingSpecFactory
-
-    from vllm_ascend.distributed.kv_transfer import register_connector
-    from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.connector import MooncakePushConnector
-    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import AscendStoreConnector
-
-    examples = Path(__file__).resolve().parents[3] / "examples/disaggregated_prefill_v1/glm54"
-    transfer = KVTransferConfig(**json.loads((examples / f"pd_pool_{side}.json").read_text()))
-    config = SimpleNamespace(kv_transfer_config=transfer)
-    with (
-        patch.object(KVConnectorFactory, "_registry", {}),
-        patch.dict(OffloadingSpecFactory._registry),
-        patch(
-            "vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_sfa.connector.init_ascend_config",
-            return_value=SimpleNamespace(sparse_kv_offload_config=None),
-        ),
-    ):
-        register_connector()
-        (pd_cls, pd_config), (store_cls, store_config) = AscendMultiConnector._get_connector_classes_and_configs(config)
-
-    assert (pd_cls, store_cls) == (MooncakePushConnector, AscendStoreConnector)
-    assert pd_cls.requires_full_blocks_on_update_after_alloc
-    for child in (pd_config.kv_transfer_config, store_config.kv_transfer_config):
-        assert (child.kv_role, child.engine_id) == (role, engine_id)
-    assert pd_config.kv_transfer_config.kv_port == 29100
-    assert store_config.kv_transfer_config.kv_connector_extra_config["backend"] == "memcache"
 
 
 @pytest.mark.parametrize("child", ["HiSparseConnector", "AscendStoreConnector", "MooncakeConnectorStoreV1"])

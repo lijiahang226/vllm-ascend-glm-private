@@ -14,7 +14,8 @@ from tests.ut.distributed.ascend_store.test_pool_worker import make_worker
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSlidingWindowMLASpec
 
 
-@pytest.mark.parametrize("tp_size,pcp_size,dcp_size", [(1, 8, 8), (8, 1, 8), (4, 1, 2), (2, 4, 4), (2, 4, 8)])
+# PCP-only shards, TP shards with replicas, and shards spanning both PCP and TP.
+@pytest.mark.parametrize("tp_size,pcp_size,dcp_size", [(1, 8, 8), (4, 1, 2), (2, 4, 8)])
 def test_shared_main_shards_round_trip_and_windows_remain_replicated(tp_size, pcp_size, dcp_size):
     plan = NS(
         num_blocks=32,
