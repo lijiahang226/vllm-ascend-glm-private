@@ -49,7 +49,7 @@ from vllm_ascend.attention.context_parallel.sfa_dcp_utils import (
 from vllm_ascend.attention.context_parallel.sharded_indexer import use_local_topk_output
 from vllm_ascend.attention.glm54_sparse_decode import (
     get_fixed_qli_length,
-    is_unpadded_causal_decode,
+    is_unpadded_pcp_decode,
     supports_glm54_sparse_decode,
     try_catlass_qli,
     try_qli,
@@ -805,9 +805,10 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         if self.use_pcp:
             tensors = (k_li,) if k_li_scale is None else (k_li, k_li_scale)
             tensor_dtypes = tuple(tensor.dtype for tensor in tensors)
-            if self.enable_sparse_li_c4:
+            uses_mx_scales = self.enable_sparse_li_c4 or self.enable_sparse_li_mxfp8
+            if uses_mx_scales:
                 # HCCL and the replicated-prefix concatenation do not support
-                # packed FP4 / E8M0. Gather their one-byte storage unchanged.
+                # packed FP4, FP8 or E8M0. Transport their original bytes.
                 tensors = tuple(tensor.view(torch.uint8) for tensor in tensors)
             num_replicated_tokens = get_pcp_num_replicated_tokens(
                 indexer_metadata.num_decode_tokens, self._is_pcp_decode_sharded
@@ -817,7 +818,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
                 # means every rank holds the same tokens: write them locally.
                 num_replicated_tokens = indexer_metadata.num_actual_tokens
             gathered_tensors, slot_mapping = _gather_prefill_cache_inputs(tensors, slot_mapping, num_replicated_tokens)
-            if self.enable_sparse_li_c4:
+            if uses_mx_scales:
                 gathered_tensors = tuple(tensor.view(dtype) for tensor, dtype in zip(gathered_tensors, tensor_dtypes))
             k_li = gathered_tensors[0]
             assert slot_mapping.numel() == k_li.shape[0], (
@@ -1952,7 +1953,7 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
             query_start_loc=query_start_loc,
             kv_gather_block_ids=kv_gather_block_ids,
         )
-        metadata.use_catlass_qli = getattr(self, "_use_catlass_qli", False) and is_unpadded_causal_decode(
+        metadata.use_catlass_qli = getattr(self, "_use_catlass_qli", False) and is_unpadded_pcp_decode(
             common_attn_metadata
         )
         if self._qli_metadata_buffers is not None and num_reqs:

@@ -667,7 +667,7 @@ class AscendSFAMetadataBuilder(MLACommonMetadataBuilder[AscendSFAMetadata]):
             fusion.fusion_ops_catlass_qsmla_csa
             and getattr(kv_cache_spec, "uses_packed_sfa_main_cache", False)
             and kv_cache_spec.dtype == torch.float8_e4m3fn
-            and supports_glm54_sparse_decode(vllm_config, allow_tp8=True)
+            and supports_glm54_sparse_decode(vllm_config, allow_pcp=True, allow_tp8=True)
         )
         self.nope_states: dict[int | None, SparseMLAMetadataState] = {}
 
@@ -841,7 +841,10 @@ class AscendSFAMetadataBuilder(MLACommonMetadataBuilder[AscendSFAMetadata]):
             ),
             catlass_csa_batch=(
                 get_catlass_csa_batch(
-                    common_attn_metadata, block_table.shape[1], speculative=self.speculative_config is not None
+                    common_attn_metadata,
+                    block_table.shape[1],
+                    speculative=self.speculative_config is not None,
+                    pcp=self.use_pcp,
                 )
                 if getattr(self, "_use_catlass_csa", False) and draft_index is None
                 else None
@@ -884,7 +887,7 @@ class AscendSFAMetadataBuilder(MLACommonMetadataBuilder[AscendSFAMetadata]):
             metadata.catlass_qsfa_query_offsets = None
         if getattr(self, "_use_catlass_csa", False) and kwargs.get("draft_index") is None:
             metadata.catlass_csa_batch = get_catlass_csa_decode_batch(
-                common_attn_metadata, metadata.block_table.shape[1]
+                common_attn_metadata, metadata.block_table.shape[1], pcp=self.use_pcp
             )
         return metadata
 
