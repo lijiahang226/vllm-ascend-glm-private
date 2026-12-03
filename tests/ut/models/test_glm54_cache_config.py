@@ -256,8 +256,9 @@ def test_c8_hisparse_slab_preserves_whole_indexer_pages(monkeypatch, model_type)
     assert indexer.kv_cache_spec.block_size == 128
     assert all(spec.block_size == 128 for spec in indexer.kv_cache_spec.kv_cache_specs.values())
     window_names = {name for name in specs if name.endswith(".loop")}
-    (window,) = [group for group in groups if set(group.layer_names) == window_names]
-    assert window.kv_cache_spec.block_size == 128
+    windows = [group for group in groups if window_names.intersection(group.layer_names)]
+    assert sorted(name for group in windows for name in group.layer_names) == sorted(window_names)
+    assert all(group.kv_cache_spec.block_size == 128 for group in windows)
 
     stride = _pool_bytes_per_block_from_builder(builder, config, groups)
     spec = specs["model.layers.0.indexer"]
