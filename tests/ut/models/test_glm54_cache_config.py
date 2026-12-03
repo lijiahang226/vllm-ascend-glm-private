@@ -32,7 +32,6 @@ from vllm_ascend.core.kv_cache_interface import (
     AscendSFAIndexerCacheSpec,
     register_ascend_kv_cache_specs,
 )
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.admission import AscendStoreHiSparseResidentSpec
 from vllm_ascend.hisparse.binding import align_hisparse_indexer_specs
 from vllm_ascend.models.glm54.cache_config import (
     Glm54WindowCacheSpec,
@@ -180,6 +179,10 @@ def test_hisparse_groups_keep_loop_windows_on_device(monkeypatch, use_ascend_sto
     assert host.role is KVCacheGroupRole.HISPARSE_SOURCE and host.host_resident
     assert host.layer_names == ["model.layers.0.attn"]
     assert indexer.role is KVCacheGroupRole.HISPARSE_INDEXER
+    if use_ascend_store:
+        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.admission import (
+            AscendStoreHiSparseResidentSpec,
+        )
     resident_spec_type = AscendStoreHiSparseResidentSpec if use_ascend_store else HiSparseResidentSpec
     assert type(resident.kv_cache_spec) is resident_spec_type
     assert isinstance(hot.kv_cache_spec, HiSparseHotSpec)
