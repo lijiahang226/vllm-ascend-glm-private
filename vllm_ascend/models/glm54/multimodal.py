@@ -104,7 +104,7 @@ class Glm54ForConditionalGeneration(Glm4vForConditionalGeneration, MixtureOfExpe
 
     def load_weights(self, weights):
         loaded = super().load_weights(weights)
-        check_cycle_gate_weights(loaded, prefix="language_model.")
+        check_cycle_gate_weights(loaded, self.language_model.model.loop_layout.cycles, prefix="language_model.")
         return loaded
 
     def set_moe_parameters(self):
