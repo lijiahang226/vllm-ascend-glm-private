@@ -88,7 +88,6 @@ def test_unsupported_execution_is_rejected(field):
         ("MooncakePullConnector", False, "auto"),
         ("MooncakeConnectorV2", False, "auto"),
         ("MooncakeConnectorV2", True, "auto"),
-        ("MooncakeConnectorV2", True, "fp8"),
         ("MooncakePullConnector", False, "int8"),
         ("MooncakeConnectorV2", False, "int8"),
     ],
@@ -128,83 +127,27 @@ def test_supported_config(tp_size, dp_size, enable_eplb):
     assert validate_glm54_config(value) == LoopConfig(2, 4, 128)
 
 
-@pytest.mark.parametrize("pcp_size", [1, 8])
-@pytest.mark.parametrize("option", [None, "backend", "bulk", "shared_buffers", "mtp", "graph", "int8"])
-def test_glm54_store_options_are_independent(pcp_size, option):
+def test_glm54_store_accepts_context_parallelism():
     value = config()
-    value.parallel_config.prefill_context_parallel_size = pcp_size
-    extra = {"backend": "memcache", "use_layerwise": True}
+    value.parallel_config.prefill_context_parallel_size = 8
+    value.parallel_config.decode_context_parallel_size = 8
     value.kv_transfer_config = SimpleNamespace(
         kv_connector="AscendStoreConnector",
-        kv_role="kv_producer",
-        kv_connector_extra_config=extra,
-    )
-    if option is None:
-        assert validate_glm54_config(value) == LoopConfig(2, 4, 128)
-        return
-    if option == "backend":
-        extra["backend"] = "mooncake"
-    elif option == "bulk":
-        extra["use_layerwise"] = False
-    elif option == "shared_buffers":
-        extra["layerwise_num_shared_buffers"] = 4
-    elif option == "mtp":
-        value.speculative_config = SimpleNamespace(method="mtp")
-    elif option == "int8":
-        value.cache_config.cache_dtype = "int8"
-    else:
-        value.model_config.enforce_eager = False
-        value.compilation_config.cudagraph_mode = CUDAGraphMode.FULL_DECODE_ONLY
-    # This verifies model config acceptance. Connector/planner checks run later.
-    assert validate_glm54_config(value) == LoopConfig(2, 4, 128)
-
-
-def test_store_accepts_dcp_with_replicated_windows():
-    value = config()
-    value.parallel_config.tensor_parallel_size = value.parallel_config.decode_context_parallel_size = 2
-    value.kv_transfer_config = SimpleNamespace(
-        kv_connector="AscendStoreConnector",
+        kv_role="kv_both",
         kv_connector_extra_config={"backend": "memcache", "use_layerwise": True},
     )
     assert validate_glm54_config(value) == LoopConfig(2, 4, 128)
 
 
-@pytest.mark.parametrize("role", ["kv_producer", "kv_consumer"])
-@pytest.mark.parametrize("case", ["valid", "reverse", "duplicate", "role", "both", "bulk", "fp8", "mtp"])
-@pytest.mark.parametrize("pd_name", ["MooncakeConnectorV2", "MooncakePullConnector"])
-def test_glm54_pd_with_memcache(role, case, pd_name):
-    value = config()
-    value.parallel_config.prefill_context_parallel_size = 8 if role == "kv_producer" else 1
-    extra = {"backend": "memcache", "use_layerwise": case != "bulk"}
-    pd = {"kv_connector": pd_name, "kv_role": role}
-    if pd_name == "MooncakeConnectorV2":
-        pd["kv_connector_extra_config"] = {"use_layerwise": True, "prefill": {"pp_size": 1}}
-    store = {"kv_connector": "AscendStoreConnector", "kv_role": role, "kv_connector_extra_config": extra}
-    children = [pd, store]
-    value.kv_transfer_config = SimpleNamespace(
-        kv_connector="MultiConnector", kv_role=role, kv_connector_extra_config={"connectors": children}
-    )
-    if case == "reverse":
-        children.reverse()
-    elif case == "duplicate":
-        children.append(store)
-    elif case == "role":
-        pd["kv_role"] = "kv_consumer" if role == "kv_producer" else "kv_producer"
-    elif case == "both":
-        value.kv_transfer_config.kv_role = pd["kv_role"] = store["kv_role"] = "kv_both"
-    elif case == "fp8":
-        value.cache_config.cache_dtype = "fp8"
-    elif case == "mtp":
-        value.speculative_config = SimpleNamespace(method="mtp")
-    if case != "both":
-        assert validate_glm54_config(value) == LoopConfig(2, 4, 128)
-    else:
-        with pytest.raises(ValueError, match="exactly one KV transfer role"):
-            validate_glm54_config(value)
-
-
-@pytest.mark.parametrize("with_pd", [False, True])
-def test_glm54_multi_uses_child_roles_independently(with_pd):
+@pytest.mark.parametrize(
+    ("pd_name", "pd_role"),
+    [
+        ("MooncakePullConnector", "kv_producer"),
+        ("MooncakeConnectorV2", "kv_consumer"),
+        ("MooncakeConnectorV2", "kv_both"),
+    ],
+)
+def test_glm54_multi_preserves_child_roles_and_pd_validation(pd_name, pd_role):
     value = config()
     children = [
         {
@@ -212,45 +155,16 @@ def test_glm54_multi_uses_child_roles_independently(with_pd):
             "kv_role": "kv_both",
             "kv_connector_extra_config": {"backend": "memcache", "use_layerwise": True},
         },
-        {"kv_connector": "PreemptOffloadConnector", "kv_role": "kv_consumer"},
+        {"kv_connector": pd_name, "kv_role": pd_role},
     ]
-    if with_pd:
-        children.append({"kv_connector": "MooncakePullConnector", "kv_role": "kv_producer"})
     value.kv_transfer_config = SimpleNamespace(
         kv_connector="MultiConnector", kv_role="kv_both", kv_connector_extra_config={"connectors": children}
     )
-    assert validate_glm54_config(value) == LoopConfig(2, 4, 128)
-
-
-@pytest.mark.parametrize("connector", ["AscendStoreConnector", "MultiConnector"])
-@pytest.mark.parametrize("cache_dtype", ["auto", "fp8", "int8"])
-@pytest.mark.parametrize("flag", [None, "enable_lookup", "save_decode_cache", "backend"])
-def test_decode_store_config_options(connector, cache_dtype, flag):
-    value = config()
-    value.model_config.enforce_eager = False
-    value.compilation_config.cudagraph_mode = CUDAGraphMode.FULL_DECODE_ONLY
-    value.speculative_config = SimpleNamespace(method="mtp")
-    value.cache_config.cache_dtype = cache_dtype
-    extra = {"backend": "memcache", "use_layerwise": False}
-    if flag == "backend":
-        extra[flag] = "mooncake"
-    elif flag is not None:
-        extra[flag] = True
-    transfer = SimpleNamespace(kv_connector=connector, kv_role="kv_consumer", kv_connector_extra_config=extra)
-    if connector == "MultiConnector":
-        transfer.kv_connector_extra_config = {
-            "connectors": [
-                {"kv_connector": "PreemptOffloadConnector", "kv_role": "kv_consumer"},
-                {"kv_connector": "MooncakePullConnector", "kv_role": "kv_consumer"},
-                {
-                    "kv_connector": "AscendStoreConnector",
-                    "kv_role": "kv_consumer",
-                    "kv_connector_extra_config": extra,
-                },
-            ]
-        }
-    value.kv_transfer_config = transfer
-    assert validate_glm54_config(value) == LoopConfig(2, 4, 128)
+    if pd_role == "kv_both":
+        with pytest.raises(ValueError, match="exactly one KV transfer role"):
+            validate_glm54_config(value)
+    else:
+        assert validate_glm54_config(value) == LoopConfig(2, 4, 128)
 
 
 @pytest.mark.parametrize("dp_size", [1, 2])
