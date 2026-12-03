@@ -1,0 +1,19 @@
+pr: 119
+entries:
+  - category: feature
+    text: >-
+      GLM-5.4 users can now use TileLang sparse indexing with changing KV histories
+      and mixed query counts during eager decode on Ascend 950 with TP1/PCP1/DCP1.
+      Enable the existing opt-in ascend_fusion_config.fusion_ops_tilelang_qli setting;
+      Top-2048 selection is preserved and the combined temporary workspace target
+      is now 512 MiB, with smaller inputs allocating only what they need.
+    model: glm-5.4
+    hardware: [Ascend 950]
+  - category: performance
+    text: >-
+      Reduced GLM-5.4 TileLang QLI eager operator latency by about 22% versus CANN
+      on Ascend 950 for batch 1, 921601 KV tokens and 5 queries per request, using
+      ascend_fusion_config.fusion_ops_tilelang_qli.
+      Gains depend on workload; some larger batches remain slower than CANN.
+    model: glm-5.4
+    hardware: [Ascend 950]

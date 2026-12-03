@@ -7,7 +7,6 @@ from unittest.mock import Mock
 
 import pytest
 import torch
-
 from vllm_ascend.ascend_config import AscendFusionConfig
 from vllm_ascend.attention import glm54_sparse_decode
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
