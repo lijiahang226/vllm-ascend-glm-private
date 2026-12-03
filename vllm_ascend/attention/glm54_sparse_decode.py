@@ -196,21 +196,17 @@ def try_qsfa(
         and query_start_loc.dtype == torch.int32
         and query_start_loc.device == q_latent.device
     ):
-        from vllm_ascend.ops.cutlass.qsfa.qsfa import run
+        from vllm_ascend.ops.cutlass.qsfa.model_attention import model_attention
 
-        output, _ = run(
+        output = model_attention(
             pack_catlass_query(q_latent, q_rope),
-            2,
-            ori_kv=cache,
-            ori_sparse_indices=indices.contiguous(),
-            ori_block_table=table.contiguous(),
-            cu_seqlens_q=query_start_loc.contiguous(),
-            seqused_ori_kv=lengths.contiguous(),
-            softmax_scale=scale,
-            ori_mask_mode=3,
-            layout_q="TND",
-            layout_kv="PA_BSND",
-            query_offsets_cpu=catlass_query_offsets,
+            cache,
+            indices.contiguous(),
+            table.contiguous(),
+            lengths.contiguous(),
+            scale,
+            query_start_loc.contiguous(),
+            catlass_query_offsets,
         )
         return output if heads == CATLASS_QSFA_HEADS else output[:, :heads].contiguous()
     if (

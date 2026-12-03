@@ -108,14 +108,16 @@ def test_qli_metadata_rebuild_matches_inline_selection(quant_mode, full_graph, q
                 torch.testing.assert_close(result.cpu(), reference.cpu(), rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("initial_length", [8192, 131072])
 @torch.inference_mode()
-def test_catlass_qli_graph_replays_with_fresh_lengths_and_pages():
+def test_catlass_qli_graph_replays_with_fresh_lengths_and_pages(initial_length):
     if DeviceOperator is not A5DeviceAdaptor:
         pytest.skip("requires Ascend 950")
     pytest.importorskip("catlass.tla")
     torch.npu.set_device(0)
     torch.manual_seed(17)
-    rows, pages, topk = 6, 1025, 2048
+    rows, topk = 6, 2048
+    pages = initial_length // 128 + 1
 
     def mx_quant(shape):
         tensor = torch.randn(shape, dtype=torch.bfloat16, device="npu")
@@ -127,7 +129,7 @@ def test_catlass_qli_graph_replays_with_fresh_lengths_and_pages():
     weights = torch.rand(rows, 32, dtype=torch.float32, device="npu")
     table = torch.arange(pages, dtype=torch.int32, device="npu").view(1, -1)
     offsets = torch.tensor([0, rows], dtype=torch.int32, device="npu")
-    lengths = torch.tensor([131072], dtype=torch.int32, device="npu")
+    lengths = torch.tensor([initial_length], dtype=torch.int32, device="npu")
     stream = torch.npu.Stream()
     graph = torch.npu.NPUGraph()
 
@@ -143,7 +145,7 @@ def test_catlass_qli_graph_replays_with_fresh_lengths_and_pages():
     with torch.npu.stream(stream):
         with torch.npu.graph(graph, stream=stream):
             captured = select()
-        for length in (131072, 253, 131084):
+        for length in (initial_length, 253, initial_length + 12):
             lengths.fill_(length)
             table.copy_(table.flip(1))
             graph.replay()

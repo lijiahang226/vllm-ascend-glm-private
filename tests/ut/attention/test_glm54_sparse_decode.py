@@ -128,6 +128,10 @@ def test_pass1_routes_catlass_qsfa_in_eager_and_graph_modes(monkeypatch, eager, 
     kernel = ModuleType(module_name)
     kernel.run = Mock(return_value=(output, None))
     monkeypatch.setitem(sys.modules, module_name, kernel)
+    from vllm_ascend.ops.cutlass.qsfa import model_attention
+
+    # Run the NPU implementation with a mocked kernel and CPU tensors.
+    monkeypatch.setattr(model_attention, "model_attention", model_attention._npu)
     fallback = Mock(return_value=output)
     monkeypatch.setattr("vllm_ascend.attention.sfa_v1.DeviceOperator.execute_sparse_flash_attention_process", fallback)
     impl = SimpleNamespace(enable_sparse_sfa_turboquant=False, qk_rope_head_dim=64, scale=0.0625)
@@ -161,6 +165,8 @@ def test_pass1_routes_catlass_qsfa_in_eager_and_graph_modes(monkeypatch, eager, 
     assert kwargs["seqused_ori_kv"] is lengths
     assert kwargs["query_offsets_cpu"] is offsets
     assert kwargs["ori_mask_mode"] == 3
+    assert kwargs["sinks"] is None
+    assert not kwargs["packed_causal_topk"]
     fallback.assert_not_called()
 
     if not eager:
@@ -221,3 +227,20 @@ def test_catlass_qli_dispatch_during_graph_capture(monkeypatch, page_size):
     assert args[2].is_contiguous() and args[2].dtype == torch.float32
     assert kwargs["cu_seqlens_q"] is offsets and kwargs["seqused_k"] is lengths
     assert kwargs["quant_mode"] == 3 and kwargs["mask_mode"] == 3
+
+
+def test_catlass_qsfa_model_attention_fake_dispatch():
+    from torch.fx.experimental.proxy_tensor import make_fx
+
+    from vllm_ascend.ops.cutlass.qsfa.model_attention import model_attention
+
+    q = torch.empty((4, 64, 576), dtype=torch.bfloat16)
+    kv = torch.empty((2, 128, 1, 656), dtype=torch.uint8)
+    indices = torch.empty((4, 2048), dtype=torch.int32)
+    table = torch.empty((2, 1), dtype=torch.int32)
+    lengths = torch.empty((2,), dtype=torch.int32)
+    inputs = (q, kv, indices, table, lengths)
+    graph = make_fx(lambda *args: model_attention(*args, 0.0625), tracing_mode="fake")(*inputs)
+    node = next(node for node in graph.graph.nodes if node.target == torch.ops.qsfa.model_attention.default)
+    assert node.meta["val"].shape == (4, 64, 512)
+    assert node.meta["val"].dtype == torch.bfloat16
