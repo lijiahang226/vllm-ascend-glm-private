@@ -188,6 +188,32 @@ class Glm54ModelConfig(VerifyAndUpdateConfig):
         validate_glm54_config(vllm_config)
 
 
+def supports_glm54_fp8_pd(vllm_config):
+    """Limit the paired FP8 KV and MXFP8 indexer layout to V2 layerwise push."""
+    transfer = getattr(vllm_config, "kv_transfer_config", None)
+    if (
+        transfer is None
+        or transfer.kv_connector != "MooncakeConnectorV2"
+        or transfer.kv_connector_extra_config.get("use_layerwise") is not True
+    ):
+        return False
+
+    producer = transfer.is_kv_producer
+    consumer = transfer.is_kv_consumer
+    parallel = vllm_config.parallel_config
+    cache = vllm_config.cache_config
+    return (
+        producer != consumer
+        and parallel.tensor_parallel_size == 1
+        and parallel.pipeline_parallel_size == 1
+        and parallel.decode_context_parallel_size == 1
+        and parallel.prefill_context_parallel_size == (8 if producer else 1)
+        and cache.cache_dtype == "fp8"
+        and cache.block_size == 128
+        and getattr(vllm_config.attention_config, "indexer_kv_dtype", None) == "mxfp8"
+    )
+
+
 def validate_glm54_config(vllm_config):
     model = vllm_config.model_config
     config = getattr(model, "hf_text_config", model.hf_config)
@@ -222,8 +248,11 @@ def validate_glm54_config(vllm_config):
         connector = getattr(transfer, "kv_connector", None)
         if connector not in ("MooncakePullConnector", "MooncakeConnectorV2"):
             raise ValueError("GLM-5.4 PD requires MooncakePullConnector or MooncakeConnectorV2")
-        if cache_dtype not in ("auto", "bfloat16", "int8"):
-            raise ValueError("GLM-5.4 PD supports BF16 and INT8 KV cache")
+        if cache_dtype not in ("auto", "bfloat16", "int8") and not supports_glm54_fp8_pd(vllm_config):
+            raise ValueError(
+                "GLM-5.4 PD supports BF16 and INT8 KV cache. FP8 KV with an MXFP8 indexer requires "
+                "V2 Mooncake layerwise push, TP1/PP1/DCP1, block size 128, and PCP8 producer / PCP1 consumer."
+            )
         if (
             cache_dtype == "int8"
             and connector == "MooncakeConnectorV2"
