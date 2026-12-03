@@ -1039,6 +1039,11 @@ def test_physical_window_cache_lifetime(monkeypatch):
         return c8.physical_slot_tables(rows, view, starts, lengths, None, 4, 4, step_cache=step)
 
     step = {}
+    scaled = c8.scaled_window_table(table, 2, step)
+    assert scaled.tolist() == [[8, 6]]
+    assert c8.scaled_window_table(table[:], 2, step) is scaled
+    assert c8.scaled_window_table(table, 3, step).tolist() == [[12, 9]]
+    assert c8.scaled_window_table(table, 2, {}) is not scaled
     first = build(slots, table, step)
     other_slots = torch.tensor([[-1, 9]], dtype=torch.int32)
     second = build(other_slots, table[:], step)

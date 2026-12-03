@@ -30,6 +30,7 @@ from vllm_ascend.hisparse.c8 import (
     map_c8_physical_indices,
     pack_c8_components,
     physical_slot_tables,
+    scaled_window_table,
 )
 from vllm_ascend.models.glm54.cache_config import Glm54WindowCacheSpec
 
@@ -585,7 +586,11 @@ class LoopKVCache(AscendMLAAttention):
         if hisparse and stride != 1:
             page = local_cache[0].shape[1]
             slots = torch.where(slots >= 0, slots // page * (page * stride) + slots % page, -1)
-            window_table = window_table * stride
+            if int8_hisparse:
+                window_table = window_table * stride
+            else:
+                cache = get_forward_context().additional_kwargs.setdefault("glm54_window_tables", {})
+                window_table = scaled_window_table(window_table, stride, cache)
         if int8_hisparse:
             q_latent, q_rope = self.impl.preprocess_kv_reuse(
                 hidden_states[:input_tokens],

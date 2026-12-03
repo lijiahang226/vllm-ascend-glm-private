@@ -20,6 +20,15 @@ def _fixed_slot_index_cache(device, stream, dtype, step):
     return {}
 
 
+def scaled_window_table(table, stride, step_cache):
+    # A fresh scaled tensor per layer would defeat the physical_slot_tables cache.
+    stream = torch.npu.current_stream(table.device) if table.device.type == "npu" else None
+    key = ("scaled", stream, table.device, table.data_ptr(), table.shape, table.stride(), table.dtype, stride)
+    if key not in step_cache:
+        step_cache[key] = table, table * stride
+    return step_cache[key][1]
+
+
 def physical_slot_tables(slots, window_table, starts, lengths, positions, block, window, *, step_cache=None):
     slots = slots.squeeze(1) if slots.ndim == 3 else slots
     tokens, topk = slots.shape
