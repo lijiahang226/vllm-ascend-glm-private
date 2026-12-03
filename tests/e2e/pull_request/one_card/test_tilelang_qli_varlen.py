@@ -156,6 +156,7 @@ def test_long_history_at_large_batch(batch):
 
 def test_model_route_with_live_device_metadata(monkeypatch):
     from vllm.config.compilation import CUDAGraphMode
+
     from vllm_ascend.attention import glm54_sparse_decode
 
     monkeypatch.setattr(
