@@ -9,6 +9,7 @@ from vllm.config import CUDAGraphMode
 from vllm.model_executor.models.config import VerifyAndUpdateConfig
 from vllm.transformers_utils.model_arch_config_convertor import ModelArchConfigConvertorBase
 
+from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, get_current_hardware_profile
 from vllm_ascend.models.glm54.layout import Glm54Layout, expand_glm54_config, map_quantization_layers
 
 GLM54_TARGET_TYPES = ("glm_loop", "glm_loop_text")
@@ -84,6 +85,9 @@ class Glm54Config(PretrainedConfig):
             if text_config is None or isinstance(text_config, dict)
             else text_config
         )
+        # Core HiSparse validation and sparse metadata read the outer config.
+        if hasattr(self.text_config, "index_topk"):
+            self.index_topk = self.text_config.index_topk
         self.vision_config = (
             Glm54VisionConfig(**(vision_config or {}))
             if vision_config is None or isinstance(vision_config, dict)
@@ -169,18 +173,31 @@ def validate_glm54_config(vllm_config):
     cache_dtype = vllm_config.cache_config.cache_dtype
     if cache_dtype not in ("auto", "bfloat16", "fp8", "int8"):
         raise ValueError("GLM-5.4 two-bank attention supports BF16, FP8 and INT8 KV")
+    if cache_dtype == "int8":
+        if get_current_hardware_profile().device_adaptor_family != DeviceAdaptorFamily.STANDARD:
+            raise ValueError("GLM-5.4 INT8 KV requires the standard device adaptor")
+        if (config.kv_lora_rank, config.qk_rope_head_dim) != (512, 64):
+            raise ValueError("GLM-5.4 INT8 KV requires latent512/RoPE64")
     if model.dtype != torch.bfloat16 or not config.q_lora_rank or not config.qk_rope_head_dim:
         raise ValueError("GLM-5.4 requires BF16 with Q-LoRA and RoPE")
     spec = vllm_config.speculative_config
     if spec is not None and getattr(spec, "method", None) != "mtp":
         raise ValueError("GLM-5.4 supports MTP speculative decoding")
+    hisparse = getattr(getattr(vllm_config, "attention_config", None), "hisparse_config", None)
     transfer = vllm_config.kv_transfer_config
-    if transfer is not None:
+    if hisparse is not None:
+        if transfer is not None and not transfer.has_connector("HiSparseConnector"):
+            raise ValueError("GLM-5.4 supports only local HiSparse KV transfer")
+        if cache_dtype not in ("int8", "fp8"):
+            raise ValueError("GLM-5.4 HiSparse requires packed C8 KV")
+        if parallel.prefill_context_parallel_size != 1 or parallel.decode_context_parallel_size != 1:
+            raise ValueError("GLM-5.4 HiSparse requires PCP=1 and DCP=1")
+    elif transfer is not None:
         connector = getattr(transfer, "kv_connector", None)
         if connector not in ("MooncakePullConnector", "MooncakeConnectorV2"):
             raise ValueError("GLM-5.4 PD requires MooncakePullConnector or MooncakeConnectorV2")
-        if cache_dtype not in ("auto", "bfloat16", "int8"):
-            raise ValueError("GLM-5.4 PD supports BF16 and INT8 KV cache")
+        if cache_dtype not in ("auto", "bfloat16", "fp8", "int8"):
+            raise ValueError("GLM-5.4 PD supports BF16, FP8 and INT8 KV cache")
         if (
             cache_dtype == "int8"
             and connector == "MooncakeConnectorV2"

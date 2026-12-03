@@ -26,6 +26,7 @@ from vllm.v1.core.kv_cache_planning import get_kv_cache_config_from_groups as _u
 from vllm.v1.kv_cache_interface import (
     FullAttentionSpec,
     KVCacheConfig,
+    KVCacheGroupRole,
     KVCacheGroupSpec,
     KVCacheSpec,
     KVCacheSpecKind,
@@ -60,6 +61,7 @@ from vllm_ascend.models.glm5next.cache_config import (
 )
 from vllm_ascend.models.glm5next.kv_cache import is_glm5_next_cache_spec
 from vllm_ascend.models.glm54.cache_config import (
+    Glm54WindowCacheSpec,
     glm54_cache_config,
     glm54_cache_groups,
     glm54_pool_bytes,
@@ -97,10 +99,13 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
     ) -> list[KVCacheGroupSpec]:
         """Group layers, preferring the Ascend layout when one applies.
 
-        Precedence: Kimi-K3.1, GLM-Next, Qwen4-Exp MTP, then DSV4.1 /
+        Precedence: Core HiSparse, GLM-5.4, Kimi-K3.1, GLM-Next, Qwen4-Exp MTP, then DSV4.1 /
         mixed-page-size shared slots, then the Kimi-K3 DSpark mixed grouping,
         then vLLM's generic grouping.
         """
+        attention_config = getattr(vllm_config, "attention_config", None)
+        if getattr(attention_config, "hisparse_config", None) is not None:
+            return self._get_hisparse_cache_groups(vllm_config, kv_cache_spec)
         if is_glm54_model(vllm_config):
             return glm54_cache_groups(vllm_config, kv_cache_spec)
         if vllm_config.model_config.hf_config.model_type == "kimi_k31":
@@ -133,9 +138,44 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         if kimi_k3_groups is not None:
             return kimi_k3_groups
 
+        return super().get_kv_cache_groups(vllm_config, kv_cache_spec)
+
+    def _get_hisparse_cache_groups(
+        self, vllm_config: VllmConfig, kv_cache_spec: dict[str, KVCacheSpec]
+    ) -> list[KVCacheGroupSpec]:
         groups = super().get_kv_cache_groups(vllm_config, kv_cache_spec)
-        if vllm_config.attention_config.hisparse_config is None:
-            return groups
+        for i, group in enumerate(groups):
+            if group.role is not KVCacheGroupRole.HISPARSE_INDEXER:
+                continue
+            native_block_size = kv_cache_spec[group.layer_names[0]].block_size
+            if group.kv_cache_spec.block_size > native_block_size:
+                # Keep native pages until Ascend's HiSparse Indexer supports expanded manager pages.
+                indexer_spec = UniformTypeKVCacheSpecs.from_specs(
+                    {name: kv_cache_spec[name] for name in group.layer_names}
+                )
+                assert indexer_spec is not None
+                groups[i] = replace(group, kv_cache_spec=indexer_spec)
+        if is_glm54_model(vllm_config):
+            device_page_bytes = max(
+                group.kv_cache_spec.page_size_bytes
+                * (1 if isinstance(group.kv_cache_spec, UniformTypeKVCacheSpecs) else len(group.layer_names))
+                for group in groups
+                if not group.host_resident and not isinstance(group.kv_cache_spec, Glm54WindowCacheSpec)
+            )
+            result = []
+            for group in groups:
+                if isinstance(group.kv_cache_spec, Glm54WindowCacheSpec):
+                    # Keep Window groups within the existing device-page budget.
+                    # One group containing every loop layer would pad every
+                    # indexer/resident/hot page to the full Window group width.
+                    group_size = max(device_page_bytes // group.kv_cache_spec.page_size_bytes, 1)
+                    result.extend(
+                        replace(group, layer_names=group.layer_names[start : start + group_size])
+                        for start in range(0, len(group.layer_names), group_size)
+                    )
+                else:
+                    result.append(group)
+            groups = result
         transfer_config = vllm_config.kv_transfer_config
         if transfer_config is None or not transfer_config.has_connector("AscendStoreConnector"):
             return groups
