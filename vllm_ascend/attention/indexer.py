@@ -49,7 +49,9 @@ from vllm_ascend.attention.context_parallel.sfa_dcp_utils import (
 from vllm_ascend.attention.context_parallel.sharded_indexer import use_local_topk_output
 from vllm_ascend.attention.glm54_sparse_decode import (
     get_fixed_qli_length,
+    is_unpadded_causal_decode,
     supports_glm54_sparse_decode,
+    try_catlass_qli,
     try_qli,
 )
 from vllm_ascend.attention.utils import (
@@ -246,6 +248,7 @@ class AscendSFAIndexerMetadata:
     qli_metadata: torch.Tensor | None = None
     qli_metadata_group_id: int | None = None
     qli_inputs: QLIMetadata | None = None
+    use_catlass_qli: bool = False
     tilelang_qli_kv_length: int | None = None
     # Temporary full-history read addresses; persistent cache writes stay sharded.
     kv_gather_block_ids: torch.Tensor | None = None
@@ -310,6 +313,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
     """
 
     accept_output_buffer: bool = True
+    enable_sparse_li_mxfp8: bool = False
 
     # Bare annotations only: the buffers themselves are registered per instance
     # in ``__init__`` and stay ``None`` until ``process_weights_after_loading``
@@ -431,6 +435,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
             elif self.c8_k_cache_dtype == torch.int8:
                 self.c8_k_scale_cache_dtype = torch.float16
 
+        self.enable_sparse_li_mxfp8 = get_current_vllm_config().attention_config.indexer_kv_dtype == "mxfp8"
         self.enable_sparse_li_c4 = get_ascend_config().is_sparse_li_c4_layer(self.k_cache.prefix)
         if self.enable_sparse_li_c4:
             self.c4_k_cache_dtype, self.c4_k_scale_cache_dtype = torch.uint8, torch.float8_e8m0fnu
@@ -497,16 +502,16 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
 
     @property
     def enable_sparse_li_quant(self) -> bool:
-        return self.enable_sparse_li_c8 or self.enable_sparse_li_c4
+        return self.enable_sparse_li_c8 or self.enable_sparse_li_c4 or self.enable_sparse_li_mxfp8
 
     def _build_cache_spec(self, source: AttentionSpec, vllm_config: VllmConfig) -> AscendSFAIndexerCacheSpec:
         """Describe the data/scale format selected once in backend initialization."""
-        if self.enable_sparse_li_c4:
-            # Two 4-bit values per byte, with one scale per 32 values.
-            head_size = self.head_dim // 2
-            dtype = self.c4_k_cache_dtype
+        if self.enable_sparse_li_c4 or self.enable_sparse_li_mxfp8:
+            # MX formats use one E8M0 scale for each group of 32 values.
+            head_size = self.head_dim // 2 if self.enable_sparse_li_c4 else self.head_dim
+            dtype = self.c4_k_cache_dtype if self.enable_sparse_li_c4 else torch.float8_e4m3fn
             scale_dim = self.head_dim // 32
-            scale_dtype = self.c4_k_scale_cache_dtype
+            scale_dtype = self.c4_k_scale_cache_dtype if self.enable_sparse_li_c4 else torch.float8_e8m0fnu
         elif self.enable_sparse_li_c8:
             head_size = self.head_dim
             dtype = self.c8_k_cache_dtype
@@ -538,6 +543,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
             scale_dim=scale_dim,
             scale_dtype=scale_dtype,
             cache_sparse_li_c4=self.enable_sparse_li_c4,
+            cache_sparse_li_mxfp8=self.enable_sparse_li_mxfp8,
             cache_sparse_li_c8=self.enable_sparse_li_c8,
             sfa_dcp_replicated_indexer_size=indexer_replicas,
         )
@@ -633,7 +639,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
     def _quantize_li_tensor(
         self, x: torch.Tensor, *, defer_scale_cast: bool = False
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Apply Hadamard transform and quantize for LI C8 or C4 path."""
+        """Apply Hadamard transform and quantize the indexer activation."""
         assert self.q_hadamard is not None
         return self._quantize_transformed_li_tensor(x @ self.q_hadamard, defer_scale_cast=defer_scale_cast)
 
@@ -643,10 +649,12 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         """Quantize the BF16 Hadamard result without repeating its Cube work."""
         shape_ori = x.shape
         x = x.view(-1, self.head_dim)
-        if self.enable_sparse_li_c4:
-            x, scale = torch_npu.npu_dynamic_mx_quant(x, dst_type=self.c4_k_op_dtype)
+        if self.enable_sparse_li_c4 or self.enable_sparse_li_mxfp8:
+            dtype = self.c4_k_op_dtype if self.enable_sparse_li_c4 else torch.float8_e4m3fn
+            x, scale = torch_npu.npu_dynamic_mx_quant(x, dst_type=dtype)
             scale = scale.view(*shape_ori[:-1], *scale.shape[-2:])
-            return x, scale.view(self.c4_k_scale_cache_dtype)
+            scale_dtype = self.c4_k_scale_cache_dtype if self.enable_sparse_li_c4 else torch.float8_e8m0fnu
+            return x, scale.view(scale_dtype)
         x, scale = torch_npu.npu_dynamic_quant(x, dst_type=self.c8_k_cache_dtype)
         return x, scale if defer_scale_cast else scale.to(self.c8_k_scale_cache_dtype)
 
@@ -696,7 +704,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         )
         if self.enable_sparse_li_quant:
             assert k_li_scale is not None
-            # C4 scale is multi-dimensional (b*s, d/64, 2); C8 is (b*s, 1).
+            # MX scales have shape (b*s, d/64, 2). Per-token scales use (b*s, 1).
             # Keep all trailing dims beyond the token axis for the scatter.
             scale_per_token = k_li_scale.shape[1:]
             indexer_scale_cache = self.k_cache.kv_cache[INDEXER_SCALE_CACHE_SLOT]
@@ -1117,6 +1125,25 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         topk_selector = getattr(indexer_metadata, "topk_selector", None)
         if topk_selector is not None:
             return topk_selector(q_li, weights, self, indexer_metadata, q_li_scale)
+        if self.enable_sparse_li_mxfp8 and indexer_metadata.use_catlass_qli:
+            assert q_li_scale is not None and q_li_shape_ori is not None
+            # The builder refreshes these fixed addresses before graph replay.
+            qli_inputs = indexer_metadata.qli_inputs
+            query_start_loc = indexer_metadata.query_start_loc if qli_inputs is None else qli_inputs.query_start_loc
+            seq_lens = indexer_metadata.actual_seq_lengths_key if qli_inputs is None else qli_inputs.seq_lens
+            indices = try_catlass_qli(
+                q_li.view(q_li_shape_ori),
+                q_li_scale,
+                weights,
+                kv_cache[INDEXER_K_CACHE_SLOT],
+                kv_cache[INDEXER_SCALE_CACHE_SLOT],
+                indexer_metadata.block_table,
+                query_start_loc,
+                seq_lens,
+                self.topk_tokens,
+            )
+            if indices is not None:
+                return indices
         tilelang_kv_length = getattr(indexer_metadata, "tilelang_qli_kv_length", None)
         if tilelang_kv_length is not None and self.enable_sparse_li_c8:
             topk_indices = try_qli(
@@ -1224,6 +1251,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
             self.enable_sparse_li_c4,
             self.use_torch_npu_lightning_indexer,
             topk=self.topk_tokens,
+            enable_sparse_li_mxfp8=self.enable_sparse_li_mxfp8,
         )
 
 
@@ -1285,6 +1313,9 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
         self.kernel_block_size = select_common_block_size(kv_cache_spec.block_size, [AscendSFAIndexerBackend])
         text_config = vllm_config.model_config.hf_text_config
         self.use_rope = getattr(text_config, "index_rope_dim", None) != 0 and not sfa_uses_model_rope(text_config)
+        self._use_catlass_qli = get_ascend_config().ascend_fusion_config.fusion_ops_catlass_qli and getattr(
+            kv_cache_spec, "cache_sparse_li_mxfp8", False
+        )
         self._use_tilelang_qli = (
             get_ascend_config().ascend_fusion_config.fusion_ops_tilelang_qli is True
             and getattr(kv_cache_spec, "cache_sparse_li_c8", False)
@@ -1916,6 +1947,9 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
             qli_dcp_args=qli_dcp_args,
             query_start_loc=query_start_loc,
             kv_gather_block_ids=kv_gather_block_ids,
+        )
+        metadata.use_catlass_qli = getattr(self, "_use_catlass_qli", False) and is_unpadded_causal_decode(
+            common_attn_metadata
         )
         if self._qli_metadata_buffers is not None and num_reqs:
             # All layers in this group consume the same lengths and CANN

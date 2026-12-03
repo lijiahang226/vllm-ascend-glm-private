@@ -61,7 +61,7 @@ def test_cutlass_qsfa_graph_replays_live_request_boundaries():
     if not torch.npu.is_available() or "950" not in torch.npu.get_device_name(0):
         pytest.skip("Requires Ascend 950")
     pytest.importorskip("catlass.tla")
-    from vllm_ascend.ops.cutlass.mixed_quant_sparse_flash_mla_quant_mode2 import run
+    from vllm_ascend.ops.cutlass.qsfa.model_attention import model_attention
 
     rng = torch.Generator().manual_seed(547)
     pages = 24
@@ -76,20 +76,7 @@ def test_cutlass_qsfa_graph_replays_live_request_boundaries():
     lengths = torch.tensor([3000, 3072], dtype=torch.int32).npu()
 
     def attend(offsets):
-        return run(
-            q,
-            2,
-            ori_kv=cache,
-            ori_sparse_indices=indices,
-            ori_block_table=table,
-            cu_seqlens_q=starts,
-            seqused_ori_kv=lengths,
-            softmax_scale=0.0625,
-            ori_mask_mode=3,
-            layout_q="TND",
-            layout_kv="PA_BSND",
-            query_offsets_cpu=offsets,
-        )[0]
+        return model_attention(q, cache, indices, table, lengths, 0.0625, starts, offsets)
 
     attend((0, 3, 6))
     torch.npu.synchronize()
@@ -161,3 +148,38 @@ def test_cutlass_qsfa_concurrent_cold_compile(tmp_path):
             if worker.is_alive():
                 worker.terminate()
             worker.join(timeout=10)
+
+
+def test_cutlass_qsfa_compiled_model_attention():
+    pytest.importorskip("torch_npu")
+    if not torch.npu.is_available() or "950" not in torch.npu.get_device_name(0):
+        pytest.skip("Requires Ascend 950")
+    pytest.importorskip("catlass.tla")
+    pytest.importorskip("npugraph_ex")
+    from vllm_ascend.ops.cutlass.qsfa.model_attention import model_attention
+
+    q = torch.zeros((2, 64, 576), dtype=torch.bfloat16, device="npu")
+    cache = torch.zeros((2, 128, 1, 656), dtype=torch.uint8)
+    cache[0, :, :, :512] = torch.tensor(2.0).to(torch.float8_e4m3fn).view(torch.uint8)
+    cache[1, :, :, :512] = torch.tensor(4.0).to(torch.float8_e4m3fn).view(torch.uint8)
+    cache[..., 640:] = torch.ones(4, dtype=torch.float32).view(torch.uint8)
+    cache = cache.npu()
+    indices = torch.full((2, 2048), -1, dtype=torch.int32, device="npu")
+    indices[:, 0] = 0
+    table = torch.tensor([[0], [1]], dtype=torch.int32, device="npu")
+    lengths = torch.ones(2, dtype=torch.int32, device="npu")
+    inputs = (q, cache, indices, table, lengths, 0.0625)
+    with torch.inference_mode():
+        model_attention(*inputs)
+        torch.npu.synchronize()
+        compiled = torch.compile(
+            model_attention, backend="npugraph_ex", fullgraph=True, dynamic=False, options={"clone_input": False}
+        )
+        expected = torch.ones_like(q[..., :512])
+        expected[1].fill_(2)
+        torch.testing.assert_close(compiled(*inputs), expected, rtol=0, atol=0)
+        table.copy_(table.flip(0))
+        lengths[1] = 0
+        expected[0].fill_(2)
+        expected[1].zero_()
+        torch.testing.assert_close(compiled(*inputs), expected, rtol=0, atol=0)

@@ -5,6 +5,7 @@ import pytest
 import torch
 import torch_npu
 
+from vllm_ascend.attention.glm54_sparse_decode import try_catlass_qli
 from vllm_ascend.attention.indexer import QLIMetadataBuffers, QLIMetadataConfig
 from vllm_ascend.device.device_op import A5DeviceAdaptor, DeviceOperator
 
@@ -105,3 +106,58 @@ def test_qli_metadata_rebuild_matches_inline_selection(quant_mode, full_graph, q
             stream.synchronize()
             for result, reference in zip(actual, expected):
                 torch.testing.assert_close(result.cpu(), reference.cpu(), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("initial_length", [8192, 131072])
+@torch.inference_mode()
+def test_catlass_qli_graph_replays_with_fresh_lengths_and_pages(initial_length):
+    if DeviceOperator is not A5DeviceAdaptor:
+        pytest.skip("requires Ascend 950")
+    pytest.importorskip("catlass.tla")
+    torch.npu.set_device(0)
+    torch.manual_seed(17)
+    rows, topk = 6, 2048
+    pages = initial_length // 128 + 1
+
+    def mx_quant(shape):
+        tensor = torch.randn(shape, dtype=torch.bfloat16, device="npu")
+        data, scales = torch_npu.npu_dynamic_mx_quant(tensor.view(-1, 128), dst_type=torch.float8_e4m3fn)
+        return data.view(shape), scales.view(torch.float8_e8m0fnu).view(*shape[:-1], 2, 2)
+
+    query, query_scale = mx_quant((rows, 32, 128))
+    key, key_scale = mx_quant((pages, 128, 1, 128))
+    weights = torch.rand(rows, 32, dtype=torch.float32, device="npu")
+    table = torch.arange(pages, dtype=torch.int32, device="npu").view(1, -1)
+    offsets = torch.tensor([0, rows], dtype=torch.int32, device="npu")
+    lengths = torch.tensor([initial_length], dtype=torch.int32, device="npu")
+    stream = torch.npu.Stream()
+    graph = torch.npu.NPUGraph()
+
+    def select():
+        result = try_catlass_qli(query, query_scale, weights, key, key_scale, table, offsets, lengths, topk)
+        assert result is not None
+        return result
+
+    with torch.npu.stream(stream):
+        stream.wait_stream(torch.npu.default_stream())
+        select()
+    stream.synchronize()
+    with torch.npu.stream(stream):
+        with torch.npu.graph(graph, stream=stream):
+            captured = select()
+        for length in (initial_length, 253, initial_length + 12):
+            lengths.fill_(length)
+            table.copy_(table.flip(1))
+            graph.replay()
+            expected = select()
+            stream.synchronize()
+            actual = captured.cpu()
+            torch.testing.assert_close(actual, expected.cpu(), rtol=0, atol=0)
+            if length < topk:
+                for row in range(rows):
+                    selected = actual[row, 0]
+                    visible = length - rows + 1 + row
+                    assert (selected < 0).sum().item() == topk - visible
+                    torch.testing.assert_close(
+                        selected[selected >= 0].sort().values, torch.arange(visible, dtype=torch.int32)
+                    )
