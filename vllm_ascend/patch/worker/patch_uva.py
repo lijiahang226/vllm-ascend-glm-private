@@ -207,7 +207,9 @@ class UvaBufferWrapper:
             return
         prefix_end = self._dirty_prefix_end
         if prefix_end:
-            _int64_storage(self._uva[:prefix_end]).copy_(_int64_storage(self._cpu[:prefix_end]), non_blocking=self._pin_memory)
+            _int64_storage(self._uva[:prefix_end]).copy_(
+                _int64_storage(self._cpu[:prefix_end]), non_blocking=self._pin_memory
+            )
         # Sparse writes can precede or follow a prefix write. Only copy rows
         # outside the prefix, and retire both markers after successful enqueue.
         dirty_rows = sorted(row for row in self._modified_indices if row >= prefix_end)
