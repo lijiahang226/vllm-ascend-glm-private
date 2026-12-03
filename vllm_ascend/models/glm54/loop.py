@@ -339,7 +339,7 @@ class Glm54WindowSFABackend(AscendSFABackend):
 
 
 class LoopKVCache(AscendMLAAttention):
-    """An independently managed window cache for the second loop pass."""
+    """An independently managed window cache for a later loop pass."""
 
     def __init__(self, source: AscendMLAAttention, prefix: str, window: int, vllm_config):
         nn.Module.__init__(self)

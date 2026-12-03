@@ -117,6 +117,20 @@ def test_full_checkpoint_uses_two_retention_groups_with_native_page_sizes():
     assert sum(len(tensor.layers) == 2 for tensor in plan.kv_cache_tensors) == 28
 
 
+def test_later_cycles_in_one_group_do_not_share_an_allocation():
+    specs = make_specs(layers=3, loop_layers=(2,))
+    window_spec = specs.pop("model.layers.2.loop_kv")
+    for slot in (3, 4):
+        specs[f"model.layers.{slot}.attn"] = replace(window_spec, source_layer_index=2)
+    config = make_config(specs)
+    groups = glm54_cache_groups(config, specs)
+    plan = glm54_cache_config(config, groups, 8)
+
+    owners = {name: index for index, tensor in enumerate(plan.kv_cache_tensors) for name in tensor.layers}
+    assert owners["model.layers.3.attn"] == owners["model.layers.2.attn"]
+    assert owners["model.layers.3.attn"] != owners["model.layers.4.attn"]
+
+
 @pytest.mark.parametrize(
     "layers,index_stride,loop_layers",
     [(6, 2, (2, 3)), (7, 2, (2, 3, 4)), (8, 1, (1, 2, 3)), (78, 4, tuple(range(20, 60)))],

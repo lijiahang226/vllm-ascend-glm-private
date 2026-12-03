@@ -39,6 +39,7 @@ def test_quantization_exclusions_expand_shared_slots_and_restore_physical_draft_
             "modules_to_not_convert": [
                 "model.language_model.layers.2.self_attn.q_b_proj",
                 "model.language_model.layers.4.self_attn.o_proj",
+                "model.language_model.layers.6.eh_proj",
                 "model.visual.blocks.0.attn.qkv",
             ]
         },
@@ -50,6 +51,7 @@ def test_quantization_exclusions_expand_shared_slots_and_restore_physical_draft_
         "model.language_model.layers.2.self_attn.q_b_proj",
         "model.language_model.layers.4.self_attn.q_b_proj",
         "model.language_model.layers.6.self_attn.o_proj",
+        "model.language_model.layers.8.eh_proj",
         "model.visual.blocks.0.attn.qkv",
     ]
     expand_glm54_config(config)
