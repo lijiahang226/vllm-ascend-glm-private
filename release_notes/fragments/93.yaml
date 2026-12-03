@@ -2,3 +2,5 @@ pr: 93
 entries:
   - category: feature
     text: GLM-5.4 native block-FP8 checkpoints with MXFP8-compatible expert weights can use dynamic expert load balancing with --enable-eplb. Expert layouts that require BF16 fallback are rejected when EPLB is enabled.
+  - category: performance
+    text: GLM-5.4 single-token full-graph decode on A3 avoids gathering the top-2048 main KV bank into large temporary tensors on the supported four-head BF16 KV layout. No configuration change is required.
