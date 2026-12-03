@@ -2,12 +2,35 @@
 # Distributed under the CANN Open Software License Agreement Version 2.0.
 # See LICENSE in this directory.
 import catlass.tla as tla
-from .qsfa_tile_ops import (Q_ROWS, HEAD_DIM, VL, _wait_both_aiv, _mode2_finish_values, _dm, _sum, _max,
-    _set_both_aiv, _matrix_layout, _signal_pipe, _vector_layout, _stats, static_range)
+from .qsfa_tile_ops import (
+    Q_ROWS,
+    HEAD_DIM,
+    VL,
+    _wait_both_aiv,
+    _mode2_finish_values,
+    _dm,
+    _sum,
+    _max,
+    _set_both_aiv,
+    _matrix_layout,
+    _signal_pipe,
+    _vector_layout,
+    _stats,
+    static_range,
+)
+
 
 @tla.jit
 def _mode2_write_output_half(
-    sync, bufs, out, lse, task, part, emit_lse: tla.Constexpr[bool], free_flag, ready_flag,
+    sync,
+    bufs,
+    out,
+    lse,
+    task,
+    part,
+    emit_lse: tla.Constexpr[bool],
+    free_flag,
+    ready_flag,
 ):
     rows = Q_ROWS // 2
     with tla.vector():
@@ -16,9 +39,18 @@ def _mode2_write_output_half(
         if part == 0:
             lock.lock(pipe=tla.arch.VECTOR)
         _mode2_finish_values(
-            bufs.ub_o, bufs.ub_o, bufs.ub_o16,
-            _dm(bufs, rows).ptr, _sum(bufs, rows).ptr, _max(bufs, rows).ptr,
-            bufs.ub_pv_stats, part, HEAD_DIM // 2, False, True, emit_lse,
+            bufs.ub_o,
+            bufs.ub_o,
+            bufs.ub_o16,
+            _dm(bufs, rows).ptr,
+            _sum(bufs, rows).ptr,
+            _max(bufs, rows).ptr,
+            bufs.ub_pv_stats,
+            part,
+            HEAD_DIM // 2,
+            False,
+            True,
+            emit_lse,
         )
         if part == 1:
             lock.unlock(pipe=tla.arch.VECTOR)

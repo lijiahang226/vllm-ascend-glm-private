@@ -697,8 +697,16 @@ class LoopKVCache(AscendMLAAttention):
             )
         elif not hisparse and getattr(metadata, "catlass_csa_batch", None) is not None:
             latent_output = try_catlass_csa(
-                q_latent, q_rope, main_cache, local_cache, first_indices, metadata,
-                local_metadata, self.window, impl.scale, quant_block_size,
+                q_latent,
+                q_rope,
+                main_cache,
+                local_cache,
+                first_indices,
+                metadata,
+                local_metadata,
+                self.window,
+                impl.scale,
+                quant_block_size,
             )
         if latent_output is None:
             fused = self._use_fused_attention(metadata, q_latent, q_rope)

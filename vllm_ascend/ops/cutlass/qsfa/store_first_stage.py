@@ -2,9 +2,19 @@
 # Distributed under the CANN Open Software License Agreement Version 2.0.
 # See LICENSE in this directory.
 """16-row BF16 staging for the long-query QSFA fixed pass. Replay stays on FP8."""
+
 import catlass.tla as tla
-from .qsfa_tile_ops import (KV_BLOCK, _matrix_tensor, _matrix_tile, _vector_tensor,
-    _k_slot_ptr, _single_query_insert_nz, _set_both_aiv, _wait_both_aiv, static_range)
+from .qsfa_tile_ops import (
+    KV_BLOCK,
+    _matrix_tensor,
+    _matrix_tile,
+    _vector_tensor,
+    _k_slot_ptr,
+    _single_query_insert_nz,
+    _set_both_aiv,
+    _wait_both_aiv,
+    static_range,
+)
 
 
 @tla.jit
@@ -25,44 +35,50 @@ def _read_decoded(raw, source, descriptors, lock):
             # Both operands move together. Each pair of live tokens can change order.
             if low >= 0 and high > low:
                 src = gm + low.to(tla.Int64) * tla.Int64(576)
-                tla.copy(_matrix_tensor(dest, 2, 576, 576, 1, layout),
-                         _matrix_tensor(src, 2, 576, (high-low).to(tla.Int64) * tla.Int64(576), 1, layout))
+                tla.copy(
+                    _matrix_tensor(dest, 2, 576, 576, 1, layout),
+                    _matrix_tensor(src, 2, 576, (high - low).to(tla.Int64) * tla.Int64(576), 1, layout),
+                )
             else:
                 if a >= 0:
-                    tla.copy(_matrix_tensor(dest, 1, 576, 576, 1, layout),
-                             _matrix_tensor(gm + a.to(tla.Int64) * tla.Int64(576), 1, 576, 576, 1, layout))
+                    tla.copy(
+                        _matrix_tensor(dest, 1, 576, 576, 1, layout),
+                        _matrix_tensor(gm + a.to(tla.Int64) * tla.Int64(576), 1, 576, 576, 1, layout),
+                    )
                 if b >= 0:
-                    tla.copy(_matrix_tensor(dest + 576, 1, 576, 576, 1, layout),
-                             _matrix_tensor(gm + b.to(tla.Int64) * tla.Int64(576), 1, 576, 576, 1, layout))
+                    tla.copy(
+                        _matrix_tensor(dest + 576, 1, 576, 576, 1, layout),
+                        _matrix_tensor(gm + b.to(tla.Int64) * tla.Int64(576), 1, 576, 576, 1, layout),
+                    )
     lock.unlock(pipe=tla.arch.MTE2)
 
 
 @tla.jit
 def _decoded_nz(raw, packed, desc):
     layout = tla.arch.RowMajor
-    values = _matrix_tensor(tla.recast_ptr(raw,dtype=tla.BFloat16),16,576,576,1,layout)
-    mask_words = _matrix_tensor(tla.recast_ptr(desc,dtype=tla.UInt16),16,2,2,1,layout)
-    out = _matrix_tensor(tla.recast_ptr(packed,dtype=tla.BFloat16),16,576*17,16,1,layout)
-    with tla.vec.func(mode='simd'):
+    values = _matrix_tensor(tla.recast_ptr(raw, dtype=tla.BFloat16), 16, 576, 576, 1, layout)
+    mask_words = _matrix_tensor(tla.recast_ptr(desc, dtype=tla.UInt16), 16, 2, 2, 1, layout)
+    out = _matrix_tensor(tla.recast_ptr(packed, dtype=tla.BFloat16), 16, 576 * 17, 16, 1, layout)
+    with tla.vec.func(mode="simd"):
         brc = tla.params.NormalLoadParams(load_dist=tla.params.LoadDist.DIST_BRC_B16)
         store = tla.params.BlockStoreParams(block_stride=17)
-        invalid = tla.full(-1,dtype=tla.Int16).bitcast(tla.UInt16)
-        zero = tla.full(0,dtype=tla.BFloat16)
-        mask, _ = tla.update_mask(64,dtype=tla.BFloat16)
+        invalid = tla.full(-1, dtype=tla.Int16).bitcast(tla.UInt16)
+        zero = tla.full(0, dtype=tla.BFloat16)
+        mask, _ = tla.update_mask(64, dtype=tla.BFloat16)
         for row in tla.range(16):
-            live = tla.cmp(_matrix_tile(mask_words,row,1,1,1).load(params=brc),invalid,mode='ne')
+            live = tla.cmp(_matrix_tile(mask_words, row, 1, 1, 1).load(params=brc), invalid, mode="ne")
             for group in static_range(4):
-                v = _matrix_tile(values,row,group*128,1,128).load()
-                _matrix_tile(out,row,group*128*17,1,128).store(tla.where(live,v,zero),params=store)
-            r = _matrix_tile(values,row,512,1,64).load()
-            _matrix_tile(out,row,512*17,1,64).store(tla.where(live,r,zero),params=store,mask=mask)
+                v = _matrix_tile(values, row, group * 128, 1, 128).load()
+                _matrix_tile(out, row, group * 128 * 17, 1, 128).store(tla.where(live, v, zero), params=store)
+            r = _matrix_tile(values, row, 512, 1, 64).load()
+            _matrix_tile(out, row, 512 * 17, 1, 64).store(tla.where(live, r, zero), params=store, mask=mask)
 
 
 @tla.jit
 def _front(kv, desc, left, right, lock_l, lock_r):
-    first = desc + tla.arch.sub_block_idx()*64
+    first = desc + tla.arch.sub_block_idx() * 64
     _read_decoded(left, kv.ptr, first, lock_l)
-    _read_decoded(right, kv.ptr, first+16, lock_r)
+    _read_decoded(right, kv.ptr, first + 16, lock_r)
 
 
 @tla.jit
@@ -77,7 +93,7 @@ def _decoded_prefetch(sync, kv, desc, banks, bank, locks, ahead: tla.Constexpr[b
 
 @tla.jit
 def _consume(sync, bufs, kv, desc, left, right, lock_l, lock_r, slot, ahead: tla.Constexpr[bool]):
-    start = tla.arch.sub_block_idx()*64
+    start = tla.arch.sub_block_idx() * 64
     target = tla.recast_ptr(_k_slot_ptr(bufs, slot, 576), dtype=tla.UInt16)
     if tla.const_expr(not ahead):
         _front(kv, desc, left, right, lock_l, lock_r)
@@ -85,8 +101,8 @@ def _consume(sync, bufs, kv, desc, left, right, lock_l, lock_r, slot, ahead: tla
         raw = left if chunk % 2 == 0 else right
         lock = lock_l if chunk % 2 == 0 else lock_r
         packed_lock = sync.m_dq_out0 if chunk % 2 == 0 else sync.m_o16
-        packed = tla.recast_ptr(bufs.ub_kv1 if chunk % 2 == 0 else bufs.ub_o16,dtype=tla.UInt16)
-        row = start + 16*chunk
+        packed = tla.recast_ptr(bufs.ub_kv1 if chunk % 2 == 0 else bufs.ub_o16, dtype=tla.UInt16)
+        row = start + 16 * chunk
         lock.lock(pipe=tla.arch.VECTOR)
         packed_lock.lock(pipe=tla.arch.VECTOR)
         _decoded_nz(raw, packed, desc + row)
@@ -95,7 +111,7 @@ def _consume(sync, bufs, kv, desc, left, right, lock_l, lock_r, slot, ahead: tla
         packed_lock.lock(pipe=tla.arch.MTE3)
         if chunk == 0:
             _wait_both_aiv(sync.kv_l1_free, tla.arch.MTE3)
-        _single_query_insert_nz(target + row*16, packed, 16, KV_BLOCK, 17, 576)
+        _single_query_insert_nz(target + row * 16, packed, 16, KV_BLOCK, 17, 576)
         packed_lock.unlock(pipe=tla.arch.MTE3)
         if chunk < 2:
             _read_decoded(raw, kv.ptr, desc + row + 32, lock)

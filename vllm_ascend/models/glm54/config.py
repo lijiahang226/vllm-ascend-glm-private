@@ -222,10 +222,9 @@ def validate_glm54_config(vllm_config):
         connector = getattr(transfer, "kv_connector", None)
         if connector not in ("MooncakePullConnector", "MooncakeConnectorV2"):
             raise ValueError("GLM-5.4 PD requires MooncakePullConnector or MooncakeConnectorV2")
-        if (
-            getattr(getattr(vllm_config, "attention_config", None), "indexer_kv_dtype", None) == "mxfp8"
-            and not supports_glm54_fp8_pd(vllm_config)
-        ):
+        if getattr(
+            getattr(vllm_config, "attention_config", None), "indexer_kv_dtype", None
+        ) == "mxfp8" and not supports_glm54_fp8_pd(vllm_config):
             raise ValueError(
                 "FP8 KV with an MXFP8 indexer requires "
                 "V2 Mooncake layerwise push, TP1/PP1/DCP1, block size 128, and PCP8 producer / PCP1 consumer."

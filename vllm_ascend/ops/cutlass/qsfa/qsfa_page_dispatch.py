@@ -2,6 +2,7 @@
 # Distributed under the CANN Open Software License Agreement Version 2.0.
 # See LICENSE in this directory.
 """QSFA model entry with direct or windowed lookup and batched translation."""
+
 from . import qsfa_group_dispatch as baseline
 from . import qsfa_s2_direct_kernel as direct
 from . import qsfa_s2_window_kernel as windowed
@@ -12,7 +13,7 @@ _MODE2_SINGLE_LAUNCH_ROWS = baseline._MODE2_SINGLE_LAUNCH_ROWS
 
 
 def run(q, quant_mode, *args, **kwargs):
-    table = kwargs.get('ori_block_table', args[4] if len(args) > 4 else None)
+    table = kwargs.get("ori_block_table", args[4] if len(args) > 4 else None)
     if table is not None and table.ndim == 2:
         width = table.shape[1]
         rows = q.shape[0]
