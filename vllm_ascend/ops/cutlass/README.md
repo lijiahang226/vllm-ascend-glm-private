@@ -37,3 +37,15 @@ and uses a sink-free softmax.
 Warm the operator for the target shape before capture. Use one fixed input
 shape per graph. With `npugraph_ex` and `clone_input=False`, keep the original
 input buffers and update their contents in place before replay.
+
+## QSMLA CSA in a compiled model
+
+Import `attention` from `vllm_ascend.ops.cutlass.qsmla_csa_model_graph`.
+Pass the BF16 queries, packed ORI and CMP pools, separate INT32 page tables,
+CMP TopK indices, and the two INT32 sequence length tensors, in that order.
+Use equal query spans, 128-token pages, and at most 8,192 columns per page
+table. The returned BF16 output has shape `[T, 64, 512]`. Pass `lse=True` to also
+receive FP32 log-sum-exp values of shape `[1, T, 64]`.
+
+For capture and replay, use the fixed-shape buffer rules above. Each replay
+reads both banks' current sequence lengths and page tables from those buffers.
