@@ -5,6 +5,8 @@ from __future__ import annotations
 import catlass.tla as tla
 import torch
 
+from vllm_ascend.ops.cutlass.compiler import compile_with_cache_lock
+
 from .kernels.ld_merge import choose_parts_per_round
 from .kernels.main import FUSED, HAS_GRID_SYNC, INIT, MERGE, SCORE, TOPK, qli_v2_single_main, single_arena_bytes
 from .kernels.metadata import (
@@ -279,7 +281,7 @@ def quant_lightning_indexer_v2_single(
         # ordering supplies the same global memory visibility between phases.
         phases = (FUSED,) if HAS_GRID_SYNC else ((INIT, SCORE, MERGE) if local_topk else (INIT, SCORE, TOPK, MERGE))
         artifacts = tuple(
-            tla.compile(
+            compile_with_cache_lock(
                 qli_v2_single_main,
                 *views,
                 total_q,

@@ -32,6 +32,8 @@ from __future__ import annotations
 
 import catlass.tla as tla
 
+from vllm_ascend.ops.cutlass.compiler import compile_with_cache_lock
+
 CHUNK = 128
 N_BINS = 256
 SIMT_THREADS = 256
@@ -304,7 +306,7 @@ def compile_qli_v2_ld_merge_slots(
         parts_per_round = choose_parts_per_round(topk)
     parts_per_round = int(parts_per_round)
     _validate(rows, topk, max_parts, parts_per_round)
-    artifact = tla.compile(
+    artifact = compile_with_cache_lock(
         qli_v2_ld_merge_slots,
         partial_idx_t,
         partial_bits_t,

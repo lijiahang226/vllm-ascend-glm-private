@@ -79,6 +79,8 @@ from __future__ import annotations
 
 import catlass.tla as tla
 
+from vllm_ascend.ops.cutlass.compiler import compile_with_cache_lock
+
 from .topk_sizing import (
     DEFAULT_TRUNK,
     MAX_TOPK,
@@ -1349,7 +1351,7 @@ def compile_qli_v2_local_topk_seg(
     _require_dtype(part_idx_t, ("i64",), "part_idx")
     _require_dtype(part_bits_t, ("u16",), "part_bits")
 
-    artifact = tla.compile(
+    artifact = compile_with_cache_lock(
         qli_v2_local_topk_seg,
         scores_t,
         seg_valid_t,
