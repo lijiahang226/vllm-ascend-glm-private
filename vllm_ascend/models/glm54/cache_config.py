@@ -4,7 +4,13 @@ from collections import defaultdict
 from dataclasses import dataclass, field, replace
 
 from vllm.model_executor.models.utils import extract_layer_index
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroupSpec, KVCacheTensor, UniformTypeKVCacheSpecs
+from vllm.v1.kv_cache_interface import (
+    KVCacheConfig,
+    KVCacheGroupRole,
+    KVCacheGroupSpec,
+    KVCacheTensor,
+    UniformTypeKVCacheSpecs,
+)
 
 from vllm_ascend.core.kv_cache_interface import (
     AscendMLAAttentionSpec,
@@ -19,6 +25,12 @@ class Glm54WindowCacheSpec(AscendSlidingWindowMLASpec):
     uses_packed_sfa_main_cache: bool = False
     source_layer_index: int | None = field(default=None, compare=False)
 
+    @classmethod
+    def merge(cls, specs: list["Glm54WindowCacheSpec"]) -> "Glm54WindowCacheSpec":
+        packed = specs[0].uses_packed_sfa_main_cache
+        assert all(spec.uses_packed_sfa_main_cache == packed for spec in specs)
+        return replace(super().merge(specs), uses_packed_sfa_main_cache=packed)
+
 
 def is_glm54_model(config):
     model = getattr(config, "model_config", None)
@@ -29,6 +41,9 @@ def is_glm54_model(config):
 
 
 def is_glm54_cache_groups(groups):
+    """Identify the native GLM-5.4 layout, whose windows can alias MLA slots."""
+    if any(group.role is KVCacheGroupRole.HISPARSE_INDEXER for group in groups):
+        return False
     return any(
         isinstance(spec, Glm54WindowCacheSpec)
         for group in groups

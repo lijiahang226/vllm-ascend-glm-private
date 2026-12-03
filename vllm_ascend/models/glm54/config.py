@@ -186,7 +186,7 @@ def validate_glm54_config(vllm_config):
     hisparse = getattr(getattr(vllm_config, "attention_config", None), "hisparse_config", None)
     transfer = vllm_config.kv_transfer_config
     if hisparse is not None:
-        if transfer is not None and getattr(transfer, "kv_connector", None) != "HiSparseConnector":
+        if transfer is not None and not transfer.has_connector("HiSparseConnector"):
             raise ValueError("GLM-5.4 supports only local HiSparse KV transfer")
         if cache_dtype not in ("int8", "fp8"):
             raise ValueError("GLM-5.4 HiSparse requires packed C8 KV")

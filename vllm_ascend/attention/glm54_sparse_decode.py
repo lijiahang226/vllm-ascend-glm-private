@@ -134,20 +134,50 @@ def _is_eager_npu(query: torch.Tensor) -> bool:
     )
 
 
+def qsfa_enabled(metadata):
+    return (
+        getattr(metadata, "use_tilelang_qsfa", False) is True
+        or getattr(metadata, "catlass_qsfa_query_offsets", None) is not None
+    )
+
+
+def _compact_qsfa_pages(slots, offsets, width):
+    tables = []
+    indices = torch.empty_like(slots)
+    for start, end in zip(offsets, offsets[1:]):
+        rows = slots[start:end]
+        pages = rows // PAGE_SIZE
+        # Padding must not consume a page-table column at the page-table width limit.
+        pages = torch.where(rows >= 0, pages, pages.max().clamp_min(0))
+        table, columns = torch.unique(pages, return_inverse=True)
+        if table.numel() > width:
+            return None
+        tables.append(table)
+        indices[start:end] = torch.where(rows >= 0, columns.int() * PAGE_SIZE + rows % PAGE_SIZE, -1)
+    return indices, torch.nn.utils.rnn.pad_sequence(tables, batch_first=True)
+
+
 def try_qsfa(
     q_latent: torch.Tensor,
     q_rope: torch.Tensor | None,
     cache: torch.Tensor,
     indices: torch.Tensor,
-    table: torch.Tensor,
+    table: torch.Tensor | None,
     lengths: torch.Tensor,
     scale: float,
-    *,
-    use_tilelang: bool,
-    query_start_loc: torch.Tensor | None = None,
-    catlass_query_offsets: tuple[int, ...] | None = None,
+    metadata,
 ) -> torch.Tensor | None:
-    batch = table.shape[0]
+    physical = table is None
+    catlass_query_offsets = getattr(metadata, "catlass_qsfa_query_offsets", None)
+    use_tilelang = getattr(metadata, "use_tilelang_qsfa", False) is True
+    query_start_loc = metadata.query_start_loc
+    if physical:
+        if query_start_loc is None or cache.shape[0] == 0:
+            return None
+        batch = query_start_loc.numel() - 1
+        lengths = lengths.expand(batch)
+    else:
+        batch = table.shape[0]
     rows = q_latent.shape[0]
     if (
         q_latent.shape != (rows, 64, 512)
@@ -160,13 +190,13 @@ def try_qsfa(
         or cache.shape[1:] != (PAGE_SIZE, 1, 656)
         or cache.dtype != torch.float8_e4m3fn
         or not cache.is_contiguous()
-        or table.dtype != torch.int32
+        or (table is not None and table.dtype != torch.int32)
         or lengths.shape != (batch,)
         or lengths.dtype != torch.int32
         or not _is_npu(q_latent)
     ):
         return None
-    if (
+    catlass = (
         catlass_query_offsets is not None
         and len(catlass_query_offsets) == batch + 1
         and catlass_query_offsets[-1] == rows
@@ -174,7 +204,28 @@ def try_qsfa(
         and query_start_loc.shape == (batch + 1,)
         and query_start_loc.dtype == torch.int32
         and query_start_loc.device == q_latent.device
+    )
+    if not catlass and (
+        not use_tilelang or not _is_eager_npu(q_latent) or rows != batch * QSFA_QUERY_TOKENS or scale != QSFA_SCALE
     ):
+        return None
+    if physical:
+        width = CATLASS_QSFA_TABLE_WIDTH if catlass else QSFA_TABLE_WIDTH
+        if cache.shape[0] <= width:
+            table = torch.arange(cache.shape[0], dtype=torch.int32, device=cache.device).expand(batch, -1)
+        else:
+            # The referenced page count can change on every replay.
+            if not _is_eager_npu(q_latent):
+                return None
+            offsets = catlass_query_offsets if catlass else range(0, rows + 1, QSFA_QUERY_TOKENS)
+            compact = _compact_qsfa_pages(indices, offsets, width)
+            if compact is None:
+                return None
+            indices, table = compact
+        if not catlass:
+            # Resolver slots are causal already. Keep every slot and TopK column visible to all six queries.
+            lengths = indices.new_full((batch,), max(table.shape[1] * PAGE_SIZE, TOPK) + QSFA_QUERY_TOKENS - 1)
+    if catlass:
         from vllm_ascend.ops.cutlass.mixed_quant_sparse_flash_mla_quant_mode2 import run
 
         output, _ = run(
@@ -186,14 +237,12 @@ def try_qsfa(
             cu_seqlens_q=query_start_loc.contiguous(),
             seqused_ori_kv=lengths.contiguous(),
             softmax_scale=scale,
-            ori_mask_mode=3,
+            ori_mask_mode=0 if physical else 3,
             layout_q="TND",
             layout_kv="PA_BSND",
             query_offsets_cpu=catlass_query_offsets,
         )
         return output
-    if not use_tilelang or not _is_eager_npu(q_latent) or rows != batch * QSFA_QUERY_TOKENS or scale != QSFA_SCALE:
-        return None
     query = torch.cat((q_latent, q_rope), dim=-1)
     table = table[:, :QSFA_TABLE_WIDTH]
     if table.shape[1] < QSFA_TABLE_WIDTH:

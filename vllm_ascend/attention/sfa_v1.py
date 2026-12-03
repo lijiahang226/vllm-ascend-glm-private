@@ -38,6 +38,7 @@ from vllm_ascend.attention.glm54_sparse_decode import (
     QSFA_QUERY_TOKENS,
     get_catlass_qsfa_query_offsets,
     is_uniform_decode,
+    qsfa_enabled,
     qsfa_fits_page_table,
     supports_glm54_sparse_decode,
     try_qsfa,
@@ -2116,9 +2117,7 @@ class AscendSFAImpl(MLAAttentionImpl):
             # Present packed NoPE cache with the logical page size used by its metadata.
             cache = kv_cache[0]
             kv_cache = (cache.view(-1, attn_metadata.block_size, *cache.shape[2:]), *kv_cache[1:])
-        use_tilelang = getattr(attn_metadata, "use_tilelang_qsfa", False) is True
-        catlass_query_offsets = getattr(attn_metadata, "catlass_qsfa_query_offsets", None)
-        if block_table is None and (use_tilelang or catlass_query_offsets is not None):
+        if block_table is None and qsfa_enabled(attn_metadata):
             output = try_qsfa(
                 ql_nope,
                 q_pe,
@@ -2127,9 +2126,7 @@ class AscendSFAImpl(MLAAttentionImpl):
                 attn_metadata.block_table,
                 actual_seq_lengths_key,
                 self.scale,
-                use_tilelang=use_tilelang,
-                query_start_loc=attn_metadata.query_start_loc,
-                catlass_query_offsets=catlass_query_offsets,
+                attn_metadata,
             )
             if output is not None:
                 return output
