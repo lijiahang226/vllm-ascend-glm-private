@@ -185,7 +185,9 @@ def _hisparse_two_bank_batches(impl, q_latent, q_rope, logical, metadata, window
     query_positions = metadata.positions[:num_tokens] if metadata.uses_pcp_sharded_layout else None
     window_bank = (window_cache.unsqueeze(2),)
 
-    def prepare(history, indices, tokens, requests, history_table=None, *, indices_are_mapped=False):
+    def prepare(
+        history, indices, tokens, requests, history_table=None, *, indices_are_mapped=False, request_indices=None
+    ):
         local_table = window_table[requests]
         starts = metadata.query_start_loc[requests.start : requests.stop + 1]
         lengths = metadata.seq_lens[requests]
@@ -202,7 +204,15 @@ def _hisparse_two_bank_batches(impl, q_latent, q_rope, logical, metadata, window
                 else None
             )
             indices, history_table, local_table, starts, lengths = physical_slot_tables(
-                indices, local_table, starts, lengths, positions, page_size, window, step_cache=cache
+                indices,
+                local_table,
+                starts,
+                lengths,
+                positions,
+                page_size,
+                window,
+                step_cache=cache,
+                request_indices=request_indices,
             )
             positions = None
         else:
@@ -225,6 +235,7 @@ def _hisparse_two_bank_batches(impl, q_latent, q_rope, logical, metadata, window
             slice(0, num_decode),
             slice(0, num_decodes),
             indices_are_mapped=impl.hisparse_cache.runtime.cache_ops.attention_capacity > 0,
+            request_indices=metadata.req_id_per_token[:num_decode],
         )
     if num_decode < num_tokens:
         indices = logical[num_decode:]

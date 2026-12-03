@@ -256,6 +256,7 @@ def test_hisparse_tilelang_decode_reuses_physical_history(monkeypatch, indices_a
     metadata = SimpleNamespace(
         num_decode_tokens=2,
         num_decodes=1,
+        req_id_per_token=torch.zeros(2, dtype=torch.int32),
         uses_pcp_sharded_layout=True,
         positions=torch.tensor([3, 0]),
         query_start_loc=torch.tensor([0, 1]),
@@ -266,6 +267,7 @@ def test_hisparse_tilelang_decode_reuses_physical_history(monkeypatch, indices_a
     impl.hisparse_cache.runtime.cache_ops.attention_capacity = int(indices_are_mapped)
     impl.sfa_qsfa_tile_size = 128
     impl.scale = 0.0625
+    monkeypatch.setattr(torch, "searchsorted", Mock(side_effect=AssertionError("unexpected decode lookup")))
     fused = Mock(return_value=query)
     monkeypatch.setattr(tilelang_module, "two_bank_mla_tilelang", fused)
 
@@ -362,6 +364,7 @@ def test_hisparse_graph_masks_window_rows_using_live_query_end(attention_update,
     metadata = SimpleNamespace(
         num_decodes=2,
         num_decode_tokens=2,
+        req_id_per_token=torch.tensor([0, 1], dtype=torch.int32),
         uses_pcp_sharded_layout=uses_pcp_sharded_layout,
         positions=torch.tensor([0, 128]),
         query_start_loc=torch.tensor([0, 1, 2]),

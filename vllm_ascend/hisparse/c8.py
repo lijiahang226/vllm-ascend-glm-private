@@ -29,7 +29,9 @@ def scaled_window_table(table, stride, step_cache):
     return step_cache[key][1]
 
 
-def physical_slot_tables(slots, window_table, starts, lengths, positions, block, window, *, step_cache=None):
+def physical_slot_tables(
+    slots, window_table, starts, lengths, positions, block, window, *, step_cache=None, request_indices=None
+):
     slots = slots.squeeze(1) if slots.ndim == 3 else slots
     tokens, topk = slots.shape
     device = slots.device
@@ -52,7 +54,7 @@ def physical_slot_tables(slots, window_table, starts, lengths, positions, block,
     columns = fixed_range(last + 1, torch.int64)
     # Invalid entries are masked by the physical page table.
     indices = ids.expand(tokens, -1)
-    inputs = (window_table, starts, lengths, positions)
+    inputs = (window_table, starts, lengths, positions, request_indices)
     if step_cache is not None:
         # Slices made by different layers can reference the exact same live layout.
         key = (
@@ -64,7 +66,9 @@ def physical_slot_tables(slots, window_table, starts, lengths, positions, block,
             return indices, slots if topk else pages[:, :1], pages, virtual_starts, virtual_lengths
     # A mixed batch can pass a slice of the original (absolute) query offsets.
     row = virtual_starts[:-1] + starts[0]
-    req = torch.searchsorted(starts[1:].contiguous(), row, right=True).clamp_max(lengths.numel() - 1)
+    req = request_indices
+    if req is None:
+        req = torch.searchsorted(starts[1:].contiguous(), row, right=True).clamp_max(lengths.numel() - 1)
     pos = lengths[req] - starts[req + 1] + row.long() if positions is None else positions
     live = (row < starts[-1]) & (lengths[req] > 0) & (pos >= 0)
 
