@@ -1018,6 +1018,7 @@ class AscendConfig:
             raise ValueError("CATLASS QLI requires attention_config.indexer_kv_dtype='mxfp8'.")
         if indexer_mxfp8:
             from vllm_ascend.attention.glm54_sparse_decode import supports_glm54_sparse_decode
+            from vllm_ascend.models.glm54.config import supports_glm54_fp8_pd
 
             hf_config = vc.model_config.hf_text_config
             if (
@@ -1025,11 +1026,11 @@ class AscendConfig:
                 or not supports_glm54_sparse_decode(vc, allow_pcp=True)
                 or getattr(hf_config, "index_n_heads", None) != 32
                 or getattr(hf_config, "index_head_dim", None) != 128
-                or getattr(vc, "kv_transfer_config", None) is not None
+                or (getattr(vc, "kv_transfer_config", None) is not None and not supports_glm54_fp8_pd(vc))
             ):
                 raise ValueError(
-                    "MXFP8 QLI requires colocated GLM-5.4 on Ascend 950 "
-                    "with TP1, DCP1, 32 indexer heads and head dim 128."
+                    "MXFP8 QLI requires GLM-5.4 on Ascend 950 with TP1, DCP1, 32 indexer heads "
+                    "and head dim 128. PD requires FP8 KV with V2 Mooncake layerwise push."
                 )
         quant_config = getattr(vc, "quant_config", None)
         (
