@@ -281,7 +281,7 @@ def test_hisparse_tilelang_decode_reuses_physical_history(monkeypatch, indices_a
     assert window_view.data_ptr() == window.data_ptr()
     assert window_view.stride(0) == window.stride(0)
     torch.testing.assert_close(fused.call_args.args[5], physical)
-    torch.testing.assert_close(rows < 0, physical < 0)
+    torch.testing.assert_close(rows, (torch.arange(rows.shape[-1], dtype=rows.dtype) * 128).expand_as(rows))
     assert fused.call_args.args[7][-1] == 0 and fused.call_args.kwargs["query_positions"] is None
     if indices_are_mapped:
         with pytest.raises(ValueError, match="requires an Ascend 950 NPU"):
@@ -1012,7 +1012,7 @@ def test_physical_slots_match_original_kernel_addressing(explicit_positions):
     assert lens[-1] == 0
     for row, real_pos in enumerate((0, 1, 9 if explicit_positions else 10)):
         pos = lens[row].item() - 1
-        valid = (idx[row] >= 0) & (idx[row] <= pos)
+        valid = (idx[row] <= pos) & (history[row, idx[row].long() // block] >= 0)
         torch.testing.assert_close(valid, slots[row] >= 0)
         selected = idx[row, valid].long()
         got = bank[history[row, selected // block].long(), selected % block]
@@ -1048,7 +1048,7 @@ def test_physical_window_cache_lifetime(monkeypatch):
     other_slots = torch.tensor([[-1, 9]], dtype=torch.int32)
     second = build(other_slots, table[:], step)
     assert second[2] is first[2] and second[4] is first[4]
-    assert second[1] is other_slots and second[0].tolist() == [[-1, 4]]
+    assert second[1] is other_slots and second[0].data_ptr() == first[0].data_ptr()
     assert search.call_count == 1
     assert build(slots, table.clone(), step)[2] is not first[2]
     table.fill_(6)

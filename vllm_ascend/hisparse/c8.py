@@ -50,7 +50,8 @@ def physical_slot_tables(slots, window_table, starts, lengths, positions, block,
     virtual_starts = fixed_range(tokens + 1, starts.dtype)
     ids = fixed_range(topk, slots.dtype, block)
     columns = fixed_range(last + 1, torch.int64)
-    indices = torch.where(slots >= 0, ids, -1)
+    # Invalid entries are masked by the physical page table.
+    indices = ids.expand(tokens, -1)
     inputs = (window_table, starts, lengths, positions)
     if step_cache is not None:
         # Slices made by different layers can reference the exact same live layout.
