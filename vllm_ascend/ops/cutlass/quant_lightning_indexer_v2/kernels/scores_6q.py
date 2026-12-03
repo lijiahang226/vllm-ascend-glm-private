@@ -30,6 +30,8 @@ from __future__ import annotations
 import catlass.tla as tla
 import torch
 
+from vllm_ascend.ops.cutlass.compiler import compile_with_cache_lock
+
 MX_SCALE_GROUP_NUM = 32
 # Strict LI task rows address 256-token S2 tiles (the
 # ``quant_lightning_indexer_v2_metadata_li_ld`` ABI).  A kernel with a smaller
@@ -1857,7 +1859,7 @@ def compile_qli_v2_scores_6q128(
         layout_k=layout_k,
         page_size=page_size,
     )
-    return tla.compile(
+    return compile_with_cache_lock(
         qli_v2_scores_6q128,
         *views,
         layout_k,
@@ -2039,7 +2041,7 @@ def compile_qli_v2_scores_6q256(
         layout_k=layout_k,
         page_size=page_size,
     )
-    return tla.compile(
+    return compile_with_cache_lock(
         qli_v2_scores_6q256,
         *views,
         layout_k,

@@ -7,6 +7,8 @@ from dataclasses import dataclass
 import catlass.tla as tla
 import torch
 
+from vllm_ascend.ops.cutlass.compiler import compile_with_cache_lock
+
 METADATA_ELEMENTS = 1024
 METADATA_FIELDS = 8
 LI_RECORD_START = 0
@@ -1117,7 +1119,7 @@ def prepare_qli_v2_metadata_li_ld(
     cache = _LI_LD_PLAN_CACHE if plan_cache is None else plan_cache
     plan = cache.get(key)
     if plan is None:
-        plan = tla.compile(
+        plan = compile_with_cache_lock(
             qli_v2_metadata_li_ld,
             *views,
             *constexpr,
@@ -2048,7 +2050,7 @@ def prepare_qli_v2_strict_plan(
     cache = _STRICT_PLAN_CACHE if plan_cache is None else plan_cache
     artifact = cache.get(key)
     if artifact is None:
-        artifact = tla.compile(
+        artifact = compile_with_cache_lock(
             qli_v2_strict_plan,
             *views,
             *constexpr,
@@ -3468,7 +3470,7 @@ def _metadata_cached_artifact(plan, views, constexpr, plan_cache):
     cache = _METADATA_PLAN_CACHE if plan_cache is None else plan_cache
     artifact = cache.get(key)
     if artifact is None:
-        artifact = tla.compile(
+        artifact = compile_with_cache_lock(
             qli_v2_metadata_plan,
             *views,
             *constexpr,

@@ -51,6 +51,8 @@ from __future__ import annotations
 
 import catlass.tla as tla
 
+from vllm_ascend.ops.cutlass.compiler import compile_with_cache_lock
+
 from .topk_select import PAR_H, _hw_radix_select, _par_select
 from .topk_sizing import MAX_TOPK, UB_LIMIT_BYTES
 
@@ -1252,7 +1254,7 @@ def compile_qli_v2_single_topk(
     _require_dtype(out_idx32_t, ("i32",), "out_idx32")
     _require_dtype(part_idx_t, ("i32",), "part_idx")
     _require_dtype(part_bits_t, ("u16",), "part_bits")
-    artifact = tla.compile(
+    artifact = compile_with_cache_lock(
         qli_v2_single_topk,
         keys_t,
         seg_valid_t,
@@ -1318,7 +1320,7 @@ def compile_qli_v2_single_ld(
     _require_dtype(offsets_t, ("i32",), "offsets")
     _require_dtype(out_idx32_t, ("i32",), "out_idx32")
     row_stride = _coprime_row_stride(rows)
-    artifact = tla.compile(
+    artifact = compile_with_cache_lock(
         qli_v2_single_ld,
         part_idx_t,
         part_bits_t,

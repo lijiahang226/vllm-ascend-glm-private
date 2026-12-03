@@ -11,6 +11,8 @@ import torch
 import torch_npu
 from catlass.tla.runtime import from_dlpack
 
+from vllm_ascend.ops.cutlass.compiler import compile_with_cache_lock
+
 _SUPPORTED = version("ascend-catlass-dsl") == "2.2.1"
 
 
@@ -56,7 +58,7 @@ def launch_args(cache, key, kernel, tensors, scalars, constants, arch, limit=Non
 
     typed = tuple(map(typed_binding, tensors))
     args = typed + scalars
-    executor = tla.compile(kernel, *args, *constants, options=arch)
+    executor = compile_with_cache_lock(kernel, *args, *constants, options=arch)
     # Check the installed layout at every new specialization before enabling it.
     fast = _SUPPORTED and all(
         callable(getattr(binding, "build_memref_launch_fields", None))

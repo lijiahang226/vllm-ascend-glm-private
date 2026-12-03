@@ -39,6 +39,8 @@ from __future__ import annotations
 
 import catlass.tla as tla
 
+from vllm_ascend.ops.cutlass.compiler import compile_with_cache_lock
+
 from .scores_6q import (
     STRICT_S2_TILE_TOKENS,
     _as_uint8,
@@ -1595,7 +1597,7 @@ def compile_qli_v2_s1_6q256_arena(
         quant_mode=quant_mode,
     )
     data_stride = 128 if int(quant_mode) == 3 else 64
-    return tla.compile(
+    return compile_with_cache_lock(
         qli_v2_s1_6q256_arena_kernel,
         *views,
         layout_k,
