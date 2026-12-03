@@ -9,6 +9,7 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.forward_context import get_forward_context
 
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
+from vllm_ascend.attention.utils import has_requests_to_run_as_prefill
 from vllm_ascend.device.device_config import is_950
 
 if TYPE_CHECKING:
@@ -60,6 +61,15 @@ def is_unpadded_causal_decode(metadata: "AscendCommonAttentionMetadata") -> bool
         and metadata.causal is True
         and metadata.num_input_tokens == metadata.num_actual_tokens
         and (metadata.is_prefilling is None or not metadata.is_prefilling[:batch].any())
+    )
+
+
+def is_unpadded_pcp_decode(metadata: "AscendCommonAttentionMetadata") -> bool:
+    # A rank may see only decode queries while another rank is doing prefill.
+    # The decode kernels require request-local queries ending at the live KV length.
+    context = getattr(metadata, "pcp_context", None)
+    return is_unpadded_causal_decode(metadata) and (
+        context is None or not has_requests_to_run_as_prefill(context.global_batch)
     )
 
 

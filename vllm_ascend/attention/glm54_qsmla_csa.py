@@ -16,6 +16,7 @@ from vllm_ascend.attention.glm54_sparse_decode import (
     _is_eager_npu,
     _is_npu,
     get_catlass_qsfa_query_offsets,
+    is_unpadded_pcp_decode,
     pack_catlass_query,
 )
 from vllm_ascend.attention.utils import SFA_QSFA_TILE_SIZE
@@ -38,13 +39,16 @@ class CatlassCsaBatch:
 
 
 def get_catlass_csa_batch(
-    metadata: "AscendCommonAttentionMetadata", table_width: int, *, speculative: bool
+    metadata: "AscendCommonAttentionMetadata", table_width: int, *, speculative: bool, pcp: bool = False
 ) -> CatlassCsaBatch | None:
     # The normal scheduler lengths are exact without speculative rejection.
     # Speculative batches need the runner's rejection-corrected CPU snapshot.
     if (
         not 1 <= table_width <= CSA_MAX_TABLE_WIDTH
         or not metadata.causal
+        # During PCP prefill the local queries can include disjoint chunks.
+        # The CSA resolver interprets each query span as a contiguous suffix.
+        or (pcp and not is_unpadded_pcp_decode(metadata))
         or metadata.num_reqs == 0
         or metadata.num_actual_tokens != metadata.num_input_tokens
         or metadata.seq_lens_cpu is None
@@ -69,8 +73,10 @@ def get_catlass_csa_batch(
     return CatlassCsaBatch(offsets, lengths)
 
 
-def get_catlass_csa_decode_batch(metadata: "AscendCommonAttentionMetadata", table_width: int) -> CatlassCsaBatch | None:
-    if not 1 <= table_width <= CSA_MAX_TABLE_WIDTH:
+def get_catlass_csa_decode_batch(
+    metadata: "AscendCommonAttentionMetadata", table_width: int, *, pcp: bool = False
+) -> CatlassCsaBatch | None:
+    if not 1 <= table_width <= CSA_MAX_TABLE_WIDTH or (pcp and not is_unpadded_pcp_decode(metadata)):
         return None
     offsets = get_catlass_qsfa_query_offsets(metadata, table_width)
     if offsets is None or any(end - start != offsets[1] for start, end in zip(offsets, offsets[1:])):

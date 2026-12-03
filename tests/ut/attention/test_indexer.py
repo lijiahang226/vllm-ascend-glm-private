@@ -445,17 +445,25 @@ def test_sfa_indexer_metadata_builder_builds_pcp_dcp_slots(
     [(0, 4, True, False), (1, 4, True, False), (1, 4, True, True), (4, 3, False, False)],
     ids=["prefill", "mixed", "sharded-decode", "replicated-draft-padding"],
 )
-def test_c4_pcp_gather_preserves_packed_bytes(monkeypatch, decode_tokens, actual_tokens, sharded_layout, shard_decode):
+@pytest.mark.parametrize("mxfp8", [False, True], ids=["mxfp4", "mxfp8"])
+def test_mx_pcp_gather_preserves_packed_bytes(
+    monkeypatch, decode_tokens, actual_tokens, sharded_layout, shard_decode, mxfp8
+):
     indexer = AscendSFAIndexerBackend.__new__(AscendSFAIndexerBackend)
     indexer.use_pcp = True
-    indexer.enable_sparse_li_c4 = True
+    indexer.enable_sparse_li_c4 = not mxfp8
+    indexer.enable_sparse_li_mxfp8 = mxfp8
     indexer._is_pcp_decode_sharded = shard_decode
     # The CPU surrogate retains packed FP4's one-byte storage; the NPU test
     # additionally checks the real dynamic MX quantization output.
-    key = torch.arange(256, dtype=torch.uint8).reshape(4, 64)
+    key_bytes = torch.arange(128, dtype=torch.uint8).repeat(4 if mxfp8 else 2).reshape(4, -1)
+    if mxfp8:
+        key_bytes[-1, -1] = 255
+    key = key_bytes.view(torch.float8_e4m3fn) if mxfp8 else key_bytes
     scale_bytes = torch.tensor([0, 1, 127, 255] * 4, dtype=torch.uint8).reshape(4, 2, 2)
     scale = scale_bytes.view(torch.float8_e8m0fnu)
-    slots = torch.arange(8 if sharded_layout else 4)
+    world_size = 8 if mxfp8 else 2
+    slots = torch.arange(4 * world_size if sharded_layout else 4)
     metadata = SimpleNamespace(
         slot_mapping=slots,
         num_decode_tokens=decode_tokens,
@@ -466,20 +474,24 @@ def test_c4_pcp_gather_preserves_packed_bytes(monkeypatch, decode_tokens, actual
     def all_gather(tensor, dim):
         assert tensor.dtype == torch.uint8
         assert dim == 0
-        return torch.cat((tensor, tensor.bitwise_xor(128)), dim=0)
+        return torch.cat([tensor.bitwise_xor(rank * 16) for rank in range(world_size)], dim=0)
 
     gather = Mock(side_effect=all_gather)
-    monkeypatch.setattr(pcp, "get_pcp_group", lambda: SimpleNamespace(world_size=2, all_gather=gather))
+    monkeypatch.setattr(pcp, "get_pcp_group", lambda: SimpleNamespace(world_size=world_size, all_gather=gather))
     actual_key, actual_scale, actual_slots = indexer._gather_cache_inputs(key, scale, metadata)
     replicated = 0 if shard_decode else decode_tokens
     if sharded_layout:
-        expected_key = torch.cat((key, key[replicated:].bitwise_xor(128)))
-        expected_scale = torch.cat((scale_bytes, scale_bytes[replicated:].bitwise_xor(128)))
-        expected_slots = torch.cat((slots[:4], slots[4 + replicated :]))
+        expected_key = torch.cat(
+            [key_bytes] + [key_bytes[replicated:].bitwise_xor(rank * 16) for rank in range(1, world_size)]
+        )
+        expected_scale = torch.cat(
+            [scale_bytes] + [scale_bytes[replicated:].bitwise_xor(rank * 16) for rank in range(1, world_size)]
+        )
+        expected_slots = torch.cat((slots[:4], slots.view(world_size, 4)[1:, replicated:].flatten()))
         assert gather.call_count == 2
     else:
         expected_key, expected_scale, expected_slots = (
-            key[:actual_tokens],
+            key_bytes[:actual_tokens],
             scale_bytes[:actual_tokens],
             slots[:actual_tokens],
         )

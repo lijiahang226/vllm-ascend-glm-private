@@ -1023,14 +1023,14 @@ class AscendConfig:
             hf_config = vc.model_config.hf_text_config
             if (
                 not use_sparse
-                or not supports_glm54_sparse_decode(vc)
+                or not supports_glm54_sparse_decode(vc, allow_pcp=True)
                 or getattr(hf_config, "index_n_heads", None) != 32
                 or getattr(hf_config, "index_head_dim", None) != 128
                 or getattr(vc, "kv_transfer_config", None) is not None
             ):
                 raise ValueError(
                     "MXFP8 QLI requires colocated GLM-5.4 on Ascend 950 "
-                    "with TP1, PCP1, DCP1, 32 indexer heads and head dim 128."
+                    "with TP1, DCP1, 32 indexer heads and head dim 128."
                 )
         quant_config = getattr(vc, "quant_config", None)
         (
