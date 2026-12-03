@@ -17,6 +17,108 @@ def require_950():
     torch.npu.set_device(0)
 
 
+@pytest.mark.parametrize(
+    "capacity,heads,dim,page_size",
+    [(16384, 32, 128, 128), (49152, 32, 128, 128), (262144, 32, 128, 128), (16384, 8, 64, 64)],
+)
+@torch.inference_mode()
+def test_graph_replay_updates_metadata_and_preserves_captured_buffers(monkeypatch, capacity, heads, dim, page_size):
+    """Capture two buckets through the production wrapper, then alternate replay."""
+    from vllm.config.compilation import CUDAGraphMode
+
+    from vllm_ascend.attention import glm54_sparse_decode as routing
+
+    monkeypatch.setattr(
+        routing, "get_forward_context", lambda: SimpleNamespace(cudagraph_runtime_mode=CUDAGraphMode.FULL)
+    )
+    if capacity == 262144:
+        from vllm_ascend.ops.tilelang.qli import indexer as kernel_module
+
+        # Force multiple query chunks to share scratch inside both graphs.
+        monkeypatch.setattr(kernel_module, "SCORE_WORKSPACE_BYTES", 2 * 1024 * 1024)
+    rng = torch.Generator().manual_seed(543)
+    query = torch.randn(8, heads, dim, generator=rng).to(torch.float8_e4m3fn)
+    key = torch.randn(16, page_size, 1, dim, generator=rng).to(torch.float8_e4m3fn)
+    query_scale = torch.rand(8, heads, generator=rng)
+    weights = torch.rand(8, heads, generator=rng)
+    key_scale = torch.rand(16, page_size, 1, 1, generator=rng)
+    table = torch.randint(16, (4, capacity // page_size), generator=rng, dtype=torch.int32)
+    q, k, qs, w, ks, pages = (x.npu() for x in (query, key, query_scale, weights, key_scale, table))
+    starts = torch.tensor([0, 1, 4, 4, 4], dtype=torch.int32, device="npu")
+    lengths = torch.tensor([1, 1, 0, 0], dtype=torch.int32, device="npu")
+    stream = torch.npu.Stream()
+    captured = []
+
+    def select(rows):
+        result = routing.try_qli(
+            q[:rows],
+            qs[:rows],
+            (rows, heads, dim),
+            w[:rows],
+            k,
+            ks,
+            pages,
+            capacity,
+            2048,
+            query_start_loc=starts,
+            seq_lens=lengths,
+        )
+        assert result is not None
+        return result
+
+    with torch.npu.stream(stream):
+        stream.wait_stream(torch.npu.default_stream())
+        # Grow after the first capture to exercise retained storage, then replay
+        # both graphs again after their shared workspace has been reused.
+        for rows in (4, 8):
+            starts.copy_(torch.tensor([0, 1, rows, rows, rows], dtype=torch.int32))
+            for _ in range(2):
+                select(rows)
+            stream.synchronize()
+            graph = torch.npu.NPUGraph()
+            with torch.npu.graph(graph, stream=stream):
+                output = select(rows)
+            captured.append((rows, graph, output))
+
+        for step in range(5):
+            # Change both the page mapping and weights without changing addresses.
+            current_table = table.roll(step, dims=1)
+            current_weights = weights.roll(step, dims=1) * (1 + step * 0.125)
+            current_query = query.roll(step, dims=0)
+            q.copy_(current_query)
+            pages.copy_(current_table)
+            w.copy_(current_weights)
+            physical = (current_query.float().reshape(-1, dim) @ key.float().reshape(-1, dim).T).reshape(8, heads, -1)
+            reference = (physical.relu() * (query_scale * current_weights)[:, :, None]).sum(1) * key_scale.flatten()
+            for rows, graph, output in captured:
+                offsets = [0, 1, rows, rows, rows] if step % 2 == 0 else [0, 0, rows - 1, rows - 1, rows - 1]
+                if step == 3:
+                    offsets = [0, 0, rows - 2, rows - 1, rows]
+                elif step == 4:
+                    offsets = [0, 0, 0, 0, 0]
+                live_lengths = [
+                    *[[129, 4097], [capacity, capacity - 1], [1, 0], [capacity // 2, 2049], [0, 0]][step],
+                    0,
+                    0,
+                ]
+                starts.copy_(torch.tensor(offsets, dtype=torch.int32))
+                lengths.copy_(torch.tensor(live_lengths, dtype=torch.int32))
+                graph.replay()
+                actual = output.cpu()
+                for request in range(4):
+                    for row in range(offsets[request], offsets[request + 1]):
+                        visible = max(0, live_lengths[request] - offsets[request + 1] + row + 1)
+                        count = min(2048, visible)
+                        indices = actual[row, 0, :count].long()
+                        assert (actual[row, 0, count:] == -1).all()
+                        assert indices.unique().numel() == count
+                        assert (indices >= 0).all() and (indices < visible).all()
+                        scores = reference[row].view(16, page_size)[current_table[request].long()].flatten()[:visible]
+                        torch.testing.assert_close(scores[indices], scores.topk(count).values, rtol=3e-5, atol=3e-4)
+                assert (actual[offsets[-1] :] == -1).all()
+        stream.synchronize()
+
+
 def check_case(lengths, query_counts, heads=32, dim=128, page_size=128, *, ties=False, indexer=None):
     from vllm_ascend.ops.tilelang.qli import Indexer
 

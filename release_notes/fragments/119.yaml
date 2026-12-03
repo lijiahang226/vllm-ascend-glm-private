@@ -3,10 +3,12 @@ entries:
   - category: feature
     text: >-
       GLM-5.4 users can now use TileLang sparse indexing with changing KV histories
-      and mixed query counts without a fixed request-count cap during eager decode on Ascend 950 with TP1/PCP1/DCP1.
+      and mixed query counts without a fixed request-count cap during eager and ACLGraph decode on Ascend 950 with TP1/PCP1/DCP1.
       Enable the existing opt-in ascend_fusion_config.fusion_ops_tilelang_qli setting;
       Top-2048 selection is preserved and the combined temporary workspace target
-      is now 512 MiB, with smaller inputs allocating only what they need.
+      is now 512 MiB, with smaller eager inputs allocating only what they need.
+      Captured decode graphs handle changing lengths, query offsets, page mappings
+      and padded batches within the configured page-table capacity.
     model: glm-5.4
     hardware: [Ascend 950]
   - category: performance

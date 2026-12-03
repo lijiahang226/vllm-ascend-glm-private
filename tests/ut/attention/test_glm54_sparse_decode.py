@@ -201,7 +201,7 @@ def test_qli_batch_capacity(batch):
 @pytest.mark.parametrize(
     "changes",
     [
-        {"num_input_tokens": 15},
+        {"num_input_tokens": 9},
         {"attn_state": AscendAttentionState.ChunkedPrefill},
         {"causal": False},
         {"is_prefilling": torch.tensor([True, False])},
@@ -217,11 +217,14 @@ def test_qli_rejects_incompatible_metadata(changes):
 
 
 @pytest.mark.parametrize("batch", [2, 101, 256])
-def test_qli_routes_live_metadata_and_shrinks_active_capacity(monkeypatch, batch):
-    monkeypatch.setattr(glm54_sparse_decode, "_is_eager_npu", lambda _: True)
+@pytest.mark.parametrize("graph_mode", [False, True])
+def test_qli_routes_live_metadata_and_shrinks_active_capacity(monkeypatch, batch, graph_mode):
+    monkeypatch.setattr(glm54_sparse_decode, "_is_npu", lambda _: True)
+    monkeypatch.setattr(glm54_sparse_decode, "_is_eager_npu", lambda _: not graph_mode)
     monkeypatch.setattr(torch.npu, "current_stream", lambda _: None)
     workspace = SimpleNamespace(qli=None)
     monkeypatch.setattr(glm54_sparse_decode, "_workspace", lambda _: workspace)
+    monkeypatch.setattr(glm54_sparse_decode, "_graph_workspace", lambda _: workspace)
     module_name = "vllm_ascend.ops.tilelang.qli"
     module = ModuleType(module_name)
     output = torch.empty(batch * 2, 1, 2048, dtype=torch.int32)
@@ -257,6 +260,39 @@ def test_qli_routes_live_metadata_and_shrinks_active_capacity(monkeypatch, batch
 
 def test_qli_uses_exact_cpu_lengths_when_no_upper_bound_is_available():
     assert get_qli_capacity(replace(_metadata(1, 257), seq_lens_cpu_upper_bound=None)) == 257
+
+
+@pytest.mark.parametrize("page_size", [64, 128, 256])
+@pytest.mark.parametrize("padded_requests", [False, True])
+def test_qli_capture_uses_full_capacity_and_accepts_padding(page_size, padded_requests):
+    common = replace(
+        _metadata(1, 1),
+        num_input_tokens=4,
+        block_table_tensor=torch.empty((2, 129), dtype=torch.int32),
+        query_start_loc_cpu=torch.tensor([0, 1, 4 if padded_requests else 2]),
+        seq_lens_cpu_upper_bound=None,
+        seq_lens_cpu_is_exact=False,
+    )
+    assert get_qli_capacity(common, graph_capture=True, page_size=page_size) == 129 * page_size
+    assert get_qli_capacity(common) is None
+
+
+def test_qli_indexer_capture_builder_sets_replay_capacity():
+    from vllm_ascend.attention.indexer import AscendSFAIndexerMetadataBuilder
+
+    common = replace(_metadata(1, 1), block_table_tensor=torch.empty((2, 1024), dtype=torch.int32))
+    built = SimpleNamespace(tilelang_qli_capacity=None)
+    builder = SimpleNamespace(
+        _use_tilelang_qli=True,
+        kernel_block_size=128,
+        _build=Mock(return_value=built),
+        _metadata_buffer_key=Mock(return_value="capture"),
+    )
+    result = AscendSFAIndexerMetadataBuilder.build_for_graph_capture(builder, common)
+    assert result.tilelang_qli_capacity == 131072
+    builder.build = Mock(return_value=result)
+    assert AscendSFAIndexerMetadataBuilder.build_for_cudagraph_capture(builder, common) is result
+    builder.build.assert_called_once_with(0, common)
 
 
 @pytest.mark.parametrize(

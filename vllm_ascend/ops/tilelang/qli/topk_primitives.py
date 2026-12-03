@@ -1,172 +1,270 @@
 # SPDX-License-Identifier: Apache-2.0
 
-"""Shared Ascend device sorting/merge primitives used by every TopK strategy.
+"""Shared TileLang selection steps and narrow Ascend instruction bridges.
 
-Scores arrive with the causal mask applied by the scoring stage. The prelude
-uses native bit sorting, four-way merge and SIMD compaction; it is compiled
-as part of each TileLang kernel, not executed on the host.
+TileLang 0.1.15 does not expose bitsort/mrgsort4 or the streaming unaligned
+squeeze-store state. Only those operations use a CCE prelude. Thresholds,
+candidate gathering, sorting stages and exact fallback are TileLang macros.
 """
+
+import tilelang.ascend.language as T
+from tilelang.language.builtin import access_ptr
+from tvm import tirx
+
+TOP_K = 2048
+SORT_SIZE = 4096
+PARTITION_SIZE = 16384
+SAMPLED_SELECTION_MIN = 14336
+SAMPLE_RANKS = (70, 85, 110)
 
 TOPK_CODE = r"""
 #include <tl_templates/ascend/simd_inst.h>
-__simd_vf__ inline void row_ids(__ubuf__ int32_t* ids,int base,int n) {
-    auto all=asc_create_mask_b32(PAT_ALL);
-    for(int j=0;j<n;j+=64) {
-        vector_int32_t ix;
-        asc_arange(ix,base+j);
-        asc_storealign(ids+j,ix,all);
-    }
+__aicore__ inline void qli_bitsort(__ubuf__ float* dst, __ubuf__ float* scores,
+    __ubuf__ int* ids, int repeats) {
+    asc_sync(); asc_bitsort(dst,scores,(__ubuf__ uint32_t*)ids,repeats); asc_sync();
 }
-__simd_vf__ inline void row_filter(__ubuf__ float* s,__ubuf__ int32_t* ids,__ubuf__ uint32_t* count,float pivot) {
+__aicore__ inline void qli_merge4(__ubuf__ float* dst, __ubuf__ float* p0,
+    __ubuf__ float* p1, __ubuf__ float* p2, __ubuf__ float* p3,
+    int n0, int n1, int n2, int n3, int repeats, int mask) {
+    __ubuf__ float* lists[4]={p0,p1,p2,p3};
+    asc_sync(); asc_mrgsort4(dst,lists,repeats,n0,n1,n2,n3,false,mask); asc_sync();
+}
+__simd_vf__ inline void qli_filter_vf(__ubuf__ float* scores,
+    __ubuf__ int* ids, __ubuf__ uint32_t* count, float pivot) {
     auto all=asc_create_mask_b32(PAT_ALL);
     vector_store_unalign cache;
     vector_int32_t compact;
     asc_squeeze_and_storeunalign_init();
     for(int j=0;j<16384;j+=64) {
-        auto x=simd_inst::vlds_norm<float>(s+j,0);
-        auto keep=simd_inst::vcmps_ge(x,pivot,all);
-        vector_int32_t ix;
-        asc_arange(ix,j);
+        auto value=simd_inst::vlds_norm<float>(scores+j,0);
+        auto keep=simd_inst::vcmps_ge(value,pivot,all);
+        vector_int32_t ix; asc_arange(ix,j);
         asc_squeeze_and_storeunalign(ids,compact,cache,ix,keep);
     }
     asc_squeeze_and_storeunalign_finalize(ids,cache);
     asc_storealign_squeeze_status(count);
 }
-__simd_vf__ inline void row_gather(__ubuf__ float* s,__ubuf__ int32_t* ids,__ubuf__ float* selected,int count) {
-    auto all=asc_create_mask_b32(PAT_ALL);
-    for(int j=0;j<4096;j+=64) {
-        vector_int32_t ix,position;
-        asc_loadalign(ix,ids+j);
-        asc_arange(position,j);
-        auto keep=simd_inst::vcmps_lt(position,count,all);
-        vector_uint32_t safe=(vector_uint32_t)simd_inst::vsel(ix,simd_inst::vdup<int>(0,all,MODE_ZEROING),keep);
-        auto val=simd_inst::vgather2(s,safe,all);
-        val=simd_inst::vsel(val,simd_inst::vdup<float>(-__builtin_inff(),all,MODE_ZEROING),keep);
-        asc_storealign(selected+j,val,all);
-    }
-}
-__simd_vf__ inline void row_save(__ubuf__ float* dst,__ubuf__ float* src) {
-    auto all=asc_create_mask_b32(PAT_ALL);
-    for(int j=0;j<4096;j+=64) {
-        auto x=simd_inst::vlds_norm<float>(src+j,0);
-        asc_storealign(dst+j,x,all);
-    }
-}
-__aicore__ inline void row_merge(__ubuf__ float* dst,__ubuf__ float* src,int len,int repeats,int mask) {
-    __ubuf__ float* lists[4]={src,src+2*len,src+4*len,src+6*len};
-    asc_mrgsort4(dst,lists,repeats,len,len,len,len,false,mask);
-    asc_sync();
-}
-__aicore__ inline void sort4096(__ubuf__ float* a,__ubuf__ float* b,__ubuf__ float* s,__ubuf__ int* ids) {
-    asc_bitsort(a,s,(__ubuf__ uint32_t*)ids,128);
-    asc_sync();
-    row_merge(b,a,32,32,15);
-    row_merge(a,b,128,8,15);
-    row_merge(b,a,512,2,15);
-    row_merge(a,b,2048,1,3);
-}
-__aicore__ inline void sort_candidates(__ubuf__ float* a,__ubuf__ float* b,__ubuf__ float* s,
-                                        __ubuf__ int* ids,__ubuf__ float* state,int n) {
-    int repeats=(n+127)/128;
-    int tiles=(repeats+3)/4;
-    if(tiles>7) { sort4096(a,b,s,ids); row_save(state,a); asc_sync(); return; }
-    asc_bitsort(a,s,(__ubuf__ uint32_t*)ids,repeats*4);
-    asc_sync();
-    row_merge(b,a,32,repeats,15);
-    row_merge(a,b,128,repeats/4,15);
-    if(tiles==4) { row_merge(state,a,512,1,15); return; }
-    int tail=(repeats%4)*128;
-    __ubuf__ float* last=a+(tiles-1)*1024;
-    if(tail==128) last=b+(tiles-1)*1024;
-    else if(tail) row_merge(last,b+(tiles-1)*1024,128,1,(1<<(tail/128))-1);
-    else tail=512;
-    int lists_to_merge=tiles-3;
-    __ubuf__ float* short_lists[4]={a+3072,a+4096,a+5120,a+6144};
-    int sizes[4]={512,512,512,512};
-    short_lists[lists_to_merge-1]=last;
-    sizes[lists_to_merge-1]=tail;
-    asc_mrgsort4(b,short_lists,1,sizes[0],sizes[1],sizes[2],sizes[3],false,(1<<lists_to_merge)-1);
-    asc_sync();
-    __ubuf__ float* final_lists[4]={a,a+1024,a+2048,b};
-    asc_mrgsort4(state,final_lists,1,512,512,512,(lists_to_merge-1)*512+tail,false,15);
-    asc_sync();
-}
-__aicore__ inline void row_top_full(__ubuf__ float* s,__ubuf__ int* ids,__ubuf__ float* selected,
-                               __ubuf__ float* a,__ubuf__ float* b,
-    __ubuf__ float* state,__ubuf__ uint32_t* count) {
-    asc_sync();
-    row_ids(ids,0,512);
-    asc_sync();
-    asc_bitsort(a,s,(__ubuf__ uint32_t*)ids,16);
-    asc_sync();
-    row_merge(b,a,32,4,15);
-    row_merge(a,b,128,1,15);
-    float pivot=a[2*70],lower=a[2*85],last=a[2*110];
-    row_filter(s,ids,count,pivot);
-    asc_sync();
-    int n=count[0]/4;
-    if(n<2048) {
-        row_filter(s,ids,count,lower); asc_sync(); n=count[0]/4;
-        if(n<2048) { row_filter(s,ids,count,last); asc_sync(); n=count[0]/4; }
-    }
-    if(n>=2048 && n<=4096) {
-        row_gather(s,ids,selected,n);
-        asc_sync();
-        sort_candidates(a,b,selected,ids,state,n);
-    } else {
-        for(int i=0;i<4;++i) {
-            row_ids(ids,i*4096,4096);
-            asc_sync();
-            sort4096(a,b,s+i*4096,ids);
-            if(i==0) {
-                row_save(state,a);
-            } else {
-                __ubuf__ float* lists[4]={state,a,state,a};
-                asc_mrgsort4(b,lists,1,2048,2048,2048,2048,false,3);
-                asc_sync();
-                row_save(state,b);
-            }
-            asc_sync();
-        }
-    }
-    asc_sync();
-}
-
-__aicore__ inline void qli_merge_pair(__ubuf__ float* state,
-    __ubuf__ float* incoming, __ubuf__ float* scratch) {
-    __ubuf__ float* lists[4]={state,incoming,state,incoming};
-    asc_sync();
-    asc_mrgsort4(scratch,lists,1,2048,2048,2048,2048,false,3);
-    asc_sync();
-    row_save(state,scratch);
-    asc_sync();
-}
-__aicore__ inline void qli_merge_quad(__ubuf__ float* state,
-    __ubuf__ float* incoming,__ubuf__ float* scratch) {
-    __ubuf__ float* lists[4]={state,incoming,incoming+4096,incoming+8192};
-    asc_sync();
-    asc_mrgsort4(scratch,lists,1,2048,2048,2048,2048,false,15);
-    asc_sync(); row_save(state,scratch); asc_sync();
-}
-__simd_vf__ inline void qli_tail_max(__ubuf__ float* s,__ubuf__ float* out) {
-    auto all=asc_create_mask_b32(PAT_ALL);
-    auto maximum=simd_inst::vdup<float>(-__builtin_inff(),all,MODE_ZEROING);
-    for(int j=4096;j<16384;j+=64) {
-        auto value=simd_inst::vlds_norm<float>(s+j,0);
-        asc_max(maximum,maximum,value,all);
-    }
-    vector_float reduced;
-    asc_reduce_max(reduced,maximum,all);
-    vector_int32_t lane; asc_arange(lane,0);
-    asc_storealign(out,reduced,simd_inst::vcmps_lt(lane,1,all));
-}
-__aicore__ inline void row_top(__ubuf__ float* s,__ubuf__ int* ids,
-    __ubuf__ float* selected,__ubuf__ float* a,__ubuf__ float* b,
-    __ubuf__ float* state,__ubuf__ uint32_t* count) {
-    asc_sync(); qli_tail_max(s,(__ubuf__ float*)count); asc_sync();
-    if(((__ubuf__ float*)count)[0]==-__builtin_inff()) {
-        row_ids(ids,0,4096); asc_sync(); sort4096(a,b,s,ids);
-        row_save(state,a); asc_sync();
-    } else row_top_full(s,ids,selected,a,b,state,count);
+__aicore__ inline void qli_filter(__ubuf__ float* scores, __ubuf__ int* ids,
+    __ubuf__ uint32_t* count, float pivot) {
+    asc_sync(); qli_filter_vf(scores,ids,count,pivot); asc_sync();
 }
 """
+
+
+@T.macro
+def bit_sort(dst, scores, ids, size):
+    T.evaluate(
+        tirx.call_extern(
+            "void", "qli_bitsort", access_ptr(dst, "w"), access_ptr(scores, "r"), access_ptr(ids, "r"), size // 32
+        )
+    )
+
+
+@T.macro
+def merge_four(dst, p0, p1, p2, p3, n0, n1, n2, n3, repeats, mask):
+    T.evaluate(
+        tirx.call_extern(
+            "void",
+            "qli_merge4",
+            access_ptr(dst, "w"),
+            access_ptr(p0, "r"),
+            access_ptr(p1, "r"),
+            access_ptr(p2, "r"),
+            access_ptr(p3, "r"),
+            n0,
+            n1,
+            n2,
+            n3,
+            repeats,
+            mask,
+        )
+    )
+
+
+@T.macro
+def merge_runs(dst, src, size, repeats, mask=15):
+    merge_four(dst, src[0], src[2 * size], src[4 * size], src[6 * size], size, size, size, size, repeats, mask)
+
+
+@T.macro
+def filter_candidates(scores, ids, count, pivot):
+    # The hardware count is in bytes; all selection decisions use count / 4.
+    T.evaluate(
+        tirx.call_extern(
+            "void", "qli_filter", access_ptr(scores, "r"), access_ptr(ids, "w"), access_ptr(count, "w"), pivot
+        )
+    )
+
+
+@T.macro
+def initialize_ids(ids, base, size):
+    with T.SimdVF():
+        for block in T.serial(size // 64):
+            T.simd.vsts(ids[block * 64], T.simd.vci(base + block * 64, "int32"))
+
+
+@T.macro
+def copy_pairs(dst, src):
+    with T.SimdVF():
+        for block in T.serial(TOP_K * 2 // 64):
+            T.simd.vsts(dst[block * 64], T.simd.vld(src[block * 64]))
+
+
+@T.macro
+def gather_candidates(scores, ids, selected, count, size=SORT_SIZE):
+    with T.SimdVF():
+        for block in T.serial(T.ceildiv(size, 64)):
+            active = T.simd.vcmps(T.simd.vci(block * 64, "int32"), count, op="lt")
+            index = T.simd.vsel(T.simd.vld(ids[block * 64]), T.simd.vdup(0, "int32"), active)
+            value = T.simd.vgather2(scores[0], tirx.reinterpret("uint32x64", index))
+            T.simd.vsts(
+                selected[block * 64], T.simd.vsel(value, T.simd.vdup(-T.infinity("float32"), "float32"), active)
+            )
+
+
+@T.macro
+def sort_block(a, b, scores, ids):
+    bit_sort(a, scores, ids, SORT_SIZE)
+    merge_runs(b, a, 32, 32)
+    merge_runs(a, b, 128, 8)
+    merge_runs(b, a, 512, 2)
+    merge_runs(a, b, TOP_K, 1, 3)
+
+
+@T.macro
+def merge_pair(state, incoming, scratch):
+    merge_four(scratch, state, incoming, state, incoming, TOP_K, TOP_K, TOP_K, TOP_K, 1, 3)
+    copy_pairs(state, scratch)
+
+
+@T.macro
+def merge_quad(state, incoming, scratch):
+    merge_four(scratch, state, incoming[0, 0], incoming[1, 0], incoming[2, 0], TOP_K, TOP_K, TOP_K, TOP_K, 1, 15)
+    copy_pairs(state, scratch)
+
+
+@T.macro
+def sort_candidates(a, b, scores, ids, state, count):
+    # Sort only complete 128-element groups, padding the last group with -inf.
+    repeats = T.ceildiv(count, 128)
+    tiles = T.ceildiv(repeats, 4)
+    if tiles > 7:
+        sort_block(a, b, scores, ids)
+        copy_pairs(state, a)
+    else:
+        bit_sort(a, scores, ids, repeats * 128)
+        merge_runs(b, a, 32, repeats)
+        merge_runs(a, b, 128, repeats // 4)
+        if tiles == 4:
+            merge_runs(state, a, 512, 1)
+        else:
+            tail = repeats % 4 * 128
+            last = (tiles - 1) * 1024
+            if tail == 128:
+                with T.SimdVF():
+                    for block in T.serial(4):
+                        T.simd.vsts(a[last + block * 64], T.simd.vld(b[last + block * 64]))
+            elif tail != 0:
+                merge_four(
+                    a[last],
+                    b[last],
+                    b[last + 256],
+                    b[last + 512],
+                    b[last + 768],
+                    128,
+                    128,
+                    128,
+                    128,
+                    1,
+                    (1 << (tail // 128)) - 1,
+                )
+            tail_size = T.if_then_else(tail == 0, 512, tail)
+            lists = tiles - 3
+            merge_four(
+                b,
+                a[3072],
+                a[4096],
+                a[5120],
+                a[6144],
+                512,
+                T.if_then_else(lists == 2, tail_size, 512),
+                T.if_then_else(lists == 3, tail_size, 512),
+                tail_size,
+                1,
+                (1 << lists) - 1,
+            )
+            merge_four(state, a[0], a[1024], a[2048], b, 512, 512, 512, (lists - 1) * 512 + tail_size, 1, 15)
+
+
+@T.macro
+def select_partition(scores, ids, selected, a, b, state, count):
+    # The common short-prefix case only needs the first 4096 scores.
+    tail_max = T.view(count, (8,), "float32")
+    with T.SimdVF():
+        maximum = T.alloc_var("float32x64", init=T.simd.vdup(-T.infinity("float32"), "float32"))
+        for block in T.serial(SORT_SIZE // 64, PARTITION_SIZE // 64):
+            maximum = T.simd.vmax(maximum, T.simd.vld(scores[block * 64]))
+        T.simd.vsts(tail_max[0], T.simd.vcmax(maximum), T.simd.vcmps(T.simd.vci(0, "int32"), 1, op="lt"))
+    if tail_max[0] == -T.infinity("float32"):
+        initialize_ids(ids, 0, SORT_SIZE)
+        sort_block(a, b, scores, ids)
+        copy_pairs(state, a)
+    else:
+        initialize_ids(ids, 0, 512)
+        bit_sort(a, scores, ids, 512)
+        merge_runs(b, a, 32, 4)
+        merge_runs(a, b, 128, 1)
+        filter_candidates(scores, ids, count, a[2 * SAMPLE_RANKS[0]])
+        if count[0] // 4 < TOP_K:
+            filter_candidates(scores, ids, count, a[2 * SAMPLE_RANKS[1]])
+            if count[0] // 4 < TOP_K:
+                filter_candidates(scores, ids, count, a[2 * SAMPLE_RANKS[2]])
+        n = T.cast(count[0] // 4, "int32")
+        if n >= TOP_K and n <= SORT_SIZE:
+            gather_candidates(scores, ids, selected, n)
+            sort_candidates(a, b, selected, ids, state, n)
+        else:
+            for chunk in T.serial(PARTITION_SIZE // SORT_SIZE):
+                initialize_ids(ids, chunk * SORT_SIZE, SORT_SIZE)
+                sort_block(a, b, scores[chunk * SORT_SIZE], ids)
+                if chunk == 0:
+                    copy_pairs(state, a)
+                else:
+                    merge_pair(state, a, b)
+
+
+@T.macro
+def select_direct(scores, ids, selected, a, b, state, count, valid):
+    if valid >= SAMPLED_SELECTION_MIN:
+        select_partition(scores, ids, selected, a, b, state, count)
+    else:
+        for chunk in T.serial(T.ceildiv(valid, SORT_SIZE)):
+            initialize_ids(ids, chunk * SORT_SIZE, SORT_SIZE)
+            sort_block(a, b, scores[chunk * SORT_SIZE], ids)
+            if chunk == 0:
+                copy_pairs(state, a)
+            else:
+                merge_pair(state, a, b)
+
+
+@T.macro
+def select_candidates(scores, ids, selected, a, b, state, count, pivot):
+    filter_candidates(scores, ids, count, pivot)
+    n = T.cast(count[0] // 4, "int32")
+    if n <= SORT_SIZE:
+        gather_candidates(scores, ids, selected, n)
+        if n >= TOP_K:
+            sort_candidates(a, b, selected, ids, state, n)
+        else:
+            sort_block(a, b, selected, ids)
+            copy_pairs(state, a)
+    else:
+        # Filtered indices are ascending, so forward in-place compaction cannot
+        # overwrite an unread source. Pad to a full block for the final sort.
+        gather_candidates(scores, ids, scores, n, T.ceildiv(n, SORT_SIZE) * SORT_SIZE)
+        for chunk in T.serial(T.ceildiv(n, SORT_SIZE)):
+            sort_block(a, b, scores[chunk * SORT_SIZE], ids[chunk * SORT_SIZE])
+            if chunk == 0:
+                copy_pairs(state, a)
+            else:
+                merge_pair(state, a, b)

@@ -61,3 +61,46 @@ def test_exact_candidate_fallback(length, mode):
             assert indices.unique().numel() == count
             assert (indices >= 0).all() and (indices < capacity).all()
             torch.testing.assert_close(scores[row, indices], scores[row].topk(count).values, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("candidate_count", [2048, 2049, 2176, 2561, 3073, 3584, 4096, 4097])
+def test_partition_candidate_sort_boundaries(candidate_count):
+    """Exercise partial 128/512-element merges and the exact overflow fallback."""
+    from vllm_ascend.ops.tilelang.qli.topk_partition import compile_partition_topk
+
+    scores = torch.full((1, 16384), -2.0)
+    # Keep all three sample pivots at -1, with a known number of candidates
+    # spread across the partition rather than confined to the first sort block.
+    scores[:, :512] = -1
+    positions = torch.randperm(16384 - 512, generator=torch.Generator().manual_seed(54)) + 512
+    scores[0, positions[: candidate_count - 512]] = -1
+    candidates = torch.empty((1, 1, 4096), device="npu")
+    kernel = compile_partition_topk()
+    for source in (scores, -scores):
+        kernel(source.npu(), candidates)
+        pairs = candidates.cpu().reshape(-1)
+        values, indices = pairs[::2], pairs.view(torch.int32)[1::2].long()
+        assert indices.unique().numel() == 2048
+        assert (indices >= 0).all() and (indices < 16384).all()
+        torch.testing.assert_close(values, source[0].topk(2048).values, rtol=0, atol=0)
+        torch.testing.assert_close(values, source[0, indices], rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("visible", [0, 1, 2047, 2048, 4095, 4096, 4097, 14335, 14336, 16384, 16385, 32768])
+def test_direct_sort_boundaries(visible):
+    from vllm_ascend.ops.tilelang.qli.topk_direct import compile_direct_select
+
+    scores = torch.randn((1, 32768), generator=torch.Generator().manual_seed(54))
+    scores[:, visible:] = -float("inf")
+    workspace = torch.empty((1, 2, 4096), device="npu")
+    starts = torch.tensor([0, 1], dtype=torch.int32, device="npu")
+    lengths = torch.tensor([visible], dtype=torch.int32, device="npu")
+    output = torch.empty((1, 1, 2048), dtype=torch.int32, device="npu")
+    compile_direct_select()(scores.npu(), workspace, starts, lengths, output, 0)
+    actual = output.cpu().reshape(-1)
+    count = min(2048, visible)
+    indices = actual[:count].long()
+    assert (actual[count:] == -1).all()
+    assert indices.unique().numel() == count
+    assert (indices >= 0).all() and (indices < visible).all()
+    torch.testing.assert_close(scores[0, indices], scores[0].topk(count).values, rtol=0, atol=0)

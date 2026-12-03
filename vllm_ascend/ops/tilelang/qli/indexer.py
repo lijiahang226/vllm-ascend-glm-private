@@ -30,6 +30,7 @@ class Indexer:
         self._plan = None
         self._chunk_shape = None
         self._chunks = ()
+        self._captured_buffers = []
 
     def __call__(self, q, k, qs, w, ks, table, *, query_start_loc, seq_lens):
         self._validate(q, k, qs, w, ks, table, query_start_loc, seq_lens)
@@ -40,6 +41,12 @@ class Indexer:
         from .scoring import compile_scores
 
         output = self._prepare_workspace(tokens, q.device)
+        if torch.npu.is_current_stream_capturing():
+            # A later capture may grow/replan this shared workspace. Keep each
+            # captured allocation alive even after the active views change.
+            buffers = (self._storage, self._output)
+            if not any(storage is buffers[0] and result is buffers[1] for storage, result in self._captured_buffers):
+                self._captured_buffers.append(buffers)
         score = compile_scores(heads, head_dim, k.shape[1])
         for start, scores, topk in self._chunks:
             score(q, k, qs, w, ks, table, query_start_loc, seq_lens, scores, start)

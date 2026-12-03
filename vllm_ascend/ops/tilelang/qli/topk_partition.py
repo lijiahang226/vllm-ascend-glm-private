@@ -6,11 +6,14 @@ from functools import lru_cache
 
 import tilelang
 import tilelang.ascend.language as T
-from tilelang.language.builtin import access_ptr
 from tvm import tirx
 
 from .fast_launch import PreparedKernel
-from .topk_primitives import TOPK_CODE
+from .topk_primitives import (
+    TOPK_CODE,
+    merge_quad,
+    select_partition,
+)
 
 
 @lru_cache(maxsize=1)
@@ -36,19 +39,7 @@ def compile_partition_topk():
             for task in T.serial(worker, rows * partitions, workers):
                 row, part = task // partitions, task % partitions
                 T.copy(Scores[row, part * partition_size : (part + 1) * partition_size], s)
-                T.evaluate(
-                    tirx.call_extern(
-                        "void",
-                        "row_top",
-                        access_ptr(s, "rw"),
-                        access_ptr(ids, "rw"),
-                        access_ptr(selected, "rw"),
-                        access_ptr(a, "rw"),
-                        access_ptr(b, "rw"),
-                        access_ptr(state, "rw"),
-                        access_ptr(count, "rw"),
-                    )
-                )
+                select_partition(s, ids, selected, a, b, state, count)
                 with T.SimdVF():
                     for i in T.serial(32):
                         value_bits, indices = T.simd.vdintlv(T.simd.vld(bits[i * 128]), T.simd.vld(bits[i * 128 + 64]))
@@ -89,15 +80,7 @@ def compile_merge_topk():
                                     T.simd.vsts(
                                         incoming[lane, item * 64], T.simd.vdup(-T.infinity("float32"), "float32")
                                     )
-                    T.evaluate(
-                        tirx.call_extern(
-                            "void",
-                            "qli_merge_quad",
-                            access_ptr(state, "rw"),
-                            access_ptr(incoming, "r"),
-                            access_ptr(scratch, "rw"),
-                        )
-                    )
+                    merge_quad(state, incoming, scratch)
                 with T.SimdVF():
                     for i in T.serial(32):
                         value_bits, ids = T.simd.vdintlv(T.simd.vld(bits[i * 128]), T.simd.vld(bits[i * 128 + 64]))

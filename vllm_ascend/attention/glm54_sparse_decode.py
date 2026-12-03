@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
-from functools import lru_cache
+from functools import cache, lru_cache
 from typing import TYPE_CHECKING
 
 import torch
@@ -91,19 +91,31 @@ def get_catlass_qsfa_query_offsets(
     return None
 
 
-def get_qli_capacity(metadata: "AscendCommonAttentionMetadata") -> int | None:
-    """Use an existing CPU upper bound; actual causal lengths stay on device."""
+def get_qli_capacity(
+    metadata: "AscendCommonAttentionMetadata", *, graph_capture: bool = False, page_size: int = PAGE_SIZE
+) -> int | None:
+    """Use live CPU bounds in eager mode and the full page table for capture."""
     batch = metadata.num_reqs
-    if not _is_unpadded_causal_decode(metadata):
+    if (
+        batch <= 0
+        or metadata.attn_state not in (AscendAttentionState.DecodeOnly, AscendAttentionState.SpecDecoding)
+        or metadata.causal is not True
+        or metadata.num_input_tokens < metadata.num_actual_tokens
+        or (metadata.is_prefilling is not None and metadata.is_prefilling[:batch].any())
+    ):
         return None
     starts = metadata.query_start_loc_cpu[: batch + 1]
     if (
         starts.numel() != batch + 1
         or int(starts[0]) != 0
-        or int(starts[-1]) != metadata.num_actual_tokens
+        or int(starts[-1]) not in (metadata.num_actual_tokens, metadata.num_input_tokens)
         or bool((starts.diff() < 0).any())
     ):
         return None
+    if graph_capture:
+        # Dummy capture lengths are not a bound on subsequent decode steps.
+        # Device lengths and offsets still determine each row's causal prefix.
+        return metadata.block_table_tensor.shape[1] * page_size
     lengths = metadata.seq_lens_cpu_upper_bound
     if lengths is None and metadata.seq_lens_cpu_is_exact:
         lengths = metadata.seq_lens_cpu
@@ -122,6 +134,13 @@ class _SparseDecodeWorkspace:
 def _workspace(stream: torch.npu.Stream) -> _SparseDecodeWorkspace:
     # Sequential layers on a worker stream reuse one workspace per operator.
     # Each call site consumes its result on that stream before reuse.
+    return _SparseDecodeWorkspace()
+
+
+@cache
+def _graph_workspace(stream: torch.npu.Stream) -> _SparseDecodeWorkspace:
+    # Captured addresses must survive eager work and captures on other streams.
+    # Worker capture streams are bounded and these buffers live with its graphs.
     return _SparseDecodeWorkspace()
 
 
@@ -304,13 +323,14 @@ def try_qli(
         or seq_lens.shape != (batch,)
         or query_start_loc.dtype not in (torch.int32, torch.int64)
         or seq_lens.dtype not in (torch.int32, torch.int64)
-        or not _is_eager_npu(query)
+        or not _is_npu(query)
     ):
         return None
     tensors = (query_scale, weights, key, key_scale, table, query_start_loc, seq_lens)
     if any(value.device != query.device for value in tensors):
         return None
-    workspace = _workspace(torch.npu.current_stream(query.device))
+    stream = torch.npu.current_stream(query.device)
+    workspace = _workspace(stream) if _is_eager_npu(query) else _graph_workspace(stream)
     # The wrapper rounds storage to partition boundaries. Kernel dimensions are
     # dynamic, so a changing host upper bound does not trigger recompilation.
     if workspace.qli is None:

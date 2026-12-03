@@ -67,6 +67,19 @@ def compile_decode_scores():
             scores = T.alloc_shared((half,), "float32")
             T.annotate_layout({q_l1: make_ascend_major_k_layout(q_l1), k_l1: make_ascend_major_k_layout(k_l1)})
             T.annotate_buffer_versions({dot: 2, values: 2, scores: 2, k_l0: 1, q_l0: 1, k_l1: 1})
+            # Graph replay may have fewer live rows than its captured token
+            # bucket. Overwrite padding as well, including after workspace reuse.
+            padded_begin = T.max(Starts[requests], row_offset)
+            padded_rows = T.max(0, row_offset + rows - padded_begin)
+            for task in T.serial(worker, padded_rows * tiles, 32):
+                row, tile = padded_begin + task // tiles, task % tiles
+                with T.SimdVF():
+                    for item in T.serial(half // 64):
+                        T.simd.vsts(scores[item * 64], T.simd.vdup(-T.infinity("float32"), "float32"))
+                T.copy(
+                    scores,
+                    Scores[row - row_offset, tile * width + sid * half : tile * width + (sid + 1) * half],
+                )
             # A workspace chunk can split a request's query rows. Find the
             # intersecting requests before distributing their KV tiles to cores.
             first = T.alloc_var("int32", init=0)

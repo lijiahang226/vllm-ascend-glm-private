@@ -1690,7 +1690,7 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
         attn_state: Any = None,
         **kwargs,
     ) -> AscendSFAIndexerMetadata:
-        return self._build(
+        metadata = self._build(
             common_attn_metadata,
             buffer_key=self._metadata_buffer_key(common_attn_metadata),
             # Draft graph capture starts from the cached values, then copies
@@ -1699,6 +1699,19 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
             copy_rope=True,
             **kwargs,
         )
+        if getattr(self, "_use_tilelang_qli", False):
+            metadata.tilelang_qli_capacity = get_qli_capacity(
+                common_attn_metadata, graph_capture=True, page_size=self.kernel_block_size
+            )
+        return metadata
+
+    def build_for_cudagraph_capture(self, common_attn_metadata: CommonAttentionMetadata, **kwargs):
+        metadata = self.build(0, common_attn_metadata, **kwargs)
+        if getattr(self, "_use_tilelang_qli", False):
+            metadata.tilelang_qli_capacity = get_qli_capacity(
+                common_attn_metadata, graph_capture=True, page_size=self.kernel_block_size
+            )
+        return metadata
 
     @staticmethod
     def _metadata_buffer_key(common_attn_metadata: CommonAttentionMetadata) -> tuple[str, int]:

@@ -6,27 +6,13 @@ from functools import lru_cache
 
 import tilelang
 import tilelang.ascend.language as T
-from tilelang.language.builtin import access_ptr
 from tvm import tirx
 
 from .fast_launch import PreparedKernel
-from .topk_primitives import TOPK_CODE
-
-CODE = (
-    TOPK_CODE
-    + r"""
-__aicore__ inline void direct_top(__ubuf__ float* s,__ubuf__ int* ids,
-    __ubuf__ float* selected,__ubuf__ float* a,__ubuf__ float* b,
-    __ubuf__ float* state,__ubuf__ uint32_t* count,int valid) {
-    if(valid>=14336) {row_top(s,ids,selected,a,b,state,count);return;}
-    for(int chunk=0;chunk<(valid+4095)/4096;++chunk) {
-        row_ids(ids,chunk*4096,4096);asc_sync();
-        sort4096(a,b,s+chunk*4096,ids);
-        if(chunk==0) {row_save(state,a);asc_sync();}
-        else qli_merge_pair(state,a,b);
-    }
-}
-"""
+from .topk_primitives import (
+    TOPK_CODE,
+    merge_pair,
+    select_direct,
 )
 
 
@@ -45,7 +31,7 @@ def compile_direct_select():
         Out: T.Tensor((tokens, 1, 2048), "int32"),
         offset: T.int32,
     ):
-        with T.Kernel(64, prelude=CODE) as worker:
+        with T.Kernel(64, prelude=TOPK_CODE) as worker:
             s = T.alloc_shared((16384,), "float32")
             ids = T.alloc_shared((16384,), "int32")
             selected = T.alloc_shared((4096,), "float32")
@@ -65,7 +51,9 @@ def compile_direct_select():
                         request = middle
                     else:
                         high = middle
-                visible = T.max(0, Lengths[request] - Starts[request + 1] + logical_row + 1)
+                visible = T.alloc_var("int32", init=0)
+                if logical_row < Starts[requests]:
+                    visible = T.max(0, Lengths[request] - Starts[request + 1] + logical_row + 1)
                 with T.SimdVF():
                     for item in T.serial(64):
                         T.simd.vsts(state[item * 64], T.simd.vdup(-T.infinity("float32"), "float32"))
@@ -81,20 +69,7 @@ def compile_direct_select():
                         T.copy(Scores[row, part * 16384 : part * 16384 + 8192], s[:8192])
                     else:
                         T.copy(Scores[row, part * 16384 : part * 16384 + 4096], s[:4096])
-                    T.evaluate(
-                        tirx.call_extern(
-                            "void",
-                            "direct_top",
-                            access_ptr(s, "rw"),
-                            access_ptr(ids, "rw"),
-                            access_ptr(selected, "rw"),
-                            access_ptr(a, "rw"),
-                            access_ptr(b, "rw"),
-                            access_ptr(state, "rw"),
-                            access_ptr(count, "rw"),
-                            T.min(16384, visible - part * 16384),
-                        )
-                    )
+                    select_direct(s, ids, selected, a, b, state, count, T.min(16384, visible - part * 16384))
                     with T.SimdVF():
                         for u in T.serial(32):
                             value, ix = T.simd.vdintlv(T.simd.vld(bits[u * 128]), T.simd.vld(bits[u * 128 + 64]))
@@ -103,15 +78,7 @@ def compile_direct_select():
                             T.simd.vsts(bits[u * 128 + 64], hi)
                     if part > 0:
                         T.copy(Tmp[row, 0, :], selected)
-                        T.evaluate(
-                            tirx.call_extern(
-                                "void",
-                                "qli_merge_pair",
-                                access_ptr(state, "rw"),
-                                access_ptr(selected, "r"),
-                                access_ptr(b, "rw"),
-                            )
-                        )
+                        merge_pair(state, selected, b)
                 with T.SimdVF():
                     for u in T.serial(32):
                         value, ix = T.simd.vdintlv(T.simd.vld(bits[u * 128]), T.simd.vld(bits[u * 128 + 64]))
