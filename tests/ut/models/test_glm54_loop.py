@@ -921,7 +921,9 @@ def test_physical_loop_layout_from_full_checkpoint():
     )
     assert LoopConfig.from_hf_config(config) == LoopConfig(26, 54, 128)
     config.loop_cycles = 3
-    with pytest.raises(ValueError, match="two loop cycles"):
+    assert LoopConfig.from_hf_config(config) == LoopConfig(26, 54, 128, cycles=3)
+    config.loop_cycles = 1
+    with pytest.raises(ValueError, match="at least two loop cycles"):
         LoopConfig.from_hf_config(config)
 
 
