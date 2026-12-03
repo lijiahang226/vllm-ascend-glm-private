@@ -128,6 +128,25 @@ def test_mixed_second_pass_reuses_decode_selection_and_restages_only_prefill(mon
     assert args[1].data_ptr() == host.data_ptr()
 
 
+def test_hisparse_fp8_colocated_accepts_pcp():
+    value = config()
+    value.cache_config.cache_dtype = "fp8"
+    value.attention_config = NS(hisparse_config=NS())
+    value.parallel_config.prefill_context_parallel_size = 8
+    value.kv_transfer_config = KVTransferConfig(kv_connector="HiSparseConnector", kv_role="kv_both")
+    validate_glm54_config(value)
+
+    value.kv_transfer_config.kv_connector = "MultiConnector"
+    value.kv_transfer_config.kv_connector_extra_config = {
+        "connectors": [
+            {"kv_connector": "HiSparseConnector", "kv_role": "kv_consumer"},
+            {"kv_connector": "MooncakeConnectorV2", "kv_role": "kv_consumer"},
+        ]
+    }
+    with pytest.raises(ValueError, match="PD decode requires PCP=1"):
+        validate_glm54_config(value)
+
+
 def test_hisparse_configuration_retains_transfer_boundary():
     value = config()
     value.cache_config.cache_dtype = "fp8"
