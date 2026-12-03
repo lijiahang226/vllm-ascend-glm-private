@@ -9,6 +9,7 @@ from vllm.platforms import current_platform
 
 from vllm_ascend.models.deepseek_mtp import AscendDeepSeekMTP
 from vllm_ascend.models.glm54.loop import interleaved_rope, register_mrope
+from vllm_ascend.models.glm54.model import map_glm54_checkpoint_weight
 from vllm_ascend.ops.layernorm import AscendRMSNorm
 
 
@@ -59,7 +60,11 @@ class Glm54MTP(AscendDeepSeekMTP):
                 impl.position_rope = None
 
     def load_weights(self, weights):
-        loaded = super().load_weights(self.weights_mapper.apply(weights))
+        def draft_weights():
+            for name, tensor in weights:
+                yield map_glm54_checkpoint_weight(name, tensor, self.quant_config)
+
+        loaded = super().load_weights(draft_weights())
         quant_description = getattr(self.quant_config, "quant_description", None)
         prefix_mapper = getattr(self.quant_config, "quant_prefix_mapper", None)
         if quant_description and prefix_mapper is not None:

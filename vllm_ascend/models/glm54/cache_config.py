@@ -95,25 +95,30 @@ def glm54_cache_groups(config, specs):
 def glm54_cache_slots(groups):
     slots = defaultdict(list)
     for group in groups:
+        owner_counts = defaultdict(int)
         for name in group.layer_names:
             spec = group.kv_cache_spec.kv_cache_specs[name]
             role = "indexer" if isinstance(spec, AscendSFAIndexerCacheSpec) else "mla"
             source_index = getattr(spec, "source_layer_index", None)
             owner = extract_layer_index(name) if source_index is None else source_index
             key = (role, spec.page_size_bytes, owner)
-            slots[key].append(name)
+            # Different cycles in one group use the same block IDs and need
+            # independent storage even when they share a physical layer.
+            ordinal = owner_counts[key]
+            owner_counts[key] += 1
+            slots[(*key, ordinal)].append(name)
     return slots
 
 
 def glm54_pool_bytes(groups):
-    return sum(page_bytes for _, page_bytes, _ in glm54_cache_slots(groups))
+    return sum(page_bytes for _, page_bytes, _, _ in glm54_cache_slots(groups))
 
 
 def glm54_cache_config(config, groups, num_blocks):
     slots = glm54_cache_slots(groups)
     tensors = [
         KVCacheTensor(size=num_blocks * page_bytes, layers=names, block_stride=page_bytes, layer_stride=0)
-        for (_, page_bytes, _), names in slots.items()
+        for (_, page_bytes, _, _), names in slots.items()
     ]
     return KVCacheConfig(
         num_blocks=num_blocks,
