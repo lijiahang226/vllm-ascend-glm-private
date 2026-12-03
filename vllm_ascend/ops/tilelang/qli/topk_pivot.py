@@ -11,10 +11,10 @@ from tilelang.language.builtin import access_ptr
 from tvm import tirx
 
 from .fast_launch import PreparedKernel
-from .varlen_kernel import _MERGE_CODE
+from .topk_primitives import TOPK_CODE
 
 CODE = (
-    _MERGE_CODE
+    TOPK_CODE
     + r"""
 __aicore__ inline void dynamic_pivot(__ubuf__ float* s, __ubuf__ int* ids,
     __ubuf__ float* a, __ubuf__ float* b, __ubuf__ float* p, int capacity) {
@@ -245,7 +245,6 @@ def compile_pivot(slots):
                                     access_ptr(b, "rw"),
                                     access_ptr(state, "rw"),
                                     access_ptr(count, "rw"),
-                                    4,
                                 )
                             )
                             with T.SimdVF():

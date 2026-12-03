@@ -33,14 +33,15 @@ of 0.0625 and returns `[6B, 64, 512]` in BF16.
 ```python
 from vllm_ascend.ops.tilelang.qli import Indexer
 
-indexer = Indexer(batch=100, length=kv_length_upper_bound)
+indexer = Indexer(length=kv_length_upper_bound)
 indices = indexer(
     query, paged_keys, query_scales, head_weights, key_scales, block_table,
     query_start_loc=query_offsets, seq_lens=kv_lengths,
 )
 ```
 
-The variable-length path accepts 1–100 requests and independently varying query counts and KV lengths.
+QLI accepts any positive request count that fits the device memory and INT32 metadata,
+with independently varying query counts and KV lengths. There is no fixed batch cap.
 `length` is a host-known **upper bound** in tokens, not one of two required exact lengths. It must cover
 every device KV length in the call. A changing history, partial last page, or mixed-length batch does
 not require a new kernel. Geometry (head count, head dimension and page size) is JIT-specialized.
@@ -87,9 +88,19 @@ for masking. It shrinks the scan range after long requests finish while retainin
 It remains opt-in, eager-only, Ascend 950, TP1/PCP1/DCP1, FP8 cache and Top-2048. Unsupported configurations
 use the existing backend. This change does not enable TileLang QLI for prefill, graph replay or distributed KV caches.
 
-For compatibility, omitting both metadata arguments retains the five-queries-per-request convention
-with `[5B,32,128]` queries. The original tuned kernels remain available through this legacy call for
-exact lengths 16384 and 921600 with `B<=64`; explicit metadata always uses the variable-length path.
+Device query offsets and KV lengths are required on every call, including equal-length batches.
+All histories use the same variable-length implementation; there are no fixed-length kernels or
+five-queries-per-request defaults. Update `indexer.length` when the host upper bound changes.
+
+The implementation follows one call chain: `Indexer` in `indexer.py` validates metadata and reuses
+workspace; `compile_scores` in `scoring.py` selects general or pipelined paged scoring; `TopK` in
+`topk.py` selects direct, partition or pivot selection. The three selection kernels share the device
+sorting and merge helpers in `topk_primitives.py`. Selection thresholds and workspace planning live
+in `topk.py`, independently of batch IDs.
+
+Scoring and selection compile lazily on first use, with in-process kernel caching. Changing request
+counts or device lengths reuses dynamic kernels; first use of a different geometry or selection
+variant may compile another kernel. Warm up the intended variants before measuring steady-state latency.
 
 Prepared launchers cache argument descriptors and workspace views, while tensor addresses, device
 metadata and the current stream remain live on every call. No device-to-host metadata synchronization
@@ -101,7 +112,7 @@ Run the accuracy matrix on Ascend 950 with:
 pytest -q tests/e2e/pull_request/one_card/test_tilelang_qli_varlen.py tests/e2e/pull_request/one_card/test_tilelang_qli_selection.py
 ```
 
-It covers every batch size 1–100, ragged queries, causal and page boundaries, lengths through 1,048,576,
+It covers every batch size 1–100 and larger batches of 101/128/256/512, ragged queries, causal and page boundaries, lengths through 1,048,576,
 the supported geometry combinations, equal scores, signed weights and workspace reuse. Reference scores
 are calculated independently in FP32; tests also reject duplicate/out-of-range indices and invalid padding.
 Additional tests exercise in-place device metadata updates, separate streams, chunk-workspace aliasing,

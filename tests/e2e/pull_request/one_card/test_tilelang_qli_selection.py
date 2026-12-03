@@ -20,8 +20,8 @@ def require_950():
     ["random", "negative", "ties", "empty", "partial", "underflow", "overflow", "clustered", "negative_overflow"],
 )
 def test_exact_candidate_fallback(length, mode):
-    from vllm_ascend.ops.tilelang.qli.varlen import PIVOT_WORKSPACE_FLOATS
-    from vllm_ascend.ops.tilelang.qli.varlen_select import PivotSelection
+    from vllm_ascend.ops.tilelang.qli.topk import PIVOT_WORKSPACE_FLOATS
+    from vllm_ascend.ops.tilelang.qli.topk_pivot import PivotSelection
 
     rng = torch.Generator().manual_seed(54)
     capacity = (length + 16383) // 16384 * 16384

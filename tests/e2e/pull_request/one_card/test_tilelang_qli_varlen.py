@@ -39,7 +39,7 @@ def check_case(lengths, query_counts, heads=32, dim=128, page_size=128, *, ties=
         table[request, (length + page_size - 1) // page_size :] = 16 if request % 2 else -1
     k[16] = float("nan")
     ks[16] = float("nan")
-    op = indexer or Indexer(batch, max(lengths))
+    op = indexer or Indexer(max(lengths))
     inputs = tuple(x.npu() for x in (q, k, qs, w, ks, table))
     result = op(*inputs, query_start_loc=starts.npu(), seq_lens=torch.tensor(lengths, dtype=torch.int32).npu()).cpu()
     assert result.shape == (tokens, 1, 2048) and result.dtype == torch.int32
@@ -71,6 +71,18 @@ def check_case(lengths, query_counts, heads=32, dim=128, page_size=128, *, ties=
 def test_every_batch_size(batch):
     lengths = [0, 1, 127, 128, 129, 2047, 2048, 2049, 4095, 4096, 4097, 16385]
     check_case([lengths[i % len(lengths)] for i in range(batch)], [1 + i % 6 for i in range(batch)])
+
+
+@pytest.mark.parametrize("batch", [101, 128, 256, 512])
+def test_batch_above_previous_limit(batch):
+    lengths = [0, 129, 2049, 16385]
+    check_case([lengths[i % len(lengths)] for i in range(batch)], [1 + i % 2 for i in range(batch)])
+
+
+@pytest.mark.parametrize("batch,length", [(101, 32769), (128, 65537)])
+def test_large_batch_partition_and_pivot(batch, length):
+    # One query per request exercises both sides of the total-query threshold.
+    check_case([length if i % 5 == 0 else 129 for i in range(batch)], [1] * batch)
 
 
 @pytest.mark.parametrize(
@@ -132,10 +144,11 @@ def test_equal_scores(length):
 def test_reuses_workspace_with_changing_metadata():
     from vllm_ascend.ops.tilelang.qli import Indexer
 
-    indexer = Indexer(100, 32768)
+    indexer = Indexer(32768)
     for lengths, queries in [
         ([1, 16385], [1, 6]),
-        ([4097] * 100, [1] * 100),
+        ([4097] * 101, [1] * 101),
+        ([129] * 256, [1] * 256),
         ([32768, 129, 0], [6, 1, 2]),
         ([7], [1]),
         ([0, 0], [0, 0]),
@@ -198,7 +211,7 @@ def test_live_metadata_on_distinct_streams():
     width = (capacity + 127) // 128
     for stream in [torch.npu.current_stream(), torch.npu.Stream()]:
         with torch.npu.stream(stream):
-            op = Indexer(2, capacity)
+            op = Indexer(capacity)
             q = torch.ones((6, 32, 128), device="npu").to(torch.float8_e4m3fn)
             k = torch.ones((width, 128, 1, 128), device="npu").to(torch.float8_e4m3fn)
             qs = torch.ones((6, 32), device="npu")
@@ -222,7 +235,7 @@ def test_live_metadata_on_distinct_streams():
 
 
 def test_chunk_workspace_aliasing(monkeypatch):
-    import vllm_ascend.ops.tilelang.qli.varlen as module
+    import vllm_ascend.ops.tilelang.qli.indexer as module
 
     # Force multiple query chunks through the same score/selection storage.
     monkeypatch.setattr(module, "SCORE_WORKSPACE_BYTES", 3 * 1024 * 1024)

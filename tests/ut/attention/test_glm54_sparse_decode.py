@@ -185,7 +185,7 @@ def test_qli_accepts_variable_history_and_query_counts(length, query_tokens):
     assert get_qli_capacity(ragged) == length
 
 
-@pytest.mark.parametrize("batch", [1, 64, 65, 100, 101])
+@pytest.mark.parametrize("batch", [1, 64, 65, 100, 101, 128, 256, 512])
 def test_qli_batch_capacity(batch):
     metadata = replace(
         _metadata(1, 257),
@@ -195,7 +195,7 @@ def test_qli_batch_capacity(batch):
         query_start_loc_cpu=torch.arange(batch + 1),
         seq_lens_cpu_upper_bound=torch.full((batch,), 257),
     )
-    assert get_qli_capacity(metadata) == (257 if batch <= 100 else None)
+    assert get_qli_capacity(metadata) == 257
 
 
 @pytest.mark.parametrize(
@@ -216,24 +216,25 @@ def test_qli_rejects_incompatible_metadata(changes):
     assert get_qli_capacity(replace(_metadata(5, 2049), **changes)) is None
 
 
-def test_qli_routes_live_metadata_and_shrinks_active_capacity(monkeypatch):
+@pytest.mark.parametrize("batch", [2, 101, 256])
+def test_qli_routes_live_metadata_and_shrinks_active_capacity(monkeypatch, batch):
     monkeypatch.setattr(glm54_sparse_decode, "_is_eager_npu", lambda _: True)
     monkeypatch.setattr(torch.npu, "current_stream", lambda _: None)
     workspace = SimpleNamespace(qli=None)
     monkeypatch.setattr(glm54_sparse_decode, "_workspace", lambda _: workspace)
     module_name = "vllm_ascend.ops.tilelang.qli"
     module = ModuleType(module_name)
-    output = torch.empty(4, 1, 2048, dtype=torch.int32)
-    module.Indexer = Mock(side_effect=lambda batch, length: Mock(length=length, return_value=output))
+    output = torch.empty(batch * 2, 1, 2048, dtype=torch.int32)
+    module.Indexer = Mock(side_effect=lambda length: Mock(length=length, return_value=output))
     monkeypatch.setitem(sys.modules, module_name, module)
-    q = torch.empty(4, 32, 128, dtype=torch.float8_e4m3fn)
-    scales, weights = torch.ones(4, 32), torch.ones(4, 32)
+    q = torch.empty(batch * 2, 32, 128, dtype=torch.float8_e4m3fn)
+    scales, weights = torch.ones(batch * 2, 32), torch.ones(batch * 2, 32)
     key = torch.empty(8, 128, 1, 128, dtype=torch.float8_e4m3fn)
     key_scale = torch.ones(8, 128, 1, 1)
-    table = torch.zeros(2, 129, dtype=torch.int32)
-    starts = torch.tensor([0, 1, 4], dtype=torch.int64)
+    table = torch.zeros(batch, 129, dtype=torch.int32)
+    starts = torch.arange(batch + 1, dtype=torch.int64) * 2
     for length in [16385, 129, 4097]:
-        lengths = torch.tensor([7, length], dtype=torch.int64)
+        lengths = torch.full((batch,), length, dtype=torch.int64)
         result = glm54_sparse_decode.try_qli(
             q,
             scales,
@@ -251,7 +252,7 @@ def test_qli_routes_live_metadata_and_shrinks_active_capacity(monkeypatch):
         _, kwargs = workspace.qli.call_args
         torch.testing.assert_close(kwargs["query_start_loc"], starts.int())
         torch.testing.assert_close(kwargs["seq_lens"], lengths.int())
-    module.Indexer.assert_called_once_with(100, 16385)
+    module.Indexer.assert_called_once_with(16385)
 
 
 def test_qli_uses_exact_cpu_lengths_when_no_upper_bound_is_available():

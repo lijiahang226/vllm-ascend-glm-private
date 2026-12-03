@@ -1,6 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 
-ROW_CODE = r"""
+"""Shared Ascend device sorting/merge primitives used by every TopK strategy.
+
+Scores arrive with the causal mask applied by the scoring stage. The prelude
+uses native bit sorting, four-way merge and SIMD compaction; it is compiled
+as part of each TileLang kernel, not executed on the host.
+"""
+
+TOPK_CODE = r"""
 #include <tl_templates/ascend/simd_inst.h>
 __simd_vf__ inline void row_ids(__ubuf__ int32_t* ids,int base,int n) {
     auto all=asc_create_mask_b32(PAT_ALL);
@@ -84,11 +91,10 @@ __aicore__ inline void sort_candidates(__ubuf__ float* a,__ubuf__ float* b,__ubu
     asc_mrgsort4(state,final_lists,1,512,512,512,(lists_to_merge-1)*512+tail,false,15);
     asc_sync();
 }
-__aicore__ inline void row_top(__ubuf__ float* s,__ubuf__ int* ids,__ubuf__ float* selected,
+__aicore__ inline void row_top_full(__ubuf__ float* s,__ubuf__ int* ids,__ubuf__ float* selected,
                                __ubuf__ float* a,__ubuf__ float* b,
-    __ubuf__ float* state,__ubuf__ uint32_t* count,int qpos) {
+    __ubuf__ float* state,__ubuf__ uint32_t* count) {
     asc_sync();
-    for(int i=0;i<4-qpos;++i) s[16383-i]=-__builtin_inff();
     row_ids(ids,0,512);
     asc_sync();
     asc_bitsort(a,s,(__ubuf__ uint32_t*)ids,16);
@@ -124,5 +130,43 @@ __aicore__ inline void row_top(__ubuf__ float* s,__ubuf__ int* ids,__ubuf__ floa
         }
     }
     asc_sync();
+}
+
+__aicore__ inline void qli_merge_pair(__ubuf__ float* state,
+    __ubuf__ float* incoming, __ubuf__ float* scratch) {
+    __ubuf__ float* lists[4]={state,incoming,state,incoming};
+    asc_sync();
+    asc_mrgsort4(scratch,lists,1,2048,2048,2048,2048,false,3);
+    asc_sync();
+    row_save(state,scratch);
+    asc_sync();
+}
+__aicore__ inline void qli_merge_quad(__ubuf__ float* state,
+    __ubuf__ float* incoming,__ubuf__ float* scratch) {
+    __ubuf__ float* lists[4]={state,incoming,incoming+4096,incoming+8192};
+    asc_sync();
+    asc_mrgsort4(scratch,lists,1,2048,2048,2048,2048,false,15);
+    asc_sync(); row_save(state,scratch); asc_sync();
+}
+__simd_vf__ inline void qli_tail_max(__ubuf__ float* s,__ubuf__ float* out) {
+    auto all=asc_create_mask_b32(PAT_ALL);
+    auto maximum=simd_inst::vdup<float>(-__builtin_inff(),all,MODE_ZEROING);
+    for(int j=4096;j<16384;j+=64) {
+        auto value=simd_inst::vlds_norm<float>(s+j,0);
+        asc_max(maximum,maximum,value,all);
+    }
+    vector_float reduced;
+    asc_reduce_max(reduced,maximum,all);
+    vector_int32_t lane; asc_arange(lane,0);
+    asc_storealign(out,reduced,simd_inst::vcmps_lt(lane,1,all));
+}
+__aicore__ inline void row_top(__ubuf__ float* s,__ubuf__ int* ids,
+    __ubuf__ float* selected,__ubuf__ float* a,__ubuf__ float* b,
+    __ubuf__ float* state,__ubuf__ uint32_t* count) {
+    asc_sync(); qli_tail_max(s,(__ubuf__ float*)count); asc_sync();
+    if(((__ubuf__ float*)count)[0]==-__builtin_inff()) {
+        row_ids(ids,0,4096); asc_sync(); sort4096(a,b,s,ids);
+        row_save(state,a); asc_sync();
+    } else row_top_full(s,ids,selected,a,b,state,count);
 }
 """

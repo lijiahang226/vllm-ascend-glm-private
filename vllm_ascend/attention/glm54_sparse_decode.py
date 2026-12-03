@@ -26,7 +26,6 @@ QSFA_MAX_BATCH = 50
 QSFA_TABLE_WIDTH = 1024
 CATLASS_QSFA_TABLE_WIDTH = 1280
 QSFA_SCALE = 0.0625
-QLI_MAX_BATCH = 100
 
 
 def supports_glm54_sparse_decode(vllm_config: "VllmConfig", *, allow_pcp: bool = False) -> bool:
@@ -95,7 +94,7 @@ def get_catlass_qsfa_query_offsets(
 def get_qli_capacity(metadata: "AscendCommonAttentionMetadata") -> int | None:
     """Use an existing CPU upper bound; actual causal lengths stay on device."""
     batch = metadata.num_reqs
-    if batch > QLI_MAX_BATCH or not _is_unpadded_causal_decode(metadata):
+    if not _is_unpadded_causal_decode(metadata):
         return None
     starts = metadata.query_start_loc_cpu[: batch + 1]
     if (
@@ -280,7 +279,7 @@ def try_qli(
     page_size = key.shape[1]
     if (
         topk != TOPK
-        or not 1 <= batch <= QLI_MAX_BATCH
+        or batch < 1
         or not 1 <= heads <= 128
         or head_dim not in (64, 128, 256)
         or page_size not in (64, 128, 256)
@@ -317,7 +316,7 @@ def try_qli(
     if workspace.qli is None:
         from vllm_ascend.ops.tilelang.qli import Indexer
 
-        workspace.qli = Indexer(QLI_MAX_BATCH, length)
+        workspace.qli = Indexer(length)
     else:
         # Shrink the active range after long requests leave the batch, retaining
         # allocated storage. This avoids scanning a stale million-token capacity.

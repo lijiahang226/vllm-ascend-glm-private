@@ -10,15 +10,15 @@ from tilelang.language.builtin import access_ptr
 from tvm import tirx
 
 from .fast_launch import PreparedKernel
-from .varlen_kernel import _MERGE_CODE
+from .topk_primitives import TOPK_CODE
 
 CODE = (
-    _MERGE_CODE
+    TOPK_CODE
     + r"""
 __aicore__ inline void direct_top(__ubuf__ float* s,__ubuf__ int* ids,
     __ubuf__ float* selected,__ubuf__ float* a,__ubuf__ float* b,
     __ubuf__ float* state,__ubuf__ uint32_t* count,int valid) {
-    if(valid>=14336) {row_top(s,ids,selected,a,b,state,count,4);return;}
+    if(valid>=14336) {row_top(s,ids,selected,a,b,state,count);return;}
     for(int chunk=0;chunk<(valid+4095)/4096;++chunk) {
         row_ids(ids,chunk*4096,4096);asc_sync();
         sort4096(a,b,s+chunk*4096,ids);

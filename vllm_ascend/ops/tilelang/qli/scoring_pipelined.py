@@ -67,6 +67,8 @@ def compile_decode_scores():
             scores = T.alloc_shared((half,), "float32")
             T.annotate_layout({q_l1: make_ascend_major_k_layout(q_l1), k_l1: make_ascend_major_k_layout(k_l1)})
             T.annotate_buffer_versions({dot: 2, values: 2, scores: 2, k_l0: 1, q_l0: 1, k_l1: 1})
+            # A workspace chunk can split a request's query rows. Find the
+            # intersecting requests before distributing their KV tiles to cores.
             first = T.alloc_var("int32", init=0)
             high = T.alloc_var("int32", init=requests)
             while first + 1 < high:
