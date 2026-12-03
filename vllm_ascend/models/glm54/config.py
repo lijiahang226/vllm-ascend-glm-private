@@ -189,17 +189,10 @@ def validate_glm54_config(vllm_config):
         if transfer is not None and getattr(transfer, "kv_connector", None) != "HiSparseConnector":
             if not getattr(transfer, "has_connector", lambda _: False)("HiSparseConnector"):
                 raise ValueError("GLM-5.4 supports only local HiSparse KV transfer")
-            if cache_dtype == "int8":
-                from vllm_ascend.hisparse.host_pool import uses_memfabric_pd
-
-                if not uses_memfabric_pd(transfer):
-                    raise ValueError("GLM-5.4 INT8 HiSparse PD requires MemFabric pull")
         if cache_dtype not in ("int8", "fp8"):
             raise ValueError("GLM-5.4 HiSparse requires packed C8 KV")
-        if parallel.decode_context_parallel_size != 1 or (
-            cache_dtype == "int8" and parallel.prefill_context_parallel_size != 1
-        ):
-            raise ValueError("GLM-5.4 HiSparse requires DCP=1 and, for INT8 KV, PCP=1")
+        if parallel.prefill_context_parallel_size != 1 or parallel.decode_context_parallel_size != 1:
+            raise ValueError("GLM-5.4 HiSparse requires PCP=1 and DCP=1")
     elif transfer is not None:
         connector = getattr(transfer, "kv_connector", None)
         if connector not in ("MooncakePullConnector", "MooncakeConnectorV2"):

@@ -125,7 +125,7 @@ def test_mooncake_v2_pd_rejects_layerwise_int8():
 
 
 @pytest.mark.parametrize("cache_dtype", ["fp8", "int8"])
-@pytest.mark.parametrize("mode", ["prefill", "decode", "colocated"])
+@pytest.mark.parametrize("mode", ["prefill", "decode", "decode_layerwise", "colocated"])
 def test_glm54_config_accepts_hisparse_c8_transfer(mode, cache_dtype):
     value = config()
     value.attention_config = SimpleNamespace(hisparse_config=object() if mode != "prefill" else None)
@@ -138,7 +138,8 @@ def test_glm54_config_accepts_hisparse_c8_transfer(mode, cache_dtype):
     host = {"kv_connector": "HiSparseConnector", "kv_role": "kv_both"}
     if mode == "prefill":
         value.kv_transfer_config = KVTransferConfig(**mooncake)
-    elif mode == "decode":
+    elif mode in ("decode", "decode_layerwise"):
+        mooncake["kv_connector_extra_config"]["use_layerwise"] = mode == "decode_layerwise"
         value.kv_transfer_config = KVTransferConfig(
             kv_connector="MultiConnector",
             kv_role="kv_consumer",
@@ -147,28 +148,6 @@ def test_glm54_config_accepts_hisparse_c8_transfer(mode, cache_dtype):
     else:
         value.kv_transfer_config = KVTransferConfig(**host)
     assert validate_glm54_config(value) == LoopConfig(2, 4, 128)
-
-
-def test_glm54_config_rejects_hisparse_layerwise_int8_pd():
-    value = config()
-    value.attention_config = SimpleNamespace(hisparse_config=object())
-    value.cache_config.cache_dtype = "int8"
-    value.kv_transfer_config = KVTransferConfig(
-        kv_connector="MultiConnector",
-        kv_role="kv_consumer",
-        kv_connector_extra_config={
-            "connectors": [
-                {"kv_connector": "HiSparseConnector", "kv_role": "kv_both"},
-                {
-                    "kv_connector": "MooncakeConnectorV2",
-                    "kv_role": "kv_consumer",
-                    "kv_connector_extra_config": {"transfer_backend": "memfabric", "use_layerwise": True},
-                },
-            ]
-        },
-    )
-    with pytest.raises(ValueError, match="requires MemFabric pull"):
-        validate_glm54_config(value)
 
 
 @pytest.mark.parametrize(("tp_size", "dp_size"), [(1, 1), (8, 1), (4, 2), (8, 2)])
