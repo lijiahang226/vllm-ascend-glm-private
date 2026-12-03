@@ -218,9 +218,10 @@ class TestAscendSFAIndexerBackend(TestBase):
         indexer.write_cache = MagicMock(side_effect=lambda *args, **kwargs: calls.append("write_cache"))
         expected_topk = torch.zeros(2, 2048, dtype=torch.int32)
 
-        def _select(*args, topk):
+        def _select(*args, topk, enable_sparse_li_mxfp8):
             calls.append("select")
             self.assertEqual(topk, expected_topk.shape[-1])
+            self.assertIs(enable_sparse_li_mxfp8, False)
             return expected_topk
 
         hidden_states = torch.zeros(2, 32)
