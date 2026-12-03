@@ -5,6 +5,7 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+from vllm.config import KVTransferConfig
 from vllm.v1.core.kv_cache_planning import _pool_bytes_per_block
 from vllm.v1.kv_cache_interface import MLAAttentionSpec, SparseCacheRole, UniformTypeKVCacheSpecs
 
@@ -131,7 +132,7 @@ def test_hisparse_configuration_retains_transfer_boundary():
     value = config()
     value.cache_config.cache_dtype = "fp8"
     value.attention_config = NS(hisparse_config=NS())
-    value.kv_transfer_config = NS(kv_connector="HiSparseConnector")
+    value.kv_transfer_config = KVTransferConfig(kv_connector="HiSparseConnector", kv_role="kv_both")
     validate_glm54_config(value)
     value.kv_transfer_config.kv_connector = "MultiConnector"
     with pytest.raises(ValueError, match="local HiSparse"):
