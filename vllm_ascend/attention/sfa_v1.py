@@ -61,7 +61,6 @@ from vllm_ascend.attention.utils import (
     get_tq_fused_slot_bytes,
     get_tq_packed_bytes,
     has_requests_to_run_as_prefill,
-    is_glm_loop_sfa,
     maybe_save_kv_layer_to_connector,
     notify_kv_cache_written,
     sfa_uses_model_rope,
@@ -911,7 +910,6 @@ class AscendSFAImpl(MLAAttentionImpl):
     supports_pcp: ClassVar[bool] = True
     o_proj_full_pools: ClassVar[dict[Any, torch.Tensor]] = {}
     o_proj_weight_switch_pool_key = "sfa_pcp_o_proj"
-    force_native_preprocess: bool = False
     has_kv_reuse_cache: bool = False
     kv_reuse_prolog_weight_uk: torch.Tensor | None = None
     position_rope: tuple[torch.Tensor, torch.Tensor] | None = None
@@ -989,7 +987,6 @@ class AscendSFAImpl(MLAAttentionImpl):
         self.layer_name = kwargs.get("layer_name")
         hf_config = self.vllm_config.model_config.hf_config
         hf_text_config = getattr(self.vllm_config.model_config, "hf_text_config", None)
-        self.force_native_preprocess = is_glm_loop_sfa(hf_text_config)
         self.is_kimi_k31 = hf_config.model_type == "kimi_k31" or getattr(type(hf_config), "is_kimi_k31", False)
         self._decode_o_proj_out = (
             self.is_kimi_k31
@@ -1171,6 +1168,8 @@ class AscendSFAImpl(MLAAttentionImpl):
             dispose_layer(self.kv_b_proj)
         self.preprocess_type = self._resolve_preprocess_type(act_dtype)
 
+        if self.has_kv_reuse_cache and self.preprocess_type == PreprocessType.PROLOG_V3:
+            self.kv_reuse_prolog_weight_uk = self.W_UK_T
         if self.preprocess_type == PreprocessType.NATIVE:
             if self.has_kv_reuse_cache:
                 self._prepare_kv_reuse_prolog()
@@ -1252,10 +1251,10 @@ class AscendSFAImpl(MLAAttentionImpl):
 
     def _fused_preprocess_type(self) -> PreprocessType | None:
         """Return the enabled fused preprocess type, or None if it cannot run."""
-        if self.force_native_preprocess:
-            return None
         quant_method = self._get_layer_quant_method(self.fused_qkv_a_proj)
         qt = type(quant_method) if quant_method is not None else None
+        if getattr(quant_method, "use_mxfp8", False):
+            qt = type(quant_method.mxfp8_method)
 
         # PROLOG_V3 takes precedence over MLAPO and is the default fused
         # preprocessing for quantized SFA layers in every deployment (plain
@@ -1289,6 +1288,9 @@ class AscendSFAImpl(MLAAttentionImpl):
             self._nope_native_indexer_query = (
                 self.qk_rope_head_dim == 0 and self.has_indexer and not hasattr(self.indexer.wq_b, "weight_scale")
             )
+            if getattr(self._get_layer_quant_method(self.fused_qkv_a_proj), "use_mxfp8", False):
+                self._prepare_kv_reuse_prolog()
+                return self.kv_reuse_prolog_weight_uk is not None
             self._process_weights_for_fused_prolog_v3()
         else:
             self._process_weights_for_fused_mlapo(act_dtype)
