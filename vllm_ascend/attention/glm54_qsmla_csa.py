@@ -163,19 +163,28 @@ def try_catlass_csa(
     )
     indices = first_indices.contiguous().view(rows, TOPK)
     if graph_decode:
-        from vllm_ascend.ops.cutlass.qsmla_csa import run_csa_decode
+        from vllm_ascend.ops.cutlass.qsmla_csa_model_graph import attention
 
-        lengths = main_metadata.seq_lens
+        ori_lengths, cmp_lengths = window_metadata.seq_lens, main_metadata.seq_lens
         num_requests = len(batch.query_offsets) - 1
-        if (
-            lengths.shape != (num_requests,)
-            or lengths.device != device
-            or lengths.dtype != torch.int32
-            or any(table.shape[0] != num_requests for table in (banks[1], banks[3]))
+        if any(
+            lengths.shape != (num_requests,) or lengths.device != device or lengths.dtype != torch.int32
+            for lengths in (ori_lengths, cmp_lengths)
+        ) or any(
+            table.ndim != 2 or table.shape[0] != num_requests or not 1 <= table.shape[1] <= CSA_MAX_TABLE_WIDTH
+            for table in (banks[1], banks[3])
         ):
             return None
-        output = run_csa_decode(
-            pack_catlass_query(q_latent, q_rope), *banks, indices, lengths.contiguous(), batch.query_offsets[1], scale
+        output, _ = attention(
+            pack_catlass_query(q_latent, q_rope),
+            banks[0],
+            banks[2],
+            banks[1],
+            banks[3],
+            indices,
+            ori_lengths.contiguous(),
+            cmp_lengths.contiguous(),
+            scale=scale,
         )
     else:
         from vllm_ascend.ops.cutlass.qsmla_csa import run_csa
