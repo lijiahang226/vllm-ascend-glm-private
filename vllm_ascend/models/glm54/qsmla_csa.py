@@ -12,15 +12,18 @@ _WINDOW = 128
 _ROW_BYTES = 656
 
 
-def _window_rows(table, metadata, tokens, cache):
+def _window_rows(table, metadata, tokens, cache, *, num_pages):
     starts = metadata.query_start_loc
     lengths = metadata.seq_lens
     requests = metadata.req_id_per_token[:tokens]
     positions = metadata.positions[:tokens] if metadata.uses_pcp_sharded_layout else None
     inputs = (table, starts, lengths, requests, positions)
-    key = tuple(
-        (tensor.data_ptr(), tensor.shape, tensor.stride(), tensor.dtype) if tensor is not None else None
-        for tensor in inputs
+    key = (
+        num_pages,
+        tuple(
+            (tensor.data_ptr(), tensor.shape, tensor.stride(), tensor.dtype) if tensor is not None else None
+            for tensor in inputs
+        ),
     )
     if key not in cache:
         rows = torch.arange(tokens, dtype=torch.int32, device=table.device)
@@ -32,7 +35,13 @@ def _window_rows(table, metadata, tokens, cache):
         window_positions = positions[:, None].to(torch.int32) + offsets
         pages = window_positions // _WINDOW
         physical = table[requests[:, None], pages.clamp(0, table.shape[1] - 1)]
-        valid = live[:, None] & (window_positions >= 0) & (pages < table.shape[1]) & (physical >= 0)
+        valid = (
+            live[:, None]
+            & (window_positions >= 0)
+            & (pages < table.shape[1])
+            & (physical >= 0)
+            & (physical < num_pages)
+        )
         window_rows = (physical * _WINDOW + window_positions % _WINDOW).masked_fill(~valid, -1)
         # Retain source views for the duration of the forward.
         cache[key] = inputs, window_rows, live
@@ -120,7 +129,7 @@ def try_decode(impl, q_latent, q_rope, metadata, window_cache, window_table, win
     slots = slots[:tokens]
     if impl.hisparse_cache.runtime.cache_ops.attention_capacity == 0:
         slots = map_c8_physical_indices(slots, block, stride, capacity)
-    window_rows, live = _window_rows(window_table, metadata, tokens, cache)
+    window_rows, live = _window_rows(window_table, metadata, tokens, cache, num_pages=window_cache.shape[0])
     desc = torch.cat((window_rows, slots.masked_fill(~live[:, None], -1)), dim=1)
     output = _launch_prebuilt(torch.cat((q_latent, q_rope), dim=-1), window_cache, history, desc, impl.scale)
     impl._loop_decode_kv = None

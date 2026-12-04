@@ -303,15 +303,17 @@ def test_catlass_csa_window_rows_reuse_metadata(monkeypatch, sharded):
         positions=torch.tensor([126, 129, 2, 0]),
     )
     cache = {}
-    rows, live = _window_rows(table, metadata, 4, cache)
+    rows, live = _window_rows(table, metadata, 4, cache, num_pages=21)
     expected = [-1] + list(range(1280, 1407)) if sharded else list(range(1281, 1408)) + [2560]
     assert rows[0].tolist() == expected
     assert rows[1].tolist() == list(range(1282, 1408)) + [2560, 2561]
     assert rows[2].tolist() == [-1] * 125 + [512, 513, 514]
     assert rows[3].tolist() == [-1] * 128
     assert live.tolist() == [True, True, True, False]
-    assert _window_rows(table.view_as(table), metadata, 4, cache)[0] is rows
-    assert _window_rows(table.clone(), metadata, 4, cache)[0] is not rows
+    assert _window_rows(table.view_as(table), metadata, 4, cache, num_pages=21)[0] is rows
+    assert _window_rows(table.clone(), metadata, 4, cache, num_pages=21)[0] is not rows
+    bounded, _ = _window_rows(table, metadata, 4, cache, num_pages=20)
+    torch.testing.assert_close(bounded, rows.masked_fill(rows >= 20 * 128, -1))
 
 
 @pytest.mark.parametrize("csa_mode", ["disabled", "available", "unavailable"])

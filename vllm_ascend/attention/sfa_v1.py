@@ -1441,6 +1441,13 @@ class AscendSFAImpl(MLAAttentionImpl):
             and not keep_native
             and not self.rl_weight_update_enabled
             and not getattr(self, "_nope_native_indexer_query", False)
+            # FP8 HiSparse Loop 2 still projects Q/KV for the window cache.
+            and not (
+                self.has_kv_reuse_cache
+                and self.enable_sparse_sfa_c8
+                and self.c8_cache_dtype == torch.float8_e4m3fn
+                and self.vllm_config.attention_config.hisparse_config is not None
+            )
         ):
             dispose_layer(self.fused_qkv_a_proj)
             dispose_layer(self.q_proj)

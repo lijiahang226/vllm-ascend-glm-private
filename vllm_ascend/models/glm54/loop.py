@@ -578,10 +578,10 @@ class LoopKVCache(AscendMLAAttention):
         q_latent, q_rope = q_latent[:num_tokens], q_rope[:num_tokens]
         first_indices = indices[:num_tokens]
         quant_block_size = impl.sfa_qsfa_tile_size if impl.uses_packed_sfa_main_cache else None
+        latent_output = None
         if hisparse:
             from vllm_ascend.models.glm54.hisparse import two_bank_mla_hisparse
 
-            latent_output = None
             if (
                 not int8_hisparse
                 and not metadata.num_prefills

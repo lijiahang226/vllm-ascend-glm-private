@@ -1460,6 +1460,20 @@ class TestAscendSFAImpl(TestBase):
     def test_process_weights_for_fused_prolog_v3_mxfp(self):
         self._run_prolog_v3_weight_test(AscendW8A8MXFP8DynamicLinearMethod, True)
 
+    def test_prolog_v3_keeps_sources_for_fp8_hisparse_loop(self):
+        self.impl.is_kv_consumer = True
+        self.impl.rl_weight_update_enabled = False
+        self.impl.has_kv_reuse_cache = True
+        self.impl.enable_sparse_sfa_c8 = True
+        self.impl.c8_cache_dtype = torch.float8_e4m3fn
+        self.impl.vllm_config = SimpleNamespace(attention_config=SimpleNamespace(hisparse_config=object()))
+        with (
+            patch("vllm_ascend.attention.sfa_v1.dispose_layer") as dispose,
+            patch("torch.npu.empty_cache"),
+        ):
+            self._run_prolog_v3_weight_test(AscendW8A8MXFP8DynamicLinearMethod, True)
+        dispose.assert_not_called()
+
     def test_prolog_v3_binding_follows_rope_mode(self):
         cann = MagicMock()
         self.impl.is_kimi_k31 = True
