@@ -27,13 +27,14 @@ __aicore__ inline void qli_dynamic_handoff(__ubuf__ float* dst,__cc__ float* src
     return source[:position] + helper + source[position:]
 
 
-@lru_cache(maxsize=1)
-def compile_decode_scores():
+@lru_cache(maxsize=2)
+def compile_decode_scores(stream_kv=False):
     register_ascend_postproc(_nz_handoff)
     tokens, pages, requests, table_width, rows, capacity = [
         T.dynamic(name) for name in ("tokens", "pages", "requests", "table_width", "rows", "capacity")
     ]
     width, half, query_tile, skew = 512, 256, 8, 32
+    cache_policy = "notalloc_keep" if stream_kv else "normal_fv"
 
     @T.prim_func
     def qli_dynamic_scores(
@@ -132,7 +133,9 @@ def compile_decode_scores():
                                 and Table[request, tile * 4 + 3] == first_page + 3
                             )
                         if contiguous:
-                            T.copy(k_flat[first_page * 128 : first_page * 128 + width, :], k_l1)
+                            T.copy(
+                                k_flat[first_page * 128 : first_page * 128 + width, :], k_l1, l2_cache_ctrl=cache_policy
+                            )
                         else:
                             for page in T.unroll(4, explicit=True):
                                 logical = tile * 4 + page
@@ -140,7 +143,11 @@ def compile_decode_scores():
                                 if logical < table_width and logical * 128 < length:
                                     physical = Table[request, logical]
                                 if physical >= 0 and physical < pages:
-                                    T.copy(K[physical, :, 0, :], k_l1[page * 128 : (page + 1) * 128, :])
+                                    T.copy(
+                                        K[physical, :, 0, :],
+                                        k_l1[page * 128 : (page + 1) * 128, :],
+                                        l2_cache_ctrl=cache_policy,
+                                    )
                                 else:
                                     T.fill(k_l1[page * 128 : (page + 1) * 128, :], 0)
                         T.copy(k_l1, k_l0)

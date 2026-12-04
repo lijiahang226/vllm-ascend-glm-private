@@ -21,8 +21,8 @@ from .topk_primitives import (
     select_partition,
 )
 
-# A 1024-score sample targets 1.25 * Top-2048 candidates before exact fallback.
-GLOBAL_SAMPLE_RANK_NUMERATOR = 1024 * 2048 * 5 // 4
+# A 1024-score sample targets 1.5 * Top-2048 candidates before exact fallback.
+GLOBAL_SAMPLE_RANK_NUMERATOR = 1024 * 2048 * 3 // 2
 
 
 @lru_cache(None)

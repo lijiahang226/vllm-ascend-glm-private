@@ -114,6 +114,10 @@ def test_partition_candidate_sort_boundaries(candidate_count):
         16896,
         16897,
         18432,
+        18433,
+        24575,
+        24576,
+        24577,
         32768,
     ],
 )
@@ -134,3 +138,45 @@ def test_direct_sort_boundaries(visible):
     assert indices.unique().numel() == count
     assert (indices >= 0).all() and (indices < visible).all()
     torch.testing.assert_close(scores[0, indices], scores[0].topk(count).values, rtol=0, atol=0)
+
+
+def test_direct_short_tail_graph_workspace_reuse():
+    """Reuse each vector core's UB across rows and replay changing short tails."""
+    from vllm_ascend.ops.tilelang.qli.topk_direct import compile_direct_select
+
+    rows, capacity = 128, 32768
+    boundaries = [0, 1, 128, 129, 512, 513, 2048, 2049, 8191, 8192, 16385, 18432, 18433, 24575, 24576, 32768]
+    rng = torch.Generator().manual_seed(544)
+    base = torch.randn((rows, capacity), generator=rng)
+    scores = torch.full_like(base, -float("inf"), device="npu")
+    workspace = torch.full((rows, 1, 4096), float("nan"), device="npu")
+    starts = torch.arange(rows + 1, dtype=torch.int32, device="npu")
+    lengths = torch.zeros(rows, dtype=torch.int32, device="npu")
+    output = torch.empty((rows, 1, 2048), dtype=torch.int32, device="npu")
+    kernel = compile_direct_select()
+    stream = torch.npu.Stream()
+    stream.wait_stream(torch.npu.current_stream())
+    with torch.npu.stream(stream):
+        for _ in range(3):
+            kernel(scores, workspace, starts, lengths, output, 0)
+    stream.synchronize()
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph, stream=stream):
+        kernel(scores, workspace, starts, lengths, output, 0)
+
+    for replay in range(3):
+        visible = torch.tensor([boundaries[(row + 5 * replay) % len(boundaries)] for row in range(rows)])
+        reference = base.clone() if replay == 0 else -base.abs() if replay == 1 else torch.zeros_like(base)
+        reference.masked_fill_(torch.arange(capacity)[None, :] >= visible[:, None], -float("inf"))
+        scores.copy_(reference)
+        lengths.copy_(visible.int())
+        workspace.fill_(float("nan"))
+        graph.replay()
+        actual = output.cpu()[:, 0]
+        for row in range(rows):
+            count = min(2048, int(visible[row]))
+            indices = actual[row, :count].long()
+            assert (actual[row, count:] == -1).all()
+            assert indices.unique().numel() == count
+            assert (indices >= 0).all() and (indices < visible[row]).all()
+            torch.testing.assert_close(reference[row, indices], reference[row].topk(count).values, rtol=0, atol=0)

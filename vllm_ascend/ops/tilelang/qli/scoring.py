@@ -12,10 +12,10 @@ from .scoring_pipelined import compile_decode_scores
 
 
 @lru_cache(maxsize=16)
-def compile_scores(heads: int, head_dim: int, page_size: int):
+def compile_scores(heads: int, head_dim: int, page_size: int, stream_kv: bool = False):
     """Specialize only geometry; token counts, page tables and lengths stay live."""
     if (heads, head_dim, page_size) == (32, 128, 128):
-        return PreparedKernel(compile_decode_scores())
+        return PreparedKernel(compile_decode_scores(stream_kv))
     tokens, pages, requests, table_width, rows, capacity = [
         T.dynamic(name) for name in ("tokens", "pages", "requests", "table_width", "rows", "capacity")
     ]

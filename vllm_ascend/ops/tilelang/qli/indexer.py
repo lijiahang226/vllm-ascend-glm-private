@@ -7,6 +7,8 @@ import torch
 from .topk import TOPK, TopK, selection_plan
 
 SCORE_WORKSPACE_BYTES = 512 * 1024 * 1024
+# Ascend 950 L2 capacity, used only as a cache-policy crossover estimate.
+L2_CACHE_BYTES = 128 * 1024 * 1024
 SUPPORTED_HEAD_DIMS = (64, 128, 256)
 SUPPORTED_PAGE_SIZES = (64, 128, 256)
 
@@ -47,7 +49,12 @@ class Indexer:
             buffers = (self._storage, self._output)
             if not any(storage is buffers[0] and result is buffers[1] for storage, result in self._captured_buffers):
                 self._captured_buffers.append(buffers)
-        score = compile_scores(heads, head_dim, k.shape[1])
+        # Read-only shape metadata selects one of two cache policies before
+        # capture. Use the active KV capacity, not the allocated cache pool.
+        # Single-query decoding streams KV with little reuse inside a call.
+        requests = seq_lens.numel()
+        stream_kv = tokens <= requests and requests * self._plan.capacity * head_dim > L2_CACHE_BYTES
+        score = compile_scores(heads, head_dim, k.shape[1], stream_kv)
         for start, scores, topk in self._chunks:
             score(q, k, qs, w, ks, table, query_start_loc, seq_lens, scores, start)
             topk(query_start_loc, seq_lens, output, start)

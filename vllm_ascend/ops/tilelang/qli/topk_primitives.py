@@ -15,7 +15,8 @@ TOP_K = 2048
 SORT_SIZE = 4096
 PARTITION_SIZE = 16384
 SAMPLED_SELECTION_MIN = 8192
-SAMPLE_RANKS = (70, 85, 110)
+# Leave headroom above TopK to reduce underfilled samples and repeated scans.
+SAMPLE_RANKS = (80, 95, 120)
 
 TOPK_CODE = r"""
 #include <tl_templates/ascend/simd_inst.h>
