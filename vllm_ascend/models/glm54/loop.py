@@ -6,7 +6,7 @@ from copy import copy
 import torch
 from torch import nn
 from vllm.distributed import get_pcp_group
-from vllm.forward_context import get_forward_context, is_forward_context_available
+from vllm.forward_context import get_forward_context
 from vllm.model_executor.models.utils import extract_layer_index
 
 from vllm_ascend.ascend_config import get_ascend_config
@@ -27,10 +27,7 @@ from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.hisparse import cache_ops
 from vllm_ascend.hisparse.c8 import (
     C8_ROW_BYTES,
-    c8_storage_view,
-    map_c8_physical_indices,
     pack_c8_components,
-    physical_slot_tables,
     scaled_window_table,
 )
 from vllm_ascend.models.glm54.cache_config import Glm54WindowCacheSpec
@@ -177,71 +174,6 @@ def _cann_window_state(q_latent, q_rope, cache, block_table, query_ends, seq_len
     padding = positions < 0
     lse = maximum.squeeze(0) + mass.squeeze(0).log()
     return output.masked_fill(padding[:, None, None], 0), lse.masked_fill(padding[:, None], -torch.inf)
-
-
-def _hisparse_two_bank_batches(impl, q_latent, q_rope, logical, metadata, window_cache, window_table, window):
-    num_tokens = q_latent.shape[0]
-    num_decode = min(metadata.num_decode_tokens, num_tokens)
-    num_decodes = metadata.num_decodes
-    query_positions = metadata.positions[:num_tokens] if metadata.uses_pcp_sharded_layout else None
-    window_bank = (window_cache.unsqueeze(2),)
-
-    def prepare(history, indices, tokens, requests, history_table=None, *, indices_are_mapped=False):
-        local_table = window_table[requests]
-        starts = metadata.query_start_loc[requests.start : requests.stop + 1]
-        lengths = metadata.seq_lens[requests]
-        positions = query_positions[tokens] if query_positions is not None else None
-        if history_table is None:
-            history, block, stride, capacity = c8_storage_view(history)
-            if not indices_are_mapped:
-                indices = map_c8_physical_indices(indices, block, stride, capacity)
-            page_size = window_cache.shape[1]
-            history_bank = (history.unsqueeze(1).expand(-1, page_size, -1, -1),)
-            cache = (
-                get_forward_context().additional_kwargs.setdefault("glm54_window_tables", {})
-                if is_forward_context_available()
-                else None
-            )
-            indices, history_table, local_table, starts, lengths = physical_slot_tables(
-                indices, local_table, starts, lengths, positions, page_size, window, step_cache=cache
-            )
-            positions = None
-        else:
-            if tokens.start:
-                starts = starts - tokens.start
-            history_bank = (history.unsqueeze(2),)
-        return (q_latent[tokens], q_rope[tokens], history_bank, window_bank, indices, history_table, starts, lengths), (
-            local_table,
-            positions,
-        )
-
-    if num_decode:
-        if impl._loop_decode_kv is None:
-            raise RuntimeError("GLM-5.4 Loop2 requires Loop1's physical decode rows")
-        history, physical = impl._loop_decode_kv
-        impl._loop_decode_kv = None
-        yield prepare(
-            history,
-            physical[:num_decode],
-            slice(0, num_decode),
-            slice(0, num_decodes),
-            indices_are_mapped=impl.hisparse_cache.runtime.cache_ops.attention_capacity > 0,
-        )
-    if num_decode < num_tokens:
-        indices = logical[num_decode:]
-        resident = impl._c8_resident_prefill_view(metadata)
-        if resident is None:
-            history, indices = impl._stage_prefill_topk(indices, metadata)
-            history_table = None
-        else:
-            history, history_table = resident
-        yield prepare(
-            history,
-            indices,
-            slice(num_decode, num_tokens),
-            slice(num_decodes, metadata.seq_lens.shape[0]),
-            history_table,
-        )
 
 
 def _run_two_bank_attention(batches, window, scale, quant_block_size, *, fused=True, window_sinks=None):
@@ -646,28 +578,54 @@ class LoopKVCache(AscendMLAAttention):
         q_latent, q_rope = q_latent[:num_tokens], q_rope[:num_tokens]
         first_indices = indices[:num_tokens]
         quant_block_size = impl.sfa_qsfa_tile_size if impl.uses_packed_sfa_main_cache else None
-        latent_output = None
-        if int8_hisparse:
+        if hisparse:
             from vllm_ascend.models.glm54.hisparse import two_bank_mla_hisparse
 
-            latent_output = two_bank_mla_hisparse(
-                q_latent,
-                q_rope,
-                main_cache,
-                self.kv_cache,
-                first_indices,
-                metadata.block_table,
-                metadata.query_start_loc,
-                metadata.seq_lens,
-                self.window,
-                impl.scale,
-                local_block_table=window_table,
-                quant_block_size=quant_block_size,
-                sfa_impl=impl,
-                metadata=metadata,
-                physical_selection=self.saved_physical_indices,
-            )
-            self.saved_physical_indices = None
+            latent_output = None
+            if (
+                not int8_hisparse
+                and not metadata.num_prefills
+                and metadata.num_decode_tokens == num_tokens
+                and get_ascend_device_type() == AscendDeviceType.A5
+                and get_ascend_config().ascend_fusion_config.fusion_ops_catlass_qsmla_csa
+            ):
+                from vllm_ascend.models.glm54.qsmla_csa import try_decode
+
+                cache = get_forward_context().additional_kwargs.setdefault("glm54_csa_window_rows", {})
+                latent_output = try_decode(
+                    impl, q_latent, q_rope, metadata, local_cache[0], window_table, self.window, cache
+                )
+            if latent_output is None:
+                physical_cache = None
+                physical_selection = self.saved_physical_indices if int8_hisparse else None
+                if not int8_hisparse and metadata.num_decode_tokens:
+                    if impl._loop_decode_kv is None:
+                        raise RuntimeError("GLM-5.4 Loop2 requires Loop1's physical decode rows")
+                    physical_cache, slots = impl._loop_decode_kv
+                    impl._loop_decode_kv = None
+                    mapped = impl.hisparse_cache.runtime.cache_ops.attention_capacity > 0
+                    physical_selection = (slots[: min(num_tokens, metadata.num_decode_tokens)], mapped)
+                latent_output = two_bank_mla_hisparse(
+                    q_latent,
+                    q_rope,
+                    main_cache,
+                    self.kv_cache if int8_hisparse else (local_cache[0].unsqueeze(2),),
+                    first_indices,
+                    metadata.block_table,
+                    metadata.query_start_loc,
+                    metadata.seq_lens,
+                    self.window,
+                    impl.scale,
+                    local_block_table=window_table,
+                    quant_block_size=impl.sfa_qsfa_tile_size,
+                    sfa_impl=impl,
+                    metadata=metadata,
+                    physical_selection=physical_selection,
+                    physical_cache=physical_cache,
+                    prefer_resident_prefill=not int8_hisparse,
+                )
+                if int8_hisparse:
+                    self.saved_physical_indices = None
         elif isinstance(impl, AscendSFADCPImpl):
             latent_output = self._attend_dcp(impl, q_latent, q_rope, main_cache, metadata, local_metadata)
         elif (
@@ -710,34 +668,19 @@ class LoopKVCache(AscendMLAAttention):
             )
         if latent_output is None:
             fused = self._use_fused_attention(metadata, q_latent, q_rope)
-            if hisparse:
-                batches = _hisparse_two_bank_batches(
-                    impl,
-                    q_latent,
-                    q_rope,
-                    first_indices,
-                    metadata,
-                    local_cache[0],
-                    window_table,
-                    self.window,
-                )
-                quant_block_size = impl.sfa_qsfa_tile_size
-            else:
-                args = (
-                    q_latent,
-                    q_rope,
-                    main_cache,
-                    local_cache,
-                    first_indices,
-                    metadata.block_table,
-                    metadata.query_start_loc,
-                    metadata.seq_lens,
-                )
-                positions = metadata.positions[:num_tokens] if gather_kv else None
-                batches = [(args, (local_metadata.block_table, positions))]
-            sinks = (
-                None if fused or hisparse or gather_kv else self._get_window_sinks(q_latent, q_rope, quant_block_size)
+            args = (
+                q_latent,
+                q_rope,
+                main_cache,
+                local_cache,
+                first_indices,
+                metadata.block_table,
+                metadata.query_start_loc,
+                metadata.seq_lens,
             )
+            positions = metadata.positions[:num_tokens] if gather_kv else None
+            batches = [(args, (local_metadata.block_table, positions))]
+            sinks = None if fused or gather_kv else self._get_window_sinks(q_latent, q_rope, quant_block_size)
             latent_output = _run_two_bank_attention(
                 batches, self.window, impl.scale, quant_block_size, fused=fused, window_sinks=sinks
             )

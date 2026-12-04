@@ -128,6 +128,120 @@ def test_mixed_second_pass_reuses_decode_selection_and_restages_only_prefill(mon
     assert args[1].data_ptr() == host.data_ptr()
 
 
+def test_fp8_decode_reuses_resolved_history_and_merges_banks(monkeypatch):
+    q = torch.zeros(2, 1, 512, dtype=torch.bfloat16)
+    rope = q[..., :64]
+    history = torch.zeros(2, 128, 656, dtype=torch.float8_e4m3fn)
+    window = (history.unsqueeze(2).clone(),)
+    slots = torch.tensor([[257, -1], [-1, -1]], dtype=torch.int32)
+    table = torch.tensor([[0, 1]], dtype=torch.int32)
+    starts = torch.tensor([0, 1], dtype=torch.int32)
+    lengths = torch.tensor([129], dtype=torch.int32)
+    metadata = NS(
+        num_decode_tokens=2,
+        num_prefills=0,
+        req_id_per_token=torch.zeros(2, dtype=torch.int32),
+        uses_pcp_sharded_layout=False,
+    )
+    maxima = torch.zeros(1, 2, 1)
+    sums = torch.tensor([[[1.0], [0.0]]])
+    native = Mock(return_value=(torch.full_like(q, 2), maxima, sums))
+    swa = Mock(return_value=(torch.full_like(q, 4), maxima, sums))
+    monkeypatch.setattr(DeviceOperator, "execute_sparse_flash_attention_process", swa)
+    output = two_bank_mla_hisparse(
+        q,
+        rope,
+        (),
+        window,
+        None,
+        None,
+        starts,
+        lengths,
+        128,
+        1.0,
+        local_block_table=table,
+        quant_block_size=128,
+        sfa_impl=NS(_c8_physical_attention=native),
+        metadata=metadata,
+        physical_selection=(slots, True),
+        physical_cache=history,
+    )
+    assert native.call_args.args[2] is history
+    assert native.call_args.args[3] is slots
+    assert native.call_args.kwargs == {"indices_are_mapped": True, "return_lse": True}
+    assert swa.call_args.kwargs["block_table"] is table
+    assert swa.call_args.args[4][0, 0].tolist() == list(range(1, 129))
+    assert swa.call_args.args[4][1, 0].tolist() == [-1] * 128
+    torch.testing.assert_close(output[0], torch.full_like(output[0], 3))
+    torch.testing.assert_close(output[1], torch.zeros_like(output[1]))
+
+
+@pytest.mark.parametrize("decode", [0, 1])
+@pytest.mark.parametrize("resident", [False, True])
+def test_fp8_prefill_preserves_resident_and_staging(monkeypatch, decode, resident):
+    q = torch.zeros(decode + 2, 1, 512, dtype=torch.bfloat16)
+    history = torch.zeros(2, 128, 656, dtype=torch.float8_e4m3fn)
+    logical = torch.tensor([[0, 128]] * len(q), dtype=torch.int32)
+    table = torch.tensor([[0, 1]], dtype=torch.int32)
+    starts = torch.tensor([0, 1, 3] if decode else [0, 2], dtype=torch.int32)
+    lengths = torch.tensor([1, 129] if decode else [129], dtype=torch.int32)
+    metadata = NS(
+        num_decode_tokens=decode,
+        num_decodes=decode,
+        num_prefills=1,
+        req_id_per_token=torch.tensor([0, 1, 1] if decode else [0, 0], dtype=torch.int32),
+        uses_pcp_sharded_layout=False,
+        prefill_valid_token_mask=None,
+    )
+
+    def bank(query, value):
+        maxima = torch.zeros(1, len(query), 1)
+        return torch.full_like(query, value), maxima, torch.ones_like(maxima)
+
+    def paged(*args, **kwargs):
+        return bank(args[1], 4 if kwargs["block_table"] is table else 2)
+
+    op = Mock(side_effect=paged)
+    monkeypatch.setattr(DeviceOperator, "execute_sparse_flash_attention_process", op)
+    native = Mock(side_effect=lambda query, *args, **kwargs: bank(query, 4))
+    stage = Mock(return_value=(history, logical[decode:]))
+    impl = NS(
+        _c8_physical_attention=native,
+        _c8_resident_prefill_view=Mock(return_value=(history, table) if resident else None),
+        _stage_prefill_topk=stage,
+    )
+    output = two_bank_mla_hisparse(
+        q,
+        q[..., :64],
+        (),
+        (history.unsqueeze(2),),
+        logical,
+        None,
+        starts,
+        lengths,
+        128,
+        1.0,
+        local_block_table=table.clone(),
+        quant_block_size=128,
+        sfa_impl=impl,
+        metadata=metadata,
+        physical_selection=(logical[:decode], True) if decode else None,
+        physical_cache=history,
+        prefer_resident_prefill=True,
+    )
+    torch.testing.assert_close(output, torch.full_like(output, 3))
+    assert native.call_count == decode + int(not resident)
+    if resident:
+        stage.assert_not_called()
+        args, kwargs = op.call_args
+        assert kwargs["block_table"] is table and kwargs["return_lse"]
+        assert args[3][0].data_ptr() == history.data_ptr()
+        assert args[6].tolist() == [2] and args[7].tolist() == [129]
+        assert args[4][:, 0].tolist() == [[0, -1], [0, 128]]
+    else:
+        stage.assert_called_once()
+
+
 def test_hisparse_configuration_retains_transfer_boundary():
     value = config()
     value.cache_config.cache_dtype = "fp8"
