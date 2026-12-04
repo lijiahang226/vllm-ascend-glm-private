@@ -146,6 +146,7 @@ def make_worker(
     cache_block_size=16,
     use_recoverssm=False,
     mamba_copy_funcs=None,
+    enforce_eager=False,
 ):
     module = "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker"
     start_patch(test, f"{module}.get_tensor_model_parallel_rank", return_value=tp_rank)
@@ -164,6 +165,7 @@ def make_worker(
     config.model_config.model = "org/llama-7b"
     config.model_config.max_model_len = 1024
     config.model_config.use_mla = use_mla
+    config.model_config.enforce_eager = enforce_eager
     config.model_config.hf_text_config = MagicMock(spec=[])
     if num_hidden_layers is not None:
         config.model_config.hf_text_config.num_hidden_layers = num_hidden_layers
@@ -698,6 +700,49 @@ class TestLayerwiseAttentionSave(unittest.TestCase):
         worker.kv_send_thread = MagicMock(request_queue=queue.Queue())
         worker.kv_recv_thread = MagicMock(request_queue=queue.Queue())
         return worker
+
+    def test_memcache_tail_save_starts_at_attention_window(self):
+        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import (
+            attention_transfer_window,
+            record_attention_compute_start,
+        )
+
+        cases = ((True, False, True), (True, True, True), (True, False, False), (False, False, True))
+        for eager, recurrent, enters_window in cases:
+            with self.subTest(eager=eager, recurrent=recurrent, enters_window=enters_window):
+                worker = make_worker(
+                    self, extra_config={"backend": "memcache"}, use_layerwise=True, enforce_eager=eager
+                )
+                worker._recurrent_layers = {1} if recurrent else set()
+                worker.layer_load_finished_events = [threading.Event(), threading.Event()]
+                worker.layer_save_finished_events = [threading.Event(), threading.Event()]
+                worker.sync_save_events = [MagicMock(), MagicMock()]
+                worker.kv_recv_thread = MagicMock()
+                worker.kv_send_thread = MagicMock()
+                worker._wait_for_final_layer_save = MagicMock()
+                tasks = [[SimpleNamespace(block_ranges=[], layer_id=layer)] for layer in range(2)]
+                worker.layer_save_tasks = tasks
+                worker.kv_send_thread.add_request.side_effect = lambda tasks, events=worker.sync_save_events: events[
+                    tasks[0].layer_id
+                ].record.assert_called_once()
+                meta = AscendConnectorMetadata(set())
+                for layer_id in range(2):
+                    worker.wait_for_layer_load()
+                    record_attention_compute_start()
+                    self.assertEqual(worker.kv_send_thread.add_request.call_count, layer_id)
+                    worker.sync_save_events[layer_id].record.assert_not_called()
+                    if enters_window:
+                        for _ in range(2):
+                            with attention_transfer_window():
+                                early = layer_id == 1 and eager and not recurrent
+                                self.assertEqual(worker.kv_send_thread.add_request.call_count, layer_id + early)
+                                if early:
+                                    worker.sync_save_events[layer_id].record.assert_called_once()
+                    worker.save_kv_layer(meta)
+                    self.assertEqual(worker.current_layer, layer_id + 1)
+                    worker.sync_save_events[layer_id].record.assert_called_once()
+                self.assertEqual(worker.kv_send_thread.add_request.call_args_list, [call(task) for task in tasks])
+                self.doCleanups()
 
     def test_single_group_recurrent_layer_keeps_post_compute_save(self):
         plan = SimpleNamespace(

@@ -14,6 +14,7 @@ from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_planner import LayerwiseCachePlanner
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
+    ModelReusePolicy,
     apply_layerwise_kv_cache_plan,
 )
 from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_manager import (
@@ -523,7 +524,10 @@ def test_layerwise_reuse_retains_independent_draft_descriptors():
         kv_connector_extra_config={"backend": "memcache", "use_layerwise": True, "layerwise_num_shared_buffers": 1},
     )
     layout = LayerwiseCachePlanner(
-        config, runtime, transfer.kv_connector_extra_config, spec_reuse_rules={AscendMLAAttentionSpec: True}
+        config,
+        runtime,
+        transfer.kv_connector_extra_config,
+        reuse_policy=ModelReusePolicy(spec_rules={AscendMLAAttentionSpec: True}),
     ).build()
     worker_config = apply_layerwise_kv_cache_plan(config, transfer, layout)
     assert layout.draft_entry_names == frozenset(draft_names)

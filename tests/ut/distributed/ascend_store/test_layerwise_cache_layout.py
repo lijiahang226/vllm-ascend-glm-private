@@ -17,6 +17,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_pl
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
     LayerwiseCacheConfig,
+    ModelReusePolicy,
     allocate_cache_backing,
     apply_layerwise_kv_cache_plan,
     get_cache_views,
@@ -64,7 +65,10 @@ def _runtime(num_layers, num_buffers, model_type="glm5_next_text", **extra):
 
 def _plan(config, runtime, rules):
     return LayerwiseCachePlanner(
-        config, runtime, runtime.kv_transfer_config.kv_connector_extra_config, spec_reuse_rules=rules
+        config,
+        runtime,
+        runtime.kv_transfer_config.kv_connector_extra_config,
+        reuse_policy=ModelReusePolicy(spec_rules=rules),
     ).build()
 
 
