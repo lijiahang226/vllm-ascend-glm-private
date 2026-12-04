@@ -70,6 +70,7 @@ from vllm_ascend.attention.utils import (
     maybe_save_kv_layer_to_connector,
     notify_kv_cache_written,
     sfa_uses_model_rope,
+    sort_sparse_token_indices,
     split_decodes_and_prefills,
     trans_rope_weight,
     transdata,
@@ -213,9 +214,7 @@ def sparse_mla(query, cache, indices, metadata, scale, *, hif8_scales=None):
     if metadata.smla_metadata is not None:
         # The A5 DMA merges adjacent columns. Preserve the selected set while
         # sorting token positions and moving invalid padding to the end.
-        sentinel = torch.iinfo(torch.int32).max
-        sorted_indices = torch.where(indices >= 0, indices, sentinel).sort(dim=-1).values
-        sorted_indices = torch.where(sorted_indices == sentinel, -1, sorted_indices)
+        sorted_indices = sort_sparse_token_indices(indices)
         if metadata.smla_sinks is None:
             raise RuntimeError("Sparse MLA requires persistent sinks owned by SparseMLAMetadataState.")
         # MTP and shared indexers can reuse selections while positions advance.

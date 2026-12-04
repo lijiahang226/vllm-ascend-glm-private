@@ -2,6 +2,7 @@
 # Distributed under the CANN Open Software License Agreement Version 2.0.
 # See LICENSE in this directory.
 """Batch four adjacent rows into each paged-index translation DMA."""
+
 import catlass.tla as tla
 import torch
 from .mixed_quant_sparse_flash_mla_prefill import NPU_ARCH, _cube_cores, _signal_pipe, _vector_layout, static_range
@@ -13,17 +14,25 @@ _cache = {}
 
 
 @tla.kernel
-def qsfa_translate_groups(indices: tla.Tensor, block_table: tla.Tensor, cu: tla.Tensor,
-                          lengths: tla.Tensor, output: tla.Tensor, rows: tla.Int32,
-                          q_span: tla.Int32, width: tla.Int32, pages: tla.Int32,
-                          causal: tla.Constexpr[bool]):
+def qsfa_translate_groups(
+    indices: tla.Tensor,
+    block_table: tla.Tensor,
+    cu: tla.Tensor,
+    lengths: tla.Tensor,
+    output: tla.Tensor,
+    rows: tla.Int32,
+    q_span: tla.Int32,
+    width: tla.Int32,
+    pages: tla.Int32,
+    causal: tla.Constexpr[bool],
+):
     logical = tla.allocate(_GROUP * TOPK, tla.Int32, tla.AddressSpace.ub, 256)
     mapped = tla.allocate(_GROUP * TOPK, tla.Int32, tla.AddressSpace.ub, 256)
     table = tla.allocate(SEG, tla.Int32, tla.AddressSpace.ub, 256)
-    m2v = tla.flag('pt_group_m2v', tla.arch.MTE2, tla.arch.VECTOR, id=1)
-    v2m = tla.flag('pt_group_v2m', tla.arch.VECTOR, tla.arch.MTE2, id=1)
-    v2s = tla.flag('pt_group_v2s', tla.arch.VECTOR, tla.arch.MTE3, id=1)
-    s2v = tla.flag('pt_group_s2v', tla.arch.MTE3, tla.arch.VECTOR, id=1)
+    m2v = tla.flag("pt_group_m2v", tla.pipes.MTE2, tla.pipes.VECTOR, id=1)
+    v2m = tla.flag("pt_group_v2m", tla.pipes.VECTOR, tla.pipes.MTE2, id=1)
+    v2s = tla.flag("pt_group_v2s", tla.pipes.VECTOR, tla.pipes.MTE3, id=1)
+    s2v = tla.flag("pt_group_s2v", tla.pipes.MTE3, tla.pipes.VECTOR, id=1)
     with tla.vector():
         last_seq = tla.as_numeric(-1)
         for group in tla.range(tla.arch.block_idx(), rows // _GROUP, tla.arch.block_num()):
@@ -33,7 +42,9 @@ def qsfa_translate_groups(indices: tla.Tensor, block_table: tla.Tensor, cu: tla.
             length = lengths[seq]
             if seq != last_seq:
                 table_layout = _vector_layout(width, 1)
-                tla.copy(tla.make_tensor(table, table_layout), tla.make_tensor(block_table.ptr + seq * width, table_layout))
+                tla.copy(
+                    tla.make_tensor(table, table_layout), tla.make_tensor(block_table.ptr + seq * width, table_layout)
+                )
                 last_seq = seq
             layout = _vector_layout(_GROUP * TOPK, 1)
             tla.copy(tla.make_tensor(logical, layout), tla.make_tensor(indices.ptr + task * TOPK, layout))
@@ -54,9 +65,16 @@ def resolve(indices, table, cu, lengths, q_span, pages, causal):
         return resolve_single(indices, table, cu, lengths, q_span, pages, causal)
     out = torch.empty_like(indices)
     scalars = tuple(map(tla.Int32, (rows, q_span, table.shape[1], pages)))
-    executor, args = launch_args(_cache, (str(indices.device), causal), qsfa_translate_groups,
-                                 (indices, table, cu, lengths, out), scalars, (causal,), NPU_ARCH)
+    executor, args = launch_args(
+        _cache,
+        (str(indices.device), causal),
+        qsfa_translate_groups,
+        (indices, table, cu, lengths, out),
+        scalars,
+        (causal,),
+        NPU_ARCH,
+    )
     props = torch.npu.get_device_properties(indices.device)
-    vector_cores = getattr(props, 'vector_core_num', 2 * _cube_cores(indices.device))
+    vector_cores = getattr(props, "vector_core_num", 2 * _cube_cores(indices.device))
     executor(*args, block_num=min(rows // _GROUP, int(vector_cores)))
     return out

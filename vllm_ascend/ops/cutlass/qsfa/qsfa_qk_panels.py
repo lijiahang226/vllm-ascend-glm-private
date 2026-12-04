@@ -2,18 +2,36 @@
 # Distributed under the CANN Open Software License Agreement Version 2.0.
 # See LICENSE in this directory.
 """Fixed-pass QK panels for the 950DT shared-page attention kernel."""
+
 import catlass.tla as tla
 from .qsfa_tile_ops import (
-    D_CHUNK, KV_BLOCK, KV_SLOTS, NUM_D_CHUNKS, Q_ROWS, _MODE2_QUERY_DIM,
-    _k_slot_ptr, _matrix_layout, _matrix_tile, _mode2_load_prob,
-    _set_both_aiv, _signal_pipe, _wait_both_aiv, static_range,
+    D_CHUNK,
+    KV_BLOCK,
+    KV_SLOTS,
+    NUM_D_CHUNKS,
+    Q_ROWS,
+    _MODE2_QUERY_DIM,
+    _k_slot_ptr,
+    _matrix_layout,
+    _matrix_tile,
+    _mode2_load_prob,
+    _set_both_aiv,
+    _signal_pipe,
+    _wait_both_aiv,
+    static_range,
 )
 
 
 @tla.jit
 def _qk_fixed(
-    sync, bufs, q_l1, slot, swap_l0: tla.Constexpr[bool] = False,
-    prob_l0_free=None, has_value=False, first_depth_ready=None,
+    sync,
+    bufs,
+    q_l1,
+    slot,
+    swap_l0: tla.Constexpr[bool] = False,
+    prob_l0_free=None,
+    has_value=False,
+    first_depth_ready=None,
 ):
     with tla.cube():
         dt = tla.BFloat16
@@ -21,7 +39,8 @@ def _qk_fixed(
         score_done = sync.s_fix_done1 if swap_l0 else sync.s_fix_done
         score_ready = sync.s_mm_ready1 if swap_l0 else sync.s_mm_ready
         scores = tla.make_tensor(
-            bufs.l0c_s + (Q_ROWS * KV_BLOCK if swap_l0 else 0), tla.make_layout_with_tag((m, KV_BLOCK), tla.Float32, tla.arch.L0Clayout),
+            bufs.l0c_s + (Q_ROWS * KV_BLOCK if swap_l0 else 0),
+            tla.make_layout_with_tag((m, KV_BLOCK), tla.Float32, tla.arch.L0Clayout),
         )
         score_layout = _matrix_layout(m, KV_BLOCK, KV_BLOCK, 1, tla.arch.RowMajor)
         tla.wait_flag(score_done)
@@ -50,10 +69,11 @@ def _qk_fixed(
                     tla.copy(a, _matrix_tile(q_l1, 0, offset - D_CHUNK, m, depth))
             if ordinal == 0:
                 _wait_both_aiv(
-                    sync.kv_stage_ready if first_depth_ready is None else first_depth_ready, tla.arch.MTE1,
+                    sync.kv_stage_ready if first_depth_ready is None else first_depth_ready,
+                    tla.pipes.MTE1,
                 )
             if tla.const_expr(ordinal == 1 and first_depth_ready is not None):
-                _wait_both_aiv(sync.kv_stage_ready, tla.arch.MTE1)
+                _wait_both_aiv(sync.kv_stage_ready, tla.pipes.MTE1)
             tla.copy(b, k_panel)
             _signal_pipe(ready)
             tla.mmad(scores, a, b, init_c=ordinal == 0)
@@ -62,10 +82,11 @@ def _qk_fixed(
                 if has_value:
                     _mode2_load_prob(sync, bufs, prob_l0_free, (slot + KV_SLOTS - 1) % KV_SLOTS)
         _signal_pipe(score_ready)
-        _wait_both_aiv(sync.s_free, tla.arch.FIX)
+        _wait_both_aiv(sync.s_free, tla.pipes.FIX)
         tla.copy(
-            tla.make_tensor(bufs.ub_s, score_layout), scores,
+            tla.make_tensor(bufs.ub_s, score_layout),
+            scores,
             tla.params.CopyL0C2DstParams(l0c2ub_mode=tla.params.L0C2UBMode.SPLIT_M),
         )
         tla.set_flag(score_done)
-        _set_both_aiv(sync.s_ready, tla.arch.FIX)
+        _set_both_aiv(sync.s_ready, tla.pipes.FIX)

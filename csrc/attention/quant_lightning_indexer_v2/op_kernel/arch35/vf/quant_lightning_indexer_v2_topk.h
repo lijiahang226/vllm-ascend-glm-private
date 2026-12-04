@@ -28,67 +28,102 @@ public:
     {}
 };
 
+// Radix selection visits equal cutoff keys in input order. Each merge
+// puts the already-selected prefix before the next consecutive range, so
+// ties keep the lower logical token IDs independent of chunk and core splits.
+template <bool LD>
+__simd_vf__ void RemapFp32TopK(__ubuf__ uint32_t *out, __ubuf__ uint32_t *picked,
+                              __ubuf__ uint32_t *ids, uint32_t keep, uint32_t offset, uint32_t loops)
+{
+    auto all = Reg::CreateMask<uint32_t, Reg::MaskPattern::ALL>();
+    for (uint32_t i = 0; i < loops; ++i) {
+        Reg::RegTensor<uint32_t> positions, mapped;
+        Reg::LoadAlign<uint32_t>(positions, picked + i * 64);
+        if constexpr (LD) {
+            Reg::Gather(mapped, ids, positions, all);
+        } else {
+            Reg::MaskReg old;
+            Reg::Compares<uint32_t, CMPMODE::LT>(old, positions, keep, all);
+            Reg::RegTensor<uint32_t> fresh;
+            Reg::Adds(fresh, positions, offset, all);
+            Reg::Gather(mapped, ids, positions, old);
+            Reg::Select(mapped, mapped, fresh, old);
+        }
+        Reg::StoreAlign<uint32_t>(out + i * 64, mapped, all);
+    }
+}
+
 template <>
 class LITopk<uint32_t> {
 public:
-    static __aicore__ inline uint32_t GetSharedTmpBufferSize(uint32_t topK)
+    __aicore__ inline void Init(uint32_t topK, uint32_t trunkLen)
     {
-        return 2 * topK * sizeof(uint32_t) + 5 * 256 * sizeof(uint32_t) + 64 * sizeof(uint32_t) +
-               (topK + 64) * sizeof(uint32_t); // for output value tensor
+        topK_ = topK;
+        trunkLen_ = trunkLen;
     }
 
-    static __aicore__ inline uint32_t GetIndexBufferSize(uint32_t topK)
+    __aicore__ inline uint32_t GetSharedTmpBufferSize() const
     {
-        return (topK + 64) * sizeof(uint32_t);
+        // One extra vector covers the cutoff scan's final partial vector.
+        return (2 * topK_ + 5 * 256 + 2 * 64) * sizeof(uint32_t);
     }
 
-    __aicore__ inline void Init(uint32_t topK)
+    __aicore__ inline void InitBuffers(LocalTensor<uint32_t> &scratch, LocalTensor<uint32_t> &)
     {
-        this->topK = topK;
+        picked_ = scratch;
+        history_ = picked_[topK_ + 64];
+        histogram_ = history_[topK_];
+        bin0_ = histogram_[256];
+        bin1_ = bin0_[256];
+        bin2_ = bin1_[256];
+        bin3_ = bin2_[256];
+        kth_ = bin3_[256];
     }
 
-    __aicore__ inline void InitBuffers(LocalTensor<uint32_t> &sharedTmpBuffer)
+    __aicore__ inline void TopK(LocalTensor<uint32_t> &input, LocalTensor<uint32_t> &output,
+                                LocalTensor<uint32_t> &values, uint32_t length, uint32_t loop,
+                                uint32_t total, bool, bool, uint32_t offset)
     {
-        tmpIdxLocal = sharedTmpBuffer[0];
-        tmpValueLocal = tmpIdxLocal[topK];
-        histogramsLocal = tmpValueLocal[topK];
-        idx0Local = histogramsLocal[256];
-        idx1Local = idx0Local[256];
-        idx2Local = idx1Local[256];
-        idx3Local = idx2Local[256];
-        nkValueLocal = idx3Local[256];
-        outputValueLocal = nkValueLocal[64];
+        Select(input, values, length);
+        if (loop == 0) {
+            AscendC::DataCopy(output, picked_, topK_);
+        } else {
+            RemapFp32TopK<false>((__ubuf__ uint32_t *)output.GetPhyAddr(),
+                (__ubuf__ uint32_t *)picked_.GetPhyAddr(), (__ubuf__ uint32_t *)history_.GetPhyAddr(),
+                topK_, loop * trunkLen_ - topK_, topK_ / 64);
+        }
+        PipeBarrier<PIPE_V>();
+        if (loop + 1 < total) {
+            AscendC::DataCopy(history_, output, topK_);
+            PipeBarrier<PIPE_V>();
+        }
+        if (offset != 0) {
+            topkb16gather::IndicesAddOffset(output, offset, topK_);
+        }
     }
 
-    __aicore__ inline void operator()(LocalTensor<uint32_t> &outputIdxLocal, LocalTensor<uint32_t> &inputLocal,
-                                      uint32_t s2SeqLen)
+    __aicore__ inline void LdTopK(LocalTensor<uint32_t> &input, LocalTensor<uint32_t> ids,
+                                  LocalTensor<uint32_t> &output, LocalTensor<uint32_t> &values,
+                                  uint32_t length, uint32_t, uint32_t)
     {
-        topkb32::LiTopKVF(outputIdxLocal,   // filter阶段使用输出value Buf topK * 4B
-                          outputValueLocal, // filter阶段使用输出 Idx Buf topK * 4B
-                          inputLocal,       // 输入 s2SeqLen * 4B
-                          tmpIdxLocal,      // filter阶段使用暂存index Buf topK * 4B
-                          tmpValueLocal,    // filter阶段使用暂存value Buf topK * 4B
-                          histogramsLocal,  // 直方图的临时Buf 256 * 4B
-                          idx0Local,        // 输入数据第1个8位Buf 256 * 4B
-                          idx1Local,        // 输入数据第2个8位Buf 256 * 4B
-                          idx2Local,        // 输入数据第3个8位Buf 256 * 4B
-                          idx3Local,        // 输入数据第4个8位Buf 256 * 4B
-                          nkValueLocal,     // next_k 暂存Buf 64 * 4B
-                          topK,             // topk数量
-                          s2SeqLen);        // 输入元素总数
+        Select(input, values, length);
+        RemapFp32TopK<true>((__ubuf__ uint32_t *)output.GetPhyAddr(),
+            (__ubuf__ uint32_t *)picked_.GetPhyAddr(), (__ubuf__ uint32_t *)ids.GetPhyAddr(),
+            0, 0, topK_ / 64);
+        PipeBarrier<PIPE_V>();
     }
 
 private:
-    LocalTensor<uint32_t> tmpIdxLocal;      // filter阶段使用暂存index Buf topK * 4B
-    LocalTensor<uint32_t> tmpValueLocal;    // filter阶段使用暂存value Buf topK * 4B
-    LocalTensor<uint32_t> histogramsLocal;  // 直方图的临时Buf 256 * 4B
-    LocalTensor<uint32_t> idx0Local;        // 输入数据第1个8位Buf 256 * 4B
-    LocalTensor<uint32_t> idx1Local;        // 输入数据第2个8位Buf 256 * 4B
-    LocalTensor<uint32_t> idx2Local;        // 输入数据第3个8位Buf 256 * 4B
-    LocalTensor<uint32_t> idx3Local;        // 输入数据第4个8位Buf 256 * 4B
-    LocalTensor<uint32_t> nkValueLocal;     // next_k 暂存Buf 64 * 4B
-    LocalTensor<uint32_t> outputValueLocal; // 输出value tensor
-    uint32_t topK;
+    __aicore__ inline void Select(LocalTensor<uint32_t> &input, LocalTensor<uint32_t> &values,
+                                  uint32_t length)
+    {
+        topkb32::LiTopKVF(picked_, values, input, picked_, values, histogram_,
+                          bin0_, bin1_, bin2_, bin3_, kth_, topK_, length);
+        PipeBarrier<PIPE_V>();
+    }
+
+    LocalTensor<uint32_t> picked_, history_, histogram_, bin0_, bin1_, bin2_, bin3_, kth_;
+    uint32_t topK_, trunkLen_;
 };
 
 template <>

@@ -1913,8 +1913,12 @@ ge::graphStatus QuantLightningIndexerV2Tiling::DoTiling(QLIV2TilingInfo *tilingI
     if (ascendcPlatform.GetCurNpuArch() == NpuArch::DAV_3510) {
         constexpr uint32_t S1_BASE_SIZE_950 = 4;
         constexpr uint32_t S2_BASE_SIZE_950 = 128;
+        const bool fp32Rank = *tilingInfo->opParamInfo.quantMode == QUANT_MODE_MXFP8 &&
+                              tilingInfo->sparseCount == 2048 && tilingInfo->inputQLayout == DataLayout::TND &&
+                              tilingInfo->inputKLayout == DataLayout::PA_BBND;
+        const uint64_t scoreBytes = fp32Rank ? sizeof(uint32_t) : sizeof(uint16_t);
         workspaceSize += S1_BASE_SIZE_950 * ((tilingInfo->s2Size + S2_BASE_SIZE_950 - 1) / S2_BASE_SIZE_950) *
-                         S2_BASE_SIZE_950 * sizeof(uint16_t) * aicNum;
+                         S2_BASE_SIZE_950 * scoreBytes * aicNum;
         // 临时存储Decode中间结果大小: 2(头/尾)*8(s1Base)*2(idx/value)*2048(K)*sizeof(int32)*24=6M
         workspaceSize +=
             V1_DECODE_DATA_NUM * S1_BASE_SIZE * V1_RES_ELEM_TYPE * TOPK_MAX_SIZE_950 * V1_RES_ELEM_SIZE * aicNum;
