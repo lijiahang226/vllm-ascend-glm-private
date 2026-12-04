@@ -14,7 +14,7 @@ from tvm import tirx
 TOP_K = 2048
 SORT_SIZE = 4096
 PARTITION_SIZE = 16384
-SAMPLED_SELECTION_MIN = 14336
+SAMPLED_SELECTION_MIN = 8192
 SAMPLE_RANKS = (70, 85, 110)
 
 TOPK_CODE = r"""
@@ -197,7 +197,9 @@ def sort_candidates(a, b, scores, ids, state, count):
 
 
 @T.macro
-def select_partition(scores, ids, selected, a, b, state, count):
+def select_partition(scores, ids, selected, a, b, state, count, valid=PARTITION_SIZE):
+    # Scale sample ranks to the live prefix; fixed ranks underfill shorter
+    # prefixes and unnecessarily trigger the full-sort fallback.
     # The common short-prefix case only needs the first 4096 scores.
     tail_max = T.view(count, (8,), "float32")
     with T.SimdVF():
@@ -214,11 +216,11 @@ def select_partition(scores, ids, selected, a, b, state, count):
         bit_sort(a, scores, ids, 512)
         merge_runs(b, a, 32, 4)
         merge_runs(a, b, 128, 1)
-        filter_candidates(scores, ids, count, a[2 * SAMPLE_RANKS[0]])
+        filter_candidates(scores, ids, count, a[2 * (SAMPLE_RANKS[0] * PARTITION_SIZE // valid)])
         if count[0] // 4 < TOP_K:
-            filter_candidates(scores, ids, count, a[2 * SAMPLE_RANKS[1]])
+            filter_candidates(scores, ids, count, a[2 * (SAMPLE_RANKS[1] * PARTITION_SIZE // valid)])
             if count[0] // 4 < TOP_K:
-                filter_candidates(scores, ids, count, a[2 * SAMPLE_RANKS[2]])
+                filter_candidates(scores, ids, count, a[2 * (SAMPLE_RANKS[2] * PARTITION_SIZE // valid)])
         n = T.cast(count[0] // 4, "int32")
         if n >= TOP_K and n <= SORT_SIZE:
             gather_candidates(scores, ids, selected, n)
@@ -235,8 +237,30 @@ def select_partition(scores, ids, selected, a, b, state, count):
 
 @T.macro
 def select_direct(scores, ids, selected, a, b, state, count, valid):
-    if valid >= SAMPLED_SELECTION_MIN:
-        select_partition(scores, ids, selected, a, b, state, count)
+    # A short tail needs only a small sorting network, padded to TopK for merging.
+    if valid <= 128:
+        initialize_ids(ids, 0, 128)
+        bit_sort(a, scores, ids, 128)
+        merge_runs(state, a, 32, 1)
+        with T.SimdVF():
+            for block in T.serial(4, TOP_K * 2 // 64):
+                T.simd.vsts(state[block * 64], T.simd.vdup(-T.infinity("float32"), "float32"))
+    elif valid <= 512:
+        initialize_ids(ids, 0, 512)
+        bit_sort(a, scores, ids, 512)
+        merge_runs(b, a, 32, 4)
+        merge_runs(state, b, 128, 1)
+        with T.SimdVF():
+            for block in T.serial(16, TOP_K * 2 // 64):
+                T.simd.vsts(state[block * 64], T.simd.vdup(-T.infinity("float32"), "float32"))
+    elif valid <= TOP_K:
+        initialize_ids(ids, 0, TOP_K)
+        bit_sort(a, scores, ids, TOP_K)
+        merge_runs(b, a, 32, 16)
+        merge_runs(a, b, 128, 4)
+        merge_runs(state, a, 512, 1)
+    elif valid >= SAMPLED_SELECTION_MIN:
+        select_partition(scores, ids, selected, a, b, state, count, valid)
     else:
         for chunk in T.serial(T.ceildiv(valid, SORT_SIZE)):
             initialize_ids(ids, chunk * SORT_SIZE, SORT_SIZE)

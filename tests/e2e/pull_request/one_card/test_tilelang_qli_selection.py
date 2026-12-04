@@ -86,7 +86,37 @@ def test_partition_candidate_sort_boundaries(candidate_count):
         torch.testing.assert_close(values, source[0, indices], rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("visible", [0, 1, 2047, 2048, 4095, 4096, 4097, 14335, 14336, 16384, 16385, 32768])
+@pytest.mark.parametrize(
+    "visible",
+    [
+        0,
+        1,
+        128,
+        129,
+        512,
+        513,
+        2047,
+        2048,
+        4095,
+        4096,
+        4097,
+        8191,
+        8192,
+        8193,
+        12288,
+        12289,
+        14335,
+        14336,
+        16384,
+        16385,
+        16512,
+        16513,
+        16896,
+        16897,
+        18432,
+        32768,
+    ],
+)
 def test_direct_sort_boundaries(visible):
     from vllm_ascend.ops.tilelang.qli.topk_direct import compile_direct_select
 

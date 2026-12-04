@@ -69,6 +69,11 @@ def compile_direct_select():
                         T.copy(Scores[row, part * 16384 : part * 16384 + 8192], s[:8192])
                     else:
                         T.copy(Scores[row, part * 16384 : part * 16384 + 4096], s[:4096])
+                    # Filtering scans a full partition even when the allocated
+                    # score capacity ends at an 8192/12288-element prefix.
+                    with T.SimdVF():
+                        for block in T.serial(T.min(remaining, 16384) // 64, 16384 // 64):
+                            T.simd.vsts(s[block * 64], T.simd.vdup(-T.infinity("float32"), "float32"))
                     select_direct(s, ids, selected, a, b, state, count, T.min(16384, visible - part * 16384))
                     with T.SimdVF():
                         for u in T.serial(32):

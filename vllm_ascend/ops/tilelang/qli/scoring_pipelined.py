@@ -66,7 +66,9 @@ def compile_decode_scores():
             pairs = T.alloc_shared((half // 4, 8), "float32")
             scores = T.alloc_shared((half,), "float32")
             T.annotate_layout({q_l1: make_ascend_major_k_layout(q_l1), k_l1: make_ascend_major_k_layout(k_l1)})
-            T.annotate_buffer_versions({dot: 2, values: 2, scores: 2, k_l0: 1, q_l0: 1, k_l1: 1})
+            # Prefetch the next KV tile while the current tile is consumed.
+            # This also overlaps transfers when a request has only one query.
+            T.annotate_buffer_versions({dot: 2, values: 2, scores: 2, k_l0: 1, q_l0: 1, k_l1: 2})
             # Graph replay may have fewer live rows than its captured token
             # bucket. Overwrite padding as well, including after workspace reuse.
             padded_begin = T.max(Starts[requests], row_offset)
@@ -105,7 +107,7 @@ def compile_decode_scores():
             cached_end = T.alloc_var("int32", init=0)
             cached_request_end = T.alloc_var("int32", init=0)
             cached_length = T.alloc_var("int32", init=0)
-            for task in T.serial(task_start, task_end):
+            for task in T.Pipelined(task_start, task_end, annotations={"enable_offset": True}):
                 request = first + task // tiles
                 tile = task % tiles
                 if task == task_start or tile == 0:
@@ -177,7 +179,7 @@ def compile_decode_scores():
                                                 factors[t, h * 64],
                                                 T.simd.vselr(weighted, T.simd.vadds(duplicate, h * 16)),
                                             )
-                            for t in T.Pipelined(count, annotations={"enable_offset": True}):
+                            for t in T.serial(count):
                                 T.gemm(k_l0, q_l0[t, :, :], dot, transpose_B=True, clear_accum=True)
                                 T.dual_copy(dot, values[:half, :])
                                 with T.SimdVF():
