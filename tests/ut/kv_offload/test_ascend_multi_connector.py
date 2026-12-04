@@ -36,6 +36,62 @@ def _hisparse_store_multi_config(*, with_hisparse=True, nnodes=1):
     )
 
 
+@pytest.mark.parametrize(
+    ("pd_name", "role", "pd_tokens", "expected", "pd_first", "outer_role"),
+    [
+        ("MooncakePullConnector", "kv_consumer", 1920, (1920, True), True, None),
+        ("MooncakePullConnector", "kv_consumer", 0, (0, False), False, "kv_both"),
+        ("MooncakeConnectorV2", "kv_consumer", 1920, (1920, True), False, None),
+        ("MooncakeConnectorV2", "kv_consumer", 0, (0, False), True, "kv_both"),
+        ("MooncakePullConnector", "kv_producer", 0, (128, False), True, None),
+        ("MooncakeConnectorV2", "kv_producer", 0, (128, False), False, "kv_both"),
+    ],
+)
+def test_glm54_pd_and_memcache_select_single_reader(role, pd_tokens, expected, pd_first, pd_name, outer_role):
+    pd = SimpleNamespace(
+        get_num_new_matched_tokens=MagicMock(return_value=(pd_tokens, bool(pd_tokens))),
+        requires_full_blocks_on_update_after_alloc=pd_name == "MooncakeConnectorV2",
+        update_state_after_alloc=MagicMock(),
+    )
+    store = SimpleNamespace(
+        get_num_new_matched_tokens=MagicMock(return_value=(128, False)), update_state_after_alloc=MagicMock()
+    )
+    children = [(pd_name, pd), ("AscendStoreConnector", store)]
+    if not pd_first:
+        children.reverse()
+    config = _hisparse_store_multi_config(with_hisparse=False)
+    config.model_config = SimpleNamespace(hf_text_config=SimpleNamespace(model_type="glm_loop_text"))
+    config.kv_transfer_config = KVTransferConfig(
+        kv_connector="MultiConnector",
+        kv_role=outer_role or role,
+        kv_connector_extra_config={"connectors": [{"kv_connector": name, "kv_role": role} for name, _ in children]},
+    )
+    with patch.object(MultiConnector, "__init__", return_value=None):
+        connector = AscendMultiConnector.__new__(AscendMultiConnector)
+        connector._connectors = [child for _, child in children]
+        connector._requests_to_connector = {}
+        AscendMultiConnector.__init__(connector, config, KVConnectorRole.SCHEDULER, None)
+    request = SimpleNamespace(request_id="handoff", kv_transfer_params={"do_remote_prefill": role == "kv_consumer"})
+    if role == "kv_consumer":
+        connector._requests_to_connector[request.request_id] = connector._connectors.index(store)
+    assert connector.get_num_new_matched_tokens(request, 0) == expected
+    if role == "kv_consumer":
+        store.get_num_new_matched_tokens.assert_not_called()
+    else:
+        store.get_num_new_matched_tokens.assert_called_once_with(request, 0)
+    winner = pd if pd_tokens else store
+    assert connector._requests_to_connector == (
+        {request.request_id: connector._connectors.index(winner)} if expected[0] else {}
+    )
+    blocks = MagicMock()
+    connector.update_state_after_alloc(request, blocks, expected[0])
+    for _, child in children:
+        gets_blocks = (child is winner and expected[0] > 0) or (child is pd and pd_name == "MooncakeConnectorV2")
+        granted = expected[0] if gets_blocks else 0
+        assigned_blocks = blocks if gets_blocks else blocks.new_empty()
+        child.update_state_after_alloc.assert_called_once_with(request, assigned_blocks, granted)
+
+
 @pytest.mark.parametrize("child", ["HiSparseConnector", "AscendStoreConnector", "MooncakeConnectorStoreV1"])
 def test_hisparse_rejects_duplicate_children_and_legacy_store_alias(child):
     config = _hisparse_store_multi_config()
