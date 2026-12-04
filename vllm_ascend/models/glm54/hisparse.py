@@ -36,7 +36,7 @@ def two_bank_mla_hisparse(
     from vllm_ascend.device.device_op import DeviceOperator
 
     tokens = q_latent.shape[0]
-    if prefer_resident_prefill or physical_cache is not None:
+    if prefer_resident_prefill or metadata.uses_pcp_sharded_layout:
         rows = torch.arange(tokens, device=q_latent.device)
         requests = metadata.req_id_per_token[:tokens]
         if metadata.uses_pcp_sharded_layout:

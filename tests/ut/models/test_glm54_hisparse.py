@@ -65,7 +65,8 @@ def test_second_pass_uses_slot_local_forward_and_window_writes():
     assert LoopAttentionImpl._store_packed_kv_cache is AscendSFAImpl._store_packed_kv_cache
 
 
-def test_mixed_second_pass_reuses_decode_selection_and_restages_only_prefill(monkeypatch):
+@pytest.mark.parametrize("pcp_sharded", [False, True])
+def test_mixed_second_pass_reuses_decode_selection_and_restages_only_prefill(monkeypatch, pcp_sharded):
     q = torch.zeros(3, 2, 512, dtype=torch.bfloat16)
     qr = torch.zeros(3, 2, 64, dtype=torch.bfloat16)
 
@@ -92,6 +93,9 @@ def test_mixed_second_pass_reuses_decode_selection_and_restages_only_prefill(mon
     metadata = NS(
         num_decode_tokens=1,
         num_prefills=1,
+        req_id_per_token=torch.tensor([0, 1, 1], dtype=torch.int32),
+        uses_pcp_sharded_layout=pcp_sharded,
+        positions=torch.tensor([8, 120, 129]),
         block_size=128,
         prefill=NS(host_staging_plan=NS(block_size=128)),
         prefill_valid_token_mask=None,
@@ -120,7 +124,11 @@ def test_mixed_second_pass_reuses_decode_selection_and_restages_only_prefill(mon
     torch.testing.assert_close(physical_calls[0][1], saved)
     assert physical_calls[0][2]["indices_are_mapped"] is True
     assert all(call[2]["return_lse"] for call in physical_calls)
-    torch.testing.assert_close(physical_calls[1][1], torch.tensor([[128, 0, -1], [128, 1, -1]], dtype=torch.int32))
+    first_prefill = [128, -1, -1] if pcp_sharded else [128, 0, -1]
+    torch.testing.assert_close(physical_calls[1][1], torch.tensor([first_prefill, [128, 1, -1]], dtype=torch.int32))
+    if pcp_sharded:
+        local_indices = DeviceOperator.execute_sparse_flash_attention_process.call_args.args[4]
+        assert local_indices[1, 0, :3].tolist() == [118, 119, 120]
     cache.swap_in.assert_not_called()
     group.stage_prefill_rows.assert_called_once()
     args = group.stage_prefill_rows.call_args.args
@@ -240,6 +248,33 @@ def test_fp8_prefill_preserves_resident_and_staging(monkeypatch, decode, residen
         assert args[4][:, 0].tolist() == [[0, -1], [0, 128]]
     else:
         stage.assert_called_once()
+
+
+@pytest.mark.parametrize("dtype", ["fp8", "int8"])
+def test_hisparse_colocated_accepts_pcp(dtype, monkeypatch):
+    from vllm_ascend.models.glm54 import config as config_module
+
+    monkeypatch.setattr(
+        config_module,
+        "get_current_hardware_profile",
+        lambda: NS(device_adaptor_family=config_module.DeviceAdaptorFamily.STANDARD),
+    )
+    value = config()
+    value.cache_config.cache_dtype = dtype
+    value.attention_config = NS(hisparse_config=NS())
+    value.parallel_config.prefill_context_parallel_size = 8
+    value.kv_transfer_config = KVTransferConfig(kv_connector="HiSparseConnector", kv_role="kv_both")
+    validate_glm54_config(value)
+
+    value.kv_transfer_config.kv_connector = "MultiConnector"
+    value.kv_transfer_config.kv_connector_extra_config = {
+        "connectors": [
+            {"kv_connector": "HiSparseConnector", "kv_role": "kv_consumer"},
+            {"kv_connector": "MooncakeConnectorV2", "kv_role": "kv_consumer"},
+        ]
+    }
+    with pytest.raises(ValueError, match="PD decode requires PCP=1"):
+        validate_glm54_config(value)
 
 
 def test_hisparse_configuration_retains_transfer_boundary():
