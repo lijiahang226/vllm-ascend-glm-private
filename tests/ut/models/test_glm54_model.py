@@ -171,6 +171,9 @@ def test_mooncake_v2_pd_fp8_kv_requires_matching_mxfp8_layout(producer, pcp, inv
         assert validate_glm54_config(value) == LoopConfig(2, 4, 128)
     elif invalid_field is None:
         assert validate_glm54_config(value) == LoopConfig(2, 4, 128)
+    elif invalid_field == "role":
+        with pytest.raises(ValueError, match="exactly one KV transfer role"):
+            validate_glm54_config(value)
     else:
         with pytest.raises(ValueError, match="FP8 KV with an MXFP8 indexer requires"):
             validate_glm54_config(value)
