@@ -12,6 +12,8 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.layout im
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
     get_layerwise_reuse_layout,
 )
+from vllm_ascend.distributed.kv_transfer.utils.utils import ASCEND_STORE_CONNECTORS
+from vllm_ascend.models.glm54.cache_config import glm54_pd_child_index, is_glm54_model
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -100,6 +102,11 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
         assert transfer is not None
         children = transfer.kv_connector_extra_config.get("connectors", ())
         names = {child.get("kv_connector") for child in children}
+        self._glm54_pd_reader_index: int | None = None
+        if is_glm54_model(vllm_config) and names.intersection(ASCEND_STORE_CONNECTORS):
+            pd_index = glm54_pd_child_index(children)
+            if pd_index is not None and children[pd_index].get("kv_role") == "kv_consumer":
+                self._glm54_pd_reader_index = pd_index
         colocated_pair = {"HiSparseConnector", "AscendStoreConnector"}
         if "HiSparseConnector" in names and "MooncakeConnectorStoreV1" in names:
             raise ValueError("Use AscendStoreConnector when combining the pool with HiSparseConnector.")
@@ -386,6 +393,12 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
         if getattr(self, "_requires_full_dspark_prompt", False):
             return 0, False
         provider_index = getattr(self, "_dspark_prefix_provider_index", None)
+        pd_reader = getattr(self, "_glm54_pd_reader_index", None)
+        if pd_reader is not None and (request.kv_transfer_params or {}).get("do_remote_prefill"):
+            # A D handoff must acknowledge the producer even on a local full hit.
+            # Looking up Memcache here can also leave a second, loadable window plan.
+            self._requests_to_connector.pop(request.request_id, None)
+            provider_index = pd_reader
         if provider_index is not None:
             tokens, load_async = self._connectors[provider_index].get_num_new_matched_tokens(
                 request, num_computed_tokens
