@@ -6,3 +6,5 @@ entries:
       the pool prefix available to layerwise shared-buffer KV offload. APC
       remains enabled and uses a recoverable prefix. Unsupported custom
       scheduler combinations now fail at startup.
+      Continued generation with GVA shared-buffer offload keeps current-step
+      writes enabled when restoring the preceding step's snapshot.

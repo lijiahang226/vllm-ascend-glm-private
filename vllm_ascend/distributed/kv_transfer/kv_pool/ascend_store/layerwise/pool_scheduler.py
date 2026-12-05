@@ -156,6 +156,9 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
                 vllm_cached_tokens=num_current_tokens,
                 kvpool_cached_tokens=num_current_tokens,
                 can_load=True,
+                # GVA recovery describes an older snapshot, not initial pool
+                # coverage that can skip this step's updated writes.
+                kvpool_store_skip_tokens=0 if not self.use_block_key_layerwise else None,
                 layerwise_previous_step=True,
             )
         return None

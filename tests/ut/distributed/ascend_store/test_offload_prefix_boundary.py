@@ -112,6 +112,28 @@ def test_b_adopts_blocks_at_its_endpoint_without_changing_a(hybrid, a_finished):
     assert running_spec.layerwise_previous_step
 
 
+@pytest.mark.parametrize("cached_tokens", [17, 18, 19])
+@pytest.mark.parametrize("block_key", [False, True])
+def test_previous_step_recovery_does_not_skip_current_gva_writes(cached_tokens, block_key):
+    pool, _ = make_pool()
+    pool.use_block_key_layerwise = block_key
+    spec = pool._running_load_spec(SimpleNamespace(req_id="continuation"), cached_tokens)
+
+    assert spec.can_load and spec.layerwise_previous_step
+    assert spec.vllm_cached_tokens == spec.kvpool_cached_tokens == cached_tokens
+    # GVA consumers may use pool_hit_tokens to skip writes, even when the
+    # recovery boundary includes verifier rows beyond this step's valid tail.
+    assert spec.kvpool_store_skip_tokens == (None if block_key else 0)
+    assert spec.pool_hit_tokens == (cached_tokens if block_key else 0)
+    assert spec.clamp_save_start(0, 16) == (cached_tokens // 16 if block_key else 0)
+
+
+@pytest.mark.parametrize("offload,cached_tokens", [(False, 19), (True, 0)])
+def test_no_previous_step_load_without_offload_or_cached_tokens(offload, cached_tokens):
+    pool, _ = make_pool(offload=offload)
+    assert pool._running_load_spec(SimpleNamespace(req_id="continuation"), cached_tokens) is None
+
+
 def test_retry_reprobes_pool_and_clears_stale_load():
     pool, _ = make_pool()
     request = create_request(1, num_tokens=96)
