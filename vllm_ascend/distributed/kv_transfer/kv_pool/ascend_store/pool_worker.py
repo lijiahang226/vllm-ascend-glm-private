@@ -25,11 +25,14 @@ from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheGroupRole,
     MambaSpec,
-    UniformTypeKVCacheSpecs,
 )
 from vllm.v1.worker.mamba_utils import get_mamba_groups
 
 from vllm_ascend.ascend_config import KVPPConfig
+from vllm_ascend.core.kv_cache_compat import (
+    UniformTypeKVCacheSpecs,
+    get_group_layout,
+)
 from vllm_ascend.core.kv_cache_placement import map_kvpp_layers_to_owners
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import (
     backend_map,
@@ -86,6 +89,7 @@ from vllm_ascend.distributed.utils import (
     get_decode_context_model_parallel_rank,
     get_decode_context_model_parallel_world_size,
 )
+from vllm_ascend.utils import vllm_version_is
 
 SAVE_BATCH_FAILURE_POLL_INTERVAL_S = 1.0
 DRAIN_QUEUED_SAVES_TIMEOUT_S = 60.0
@@ -227,12 +231,15 @@ class BaseKVPoolWorker(ABC):
         self._attention_saved_layers: set[int] = set()
         self.use_mamba = self._uses_mamba_kv_cache(self.use_hybrid, kv_cache_config)
         speculative_config = getattr(vllm_config, "speculative_config", None)
-        use_eagle_fn = getattr(speculative_config, "use_eagle", None)
-        self.use_eagle = use_eagle_fn() is True if callable(use_eagle_fn) else False
+        self.use_eagle = False
+        if vllm_version_is("0.34.0"):
+            use_eagle_fn = getattr(speculative_config, "use_eagle", None)
+            self.use_eagle = use_eagle_fn() is True if callable(use_eagle_fn) else False
+        self.num_hash_lookahead_tokens = 0 if vllm_version_is("0.34.0") else vllm_config.num_hash_lookahead_tokens
         self.original_block_size = infer_group_block_sizes(vllm_config.cache_config.block_size, kv_cache_groups)
         self.cacheable_group_ids = infer_cacheable_group_ids(kv_cache_groups)
         self.grouped_block_size = infer_group_block_sizes(
-            vllm_config.cache_config.block_size, kv_cache_groups, self.dcp_size
+            vllm_config.cache_config.block_size, kv_cache_groups, dcp_size=self.dcp_size
         )
         self.dcp_replicated_group_ids = frozenset(
             group_id
@@ -258,7 +265,6 @@ class BaseKVPoolWorker(ABC):
         self.cache_transfer_granularity = infer_cache_transfer_granularity(
             self.grouped_block_size, self.lcm_block_size, self.cacheable_group_ids
         )
-        self.h2d_stagger_us = int(extra_config.get("h2d_stagger_us", 0))
 
         logger.info(
             "use_hybrid: %s, use_mamba: %s, num_kv_cache_groups: %s, hash_block_size: %s, lcm_block_size: %s",
@@ -359,9 +365,9 @@ class BaseKVPoolWorker(ABC):
         assert self.kv_cache_config is not None
         groups = []
         for group_id in self.cacheable_group_ids:
-            role = self.kv_cache_config.kv_cache_groups[group_id].role
-            if role not in (KVCacheGroupRole.HISPARSE_SOURCE, KVCacheGroupRole.HISPARSE_INDEXER):
-                raise ValueError(f"Invalid HiSparse PCP group {group_id}: role={role}")
+            group = self.kv_cache_config.kv_cache_groups[group_id]
+            if not group.host_resident and group.role != KVCacheGroupRole.HISPARSE_INDEXER:
+                raise ValueError(f"Invalid HiSparse PCP group {group_id}: role={group.role}")
             groups.append((group_id, self.get_group_tp_size(group_id)))
         return tuple(groups)
 
@@ -487,6 +493,7 @@ class BaseKVPoolWorker(ABC):
             use_eagle=self.use_eagle,
             retention_interval=retention_interval,
             enable_partial_hash_hits=self.enable_partial_hash_hits,
+            num_hash_lookahead_tokens=self.num_hash_lookahead_tokens,
         )
 
     def _infer_group_uses_align_state(self) -> list[bool]:
@@ -495,7 +502,7 @@ class BaseKVPoolWorker(ABC):
 
         group_uses_align_state: list[bool] = []
         for group in self.kv_cache_config.kv_cache_groups:
-            kv_cache_spec = group.kv_cache_spec
+            kv_cache_spec = get_group_layout(group)
             if isinstance(kv_cache_spec, UniformTypeKVCacheSpecs):
                 specs = [kv_cache_spec.kv_cache_specs[layer_name] for layer_name in group.layer_names]
             else:
@@ -512,7 +519,7 @@ class BaseKVPoolWorker(ABC):
         if not use_hybrid or kv_cache_config is None:
             return False
         for group in kv_cache_config.kv_cache_groups:
-            kv_cache_spec = group.kv_cache_spec
+            kv_cache_spec = get_group_layout(group)
             if isinstance(kv_cache_spec, UniformTypeKVCacheSpecs):
                 if any(isinstance(spec, MambaSpec) for spec in kv_cache_spec.kv_cache_specs.values()):
                     return True
@@ -633,15 +640,15 @@ class BaseKVPoolWorker(ABC):
     def _uses_shared_dcp_region(self, group_id: int) -> bool:
         """Whether a GVA key contains more than one context shard.
 
-        Head replicas share a key. MLA also shares a key with TP1 when DCP
-        spans PCP ranks: every rank still has head_or_tp_rank=0.
+        Head replicas may share a key. TP1 with PCP=DCP uses one key per shard.
         Replicated groups, such as GLM-5.4 windows, need only one payload.
         """
-        return (
-            self.dcp_size > 1
-            and group_id not in getattr(self, "dcp_replicated_group_ids", ())
-            and (self.put_step > 1 or (getattr(self, "use_mla", False) and self.tp_size == 1))
-        )
+        if self.dcp_size <= 1 or group_id in getattr(self, "dcp_replicated_group_ids", ()):
+            return False
+        keys = getattr(self, "layerwise_keys", None)
+        if keys is not None and keys.uses_dcp_keys(group_id):
+            return False
+        return self.put_step > 1 or (getattr(self, "use_mla", False) and self.tp_size == 1)
 
     def _global_group_alloc_size(self, group_id: int) -> int:
         gbl = self.group_block_len.get(group_id) or []
@@ -656,8 +663,7 @@ class BaseKVPoolWorker(ABC):
         if n_local <= 0:
             return sum(gbl)
         shard_bytes = sum(gbl)
-        # DCP shard-major layout: ranks sharing a key, including TP1 MLA
-        # across PCP ranks, hold context shards of the same logical block
+        # DCP shard-major layout: ranks sharing a key hold context shards of the same logical block
         # and share ONE region, so the region must cover all shards. The
         # per-shard stride covers the stage-local group payload, aligned
         # up to the GVA hugepage size. Hybrid DSA groups have non-uniform
@@ -746,7 +752,7 @@ class BaseKVPoolWorker(ABC):
         result = dict(kv_caches)
         copy_funcs = None
         for group in self.kv_cache_config.kv_cache_groups:
-            specs = group.kv_cache_spec
+            specs = get_group_layout(group)
             for name in group.layer_names:
                 spec = specs.kv_cache_specs[name] if isinstance(specs, UniformTypeKVCacheSpecs) else specs
                 if not isinstance(spec, MambaSpec):
@@ -1168,7 +1174,10 @@ class BaseKVPoolWorker(ABC):
         align_state = group_id < len(self.group_uses_align_state) and self.group_uses_align_state[group_id]
         if getattr(self, "use_layerwise_transfer", False) and group_id in getattr(self, "dcp_replicated_group_ids", ()):
             return max(1, self.put_step) * pcp_size
-        if getattr(self, "use_layerwise_transfer", False) and self._uses_shared_dcp_region(group_id):
+        keys = getattr(self, "layerwise_keys", None)
+        if getattr(self, "use_layerwise_transfer", False) and (
+            self._uses_shared_dcp_region(group_id) or (keys is not None and keys.uses_dcp_keys(group_id))
+        ):
             # DCP reuses PCP/TP ranks. Only duplicates of the same shard
             # may be folded out of the number of required writer reports.
             return max(1, self.put_step * pcp_size // self.dcp_size)
@@ -1548,7 +1557,6 @@ class KVPoolWorker(BaseKVPoolWorker):
                 self.token_database,
                 self.grouped_block_size,
                 self.tp_rank,
-                self.tp_size,
                 # KVPP owners hold different layers, not PCP replicas.
                 0 if self.use_kvpp else self.pcp_rank,
                 1 if self.use_kvpp else self.pcp_size,
@@ -1567,7 +1575,6 @@ class KVPoolWorker(BaseKVPoolWorker):
                 self.token_database,
                 self.grouped_block_size,
                 self.kvpp_rank if has_hisparse_cache_layout(self.kv_cache_config) else self.tp_rank,
-                self.tp_size,
                 self.dcp_size,
                 invalid_block_ids=self._invalid_block_ids,
                 invalid_block_ids_lock=self._invalid_block_ids_lock,
