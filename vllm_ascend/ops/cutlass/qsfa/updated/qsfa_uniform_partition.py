@@ -1,8 +1,11 @@
 """Use shape-derived host offsets only for the device tensor we constructed."""
+
 from contextlib import contextmanager
 from contextvars import ContextVar
+
 import torch
-_active = ContextVar('qsfa_uniform_offsets', default=None)
+
+_active = ContextVar("qsfa_uniform_offsets", default=None)
 
 
 @contextmanager

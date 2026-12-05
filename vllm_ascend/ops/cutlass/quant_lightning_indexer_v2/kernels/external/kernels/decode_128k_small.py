@@ -8,8 +8,8 @@ MX_SCALE_GROUP_NUM = 32
 WEIGHT_ROW_OFFSETS = (0, 128, 512, 640)  # BF16 elements
 
 # ---- TopK 常量（全部与 max_k 无关） ---------------------------------------
-CHUNK = 128          # 一次向量处理的元素数
-N_BINS = 256         # 8-bit 直方图 bin 数
+CHUNK = 128  # 一次向量处理的元素数
+N_BINS = 256  # 8-bit 直方图 bin 数
 SIMT_THREADS = 256
 MAX_SHARE = 8
 
@@ -21,7 +21,8 @@ MAX_SHARE = 8
 def _store_score_row(scores, row, acc, zero, mask):
     # Canonicalize signed zero so the radix order agrees with BF16 comparisons.
     tla.tile_view(scores, tla.make_shape(1, 128), tla.make_coord(row, 0)).store(
-        tla.add(acc, zero, mask=mask), mask=mask,
+        tla.add(acc, zero, mask=mask),
+        mask=mask,
     )
 
 
@@ -41,9 +42,7 @@ def _reduce_score_page(raw, weights, score_full, raw_pitch, query_heads, tile_ro
     with tla.vec.func(mode="simd"):
         mask = tla.create_mask(pattern=tla.mask.ALL, dtype=tla.BFloat16)
         zero = tla.full(0.0, tla.BFloat16)
-        broadcast = tla.params.NormalLoadParams(
-            load_dist=tla.params.LoadDist.DIST_BRC_B16
-        )
+        broadcast = tla.params.NormalLoadParams(load_dist=tla.params.LoadDist.DIST_BRC_B16)
         acc0 = zero
         acc1 = zero
         acc2 = zero
@@ -159,9 +158,7 @@ def _load_score_block(load_t, scores_row, key_block, max_k, block_elems=BLOCK_EL
 @tla.jit
 def _score_key(bits):
     sign = tla.full(-32768, tla.Int16).bitcast(tla.UInt16)
-    return tla.where(
-        tla.cmp(bits, sign, "ge"), tla.bitwise_not(bits), tla.bitwise_xor(bits, sign)
-    )
+    return tla.where(tla.cmp(bits, sign, "ge"), tla.bitwise_not(bits), tla.bitwise_xor(bits, sign))
 
 
 @tla.jit
@@ -207,9 +204,7 @@ def _accumulate_cdf(load_t, hist_t, vis, base, high_bin, digit, complete):
                 cdf0 = tla.histograms(high, cdf0, params0, mask=valid)
                 cdf1 = tla.histograms(high, cdf1, params1, mask=valid)
             else:
-                low = tla.where(
-                    half, tla.pack(key0, part=tla.RegPart.LOW), tla.pack(key1, part=tla.RegPart.HIGH)
-                )
+                low = tla.where(half, tla.pack(key0, part=tla.RegPart.LOW), tla.pack(key1, part=tla.RegPart.HIGH))
                 hit = tla.bitwise_and(valid, tla.cmp(high, match_high, "eq"))
                 cdf0 = tla.histograms(low, cdf0, params0, mask=hit)
                 cdf1 = tla.histograms(low, cdf1, params1, mask=hit)
@@ -220,7 +215,18 @@ def _accumulate_cdf(load_t, hist_t, vis, base, high_bin, digit, complete):
 
 @tla.jit
 def _radix_cdf(
-    load_t, hist_t, cdf_t, scores_row, first, last, vis, high_bin, digit, max_k, cached=False, cache_first=0,
+    load_t,
+    hist_t,
+    cdf_t,
+    scores_row,
+    first,
+    last,
+    vis,
+    high_bin,
+    digit,
+    max_k,
+    cached=False,
+    cache_first=0,
 ):
     if tla.const_expr(max_k == 131072):
         if last - first <= 4:
@@ -266,7 +272,6 @@ def _radix_cdf(
                     tid_add, _, _ = tla.arch.thread_idx()
                     cdf_t[tid_add] = cdf_t[tid_add] + hist_t[tid_add].to(tla.Int32)
                 tla.pipe_barrier(tla.pipes.ALL)
-
 
 
 @tla.jit
@@ -350,9 +355,22 @@ def _pack_matching_lanes(load_t, packed_lanes, base, vis, threshold, complete, c
 
 @tla.jit
 def _emit_block(
-    load_t, gt_lane_t, eq_lane_t, idx_t, val_t, eq_idx_t,
-    base, vis, offset, threshold, quota, used_gt, used_eq,
-    complete, source_idx, compact,
+    load_t,
+    gt_lane_t,
+    eq_lane_t,
+    idx_t,
+    val_t,
+    eq_idx_t,
+    base,
+    vis,
+    offset,
+    threshold,
+    quota,
+    used_gt,
+    used_eq,
+    complete,
+    source_idx,
+    compact,
 ):
     ng = _pack_matching_lanes(load_t, gt_lane_t, base, vis, threshold, complete, "gt")
     ne = _pack_matching_lanes(load_t, eq_lane_t, base, vis, threshold, complete, "eq")
@@ -385,9 +403,7 @@ def _emit_block(
 def _write_topk(out_idx, out_val, idx_t, val_t, row, topk):
     layout_topk = tla.make_layout(tla.make_shape(topk), tla.make_stride(1))
     tla.copy(tla.make_tensor(out_idx.ptr + row * topk, layout_topk), idx_t)
-    tla.copy(tla.make_tensor(
-        tla.recast_ptr(out_val.ptr, dtype=tla.Int16) + row * topk, layout_topk
-    ), val_t)
+    tla.copy(tla.make_tensor(tla.recast_ptr(out_val.ptr, dtype=tla.Int16) + row * topk, layout_topk), val_t)
     tla.pipe_barrier(tla.pipes.ALL)
 
 
@@ -565,9 +581,7 @@ def _filter_score_block(load_t, packed_lanes, width, raw_cutoff, complete, posit
             post_mode=tla.params.PostMode.POST_MODE_UPDATE_NBYTES,
         )
         for ch in tla.range(0, FILTER_CHUNKS, 1):
-            bits = tla.tile_view(
-                load_t, tla.make_shape(CHUNK), tla.make_coord(ch)
-            ).load().bitcast(tla.Int16)
+            bits = tla.tile_view(load_t, tla.make_shape(CHUNK), tla.make_coord(ch)).load().bitcast(tla.Int16)
             if tla.const_expr(positive):
                 keep = tla.cmp(bits, target, "ge")
             else:
@@ -581,8 +595,7 @@ def _filter_score_block(load_t, packed_lanes, width, raw_cutoff, complete, posit
                 valid, _ = tla.update_mask(n_valid, tla.Int16)
                 keep = tla.bitwise_and(keep, valid)
             packed_lanes.store(
-                tla.squeeze(lane + tla.full((ch * CHUNK).to(tla.Int16), tla.Int16),
-                            keep, record_nbytes=True),
+                tla.squeeze(lane + tla.full((ch * CHUNK).to(tla.Int16), tla.Int16), keep, record_nbytes=True),
                 append,
             )
     tla.pipe_barrier(tla.pipes.ALL)
@@ -591,8 +604,17 @@ def _filter_score_block(load_t, packed_lanes, width, raw_cutoff, complete, posit
 
 @tla.jit
 def _filter_scores(
-    scores_row, load_t, packed_lanes, compact_scores, compact_idx,
-    first, last, vis, offset, pivot, max_k,
+    scores_row,
+    load_t,
+    packed_lanes,
+    compact_scores,
+    compact_idx,
+    first,
+    last,
+    vis,
+    offset,
+    pivot,
+    max_k,
 ):
     src_bits = tla.make_tensor(
         tla.recast_ptr(load_t.ptr, dtype=tla.Int16),
@@ -653,14 +675,16 @@ def _filter_is_exact(filled, active, shard, share, cand_ptr, topk, count_t):
                 if tid_count < 8:
                     count_t[tid_count] = filled
             tla.pipe_barrier(tla.pipes.ALL)
-            tla.copy(tla.make_tensor(filter_count_ptr + shard * stride, count_layout),
-                     tla.make_tensor(count_t.ptr, count_layout))
+            tla.copy(
+                tla.make_tensor(filter_count_ptr + shard * stride, count_layout),
+                tla.make_tensor(count_t.ptr, count_layout),
+            )
         tla.sync_all_aiv()
         # Spare blocks in the launch read row 0's result and still join every
         # subsequent barrier. The row owners never read these counts again.
-        counts = tla.make_tensor(filter_count_ptr, tla.make_layout(
-            tla.make_shape((MAX_SHARE - 1) * stride + 8), tla.make_stride(1)
-        ))
+        counts = tla.make_tensor(
+            filter_count_ptr, tla.make_layout(tla.make_shape((MAX_SHARE - 1) * stride + 8), tla.make_stride(1))
+        )
         with tla.vec.func(mode="simt", thread_block_dim=SIMT_THREADS):
             tid_check, _, _ = tla.arch.thread_idx()
             if tid_check == 0:
@@ -716,9 +740,7 @@ def _split_topk(scores, visible, offsets, rpart, candidates, out_idx, out_val, r
     cache_row = True
     cache_size = max_k // (8 if rows == 6 else 4)
     cache_ptr = tla.allocate(cache_size, tla.BFloat16, tla.AddressSpace.ub, 256)
-    use_candidate_filter = (
-        enable_candidate_filter and not cache_row and max_k >= filter_min_keys and topk == 2048
-    )
+    use_candidate_filter = enable_candidate_filter and not cache_row and max_k >= filter_min_keys and topk == 2048
     filter_size = FILTER_ELEMS if use_candidate_filter else 1
     filter_layout = tla.make_layout(tla.make_shape(filter_size), tla.make_stride(1))
     # The prefilter and output emission run in separate phases. Reuse UB
@@ -731,12 +753,8 @@ def _split_topk(scores, visible, offsets, rpart, candidates, out_idx, out_val, r
     eq_lane_t = tla.make_tensor(scratch + BLOCK_ELEMS, layout_block)
     compact_size = FILTER_CAPACITY if use_candidate_filter else 1
     compact_layout = tla.make_layout(tla.make_shape(compact_size), tla.make_stride(1))
-    compact_scores = tla.make_tensor(
-        tla.allocate(compact_size, tla.BFloat16, tla.AddressSpace.ub, 256), compact_layout
-    )
-    compact_idx = tla.make_tensor(
-        tla.allocate(compact_size, tla.Int32, tla.AddressSpace.ub, 256), compact_layout
-    )
+    compact_scores = tla.make_tensor(tla.allocate(compact_size, tla.BFloat16, tla.AddressSpace.ub, 256), compact_layout)
+    compact_idx = tla.make_tensor(tla.allocate(compact_size, tla.Int32, tla.AddressSpace.ub, 256), compact_layout)
 
     blocks = 2 * tla.arch.block_num()
     block = 2 * tla.arch.block_idx() + tla.arch.sub_block_idx()
@@ -763,9 +781,7 @@ def _split_topk(scores, visible, offsets, rpart, candidates, out_idx, out_val, r
 
         scores_row = tla.make_tensor(scores.ptr + row.to(tla.Int64) * tla.Int64(max_k), layout_row)
         if max_k <= topk or (share == 1 and vis <= topk):
-            _write_visible_prefix(
-                scores_row, out_idx, out_val, idx_t, val_t, row, vis, offset, max_k, topk
-            )
+            _write_visible_prefix(scores_row, out_idx, out_val, idx_t, val_t, row, vis, offset, max_k, topk)
         else:
             part_ptr = rpart.ptr + row * 2 * MAX_SHARE * N_BINS
             high_part = tla.make_tensor(part_ptr, layout_parts)
@@ -779,7 +795,13 @@ def _split_topk(scores, visible, offsets, rpart, candidates, out_idx, out_val, r
                     # A larger sample reduces full-scan fallback on long prefill rows.
                     if tla.const_expr(rows >= 4096 and max_k >= 524288):
                         cut = _sample_cutoff(
-                            scores_row, filter_load, hist_t, cdf_t, vis, topk, sample_blocks=2,
+                            scores_row,
+                            filter_load,
+                            hist_t,
+                            cdf_t,
+                            vis,
+                            topk,
+                            sample_blocks=2,
                         )
                     else:
                         cut = _sample_cutoff(scores_row, load_t, hist_t, cdf_t, vis, topk)
@@ -789,8 +811,17 @@ def _split_topk(scores, visible, offsets, rpart, candidates, out_idx, out_val, r
                     if not active:
                         filter_last = filter_first
                     filled = _filter_scores(
-                        scores_row, filter_load, filter_lanes, compact_scores, compact_idx,
-                        filter_first, filter_last, vis, offset, cut, max_k,
+                        scores_row,
+                        filter_load,
+                        filter_lanes,
+                        compact_scores,
+                        compact_idx,
+                        filter_first,
+                        filter_last,
+                        vis,
+                        offset,
+                        cut,
+                        max_k,
                     )
                 # Both branches feed the same collective at each digit.
                 # This lets different rows fall back independently.
@@ -814,7 +845,18 @@ def _split_topk(scores, visible, offsets, rpart, candidates, out_idx, out_val, r
                     _compact_cdf(compact_scores, hist_t, cdf_t, filled, high_bin, digit)
                 else:
                     _radix_cdf(
-                        load_t, hist_t, cdf_t, cache, first, last, vis, high_bin, digit, max_k, cache_row, first,
+                        load_t,
+                        hist_t,
+                        cdf_t,
+                        cache,
+                        first,
+                        last,
+                        vis,
+                        high_bin,
+                        digit,
+                        max_k,
+                        cache_row,
+                        first,
                     )
                 partial_digit = high_part if digit == 0 else low_part
                 _reduce_partials(cdf_t, partial_digit, active, shard, share)
@@ -826,13 +868,24 @@ def _split_topk(scores, visible, offsets, rpart, candidates, out_idx, out_val, r
 
             if use_candidate_filter and use_filter != 0:
                 for cb in tla.range(0, (filled + BLOCK_ELEMS - 1) // BLOCK_ELEMS, 1):
-                    compact_block = tla.make_tensor(
-                        compact_scores.ptr + cb * BLOCK_ELEMS, layout_block
-                    )
+                    compact_block = tla.make_tensor(compact_scores.ptr + cb * BLOCK_ELEMS, layout_block)
                     used_gt, used_eq = _emit_block(
-                        compact_block, gt_lane_t, eq_lane_t, idx_t, val_t, eq_idx_t,
-                        cb * BLOCK_ELEMS, filled, offset, threshold, quota, used_gt, used_eq,
-                        False, compact_idx, True,
+                        compact_block,
+                        gt_lane_t,
+                        eq_lane_t,
+                        idx_t,
+                        val_t,
+                        eq_idx_t,
+                        cb * BLOCK_ELEMS,
+                        filled,
+                        offset,
+                        threshold,
+                        quota,
+                        used_gt,
+                        used_eq,
+                        False,
+                        compact_idx,
+                        True,
                     )
             else:
                 for emit_block in tla.range(first, last, 1):
@@ -843,13 +896,41 @@ def _split_topk(scores, visible, offsets, rpart, candidates, out_idx, out_val, r
                         emit_load = load_t
                     if (emit_block + 1) * BLOCK_ELEMS <= vis:
                         used_gt, used_eq = _emit_block(
-                            emit_load, gt_lane_t, eq_lane_t, idx_t, val_t, eq_idx_t,
-                            emit_block * BLOCK_ELEMS, vis, offset, threshold, quota, used_gt, used_eq, True, idx_t, False,
+                            emit_load,
+                            gt_lane_t,
+                            eq_lane_t,
+                            idx_t,
+                            val_t,
+                            eq_idx_t,
+                            emit_block * BLOCK_ELEMS,
+                            vis,
+                            offset,
+                            threshold,
+                            quota,
+                            used_gt,
+                            used_eq,
+                            True,
+                            idx_t,
+                            False,
                         )
                     else:
                         used_gt, used_eq = _emit_block(
-                            emit_load, gt_lane_t, eq_lane_t, idx_t, val_t, eq_idx_t,
-                            emit_block * BLOCK_ELEMS, vis, offset, threshold, quota, used_gt, used_eq, False, idx_t, False,
+                            emit_load,
+                            gt_lane_t,
+                            eq_lane_t,
+                            idx_t,
+                            val_t,
+                            eq_idx_t,
+                            emit_block * BLOCK_ELEMS,
+                            vis,
+                            offset,
+                            threshold,
+                            quota,
+                            used_gt,
+                            used_eq,
+                            False,
+                            idx_t,
+                            False,
                         )
 
             if share > 1:
@@ -868,21 +949,16 @@ def _split_topk(scores, visible, offsets, rpart, candidates, out_idx, out_val, r
                             cdf_t[tid_count] = count
                     tla.pipe_barrier(tla.pipes.ALL)
                     layout_count = tla.make_layout(tla.make_shape(8), tla.make_stride(1))
-                    tla.copy(tla.make_tensor(slot_ptr, layout_count),
-                             tla.make_tensor(cdf_t.ptr, layout_count))
+                    tla.copy(tla.make_tensor(slot_ptr, layout_count), tla.make_tensor(cdf_t.ptr, layout_count))
                     tla.copy(tla.make_tensor(slot_ptr + 8, layout_topk), idx_t)
-                    tla.copy(tla.make_tensor(
-                        tla.recast_ptr(slot_ptr + 8 + topk, dtype=tla.Int16), layout_topk
-                    ), val_t)
+                    tla.copy(tla.make_tensor(tla.recast_ptr(slot_ptr + 8 + topk, dtype=tla.Int16), layout_topk), val_t)
                     tla.copy(tla.make_tensor(slot_ptr + 8 + 2 * topk, layout_topk), eq_idx_t)
                 tla.sync_all_aiv()
                 if active and shard == 0:
-                    work = tla.make_tensor(cand_ptr, tla.make_layout(
-                        tla.make_shape(MAX_SHARE * stride), tla.make_stride(1)
-                    ))
-                    _merge_candidates(
-                        work, idx_t, val_t, cdf_t, share, quota, threshold, want, topk
+                    work = tla.make_tensor(
+                        cand_ptr, tla.make_layout(tla.make_shape(MAX_SHARE * stride), tla.make_stride(1))
                     )
+                    _merge_candidates(work, idx_t, val_t, cdf_t, share, quota, threshold, want, topk)
                     _write_topk(out_idx, out_val, idx_t, val_t, row, topk)
             else:
                 with tla.vec.func(mode="simt", thread_block_dim=SIMT_THREADS):
@@ -902,14 +978,14 @@ def _split_topk(scores, visible, offsets, rpart, candidates, out_idx, out_val, r
 
 @tla.kernel
 def qli_scores(
-    q: tla.Tensor,           # fp4 packed [rows*32, 128]
-    k: tla.Tensor,           # fp4 packed, column-major (128, pages*page)
-    sq: tla.Tensor,          # e8m0 [rows*32, 4]
-    sk: tla.Tensor,          # e8m0 column-major (4, pages*page)
-    w: tla.Tensor,           # f32 [rows, 32]
+    q: tla.Tensor,  # fp4 packed [rows*32, 128]
+    k: tla.Tensor,  # fp4 packed, column-major (128, pages*page)
+    sq: tla.Tensor,  # e8m0 [rows*32, 4]
+    sk: tla.Tensor,  # e8m0 column-major (4, pages*page)
+    w: tla.Tensor,  # f32 [rows, 32]
     block_table: tla.Tensor,  # i32 [1, pages]
     key_lengths: tla.Tensor,  # i32 [batch]
-    scores: tla.Tensor,      # bf16 [rows, pages*page]
+    scores: tla.Tensor,  # bf16 [rows, pages*page]
     visible_rows: tla.Tensor,
     offsets: tla.Tensor,
     partial: tla.Tensor,
@@ -954,18 +1030,20 @@ def qli_scores(
     )
     # FIXP and Vector access different 256-byte halves of each 512-byte
     # UB row while producing and consuming adjacent 128-key pages.
-    raw_ub = tla.allocate(
-        tile_m // 2 * raw_pitch + page_size, tla.BFloat16, tla.AddressSpace.ub, 512
-    )
+    raw_ub = tla.allocate(tile_m // 2 * raw_pitch + page_size, tla.BFloat16, tla.AddressSpace.ub, 512)
     raw_slots = (raw_ub, raw_ub + page_size)
     score_slots = (
         tla.allocate(
             (tile_m // 2) // query_heads * page_size,
-            tla.BFloat16, tla.AddressSpace.ub, 256,
+            tla.BFloat16,
+            tla.AddressSpace.ub,
+            256,
         ),
         tla.allocate(
             (tile_m // 2) // query_heads * page_size,
-            tla.BFloat16, tla.AddressSpace.ub, 256,
+            tla.BFloat16,
+            tla.AddressSpace.ub,
+            256,
         ),
     )
     w_ub = tla.allocate(tile_rows * query_heads, tla.Float32, tla.AddressSpace.ub, 256)
@@ -1025,9 +1103,7 @@ def qli_scores(
 
     with tla.cube():
         _init_fix()
-        for cube_task in tla.range(
-            tla.arch.block_idx(), task_count, blocks
-        ):
+        for cube_task in tla.range(tla.arch.block_idx(), task_count, blocks):
             cube_qt = cube_task // page_groups
             batch = cube_qt // tiles_per_batch
             local_tile = cube_qt % tiles_per_batch
@@ -1038,12 +1114,8 @@ def qli_scores(
             page_limit = (visible + page_size - 1) // page_size
             page_begin = page_limit * page_group // page_groups
             page_end = page_limit * (page_group + 1) // page_groups
-            gm_q = tla.tile_view(
-                q, tla.make_shape(tile_m, head_dim), tla.make_coord(cube_qt, 0)
-            )
-            gm_sq = tla.tile_view(
-                sq, tla.make_shape(tile_m, sk_cols), tla.make_coord(cube_qt, 0)
-            )
+            gm_q = tla.tile_view(q, tla.make_shape(tile_m, head_dim), tla.make_coord(cube_qt, 0))
+            gm_sq = tla.tile_view(sq, tla.make_shape(tile_m, sk_cols), tla.make_coord(cube_qt, 0))
             l1_q_t = tla.make_tensor_like(l1_q, gm_q, tla.arch.zN)
             l1_sq_t = tla.make_tensor_like(l1_sq, gm_sq, tla.arch.zZMxScale)
             mutex_l1q.lock(pipe=tla.pipes.MTE2)
@@ -1078,11 +1150,13 @@ def qli_scores(
                     mutex_l0k = mutex_l0ks[slot]
                     physical_page = block_table[batch, cube_page]
                     gm_k = tla.tile_view(
-                        k, tla.make_shape(head_dim, page_size),
+                        k,
+                        tla.make_shape(head_dim, page_size),
                         tla.make_coord(0, physical_page),
                     )
                     gm_sk = tla.tile_view(
-                        sk, tla.make_shape(sk_cols, page_size),
+                        sk,
+                        tla.make_shape(sk_cols, page_size),
                         tla.make_coord(0, physical_page),
                     )
                     l1_k_t = tla.make_tensor_like(l1_k, gm_k, tla.arch.nZ)
@@ -1119,8 +1193,13 @@ def qli_scores(
                     tla.cross_core_wait_flag(free_flags[slot], tla.pipes.FIX, aiv_id=1)
                     mutex_l0c.lock(pipe=tla.pipes.FIX)
                     _fix_to_aivs(
-                        raw_slots[slot], l0_cs[slot], page_size, raw_pitch,
-                        first_m, second_m, first_m + second_m,
+                        raw_slots[slot],
+                        l0_cs[slot],
+                        page_size,
+                        raw_pitch,
+                        first_m,
+                        second_m,
+                        first_m + second_m,
                     )
                     mutex_l0c.unlock(pipe=tla.pipes.FIX)
                     tla.cross_core_set_flag(ready_flags[slot], tla.pipes.FIX, aiv_id=0)
@@ -1128,18 +1207,12 @@ def qli_scores(
         tla.pipe_barrier(tla.pipes.ALL)
 
     with tla.vector():
-        tla.arch.set_ctrl(
-            tla.params.CTRLValue(
-                saturation_strategy=tla.params.OverrideStrategy.USE_API
-            )
-        )
+        tla.arch.set_ctrl(tla.params.CTRLValue(saturation_strategy=tla.params.OverrideStrategy.USE_API))
         sub = tla.arch.sub_block_idx()
         for prime_slot in (0, 1):
             tla.cross_core_set_flag(free_flags[prime_slot], tla.pipes.VECTOR, aiv_id=0)
             tla.cross_core_set_flag(free_flags[prime_slot], tla.pipes.VECTOR, aiv_id=1)
-        for vector_task in tla.range(
-            tla.arch.block_idx(), task_count, blocks
-        ):
+        for vector_task in tla.range(tla.arch.block_idx(), task_count, blocks):
             vector_qt = vector_task // page_groups
             batch = vector_qt // tiles_per_batch
             local_tile = vector_qt % tiles_per_batch
@@ -1179,9 +1252,7 @@ def qli_scores(
             mutex_w.unlock(pipe=tla.pipes.MTE2)
             w_flat = tla.make_tensor(
                 w_ub,
-                tla.make_layout(
-                    tla.make_shape(tile_rows * query_heads), tla.make_stride(1)
-                ),
+                tla.make_layout(tla.make_shape(tile_rows * query_heads), tla.make_stride(1)),
             )
             mutex_w.lock(pipe=tla.pipes.VECTOR)
             with tla.vec.func(mode="simd"):
@@ -1205,12 +1276,8 @@ def qli_scores(
                     vector_page = page_begin + pair_i * 2 + slot
                     if vector_page >= page_end:
                         vector_page = page_end - 1
-                    tla.cross_core_wait_flag(
-                        ready_flags[slot], tla.pipes.VECTOR, aiv_id=0
-                    )
-                    tla.cross_core_wait_flag(
-                        ready_flags[slot], tla.pipes.VECTOR, aiv_id=1
-                    )
+                    tla.cross_core_wait_flag(ready_flags[slot], tla.pipes.VECTOR, aiv_id=0)
+                    tla.cross_core_wait_flag(ready_flags[slot], tla.pipes.VECTOR, aiv_id=1)
                     mutex_score = score_mutexes[slot]
                     mutex_score.lock(pipe=tla.pipes.VECTOR)
                     score_full = tla.make_tensor(
@@ -1221,16 +1288,16 @@ def qli_scores(
                         ),
                     )
                     _reduce_score_page(
-                        raw_slots[slot], w_bf16_ub, score_full,
-                        raw_pitch, query_heads, tile_rows,
+                        raw_slots[slot],
+                        w_bf16_ub,
+                        score_full,
+                        raw_pitch,
+                        query_heads,
+                        tile_rows,
                     )
                     mutex_score.unlock(pipe=tla.pipes.VECTOR)
-                    tla.cross_core_set_flag(
-                        free_flags[slot], tla.pipes.VECTOR, aiv_id=0
-                    )
-                    tla.cross_core_set_flag(
-                        free_flags[slot], tla.pipes.VECTOR, aiv_id=1
-                    )
+                    tla.cross_core_set_flag(free_flags[slot], tla.pipes.VECTOR, aiv_id=0)
+                    tla.cross_core_set_flag(free_flags[slot], tla.pipes.VECTOR, aiv_id=1)
                     score_gm = tla.make_tensor(
                         scores.ptr
                         + aiv_row_start.to(tla.Int64) * tla.Int64(max_blocks)

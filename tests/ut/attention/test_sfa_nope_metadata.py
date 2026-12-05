@@ -21,6 +21,7 @@ def _builder(
 ):
     config = SimpleNamespace(
         cache_config=SimpleNamespace(block_size=block_size),
+        kv_transfer_config=None,
         model_config=SimpleNamespace(
             max_model_len=max(4096, block_size + 2),
             get_head_size=lambda: 512,
@@ -58,7 +59,7 @@ def _builder(
 
     with patch.object(MLACommonMetadataBuilder, "__init__", base_init):
         # AttentionGroup passes the selected kernel spec; config keeps the manager size.
-        return builder_cls(SimpleNamespace(block_size=128), ["layer"], config, torch.device("cpu"))
+        return builder_cls(SimpleNamespace(block_size=128, is_draft=False), ["layer"], config, torch.device("cpu"))
 
 
 def _common(block_size):

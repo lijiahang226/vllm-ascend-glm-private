@@ -435,6 +435,7 @@ def test_non_pcp_propose_handles_target_graph_padding(mode, query_ends):
     speculator = object.__new__(AscendMTPSpeculator)
     speculator.pcp_manager = None
     speculator.draft_attn_layer_names = {"mtp"}
+    speculator.attn_architecture = "MLA"
     speculator.dp_size = 1
     speculator.dp_rank = 0
     speculator.max_num_reqs = 4

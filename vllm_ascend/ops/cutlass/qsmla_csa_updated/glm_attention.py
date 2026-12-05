@@ -31,8 +31,9 @@ def _query_partitions(offsets, rows, batch):
             yield start, stop, index, index + 1, stop - start
 
 
-def attention(q, ori, cmp, ori_table, cmp_table, indices, ori_lengths, cmp_lengths,
-              query_offsets, *, scale, want_lse=False):
+def attention(
+    q, ori, cmp, ori_table, cmp_table, indices, ori_lengths, cmp_lengths, query_offsets, *, scale, want_lse=False
+):
     rows, heads, _ = q.shape
     batch, ori_width = ori_table.shape
     cmp_width = cmp_table.shape[1]
@@ -61,24 +62,46 @@ def attention(q, ori, cmp, ori_table, cmp_table, indices, ori_lengths, cmp_lengt
             size = hi - lo
             desc = q.new_empty((size, _PAGE_SIZE + slots), dtype=torch.int32)
             resolver_tensors = (
-                ori_table[request_slice], cmp_table[request_slice], indices[lo:hi], desc,
-                ori_lengths[request_slice], cmp_lengths[request_slice], cmp_bytes,
+                ori_table[request_slice],
+                cmp_table[request_slice],
+                indices[lo:hi],
+                desc,
+                ori_lengths[request_slice],
+                cmp_lengths[request_slice],
+                cmp_bytes,
             )
             resolver_values = (
-                size, last_request - first_request, lo - start, span, span, 0,
-                ori_width, cmp_width, ori.shape[0], cmp.shape[0], slots,
+                size,
+                last_request - first_request,
+                lo - start,
+                span,
+                span,
+                0,
+                ori_width,
+                cmp_width,
+                ori.shape[0],
+                cmp.shape[0],
+                slots,
             )
             executor, args = launch_args(
-                base._EXECUTOR_CACHE, (id(resolve_model), str(q.device)), resolve_model, resolver_tensors,
-                tuple(map(tla.Int32, resolver_values)), _RESOLVER_OPTIONS, base.NPU_ARCH,
+                base._EXECUTOR_CACHE,
+                (id(resolve_model), str(q.device)),
+                resolve_model,
+                resolver_tensors,
+                tuple(map(tla.Int32, resolver_values)),
+                _RESOLVER_OPTIONS,
+                base.NPU_ARCH,
             )
             executor(*args, block_num=min(size, cores * 2))
             aux = lse[0, lo:hi] if want_lse else dummy
             executor, args = launch_args(
-                base._EXECUTOR_CACHE, (id(csa_kernel), str(q.device), attention_options), csa_kernel,
+                base._EXECUTOR_CACHE,
+                (id(csa_kernel), str(q.device), attention_options),
+                csa_kernel,
                 (q[lo:hi], ori_bytes, cmp_bytes, desc, output[lo:hi], aux),
                 (tla.Float32(scale), *map(tla.Int32, (size, tiles, 0, 1, 0))),
-                attention_options, base.NPU_ARCH,
+                attention_options,
+                base.NPU_ARCH,
             )
             executor(*args, block_num=min(size, cores))
             if want_lse:

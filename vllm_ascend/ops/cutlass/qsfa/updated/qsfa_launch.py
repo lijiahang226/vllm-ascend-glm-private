@@ -1,10 +1,13 @@
 """Warm, flat GM bindings for the Catlass DSL 2.2.1 launch ABI."""
+
 from importlib.metadata import version
+
 import catlass
 import catlass.tla as tla
-from catlass.tla.runtime import from_dlpack
 import torch
 import torch_npu
+from catlass.tla.runtime import from_dlpack
+
 from vllm_ascend.ops.cutlass.compiler import compile_with_cache_lock
 
 _installed_version = getattr(catlass, "__version__", None)
@@ -14,13 +17,11 @@ _SUPPORTED = _installed_version == "2.2.1"
 
 
 def typed_binding(tensor):
-    return from_dlpack(
-        tensor, layout_tag=tla.arch.RowMajor, origin_shape=(tensor.numel(),)
-    ).mark_layout_dynamic()
+    return from_dlpack(tensor, layout_tag=tla.arch.RowMajor, origin_shape=(tensor.numel(),)).mark_layout_dynamic()
 
 
 class FlatBinding:
-    __slots__ = ('tensor',)
+    __slots__ = ("tensor",)
 
     def __init__(self, tensor):
         self.tensor = tensor
@@ -35,10 +36,16 @@ class FlatBinding:
 def warm_binding(tensor):
     # Preserve the DLPack export checks for subclasses, non-base NPU formats,
     # autograd/views and layouts outside the measured inference path.
-    if (type(tensor) is torch.Tensor and tensor.device.type == 'npu'
-            and tensor.layout is torch.strided and tensor.is_contiguous()
-            and not tensor.requires_grad and not tensor.is_conj() and not tensor.is_neg()
-            and torch_npu.get_npu_format(tensor) in (0, 2)):
+    if (
+        type(tensor) is torch.Tensor
+        and tensor.device.type == "npu"
+        and tensor.layout is torch.strided
+        and tensor.is_contiguous()
+        and not tensor.requires_grad
+        and not tensor.is_conj()
+        and not tensor.is_neg()
+        and torch_npu.get_npu_format(tensor) in (0, 2)
+    ):
         return FlatBinding(tensor)
     return typed_binding(tensor)
 
@@ -54,8 +61,8 @@ def launch_args(cache, key, kernel, tensors, scalars, constants, arch, limit=Non
     executor = compile_with_cache_lock(kernel, *args, *constants, options=arch)
     # Check the installed layout at every new specialization before enabling it.
     fast = _SUPPORTED and all(
-        callable(getattr(binding, 'build_memref_launch_fields', None)) and
-        binding.build_memref_launch_fields() == FlatBinding(tensor).build_memref_launch_fields()
+        callable(getattr(binding, "build_memref_launch_fields", None))
+        and binding.build_memref_launch_fields() == FlatBinding(tensor).build_memref_launch_fields()
         for tensor, binding in zip(tensors, typed)
     )
     if limit is not None and len(cache) >= limit:

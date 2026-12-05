@@ -8,7 +8,7 @@ import torch
 import torch.nn.functional as F
 from vllm.config.compilation import CUDAGraphMode
 from vllm.forward_context import get_forward_context
-from vllm.logger import init_logger
+from vllm.logger import logger
 
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.utils import apply_prefill_as_decode_mask, has_requests_to_run_as_prefill
@@ -20,9 +20,6 @@ if TYPE_CHECKING:
     from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
     from vllm_ascend.ops.tilelang.qli import Indexer
     from vllm_ascend.ops.tilelang.qsfa import QSFA
-
-
-logger = init_logger(__name__)
 
 PAGE_SIZE = 128
 TOPK = 2048
