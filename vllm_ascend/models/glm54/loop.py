@@ -5,8 +5,10 @@ from copy import copy
 
 import torch
 from torch import nn
+from vllm import envs
 from vllm.distributed import get_pcp_group
 from vllm.forward_context import get_forward_context, is_forward_context_available
+from vllm.logger import logger
 from vllm.model_executor.models.utils import extract_layer_index
 
 from vllm_ascend.ascend_config import get_ascend_config
@@ -547,6 +549,45 @@ class LoopKVCache(AscendMLAAttention):
         )
         return merge_bank_attention(first_output, first_lse, window_output, sfa_softmax_lse(softmax_max, softmax_sum))
 
+    def _attend_native(self, impl, q_latent, q_rope, main_cache, metadata, window_metadata, quant_block_size):
+        sinks = self._get_window_sinks(q_latent, q_rope, quant_block_size)
+        if sinks is None:
+            return None
+        num_tokens = q_latent.shape[0]
+        query_start = metadata.query_start_loc
+        query_lens = query_start[1:] - query_start[:-1]
+        token_ids = torch.arange(num_tokens, device=q_latent.device)
+        request_ids = torch.repeat_interleave(
+            torch.arange(query_lens.numel(), device=q_latent.device), query_lens, output_size=num_tokens
+        )
+        positions = metadata.seq_lens[request_ids] - query_lens[request_ids] + token_ids - query_start[request_ids]
+        window = _cann_window_state(
+            q_latent,
+            q_rope,
+            self.kv_cache,
+            window_metadata.block_table,
+            metadata.cum_query_lens,
+            metadata.seq_lens,
+            positions,
+            sinks,
+            impl.scale,
+        )
+        if window is None:
+            return None
+        main, maximum, mass = DeviceOperator.execute_sparse_flash_attention_process(
+            impl,
+            q_latent,
+            q_rope,
+            main_cache,
+            impl._get_indexcache_topk_indices(num_tokens),
+            metadata,
+            metadata.cum_query_lens,
+            metadata.seq_lens,
+            return_lse=True,
+        )
+        main_lse = sfa_softmax_lse(maximum, mass).masked_fill(positions[:, None, None] < 0, -torch.inf)
+        return merge_bank_attention(main, main_lse, window[0], window[1].unsqueeze(-1))
+
     def _use_fused_attention(self, metadata: AscendSFAMetadata, q_latent: torch.Tensor, q_rope: torch.Tensor) -> bool:
         return (
             get_ascend_config().ascend_fusion_config.fusion_ops_two_bank_mla
@@ -659,7 +700,8 @@ class LoopKVCache(AscendMLAAttention):
         first_indices = indices[:num_tokens]
         quant_block_size = impl.sfa_qsfa_tile_size if impl.uses_packed_sfa_main_cache else None
         latent_output = None
-        if int8_hisparse:
+        require_catlass = getattr(metadata, "catlass_csa_required", False) is True
+        if int8_hisparse and not require_catlass:
             from vllm_ascend.models.glm54.hisparse import two_bank_mla_hisparse
 
             latent_output = two_bank_mla_hisparse(
@@ -680,10 +722,11 @@ class LoopKVCache(AscendMLAAttention):
                 physical_selection=self.saved_physical_indices,
             )
             self.saved_physical_indices = None
-        elif isinstance(impl, AscendSFADCPImpl):
+        elif isinstance(impl, AscendSFADCPImpl) and not require_catlass:
             latent_output = self._attend_dcp(impl, q_latent, q_rope, main_cache, metadata, local_metadata)
         elif (
-            impl.enable_sparse_sfa_c8
+            not require_catlass
+            and impl.enable_sparse_sfa_c8
             and not hisparse
             and main_cache[0].dtype == torch.int8
             and not gather_kv
@@ -719,6 +762,24 @@ class LoopKVCache(AscendMLAAttention):
                 self.window,
                 impl.scale,
                 quant_block_size,
+            )
+        if require_catlass:
+            if latent_output is None:
+                raise RuntimeError(
+                    f"CATLASS QSMLA CSA is required for GLM-5.4 at {self.layer_name}: "
+                    f"main={metadata.catlass_csa_batch}, window={local_metadata.catlass_csa_batch}"
+                )
+            if num_tokens == 1:
+                logger.info_once("CATLASS QSMLA CSA executed for GLM-5.4 D target single-token input")
+        if (
+            latent_output is None
+            and envs.VLLM_BATCH_INVARIANT
+            and not hisparse
+            and not gather_kv
+            and quant_block_size is not None
+        ):
+            latent_output = self._attend_native(
+                impl, q_latent, q_rope, main_cache, metadata, local_metadata, quant_block_size
             )
         if latent_output is None:
             fused = self._use_fused_attention(metadata, q_latent, q_rope)

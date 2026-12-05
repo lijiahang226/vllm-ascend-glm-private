@@ -75,6 +75,7 @@ class FakeDecodeMetadata:
 def _speculator(monkeypatch, kind, architecture, width, padded, step, use_dcp=True):
     config = SimpleNamespace(
         attention_config=AttentionConfig(),
+        kv_transfer_config=None,
         model_config=SimpleNamespace(max_model_len=128),
         parallel_config=SimpleNamespace(
             decode_context_parallel_size=8 if use_dcp else 1,

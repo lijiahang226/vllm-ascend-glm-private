@@ -6,7 +6,6 @@ from importlib.metadata import PackageNotFoundError, version
 from typing import TYPE_CHECKING
 
 import torch
-from vllm.logger import logger
 
 from vllm_ascend.attention.glm54_sparse_decode import (
     CATLASS_QSFA_HEADS,
@@ -39,25 +38,33 @@ class CatlassCsaBatch:
 
 
 def get_catlass_csa_batch(
-    metadata: "AscendCommonAttentionMetadata", table_width: int, *, speculative: bool, pcp: bool = False
+    metadata: "AscendCommonAttentionMetadata",
+    table_width: int,
+    *,
+    speculative: bool,
+    pcp: bool = False,
+    allow_pcp_prefill: bool = False,
 ) -> CatlassCsaBatch | None:
+    pcp_prefill_offsets = (
+        get_catlass_qsfa_query_offsets(metadata, table_width, allow_pcp_prefill=True)
+        if pcp and allow_pcp_prefill and not is_unpadded_pcp_decode(metadata)
+        else None
+    )
     # The normal scheduler lengths are exact without speculative rejection.
     # Speculative batches need the runner's rejection-corrected CPU snapshot.
     if (
         not 1 <= table_width <= CSA_MAX_TABLE_WIDTH
         or not metadata.causal
-        # During PCP prefill the local queries can include disjoint chunks.
-        # The CSA resolver interprets each query span as a contiguous suffix.
-        or (pcp and not is_unpadded_pcp_decode(metadata))
+        or (pcp and pcp_prefill_offsets is None and not is_unpadded_pcp_decode(metadata))
         or metadata.num_reqs == 0
-        or metadata.num_actual_tokens != metadata.num_input_tokens
+        or (pcp_prefill_offsets is None and metadata.num_actual_tokens != metadata.num_input_tokens)
         or metadata.seq_lens_cpu is None
-        or (speculative and not metadata.seq_lens_cpu_is_exact)
+        or (speculative and pcp_prefill_offsets is None and not metadata.seq_lens_cpu_is_exact)
     ):
         return None
 
     batch_size = metadata.num_reqs
-    offsets = tuple(metadata.query_start_loc_cpu[: batch_size + 1].tolist())
+    offsets = pcp_prefill_offsets or tuple(metadata.query_start_loc_cpu[: batch_size + 1].tolist())
     lengths = tuple(metadata.seq_lens_cpu[:batch_size].tolist())
     if (
         len(offsets) != batch_size + 1
@@ -89,15 +96,17 @@ def get_catlass_csa_decode_batch(
 @lru_cache(maxsize=1)
 def _has_catlass_csa() -> bool:
     try:
-        installed_version = version("ascend-catlass-dsl")
-    except PackageNotFoundError:
-        installed_version = None
-    if installed_version == "2.2.1":
-        return True
-    logger.warning(
-        "GLM-5.4 Pass2 QSMLA CSA requires ascend-catlass-dsl==2.2.1 and will use the existing attention path."
-    )
-    return False
+        import catlass
+        import catlass.tla
+
+        loaded_version = getattr(catlass, "__version__", None)
+        if loaded_version is None:
+            loaded_version = version("ascend-catlass-dsl")
+    except (ImportError, PackageNotFoundError):
+        loaded_version = None
+    if loaded_version not in {"2.2.1", "2.3.1", "2.3.1.dev20261201"}:
+        raise RuntimeError(f"Updated GLM-5.4 CATLASS QSMLA cannot use loaded DSL {loaded_version!r}")
+    return True
 
 
 def _supported_cache(cache: tuple[torch.Tensor, ...], device: torch.device) -> bool:
@@ -193,16 +202,19 @@ def try_catlass_csa(
             scale=scale,
         )
     else:
-        from vllm_ascend.ops.cutlass.qsmla_csa import run_csa
+        from vllm_ascend.ops.cutlass.qsmla_csa_updated.glm_attention import attention
 
-        output = run_csa(
+        lengths = torch.tensor(batch.kv_lengths, dtype=torch.int32, device=device)
+        output, _ = attention(
             pack_catlass_query(q_latent, q_rope),
-            *banks[:2],
-            batch.kv_lengths,
-            *banks[2:],
-            batch.kv_lengths,
+            banks[0],
+            banks[2],
+            banks[1],
+            banks[3],
             indices,
+            lengths,
+            lengths,
             batch.query_offsets,
-            scale,
+            scale=scale,
         )
     return output if heads == CATLASS_QSFA_HEADS else output[:, :heads].contiguous()

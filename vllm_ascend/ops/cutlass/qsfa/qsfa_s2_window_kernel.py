@@ -99,12 +99,12 @@ def _mode2_resolve_query(
         record_lock = sync.m_dq_rec0
         width = tiles * KV_BLOCK
         layout = _vector_layout(width, 1)
-        record_lock.lock(pipe=tla.arch.MTE2)
+        record_lock.lock(pipe=tla.pipes.MTE2)
         tla.copy(tla.make_tensor(raw, layout), tla.make_tensor(indices.ptr + first, layout))
-        record_lock.unlock(pipe=tla.arch.MTE2)
-        record_lock.lock(pipe=tla.arch.VECTOR)
+        record_lock.unlock(pipe=tla.pipes.MTE2)
+        record_lock.lock(pipe=tla.pipes.VECTOR)
         resolve_windowed(sync, raw, table, resolved, None, count, visible, pages, width, pair_descriptors)
-        record_lock.unlock(pipe=tla.arch.VECTOR)
+        record_lock.unlock(pipe=tla.pipes.VECTOR)
         _signal_pipe(sync.phy_vs)
 
 
@@ -141,9 +141,9 @@ def _mode2_stage_tile(
         second_record = sync.m_dq_rec1
         first_packed = sync.m_dq_out0
         second_packed = sync.m_o16
-        first_record.lock(pipe=tla.arch.MTE2)
+        first_record.lock(pipe=tla.pipes.MTE2)
         _mode2_read_records(raw_first, kv.ptr, resolved + start, tla.Int32(_MODE2_GATHER_ROWS), cache_mode, False)
-        first_record.unlock(pipe=tla.arch.MTE2)
+        first_record.unlock(pipe=tla.pipes.MTE2)
         chunks = KV_BLOCK // (2 * _MODE2_GATHER_ROWS)
         for chunk in static_range(chunks):
             row = start + chunk * _MODE2_GATHER_ROWS
@@ -155,7 +155,7 @@ def _mode2_stage_tile(
             if chunk + 1 < chunks:
                 next_lock = second_record if first else first_record
                 next_raw = raw_second if first else raw_first
-                next_lock.lock(pipe=tla.arch.MTE2)
+                next_lock.lock(pipe=tla.pipes.MTE2)
                 _mode2_read_records(
                     next_raw,
                     kv.ptr,
@@ -164,13 +164,13 @@ def _mode2_stage_tile(
                     cache_mode,
                     False,
                 )
-                next_lock.unlock(pipe=tla.arch.MTE2)
-            record_lock.lock(pipe=tla.arch.VECTOR)
-            packed_lock.lock(pipe=tla.arch.VECTOR)
+                next_lock.unlock(pipe=tla.pipes.MTE2)
+            record_lock.lock(pipe=tla.pipes.VECTOR)
+            packed_lock.lock(pipe=tla.pipes.VECTOR)
             _mode2_pack_records_for_cache(raw, packed, weights + row, cache_mode, False)
-            record_lock.unlock(pipe=tla.arch.VECTOR)
-            packed_lock.unlock(pipe=tla.arch.VECTOR)
-            packed_lock.lock(pipe=tla.arch.MTE3)
+            record_lock.unlock(pipe=tla.pipes.VECTOR)
+            packed_lock.unlock(pipe=tla.pipes.VECTOR)
+            packed_lock.lock(pipe=tla.pipes.MTE3)
             pitch = _MODE2_GATHER_ROWS + 1
             _single_query_insert_nz(
                 key_l1 + row * 16,
@@ -180,8 +180,8 @@ def _mode2_stage_tile(
                 pitch,
                 _MODE2_QUERY_DIM,
             )
-            packed_lock.unlock(pipe=tla.arch.MTE3)
-        _set_both_aiv(sync.kv_stage_ready, tla.arch.MTE3)
+            packed_lock.unlock(pipe=tla.pipes.MTE3)
+        _set_both_aiv(sync.kv_stage_ready, tla.pipes.MTE3)
 
 
 @tla.jit
@@ -539,7 +539,7 @@ def _mode2_fixed_tiles(
                     final_step,
                 )
             with tla.cube():
-                _set_both_aiv(sync.kv_l1_free, tla.arch.MTE1)
+                _set_both_aiv(sync.kv_l1_free, tla.pipes.MTE1)
             if not early_guard:
                 if final_step:
                     if tla.const_expr(not split_output):
@@ -604,7 +604,7 @@ def _mode2_fixed_tiles(
                 right_free,
             )
         with tla.cube():
-            _set_both_aiv(sync.kv_l1_free, tla.arch.MTE1)
+            _set_both_aiv(sync.kv_l1_free, tla.pipes.MTE1)
         _mode2_consume_output_halves(sync, bufs, out, lse, task, right_ready, right_free, want_lse)
 
 
@@ -931,13 +931,13 @@ def sparse_flash_mla_quant_mode2_kernel(
         bufs.l1_q,
         tla.make_layout_with_tag((m, _MODE2_QUERY_DIM - D_CHUNK), dt, tla.arch.zN),
     )
-    prob_l0_free = tla.flag("mode2_prob_l0_free", tla.arch.CUBE, tla.arch.MTE1, id=6)
+    prob_l0_free = tla.flag("mode2_prob_l0_free", tla.pipes.CUBE, tla.pipes.MTE1, id=6)
     init_sync(sync)
     with tla.cube():
         tla.set_flag(prob_l0_free)
-        _set_both_aiv(sync.p_free, tla.arch.MTE1)
+        _set_both_aiv(sync.p_free, tla.pipes.MTE1)
         for _ in static_range(KV_SLOTS):
-            _set_both_aiv(sync.kv_l1_free, tla.arch.MTE1)
+            _set_both_aiv(sync.kv_l1_free, tla.pipes.MTE1)
 
     guard = tla.allocate(64, tla.Int32, tla.AddressSpace.ub, 256)
     right_locks = (
@@ -954,7 +954,7 @@ def sparse_flash_mla_quant_mode2_kernel(
     right_free = tla.cross_flag("mode2_output_right_free", mode=4) if split_output else None
     if right_free is not None:
         with tla.vector():
-            _set_both_aiv(right_free, tla.arch.VECTOR)
+            _set_both_aiv(right_free, tla.pipes.VECTOR)
     with tla.vector():
         guard_view = _vector_tensor(guard, 64, 1)
         with tla.vec.func(mode="simd"):

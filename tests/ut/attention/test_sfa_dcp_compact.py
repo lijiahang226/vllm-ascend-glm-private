@@ -17,6 +17,7 @@ from vllm_ascend.attention.context_parallel.sfa_dcp_utils import (
     build_sfa_dcp_compact_kv_metadata,
 )
 from vllm_ascend.attention.indexer import AscendSFAIndexerBackend, AscendSFAIndexerMetadata
+from vllm_ascend.device.device_op import BaseDeviceAdaptor
 
 
 @pytest.mark.parametrize("interleave", [128, 768])
@@ -153,6 +154,7 @@ def test_indexer_history_collectives_follow_writes_and_include_empty_receivers(
     caches = (torch.arange(12).reshape(3, 2, 1, 2).to(dtype), torch.ones(3, 2, 1, 1))
     model.k_cache = SimpleNamespace(kv_cache=caches)
     model._sharded_dcp = True
+    model._sort_native_topk = False
     model.topk_tokens = 1024
     model.enable_sparse_li_c8 = True
     model.enable_sparse_li_c4 = model.use_torch_npu_lightning_indexer = False
@@ -230,6 +232,7 @@ def test_indexer_history_collectives_follow_writes_and_include_empty_receivers(
     with (
         patch("vllm_ascend.attention.indexer.get_dcp_group", return_value=object()),
         patch("vllm_ascend.attention.indexer.all_gather_async", side_effect=gather) as collective,
+        patch("vllm_ascend.attention.indexer.DeviceOperator", BaseDeviceAdaptor),
         patch(
             "vllm_ascend.device.device_op.torch_npu.npu_quant_lightning_indexer", side_effect=select_topk, create=True
         ) as select,

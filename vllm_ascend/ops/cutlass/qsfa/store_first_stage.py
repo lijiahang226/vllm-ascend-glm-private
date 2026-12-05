@@ -19,7 +19,7 @@ from .qsfa_tile_ops import (
 
 @tla.jit
 def _read_decoded(raw, source, descriptors, lock):
-    lock.lock(pipe=tla.arch.MTE2)
+    lock.lock(pipe=tla.pipes.MTE2)
     ids = _vector_tensor(tla.recast_ptr(descriptors, dtype=tla.Int32), 16, 1)
     gm = tla.recast_ptr(source, dtype=tla.BFloat16)
     ub = tla.recast_ptr(raw, dtype=tla.BFloat16)
@@ -50,7 +50,7 @@ def _read_decoded(raw, source, descriptors, lock):
                         _matrix_tensor(dest + 576, 1, 576, 576, 1, layout),
                         _matrix_tensor(gm + b.to(tla.Int64) * tla.Int64(576), 1, 576, 576, 1, layout),
                     )
-    lock.unlock(pipe=tla.arch.MTE2)
+    lock.unlock(pipe=tla.pipes.MTE2)
 
 
 @tla.jit
@@ -103,19 +103,19 @@ def _consume(sync, bufs, kv, desc, left, right, lock_l, lock_r, slot, ahead: tla
         packed_lock = sync.m_dq_out0 if chunk % 2 == 0 else sync.m_o16
         packed = tla.recast_ptr(bufs.ub_kv1 if chunk % 2 == 0 else bufs.ub_o16, dtype=tla.UInt16)
         row = start + 16 * chunk
-        lock.lock(pipe=tla.arch.VECTOR)
-        packed_lock.lock(pipe=tla.arch.VECTOR)
+        lock.lock(pipe=tla.pipes.VECTOR)
+        packed_lock.lock(pipe=tla.pipes.VECTOR)
         _decoded_nz(raw, packed, desc + row)
-        lock.unlock(pipe=tla.arch.VECTOR)
-        packed_lock.unlock(pipe=tla.arch.VECTOR)
-        packed_lock.lock(pipe=tla.arch.MTE3)
+        lock.unlock(pipe=tla.pipes.VECTOR)
+        packed_lock.unlock(pipe=tla.pipes.VECTOR)
+        packed_lock.lock(pipe=tla.pipes.MTE3)
         if chunk == 0:
-            _wait_both_aiv(sync.kv_l1_free, tla.arch.MTE3)
+            _wait_both_aiv(sync.kv_l1_free, tla.pipes.MTE3)
         _single_query_insert_nz(target + row * 16, packed, 16, KV_BLOCK, 17, 576)
-        packed_lock.unlock(pipe=tla.arch.MTE3)
+        packed_lock.unlock(pipe=tla.pipes.MTE3)
         if chunk < 2:
             _read_decoded(raw, kv.ptr, desc + row + 32, lock)
-    _set_both_aiv(sync.kv_stage_ready, tla.arch.MTE3)
+    _set_both_aiv(sync.kv_stage_ready, tla.pipes.MTE3)
 
 
 @tla.jit
