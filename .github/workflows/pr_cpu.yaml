@@ -144,14 +144,13 @@ jobs:
           COMPILE_CUSTOM_KERNELS: '0'
           UV_EXTRA_INDEX_URL: https://repo.huaweicloud.com/ascend/repos/pypi https://repo.huaweicloud.com/ascend/repos/pypi/nightly
           UV_INDEX_STRATEGY: unsafe-best-match
-          # Ascend nightly publishes transport wheels in per-package directories.
-          UV_FIND_LINKS: >-
-            https://repo.huaweicloud.com/ascend/repos/pypi/nightly/memfabric-hybrid/
-            https://repo.huaweicloud.com/ascend/repos/pypi/nightly/memcache-hybrid/
-            https://repo.huaweicloud.com/ascend/repos/pypi/nightly/mindie-motor-coord/
         run: |
           uv pip install nanobind==2.9.2
-          CMAKE_PREFIX_PATH="$(python -m nanobind --cmake_dir)" uv pip install -r requirements-dev.txt
+          nightly=https://repo.huaweicloud.com/ascend/repos/pypi/nightly
+          CMAKE_PREFIX_PATH="$(python -m nanobind --cmake_dir)" uv pip install -r requirements-dev.txt \
+            --find-links "$nightly/memfabric-hybrid/" \
+            --find-links "$nightly/memcache-hybrid/" \
+            --find-links "$nightly/mindie-motor-coord/"
           uv pip install --no-deps flash-linear-attention-npu-a3==26.11.0.dev20261126
           uv pip install --no-deps --no-build-isolation -e .
 
