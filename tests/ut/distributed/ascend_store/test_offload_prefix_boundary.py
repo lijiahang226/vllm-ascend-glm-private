@@ -9,11 +9,12 @@ import pytest
 import torch
 from vllm.config import KVTransferConfig
 from vllm.v1.core.kv_cache_manager import KVCacheManager
-from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheConfig, KVCacheGroupSpec, SlidingWindowSpec
+from vllm.v1.kv_cache_interface import KVCacheConfig
 
 from tests.ut.distributed.ascend_store.cache_config_helpers import make_resolved_cache_config
 from tests.ut.distributed.ascend_store.test_pool_scheduler import make_config
 from tests.ut.kv_offload.utils import create_request
+from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec, SlidingWindowSpec
 from vllm_ascend.core.layerwise_offload_scheduler import LayerwiseOffloadScheduler
 from vllm_ascend.distributed.kv_transfer.ascend_multi_connector import AscendMultiConnector
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import AscendStoreConnector
@@ -23,7 +24,8 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwis
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes.gva import GvaDataPlane
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_scheduler import LayerwiseKVPoolScheduler
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import StoreLookupResult
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import AscendConnectorMetadata, StoreLookupResult
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler import BaseKVPoolScheduler
 from vllm_ascend.platform import _setup_layerwise_offload_scheduler
 
 
@@ -147,6 +149,20 @@ def test_retry_reprobes_pool_and_clears_stale_load():
     assert lookup.call_count == 2
     assert not pool.load_specs
     assert not pool._prepared_prefix_loads
+
+
+@pytest.mark.parametrize("block_key", [False, True])
+def test_finished_and_preempted_plans_are_discarded_without_losing_snapshot_identity(block_key):
+    pool, _ = make_pool()
+    pool.use_block_key_layerwise = block_key
+    pool._prepared_prefix_loads = dict.fromkeys(["finished", "preempted", "waiting"])
+    output = SimpleNamespace(finished_req_ids={"finished"}, preempted_req_ids={"preempted"})
+    metadata = AscendConnectorMetadata(set())
+    metadata.add_request(SimpleNamespace(req_id="running"))
+    with patch.object(BaseKVPoolScheduler, "build_connector_meta", return_value=metadata):
+        assert pool.build_connector_meta(output) is metadata
+    assert list(pool._prepared_prefix_loads) == ["waiting"]
+    assert bool(metadata.snapshot_batch_id) is block_key
 
 
 @pytest.mark.parametrize("lookup_enabled,local_only", [(False, False), (True, True)])
