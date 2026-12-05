@@ -11,6 +11,7 @@ import torch
 from vllm_ascend.attention import glm54_qsmla_csa as csa
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.glm54_sparse_decode import is_unpadded_pcp_decode
+from vllm_ascend.attention.indexer import AscendSFAIndexerMetadataBuilder
 from vllm_ascend.attention.sfa_v1 import AscendSFAMetadataBuilder
 
 
@@ -60,7 +61,12 @@ def test_catlass_csa_capture_selects_uniform_queries_without_exact_cpu_lengths(o
             global_batch=SimpleNamespace(is_prefilling_np=np.array([False, global_prefill]))
         )
     meta = SimpleNamespace(block_table=torch.empty(2, 8192), catlass_csa_batch=None)
-    builder = SimpleNamespace(_use_catlass_csa=True, use_pcp=global_prefill is not None, build=Mock(return_value=meta))
+    builder = SimpleNamespace(
+        _use_catlass_csa=True,
+        _require_catlass_d_attention=False,
+        use_pcp=global_prefill is not None,
+        build=Mock(return_value=meta),
+    )
     result = AscendSFAMetadataBuilder.build_for_cudagraph_capture(builder, common)
     expected = csa.CatlassCsaBatch(offsets, None) if offsets == (0, 2, 4) and not global_prefill else None
     assert result.catlass_csa_batch == expected
@@ -84,6 +90,59 @@ def test_catlass_csa_pcp_prefill_does_not_assume_suffix_queries():
     )
     assert csa.get_catlass_csa_batch(common, 1, speculative=False, pcp=True) is None
     assert csa.get_catlass_csa_batch(common, 1, speculative=False) == csa.CatlassCsaBatch((0, 2), (8,))
+
+
+def test_catlass_csa_pcp_prefill_keeps_separate_causal_ends_and_excludes_padding():
+    common = SimpleNamespace(
+        causal=True,
+        attn_state=AscendAttentionState.ChunkedPrefill,
+        pcp_context=SimpleNamespace(global_batch=SimpleNamespace(is_dummy=False, is_prefilling_np=np.array([True]))),
+        num_reqs=2,
+        num_actual_tokens=792,
+        num_input_tokens=800,
+        seq_lens_cpu=torch.tensor([400, 6392]),
+        seq_lens_cpu_upper_bound=torch.tensor([400, 6392]),
+        seq_lens_cpu_is_exact=False,
+        query_start_loc_cpu=torch.tensor([0, 400, 792]),
+    )
+    plan = csa.get_catlass_csa_batch(common, 50, speculative=True, pcp=True, allow_pcp_prefill=True)
+    assert plan == csa.CatlassCsaBatch((0, 400, 792), (400, 6392))
+    assert csa.get_catlass_csa_batch(common, 49, speculative=True, pcp=True, allow_pcp_prefill=True) is None
+    assert csa.get_catlass_csa_batch(common, 50, speculative=True, pcp=True) is None
+
+
+@pytest.mark.parametrize("offsets", [(0, 400, 792), (0, 400, 800)])
+def test_catlass_qli_pcp_prefill_routes_only_live_rows(offsets):
+    common = SimpleNamespace(
+        causal=True,
+        pcp_context=SimpleNamespace(global_batch=SimpleNamespace(is_dummy=False, is_prefilling_np=np.array([True]))),
+        pcp_cache_group_idx=0,
+        num_reqs=2,
+        num_actual_tokens=792,
+        num_input_tokens=800,
+        query_start_loc_cpu=torch.tensor(offsets),
+    )
+    metadata = SimpleNamespace(
+        uses_pcp_sharded_layout=True,
+        num_actual_tokens=792,
+        num_decode_tokens=0,
+        use_catlass_qli=False,
+        catlass_qli_pcp_prefill=False,
+        catlass_qli_external_graph=False,
+    )
+    builder = SimpleNamespace(
+        _require_catlass_d_attention=False,
+        _require_catlass_p_attention=True,
+        _use_catlass_qli_pcp_prefill=True,
+        _metadata_buffer_key=Mock(return_value=0),
+        _build=Mock(return_value=metadata),
+        speculative_config=None,
+    )
+    result = AscendSFAIndexerMetadataBuilder.build(builder, 0, common)
+    assert result.use_catlass_qli == result.catlass_qli_pcp_prefill == (offsets[-1] == 792)
+    assert result.catlass_qli_fp32_qk
+    assert not result.catlass_qli_external_graph
+    assert builder._build.call_args.kwargs["require_catlass_qli"]
 
 
 def test_catlass_csa_uses_separate_banks_and_logical_indices(monkeypatch):

@@ -15,11 +15,10 @@ from .kernels.metadata import (
     run_qli_v2_metadata_plan,
 )
 from .kernels.s1 import (
-    S1_ARENA_BYTES,
     S1_EPI_MODE,
     S1_HAS_BF16_FMA,
-    S1_MXFP8,
     _s1_6q256_keys_views,
+    s1_arena_bytes,
 )
 from .kernels.s1_role import (
     ROLE_S1_ARENA_BYTES,
@@ -91,6 +90,7 @@ def quant_lightning_indexer_v2_single(
     return_value: bool = False,
     workers: int = 32,
     stream=None,
+    fp32_qk: bool = False,
 ):
     """Schedule selection from the current device tensors on the caller's stream."""
     quant_mode = int(quant_mode)
@@ -126,7 +126,7 @@ def quant_lightning_indexer_v2_single(
         local_topk
         and layout_k == "PA_BBND"
         and page == 128
-        and not S1_MXFP8
+        and not fp32_qk
         and S1_HAS_BF16_FMA
         and S1_EPI_MODE == "dyn6"
     )
@@ -185,10 +185,10 @@ def quant_lightning_indexer_v2_single(
     # the number of parts merged per round to the shared-arena bound.
     while ppr > 1 and ld_arena_offsets(int(topk), ppr)["total"] > LD_ARENA_BYTES:
         ppr -= 1
-    arena_bytes = single_arena_bytes(int(topk), trunk, ppr)
+    arena_bytes = single_arena_bytes(int(topk), trunk, ppr, fp32_qk=fp32_qk)
     local_trunk = 8192
     if local_topk:
-        s1_bytes = 0 if role_pipeline else S1_ARENA_BYTES
+        s1_bytes = 0 if role_pipeline else s1_arena_bytes(fp32_qk)
         if role_pipeline:
             arena_bytes = max(arena_bytes, ROLE_S1_ARENA_BYTES)
         for candidate in (22528, 20480, 16384, 8192):
@@ -274,6 +274,7 @@ def quant_lightning_indexer_v2_single(
         direct_single,
         key_prefetch,
         quant_mode,
+        fp32_qk,
     )
     artifacts = _MAIN_CACHE.get(main_key)
     if artifacts is None:
@@ -310,6 +311,7 @@ def quant_lightning_indexer_v2_single(
                 key_prefetch,
                 implicit_pa,
                 phase,
+                fp32_qk,
                 options="--npu-arch 3510",
             )
             for phase in phases

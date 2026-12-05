@@ -38,25 +38,33 @@ class CatlassCsaBatch:
 
 
 def get_catlass_csa_batch(
-    metadata: "AscendCommonAttentionMetadata", table_width: int, *, speculative: bool, pcp: bool = False
+    metadata: "AscendCommonAttentionMetadata",
+    table_width: int,
+    *,
+    speculative: bool,
+    pcp: bool = False,
+    allow_pcp_prefill: bool = False,
 ) -> CatlassCsaBatch | None:
+    pcp_prefill_offsets = (
+        get_catlass_qsfa_query_offsets(metadata, table_width, allow_pcp_prefill=True)
+        if pcp and allow_pcp_prefill and not is_unpadded_pcp_decode(metadata)
+        else None
+    )
     # The normal scheduler lengths are exact without speculative rejection.
     # Speculative batches need the runner's rejection-corrected CPU snapshot.
     if (
         not 1 <= table_width <= CSA_MAX_TABLE_WIDTH
         or not metadata.causal
-        # During PCP prefill the local queries can include disjoint chunks.
-        # The CSA resolver interprets each query span as a contiguous suffix.
-        or (pcp and not is_unpadded_pcp_decode(metadata))
+        or (pcp and pcp_prefill_offsets is None and not is_unpadded_pcp_decode(metadata))
         or metadata.num_reqs == 0
-        or metadata.num_actual_tokens != metadata.num_input_tokens
+        or (pcp_prefill_offsets is None and metadata.num_actual_tokens != metadata.num_input_tokens)
         or metadata.seq_lens_cpu is None
-        or (speculative and not metadata.seq_lens_cpu_is_exact)
+        or (speculative and pcp_prefill_offsets is None and not metadata.seq_lens_cpu_is_exact)
     ):
         return None
 
     batch_size = metadata.num_reqs
-    offsets = tuple(metadata.query_start_loc_cpu[: batch_size + 1].tolist())
+    offsets = pcp_prefill_offsets or tuple(metadata.query_start_loc_cpu[: batch_size + 1].tolist())
     lengths = tuple(metadata.seq_lens_cpu[:batch_size].tolist())
     if (
         len(offsets) != batch_size + 1

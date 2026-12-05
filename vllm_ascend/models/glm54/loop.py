@@ -700,7 +700,7 @@ class LoopKVCache(AscendMLAAttention):
         first_indices = indices[:num_tokens]
         quant_block_size = impl.sfa_qsfa_tile_size if impl.uses_packed_sfa_main_cache else None
         latent_output = None
-        require_catlass = getattr(metadata, "catlass_attention_required", False) is True
+        require_catlass = getattr(metadata, "catlass_csa_required", False) is True
         if int8_hisparse and not require_catlass:
             from vllm_ascend.models.glm54.hisparse import two_bank_mla_hisparse
 
@@ -766,7 +766,7 @@ class LoopKVCache(AscendMLAAttention):
         if require_catlass:
             if latent_output is None:
                 raise RuntimeError(
-                    "CATLASS QSMLA CSA is required for GLM-5.4 D input: "
+                    f"CATLASS QSMLA CSA is required for GLM-5.4 at {self.layer_name}: "
                     f"main={metadata.catlass_csa_batch}, window={local_metadata.catlass_csa_batch}"
                 )
             if num_tokens == 1:

@@ -565,7 +565,8 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
                         for name, metadata in attn_metadata.items():
                             if isinstance(metadata, AscendSFAMetadata):
                                 draft_metadata = copy(metadata)
-                                draft_metadata.catlass_attention_required = True
+                                draft_metadata.catlass_qsfa_required = True
+                                draft_metadata.catlass_csa_required = True
                                 attn_metadata[name] = draft_metadata
                             elif isinstance(metadata, AscendSFAIndexerMetadata):
                                 draft_metadata = copy(metadata)
@@ -664,7 +665,8 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
                     continue
                 metadata.attn_state = AscendAttentionState.DecodeOnly
                 if require_catlass_draft_qsfa and isinstance(metadata, AscendSFAMetadata):
-                    metadata.catlass_attention_required = True
+                    metadata.catlass_qsfa_required = True
+                    metadata.catlass_csa_required = True
                 elif require_catlass_draft_qsfa and isinstance(metadata, AscendSFAIndexerMetadata):
                     metadata.catlass_qli_required = True
             # Only draft decode steps (step > 0) update CPU-side lengths.

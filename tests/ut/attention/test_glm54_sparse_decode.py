@@ -114,7 +114,7 @@ def test_catlass_accepts_135k_but_preserves_tilelang_capacity():
 @pytest.mark.parametrize("width", [1055, CATLASS_QSFA_TABLE_WIDTH + 1])
 def test_catlass_graph_capture_checks_full_table_capacity(width):
     metadata = SimpleNamespace(block_table=torch.empty(2, width), catlass_qsfa_query_offsets=(0, 6, 12))
-    builder = SimpleNamespace(build=Mock(return_value=metadata))
+    builder = SimpleNamespace(build=Mock(return_value=metadata), _require_catlass_d_attention=False)
     result = AscendSFAMetadataBuilder.build_for_cudagraph_capture(builder, _metadata(6, 1))
     assert result.catlass_qsfa_query_offsets == ((0, 6, 12) if width <= CATLASS_QSFA_TABLE_WIDTH else None)
 
@@ -235,7 +235,7 @@ def test_hisparse_physical_slots_do_not_dispatch_catlass(monkeypatch):
 
 
 def test_strict_catlass_disables_tilelang_fallback():
-    metadata = SimpleNamespace(use_tilelang_qsfa=True, catlass_attention_required=True, catlass_qsfa_query_offsets=None)
+    metadata = SimpleNamespace(use_tilelang_qsfa=True, catlass_qsfa_required=True, catlass_qsfa_query_offsets=None)
     assert not glm54_sparse_decode.qsfa_enabled(metadata)
     metadata.catlass_qsfa_query_offsets = (0, 1)
     assert glm54_sparse_decode.qsfa_enabled(metadata)
@@ -293,7 +293,8 @@ def test_tilelang_compaction_counts_distinct_pages_per_request(extra_page):
 
 
 @pytest.mark.parametrize("page_size", [64, 128])
-def test_catlass_qli_dispatch_during_graph_capture(monkeypatch, page_size):
+@pytest.mark.parametrize("fp32_qk", [False, True])
+def test_catlass_qli_device_dispatch_preserves_qk_precision(monkeypatch, page_size, fp32_qk):
     monkeypatch.setattr(glm54_sparse_decode, "_is_npu", lambda _: True)
     monkeypatch.setattr(glm54_sparse_decode, "_is_eager_npu", lambda _: False)
     module_name = "vllm_ascend.ops.cutlass.quant_lightning_indexer_v2.quant_lightning_indexer_v2_single"
@@ -310,7 +311,7 @@ def test_catlass_qli_dispatch_during_graph_capture(monkeypatch, page_size):
     offsets = torch.tensor([0, 6], dtype=torch.int32)
     lengths = torch.tensor([253], dtype=torch.int32)
     result = glm54_sparse_decode.try_catlass_qli(
-        query, query_scale, weights, key, key_scale, table, offsets, lengths, 2048
+        query, query_scale, weights, key, key_scale, table, offsets, lengths, 2048, fp32_qk=fp32_qk
     )
     if page_size == 64:
         assert result is None
@@ -323,6 +324,7 @@ def test_catlass_qli_dispatch_during_graph_capture(monkeypatch, page_size):
     assert args[2].is_contiguous() and args[2].dtype == torch.float32
     assert kwargs["cu_seqlens_q"] is offsets and kwargs["seqused_k"] is lengths
     assert kwargs["quant_mode"] == 3 and kwargs["mask_mode"] == 3
+    assert kwargs["fp32_qk"] is fp32_qk
 
 
 def test_catlass_qsfa_model_attention_fake_dispatch():

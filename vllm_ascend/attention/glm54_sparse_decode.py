@@ -11,7 +11,7 @@ from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
-from vllm_ascend.attention.utils import has_requests_to_run_as_prefill
+from vllm_ascend.attention.utils import apply_prefill_as_decode_mask, has_requests_to_run_as_prefill
 from vllm_ascend.device.device_config import is_950
 
 if TYPE_CHECKING:
@@ -83,6 +83,19 @@ def require_catlass_d_attention(vllm_config: "VllmConfig", layer_names: list[str
     return True
 
 
+def require_catlass_p_attention(vllm_config: "VllmConfig") -> bool:
+    transfer = vllm_config.kv_transfer_config
+    parallel = vllm_config.parallel_config
+    return (
+        getenv("GLM54_REQUIRE_CATLASS_ATTENTION") == "1"
+        and transfer is not None
+        and transfer.kv_role == "kv_producer"
+        and parallel.prefill_context_parallel_size > 1
+        and parallel.tensor_parallel_size == parallel.decode_context_parallel_size == 1
+        and getattr(vllm_config.model_config.hf_text_config, "model_type", None) == "glm_loop_text"
+    )
+
+
 def is_live_d_attention(metadata: "AscendCommonAttentionMetadata") -> bool:
     return (
         metadata.num_reqs > 0
@@ -150,13 +163,25 @@ def qsfa_fits_page_table(
 
 
 def get_catlass_qsfa_query_offsets(
-    metadata: "AscendCommonAttentionMetadata", table_width: int
+    metadata: "AscendCommonAttentionMetadata", table_width: int, *, allow_pcp_prefill: bool = False
 ) -> tuple[int, ...] | None:
-    if not (
-        table_width > 0
-        and is_unpadded_causal_decode(metadata)
-        and qsfa_fits_page_table(metadata, table_width, max_table_width=CATLASS_QSFA_TABLE_WIDTH)
-    ):
+    if not is_unpadded_causal_decode(metadata):
+        context = metadata.pcp_context if allow_pcp_prefill else None
+        if (
+            context is None
+            or context.global_batch.is_dummy
+            or metadata.causal is not True
+            or not 0 < metadata.num_actual_tokens <= metadata.num_input_tokens
+        ):
+            return None
+        batch = context.global_batch
+        prefills = apply_prefill_as_decode_mask(
+            batch.is_prefilling_np, getattr(batch, "prefill_runs_as_decode_np", None)
+        )
+        if not prefills.size or not prefills.all():
+            return None
+        # Each rank-local PCP span carries its own page-table row and causal KV end.
+    if not (table_width > 0 and qsfa_fits_page_table(metadata, table_width, max_table_width=CATLASS_QSFA_TABLE_WIDTH)):
         return None
     num_offsets = metadata.num_reqs + 1
     offsets = tuple(metadata.query_start_loc_cpu[:num_offsets].tolist())
@@ -241,7 +266,7 @@ def _is_eager_npu(query: torch.Tensor) -> bool:
 
 def qsfa_enabled(metadata):
     return getattr(metadata, "catlass_qsfa_query_offsets", None) is not None or (
-        getattr(metadata, "catlass_attention_required", False) is not True
+        getattr(metadata, "catlass_qsfa_required", False) is not True
         and getattr(metadata, "use_tilelang_qsfa", False) is True
     )
 
@@ -283,7 +308,7 @@ def try_qsfa(
     physical = table is None
     catlass_query_offsets = getattr(metadata, "catlass_qsfa_query_offsets", None)
     use_tilelang = (
-        getattr(metadata, "catlass_attention_required", False) is not True
+        getattr(metadata, "catlass_qsfa_required", False) is not True
         and getattr(metadata, "use_tilelang_qsfa", False) is True
     )
     query_start_loc = metadata.query_start_loc
@@ -390,6 +415,7 @@ def try_catlass_qli(
     host_lengths: tuple[tuple[int, ...], tuple[int, ...]] | None = None,
     external_graph_decode: bool = False,
     allow_device_fallback: bool = True,
+    fp32_qk: bool = False,
 ) -> torch.Tensor | None:
     rows = query.shape[0]
     if (
@@ -490,6 +516,7 @@ def try_catlass_qli(
         quant_mode=3,
         topk=topk,
         mask_mode=3,
+        fp32_qk=fp32_qk,
     )
     return indices.contiguous()
 
