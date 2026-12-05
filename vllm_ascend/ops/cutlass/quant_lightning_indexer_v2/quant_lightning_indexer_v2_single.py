@@ -8,7 +8,7 @@ import torch
 from vllm_ascend.ops.cutlass.compiler import compile_with_cache_lock
 
 from .kernels.ld_merge import choose_parts_per_round
-from .kernels.main import FUSED, HAS_GRID_SYNC, INIT, MERGE, SCORE, TOPK, qli_v2_single_main, single_arena_bytes
+from .kernels.main import INIT, MERGE, SCORE, TOPK, qli_v2_single_main, single_arena_bytes
 from .kernels.metadata import (
     QUERY_ROWS,
     alloc_qli_v2_metadata_plan,
@@ -277,9 +277,9 @@ def quant_lightning_indexer_v2_single(
     )
     artifacts = _MAIN_CACHE.get(main_key)
     if artifacts is None:
-        # The public DSL lacks the grid-barrier ABI. On that runtime, stream
-        # ordering supplies the same global memory visibility between phases.
-        phases = (FUSED,) if HAS_GRID_SYNC else ((INIT, SCORE, MERGE) if local_topk else (INIT, SCORE, TOPK, MERGE))
+        # Keep the graph-compatible device-metadata path ordered on the stream.
+        # The fused grid-barrier path can stall on Ascend 950DT with CATLASS 2.3.1.
+        phases = (INIT, SCORE, MERGE) if local_topk else (INIT, SCORE, TOPK, MERGE)
         artifacts = tuple(
             compile_with_cache_lock(
                 qli_v2_single_main,
@@ -342,3 +342,174 @@ def quant_lightning_indexer_v2_single(
 def clear_qli_v2_single_caches() -> None:
     _MAIN_CACHE.clear()
     _META_CACHE.clear()
+
+
+def supports_quant_lightning_indexer_v2_external() -> bool:
+    return (
+        all(callable(getattr(tla.arch, name, None)) for name in ("set_ctrl", "mul_inplace_add", "clear_ar", "get_ar"))
+        and hasattr(tla.params.PostMode, "POST_MODE_UPDATE_NBYTES")
+    )
+
+
+def _check_external_inputs(q, k, topk):
+    if tuple(q.shape[1:]) != (32, 128) or tuple(k.shape[1:]) != (128, 1, 128):
+        raise ValueError("external backend requires MXFP8 Q[...,32,128] and PA K")
+    if topk != 2048:
+        raise ValueError("external backend requires topk=2048")
+    if not supports_quant_lightning_indexer_v2_external():
+        raise RuntimeError("external QLI requires CATLASS DSL with vector FMA, CTRL and AR support")
+
+
+def _prepare_external_backend(
+    q,
+    k,
+    w,
+    descale_q,
+    descale_k,
+    block_table,
+    *,
+    query_lengths,
+    key_lengths,
+):
+    queries = tuple(int(x) for x in query_lengths)
+    keys = tuple(int(x) for x in key_lengths)
+    if len(queries) != len(keys) or not queries:
+        raise ValueError("external backend requires equal nonempty query/key lengths")
+    if max(keys) <= 16384:
+        raise ValueError("external backend does not support S2=16K")
+    rows = sum(queries)
+    if rows > int(q.shape[0]):
+        raise ValueError("external query lengths exceed Q capacity")
+    pages = (max(keys) + 127) // 128
+    table = block_table[: len(queries)] if block_table is not None else None
+    if table is None or tuple(table.shape) != (len(queries), pages):
+        raise ValueError(
+            "external backend requires contiguous block_table[B,ceil(max_k/128)]"
+        )
+    width = int(q.shape[-1])
+    if width != 128:
+        raise ValueError("external backend currently requires MXFP8 width 128")
+    from .kernels.external import prepare as external_prepare
+
+    return external_prepare(
+        q[:rows].view(torch.uint8).reshape(rows * 32, width),
+        k.view(torch.uint8).reshape(-1, width),
+        descale_q[:rows].view(torch.uint8).reshape(rows * 32, 4),
+        descale_k.view(torch.uint8).reshape(-1, 4),
+        w[:rows],
+        table,
+        query_lengths=queries,
+        key_lengths=keys,
+    )
+
+
+class _PreparedExternal:
+    def __init__(self, prepared, *, return_value, device, stream):
+        self._device = device
+        self._stream = stream
+        self._prepared = prepared
+        self._indices = prepared.indices.unsqueeze(1)
+        self._values = (
+            prepared.values.unsqueeze(1)
+            if return_value
+            else prepared.values.reshape(-1)[:0]
+        )
+
+    @property
+    def indices(self):
+        return self._indices
+
+    @property
+    def values(self):
+        return self._values
+
+    def __call__(self):
+        if (
+            torch.npu.current_device() != self._device.index
+            or torch.npu.current_stream(self._device).npu_stream != self._stream
+        ):
+            raise ValueError("prepared external QLI must run on its original device and stream")
+        self._prepared()
+        return self._indices, self._values
+
+
+def prepare_quant_lightning_indexer_v2_external(
+    q,
+    k,
+    w,
+    descale_q,
+    descale_k,
+    block_table,
+    query_lengths,
+    key_lengths,
+    *,
+    topk: int = 2048,
+    return_value: bool = True,
+):
+    """Prepare an external QLI launch on the current NPU stream.
+
+    The returned callable owns its inputs, workspaces and output buffers. It
+    does not enter the shared eager cache, so dropping it releases the whole
+    allocation set. Keep it alive through every graph replay that uses it.
+    """
+    _check_external_inputs(q, k, topk)
+    if isinstance(key_lengths, torch.Tensor) or isinstance(query_lengths, torch.Tensor):
+        raise TypeError("prepared external QLI requires host query and KV lengths")
+    if q.device.type != "npu" or q.device.index != torch.npu.current_device():
+        raise ValueError("prepare external QLI on the current NPU device")
+    stream = torch.npu.current_stream(q.device).npu_stream
+    prepared = _prepare_external_backend(
+        q, k, w, descale_q, descale_k, block_table,
+        query_lengths=query_lengths, key_lengths=key_lengths,
+    )
+    return _PreparedExternal(prepared, return_value=return_value, device=q.device, stream=stream)
+
+
+def quant_lightning_indexer_v2_external(
+    q,
+    k,
+    w,
+    descale_q,
+    descale_k,
+    block_table,
+    query_lengths,
+    key_lengths,
+    *,
+    topk: int = 2048,
+    return_value: bool = True,
+):
+    """Call the external QLI with host-known or live device key lengths.
+
+    An NPU int32 key-length tensor selects the uniform six-query decode path.
+    Warm it on the capture stream before capturing it with the same shapes.
+    Replay reads the current key lengths and page table from their bound addresses.
+    Host key lengths continue to select the external eager implementation.
+    """
+    _check_external_inputs(q, k, topk)
+    if isinstance(key_lengths, torch.Tensor):
+        from .kernels.external.operator import GRAPH_DECODE_QUERY_LEN, run_graph_decode
+
+        rows = q.shape[0]
+        if (
+            key_lengths.device.type != "npu"
+            or tuple(query_lengths) != (GRAPH_DECODE_QUERY_LEN,) * key_lengths.numel()
+            or rows != GRAPH_DECODE_QUERY_LEN * key_lengths.numel()
+        ):
+            raise ValueError("external QLI graph decode requires six query tokens per request")
+        indices, values = run_graph_decode(
+            q.view(torch.uint8).reshape(rows * 32, 128),
+            k.view(torch.uint8).reshape(-1, 128),
+            descale_q.view(torch.uint8).reshape(rows * 32, 4),
+            descale_k.view(torch.uint8).reshape(-1, 4),
+            w,
+            block_table,
+            key_lengths,
+        )
+        return indices.unsqueeze(1), values.unsqueeze(1) if return_value else values.reshape(-1)[:0]
+    # vLLM creates fresh Q and weights on every layer. Keep its eager workspace per call.
+    prepared = _prepare_external_backend(
+        q, k, w, descale_q, descale_k, block_table,
+        query_lengths=query_lengths, key_lengths=key_lengths,
+    )
+    indices, values = prepared()
+    return indices.unsqueeze(1), values.unsqueeze(1) if return_value else values.reshape(-1)[:0]

@@ -104,17 +104,21 @@ def test_catlass_csa_uses_separate_banks_and_logical_indices(monkeypatch):
         block_table=window_table,
         catlass_csa_batch=main.catlass_csa_batch,
     )
-    run = Mock(return_value=q)
+    run = Mock(return_value=(q, None))
     monkeypatch.setattr(csa, "_is_eager_npu", lambda _: True)
     monkeypatch.setattr(csa, "_has_catlass_csa", lambda: True)
-    monkeypatch.setitem(sys.modules, "vllm_ascend.ops.cutlass.qsmla_csa", SimpleNamespace(run_csa=run))
+    monkeypatch.setitem(
+        sys.modules, "vllm_ascend.ops.cutlass.qsmla_csa_updated.glm_attention", SimpleNamespace(attention=run)
+    )
     assert csa.try_catlass_csa(q, rope, main_cache, window_cache, indices, main, window, 128, 0.0625, 128) is q
-    combined, ori, ori_table, ori_lengths, cmp, cmp_table, cmp_lengths, topk, offsets, scale = run.call_args.args
+    combined, ori, cmp, ori_table, cmp_table, topk, ori_lengths, cmp_lengths, offsets = run.call_args.args
     torch.testing.assert_close(combined, torch.cat((q, rope), dim=-1))
-    assert ori is window_cache[0] and ori_table is window_table and ori_lengths == (138,)
-    assert cmp is main_cache[0] and cmp_table is main_table and cmp_lengths == (138,)
+    assert ori is window_cache[0] and ori_table is window_table
+    assert cmp is main_cache[0] and cmp_table is main_table
+    torch.testing.assert_close(ori_lengths, torch.tensor([138], dtype=torch.int32))
+    assert cmp_lengths is ori_lengths
     torch.testing.assert_close(topk, indices.view(2, 2048))
-    assert offsets == (0, 2) and scale == 0.0625
+    assert offsets == (0, 2) and run.call_args.kwargs == {"scale": 0.0625}
 
     window.catlass_csa_batch = csa.CatlassCsaBatch((0, 2), (129,))
     assert csa.try_catlass_csa(q, rope, main_cache, window_cache, indices, main, window, 128, 0.0625, 128) is None
