@@ -146,7 +146,8 @@ def test_hisparse_planner_keeps_source_hot_and_window_owners():
     value.model_config.hf_config.model_type = "glm_loop_text"
     specs = {}
     for group in original.kv_cache_groups:
-        specs.update(get_group_layer_layouts(group))
+        if group.role in ("hisparse_source", "hisparse_indexer"):
+            specs.update(get_group_layer_layouts(group))
     specs["window"] = Glm54WindowCacheSpec(
         block_size=128,
         num_kv_heads=1,
@@ -181,6 +182,7 @@ def test_window_layers_do_not_inflate_shared_hisparse_pages(dtype):
             head_size=656,
             dtype=dtype,
             is_index_group_leader=layer in leaders,
+            cache_role=SparseCacheRole.SPARSE,
         )
         for layer in range(78)
     }

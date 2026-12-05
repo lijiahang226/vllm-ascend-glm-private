@@ -640,15 +640,10 @@ class BaseKVPoolWorker(ABC):
     def _uses_shared_dcp_region(self, group_id: int) -> bool:
         """Whether a GVA key contains more than one context shard.
 
-        Head replicas share a key. MLA also shares a key with TP1 when DCP
-        spans PCP ranks: every rank still has head_or_tp_rank=0.
+        Head replicas may share a key. TP1 with PCP=DCP uses one key per shard.
         Replicated groups, such as GLM-5.4 windows, need only one payload.
         """
-        return (
-            self.dcp_size > 1
-            and group_id not in getattr(self, "dcp_replicated_group_ids", ())
-            and (self.put_step > 1 or (getattr(self, "use_mla", False) and self.tp_size == 1))
-        )
+        return self.dcp_size > 1 and group_id not in getattr(self, "dcp_replicated_group_ids", ()) and self.put_step > 1
 
     def _global_group_alloc_size(self, group_id: int) -> int:
         gbl = self.group_block_len.get(group_id) or []
@@ -663,8 +658,7 @@ class BaseKVPoolWorker(ABC):
         if n_local <= 0:
             return sum(gbl)
         shard_bytes = sum(gbl)
-        # DCP shard-major layout: ranks sharing a key, including TP1 MLA
-        # across PCP ranks, hold context shards of the same logical block
+        # DCP shard-major layout: ranks sharing a key hold context shards of the same logical block
         # and share ONE region, so the region must cover all shards. The
         # per-shard stride covers the stage-local group payload, aligned
         # up to the GVA hugepage size. Hybrid DSA groups have non-uniform

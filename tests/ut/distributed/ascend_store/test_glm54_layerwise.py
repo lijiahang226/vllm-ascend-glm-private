@@ -80,6 +80,7 @@ def setup_worker():
     worker.glm54_window_groups = frozenset({1})
     worker.current_layer = 0
     worker.layerwise_offload = False
+    worker.use_block_key_layerwise = False
     return worker
 
 
@@ -136,7 +137,9 @@ def test_cold_prefix_requires_live_window_destinations():
     worker.hash_block_size = 128
     worker.metadata = [NS(head_or_tp_rank=0), NS(head_or_tp_rank=0)]
     worker.layerwise_keys = MemcacheBackend.bind_layerwise_keys(
-        vllm_config=NS(parallel_config=NS(pipeline_parallel_size=1, prefill_context_parallel_size=8)),
+        vllm_config=NS(
+            parallel_config=NS(tensor_parallel_size=1, pipeline_parallel_size=1, prefill_context_parallel_size=8)
+        ),
         kv_cache_config=None,
         model_name="glm54",
         use_hybrid=True,

@@ -160,7 +160,7 @@ def test_glm52_uses_core_grouping(use_hisparse):
     runtime.kv_transfer_config = None
     attrs = dict(block_size=128, num_kv_heads=1, dtype=torch.bfloat16)
     specs = {
-        "model.layers.0.attn": MLAAttentionSpec(head_size=576, **attrs),
+        "model.layers.0.attn": MLAAttentionSpec(head_size=576, cache_role=SparseCacheRole.SPARSE, **attrs),
         "model.layers.0.indexer": AscendSFAIndexerCacheSpec(head_size=128, cache_role=SparseCacheRole.INDEXER, **attrs),
     }
     if use_hisparse:

@@ -153,7 +153,7 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         vllm_config: VllmConfig,
         kv_cache_spec: dict[str, KVCacheSpec],
     ) -> list[KVCacheGroupSpec]:
-        if getattr(vllm_config.attention_config, "hisparse_config", None) is not None:
+        if getattr(getattr(vllm_config, "attention_config", None), "hisparse_config", None) is not None:
             groups = super().get_kv_cache_groups(vllm_config, kv_cache_spec)
             groups = _adapt_hisparse_groups(vllm_config, groups, kv_cache_spec)
             return _apply_hisparse_ascendstore_admission(vllm_config, groups)

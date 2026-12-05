@@ -87,10 +87,11 @@ def test_glm54_pd_and_memcache_select_single_reader(role, pd_tokens, expected, p
     blocks = MagicMock()
     connector.update_state_after_alloc(request, blocks, expected[0])
     for _, child in children:
-        gets_blocks = (child is winner and expected[0] > 0) or (child is pd and pd_name == "MooncakeConnectorV2")
-        granted = expected[0] if gets_blocks else 0
-        assigned_blocks = blocks if gets_blocks else blocks.new_empty()
-        child.update_state_after_alloc.assert_called_once_with(request, assigned_blocks, granted)
+        receives_external_tokens = (child is winner and expected[0] > 0) or (
+            child is pd and pd_name == "MooncakeConnectorV2"
+        )
+        granted = expected[0] if receives_external_tokens else 0
+        child.update_state_after_alloc.assert_called_once_with(request, blocks, granted)
 
 
 @pytest.mark.parametrize("child", ["HiSparseConnector", "AscendStoreConnector", "MooncakeConnectorStoreV1"])

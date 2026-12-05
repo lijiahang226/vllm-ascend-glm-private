@@ -93,7 +93,7 @@ def _load_production():
     exec(compile(ast.Module(body=constants, type_ignores=[]), "memcache_constants", "exec"), namespace)
     load("backend/memcache_backend.py", {"_cp_layout_namespace"})
     load("backend/memcache_backend.py", {"bind_layerwise_keys"}, "MemcacheBackend")
-    load("pool_worker.py", {"_global_group_alloc_size"}, "BaseKVPoolWorker")
+    load("pool_worker.py", {"_global_group_alloc_size", "_uses_shared_dcp_region"}, "BaseKVPoolWorker")
     load("layerwise/kv_transfer.py", {"LayerBatchBuilder"})
     load(
         "layerwise/pool_worker.py",
@@ -204,6 +204,7 @@ class TestMemcachePCPDCP(unittest.TestCase):
                     group_num_layers={0: 1},
                     token_database=database,
                 )
+                worker._uses_shared_dcp_region = partial(self.production["_uses_shared_dcp_region"], worker)
                 worker._global_group_alloc_size = partial(self.production["_global_group_alloc_size"], worker)
                 builder = self.production["_build_group_layer_builders"](worker)[0]
                 self.assertEqual(builder.page_size_bytes, shard_bytes)

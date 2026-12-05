@@ -426,7 +426,7 @@ def test_pull_c8_pages_preserves_shared_slab_padding(indexer, dtype, scale_dtype
     )
     assert callback is None
     for dst, src, size in zip(local, peer_addrs, sizes, strict=True):
-        ctypes.memmove(dst, src, size)
+        ctypes.memmove(int(dst), int(src), int(size))
     expected = torch.full_like(backing, 255)
     expected[1, 0] = torch.cat([part[2] for part in source])
     expected[2, 0] = torch.cat([part[4] for part in source])

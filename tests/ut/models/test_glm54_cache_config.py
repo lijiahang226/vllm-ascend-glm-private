@@ -96,6 +96,7 @@ def make_config(specs):
         ),
         attention_config=SimpleNamespace(hisparse_config=None),
         scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
         cache_config=SimpleNamespace(num_gpu_blocks_override=None, prefix_cache_retention_interval=None),
         compilation_config=SimpleNamespace(
             static_forward_context={name: SimpleNamespace(kv_lora_rank=512, qk_rope_head_dim=64) for name in specs}
@@ -116,6 +117,7 @@ def test_hisparse_groups_keep_loop_windows_on_device(monkeypatch, use_ascend_sto
             head_size=576,
             dtype=torch.bfloat16,
             topk_buffer_width=2048,
+            cache_role=SparseCacheRole.SPARSE,
             is_index_group_leader=True,
         ),
         "model.layers.0.indexer": AscendSFAIndexerCacheSpec(
@@ -233,6 +235,7 @@ def test_c8_hisparse_slab_preserves_whole_indexer_pages(monkeypatch, model_type)
             head_size=656,
             dtype=torch.float8_e4m3fn,
             topk_buffer_width=2048,
+            cache_role=SparseCacheRole.SPARSE,
             is_index_group_leader=layer in indexers,
             block_stride_alignment=656,
         )
@@ -416,22 +419,40 @@ def test_shared_backings_preserve_live_first_pass_pages():
 def test_window_admission_keeps_the_entire_prefill_chunk():
     spec = make_specs()["model.layers.2.loop_kv"]
     assert spec.num_retained_tokens == 127
-    assert spec.max_admission_blocks_per_request(max_in_flight_tokens=32, max_model_len=1024) == 3
-    assert spec.max_admission_blocks_per_request(max_in_flight_tokens=256, max_model_len=4096) == 4
+    if vllm_version_is("0.34.0"):
+        admission_blocks = spec.max_admission_blocks_per_request
+    else:
+        from functools import partial
+
+        from vllm_ascend.core.kv_cache_compat import legacy_manager_config
+
+        admission_blocks = partial(
+            SlidingWindowManager.max_admission_blocks, legacy_manager_config(spec), spec.block_size
+        )
+    assert admission_blocks(max_in_flight_tokens=32, max_model_len=1024) == 3
+    assert admission_blocks(max_in_flight_tokens=256, max_model_len=4096) == 4
 
 
 def test_window_manager_recycles_pages_without_reusing_live_full_ids():
     specs = make_specs()
     pool = BlockPool(num_gpu_blocks=64, enable_caching=False, hash_block_size=128)
+    full_input = specs["model.layers.2.attn"]
+    window_input = specs["model.layers.2.loop_kv"]
+    if not vllm_version_is("0.34.0"):
+        from vllm.v1.kv_cache_interface import KVCacheGroup
+
+        inputs = builder_inputs(specs)
+        full_input = KVCacheGroup.from_layers({"model.layers.2.attn": inputs["model.layers.2.attn"]})
+        window_input = KVCacheGroup.from_layers({"model.layers.2.loop_kv": inputs["model.layers.2.loop_kv"]})
     full = FullAttentionManager(
-        specs["model.layers.2.attn"],
+        full_input,
         block_pool=pool,
         enable_caching=False,
         kv_cache_group_id=0,
         scheduler_block_size=128,
     )
     window = SlidingWindowManager(
-        specs["model.layers.2.loop_kv"],
+        window_input,
         block_pool=pool,
         enable_caching=False,
         kv_cache_group_id=1,
@@ -550,7 +571,10 @@ def test_worker_does_not_scale_the_shared_pool_budget_twice(monkeypatch):
     groups = glm54_cache_groups(config, specs)
     worker = NPUWorker.__new__(NPUWorker)
     worker.vllm_config = config
-    worker.get_kv_cache_spec = lambda: specs
+    if vllm_version_is("0.34.0"):
+        worker.get_kv_cache_spec = lambda: specs
+    else:
+        worker.get_kv_cache_layer_configs = lambda: builder_inputs(specs)
     monkeypatch.setattr("vllm_ascend.worker.worker.get_kv_cache_groups", lambda *args: groups)
     budget = 128 * 1024 * 1024
     assert worker._scale_kv_cache_memory_for_multi_group(budget) == budget
