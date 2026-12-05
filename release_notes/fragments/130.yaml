@@ -1,0 +1,8 @@
+pr: 130
+entries:
+  - category: bugfix
+    text: >-
+      Fixed missing recovery-page failures when local prefix-cache hits exceed
+      the pool prefix available to layerwise shared-buffer KV offload. APC
+      remains enabled and uses a recoverable prefix. Unsupported custom
+      scheduler combinations now fail at startup.
