@@ -1,0 +1,4 @@
+pr: 124
+entries:
+  - category: bugfix
+    text: GLM-5.4 OPD MXFP8 disaggregated serving on Ascend 950 uses the r4 CATLASS QSFA, QSMLA CSA, and QLI implementation. QSFA and QSMLA CSA preserve logical KV order when physical pages arrive out of order. Apply the documented Prefill patch on Prefill workers.
