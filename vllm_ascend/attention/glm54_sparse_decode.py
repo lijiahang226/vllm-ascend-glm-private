@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from functools import lru_cache
+from os import getenv
 from typing import TYPE_CHECKING
 
 import torch
@@ -57,6 +58,56 @@ def supports_glm54_sparse_decode(
         and (allow_pcp or parallel.prefill_context_parallel_size == 1)
         and parallel.decode_context_parallel_size == 1
         and is_950()
+    )
+
+
+def require_catlass_d_attention(
+    vllm_config: "VllmConfig", layer_names: list[str], *, is_draft: bool
+) -> bool:
+    transfer = vllm_config.kv_transfer_config
+    if not (
+        not is_draft
+        and getenv("GLM54_REQUIRE_CATLASS_ATTENTION") == "1"
+        and transfer is not None
+        and transfer.kv_role == "kv_consumer"
+        and vllm_config.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
+        and supports_glm54_sparse_decode(vllm_config)
+    ):
+        return False
+    # KVCacheSpec.is_draft does not participate in equality. Check actual
+    # layer ownership so a shared metadata object never changes draft routing.
+    layers = vllm_config.compilation_config.static_forward_context
+    draft_layers = [layers[name].is_draft_layer for name in layer_names]
+    if any(draft_layers):
+        if not all(draft_layers):
+            logger.warning_once("CATLASS D single-token strict mode skipped a mixed target/draft attention group")
+        return False
+    return True
+
+
+def is_live_d_attention(metadata: "AscendCommonAttentionMetadata") -> bool:
+    return (
+        metadata.num_reqs > 0
+        and metadata.num_actual_tokens > 0
+        and metadata.pcp_context is None
+        and not getattr(metadata, "offload_dummy", False)
+        and getattr(metadata, "copy_sfa_draft_index", None) is None
+    )
+
+
+def is_live_d_single_token(metadata: "AscendCommonAttentionMetadata") -> bool:
+    return (
+        is_live_d_attention(metadata)
+        and metadata.num_reqs == metadata.num_actual_tokens == metadata.num_input_tokens == metadata.max_query_len == 1
+    )
+
+
+def is_d_single_token_suffix(metadata: "AscendCommonAttentionMetadata") -> bool:
+    # A remotely cached prompt tail can still carry the original prefill label.
+    return (
+        metadata.causal is True
+        and metadata.attn_state in (AscendAttentionState.DecodeOnly, AscendAttentionState.SpecDecoding)
+        and tuple(metadata.query_start_loc_cpu[:2].tolist()) == (0, 1)
     )
 
 

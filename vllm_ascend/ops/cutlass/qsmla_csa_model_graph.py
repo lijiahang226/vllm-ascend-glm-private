@@ -71,10 +71,10 @@ def _fake(q, ori, cmp, ori_table, cmp_table, idx, ori_lengths, cmp_lengths, lse=
 
 @torch.library.impl(_lib, "attention", "PrivateUse1")
 def _npu(q, ori, cmp, ori_table, cmp_table, idx, ori_lengths, cmp_lengths, lse=False, scale=None):
-    from .qsmla_csa import run_csa_model
+    from .qsmla_csa_updated.glm_attention import attention
 
     _check(q, ori, cmp, ori_table, cmp_table, idx, ori_lengths, cmp_lengths)
-    return run_csa_model(
+    return attention(
         q,
         ori,
         cmp,
@@ -83,8 +83,9 @@ def _npu(q, ori, cmp, ori_table, cmp_table, idx, ori_lengths, cmp_lengths, lse=F
         idx,
         ori_lengths,
         cmp_lengths,
-        lse,
-        _DEFAULT_SCALE if scale is None else scale,
+        tuple(range(0, q.shape[0] + 1, q.shape[0] // ori_table.shape[0])),
+        scale=_DEFAULT_SCALE if scale is None else scale,
+        want_lse=lse,
     )
 
 

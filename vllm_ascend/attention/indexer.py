@@ -15,6 +15,7 @@ from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed import get_dcp_group, get_pcp_group
 from vllm.forward_context import get_forward_context
+from vllm.logger import logger
 from vllm.model_executor.models.deepseek_v2 import DeepseekV32IndexerCache
 from vllm.triton_utils import HAS_TRITON
 from vllm.utils.math_utils import round_up
@@ -57,7 +58,11 @@ from vllm_ascend.attention.glm54_sparse_decode import (
     TOPK,
     get_catlass_qli_host_lengths,
     get_fixed_qli_length,
+    is_d_single_token_suffix,
+    is_live_d_attention,
+    is_live_d_single_token,
     is_unpadded_pcp_decode,
+    require_catlass_d_attention,
     supports_glm54_sparse_decode,
     try_catlass_qli,
     try_qli,
@@ -259,6 +264,7 @@ class AscendSFAIndexerMetadata:
     qli_metadata_group_id: int | None = None
     qli_inputs: QLIMetadata | None = None
     use_catlass_qli: bool = False
+    catlass_qli_required: bool = False
     catlass_qli_host_lengths: tuple[tuple[int, ...], tuple[int, ...]] | None = None
     catlass_qli_external_graph: bool = False
     tilelang_qli_kv_length: int | None = None
@@ -1136,8 +1142,11 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         if indexer_metadata.num_actual_tokens == 0:
             return None
 
+        require_catlass = indexer_metadata.catlass_qli_required
         topk_selector = getattr(indexer_metadata, "topk_selector", None)
         if topk_selector is not None:
+            if require_catlass:
+                raise RuntimeError("CATLASS QLI is required for GLM-5.4 D input")
             return topk_selector(q_li, weights, self, indexer_metadata, q_li_scale)
         if self.enable_sparse_li_mxfp8 and (
             indexer_metadata.catlass_qli_external_graph
@@ -1164,7 +1173,15 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
                 allow_device_fallback=indexer_metadata.use_catlass_qli,
             )
             if indices is not None:
+                if require_catlass and q_li_shape_ori[0] == 1 and not indexer_metadata.catlass_qli_external_graph:
+                    logger.info_once("CATLASS QLI D target single-token selected quant_lightning_indexer_v2_single")
                 return indices
+        if require_catlass:
+            raise RuntimeError(
+                "CATLASS QLI is required for GLM-5.4 D input: "
+                f"eligible={indexer_metadata.use_catlass_qli}, q={q_li_shape_ori}, "
+                f"table={tuple(indexer_metadata.block_table.shape)}"
+            )
         tilelang_kv_length = getattr(indexer_metadata, "tilelang_qli_kv_length", None)
         if tilelang_kv_length is not None and self.enable_sparse_li_c8:
             topk_indices = try_qli(
@@ -1356,6 +1373,9 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
         if speculative_config is not None:
             self.decode_threshold += speculative_config.num_speculative_tokens
         kv_transfer_config = vllm_config.kv_transfer_config
+        self._require_catlass_d_attention = require_catlass_d_attention(
+            vllm_config, layer_names, is_draft=kv_cache_spec.is_draft
+        )
         self._use_catlass_qli_external_graph = (
             self._use_catlass_qli
             and supports_glm54_sparse_decode(vllm_config)
@@ -1717,6 +1737,7 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
         **kwargs,
     ) -> AscendSFAIndexerMetadata:
         # common_prefix_len / fast_build are unused; kept for API compatibility.
+        require_catlass = self._require_catlass_d_attention and is_live_d_attention(common_attn_metadata)
         metadata = self._build(
             common_attn_metadata,
             buffer_key=self._metadata_buffer_key(common_attn_metadata),
@@ -1726,6 +1747,7 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
             copy_rope=self.speculative_config is not None,
             pcp_context=common_attn_metadata.pcp_context,
             pcp_cache_group_idx=common_attn_metadata.pcp_cache_group_idx,
+            require_catlass_qli=require_catlass,
             **kwargs,
         )
         if getattr(self, "_use_tilelang_qli", False):
@@ -1767,6 +1789,7 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
             and 0 < pages <= round_up(max(CATLASS_QLI_EXTERNAL_KEY_LENGTHS), PAGE_SIZE) // PAGE_SIZE
         ):
             metadata.catlass_qli_external_graph = True
+        metadata.catlass_qli_required = self._require_catlass_d_attention
         return metadata
 
     def build_for_graph_capture(
@@ -1862,6 +1885,8 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
         buffer_key: object,
         use_cached_rope: bool,
         copy_rope: bool,
+        *,
+        require_catlass_qli: bool = False,
         **kwargs,
     ) -> AscendSFAIndexerMetadata:
         num_reqs = common_attn_metadata.num_reqs
@@ -2008,17 +2033,22 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
             qli_dcp_args=qli_dcp_args,
             query_start_loc=query_start_loc,
             kv_gather_block_ids=kv_gather_block_ids,
+            catlass_qli_required=require_catlass_qli,
         )
-        metadata.use_catlass_qli = getattr(self, "_use_catlass_qli", False) and is_unpadded_pcp_decode(
-            common_attn_metadata
+        strict_single_token = require_catlass_qli and is_live_d_single_token(common_attn_metadata)
+        metadata.use_catlass_qli = getattr(self, "_use_catlass_qli", False) and (
+            is_d_single_token_suffix(common_attn_metadata)
+            if strict_single_token
+            else is_unpadded_pcp_decode(common_attn_metadata)
         )
         if (
-            getattr(self, "_use_catlass_qli", False)
+            not strict_single_token
+            and getattr(self, "_use_catlass_qli", False)
             and not (self.use_pcp or self.use_dcp or self.use_sharded_dcp)
             and block_size == 128
         ):
             metadata.catlass_qli_host_lengths = get_catlass_qli_host_lengths(common_attn_metadata)
-        if self._qli_metadata_buffers is not None and num_reqs:
+        if self._qli_metadata_buffers is not None and num_reqs and not require_catlass_qli:
             # All layers in this group consume the same lengths and CANN
             # contract. Refresh before each forward, including graph replay.
             metadata.qli_inputs = self._qli_metadata_buffers.build(
@@ -2029,7 +2059,7 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
                 if self._qli_metadata_buffers.config.fp32_ranking
                 else DeviceOperator.get_indexer_metadata_op(),
             )
-        if self._device_metadata_enabled and kv_gather_block_ids is None:
+        if self._device_metadata_enabled and kv_gather_block_ids is None and not require_catlass_qli:
             self._defer_local_qli_metadata(metadata)
         return metadata
 

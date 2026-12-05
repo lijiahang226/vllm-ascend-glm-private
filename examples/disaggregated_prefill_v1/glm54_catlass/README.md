@@ -1,15 +1,24 @@
 # GLM-5.4 PD serving with CATLASS
 
-This checkout records the highest measured long-prompt accuracy for the
-December 5 CATLASS PD tests. D uses the source checked in here. P applies
-the prefill patch from this directory. The P patch includes the QLI PCP
-tail-padding fix. QLI runs on the real query rows, then pads the unused
-index rows with `-1` for the downstream attention.
+This checkout captures the vLLM Ascend source for the December 5 r4
+CATLASS PD deployment of GLM-5.4 OPD MXFP8. The two D nodes use the source
+checked in here. The P nodes apply the prefill patch from this directory.
+The second P node also applies `prefill-node21.patch` to reproduce its
+archived profiling guard.
 
-GLM Verifier collected 100 valid first-token samples against the GLM-5.4
-B300 OPD MXFP8 reference. Nine of the ten long prompts were scoreable.
-Top-1 agreement was 100%, Top-5 overlap was 84.44%, and the maximum
-absolute logprob difference was 2.7888. The formal verdict was FAIL.
+The r4 source uses CATLASS QSFA, QLI and QSMLA CSA. QSFA and QSMLA preserve
+logical KV order when physical pages arrive in a different order. QLI
+runs on the real query rows and pads unused PCP index rows with `-1` for
+downstream attention. Device captures from r4 recorded
+`online_attention_kernel`, `qli_scores` and `csa_kernel` on D.
+
+AISBench measured GSM8K 97.88% (1291/1319), AIME 2026 96.67% (29/30), and
+GPQA Diamond 89.39% (177/198). The separate GLM Verifier first-token runs
+collected 100 valid short and 100 valid long samples against the B300 OPD
+MXFP8 reference. Top-1 agreement was 100% for both groups. Top-5 overlap
+was 94.00% on 10 scored short prompts and 86.67% on 9 scored long prompts.
+The maximum absolute common-token logprob difference was 4.0139 and
+the formal GLM Verifier verdict was FAIL.
 
 The decode checkout uses the external QLI for uniform six-token
 `FULL_DECODE_ONLY` captures on Ascend 950DT. For a batch of one, the
@@ -26,18 +35,20 @@ Warm up the external QLI on the capture stream before recording the graph.
   distribution installed for the existing QSFA and QSMLA CSA bindings.
   Use `kv_consumer`, TP1, `FULL_DECODE_ONLY` and five MTP draft tokens.
 - **P (prefill)** puts the same unpacked CATLASS DSL development wheel
-  on `PYTHONPATH`. Apply the following patch from the repository root
-  in a separate checkout before starting the P workers.
-  Use `kv_producer`, TP1, PCP8, eager mode and a 16,384-token prefill chunk.
+  on `PYTHONPATH`. Apply the corresponding patches in a separate checkout
+  before starting the P workers. Use `kv_producer`, TP1, PCP8, eager mode,
+  a 16,384-token prefill chunk and one MTP draft token.
 
 ```shell
-git apply examples/disaggregated_prefill_v1/glm54_catlass/prefill-runtime.patch
+git apply --whitespace=nowarn examples/disaggregated_prefill_v1/glm54_catlass/prefill-runtime.patch
+# Apply the following on the second P node after the first patch.
+git apply --whitespace=nowarn examples/disaggregated_prefill_v1/glm54_catlass/prefill-node21.patch
 ```
 
-Use an MXFP8 model, FP8 KV cache, 128-token blocks and
+Use an MXFP8 model, a 135,000-token context limit, FP8 KV cache, 128-token blocks and
 `--attention-config '{"indexer_kv_dtype":"mxfp8"}'` on both roles. Unset
-`VLLM_BATCH_INVARIANT` and set `GLM54_PD_PAGEABLE_STAGING=1` to reproduce
-the measured configuration.
+`VLLM_BATCH_INVARIANT` and set `GLM54_PD_PAGEABLE_STAGING=1` and
+`GLM54_REQUIRE_CATLASS_ATTENTION=1` to reproduce the measured configuration.
 
 Enable these three fusion options in `--additional-config` on both roles.
 

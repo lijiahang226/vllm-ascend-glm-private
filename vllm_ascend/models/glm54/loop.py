@@ -7,6 +7,7 @@ import torch
 from torch import nn
 from vllm import envs
 from vllm.forward_context import get_forward_context
+from vllm.logger import logger
 from vllm.model_executor.models.utils import extract_layer_index
 
 from vllm_ascend.ascend_config import get_ascend_config
@@ -505,7 +506,8 @@ class LoopKVCache(AscendMLAAttention):
         first_indices = indices[:num_tokens]
         quant_block_size = impl.sfa_qsfa_tile_size if impl.uses_packed_sfa_main_cache else None
         latent_output = None
-        if isinstance(impl, AscendSFADCPImpl):
+        require_catlass = getattr(metadata, "catlass_attention_required", False) is True
+        if isinstance(impl, AscendSFADCPImpl) and not require_catlass:
             latent_output = self._attend_dcp(impl, q_latent, q_rope, main_cache, metadata, local_metadata)
         elif getattr(metadata, "catlass_csa_batch", None) is not None:
             latent_output = try_catlass_csa(
@@ -520,6 +522,14 @@ class LoopKVCache(AscendMLAAttention):
                 impl.scale,
                 quant_block_size,
             )
+        if require_catlass:
+            if latent_output is None:
+                raise RuntimeError(
+                    "CATLASS QSMLA CSA is required for GLM-5.4 D input: "
+                    f"main={metadata.catlass_csa_batch}, window={local_metadata.catlass_csa_batch}"
+                )
+            if num_tokens == 1:
+                logger.info_once("CATLASS QSMLA CSA executed for GLM-5.4 D target single-token input")
         if latent_output is None and envs.VLLM_BATCH_INVARIANT and not gather_kv and quant_block_size is not None:
             latent_output = self._attend_native(
                 impl, q_latent, q_rope, main_cache, metadata, local_metadata, quant_block_size
