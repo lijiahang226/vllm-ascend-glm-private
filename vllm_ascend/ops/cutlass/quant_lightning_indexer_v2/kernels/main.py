@@ -5,7 +5,7 @@ from __future__ import annotations
 import catlass.tla as tla
 
 from .metadata import CONTROL_SLOT_COUNT, QUERY_ROWS
-from .s1 import S1_ARENA_BYTES, qli_v2_s1_6q256_arena_body
+from .s1 import qli_v2_s1_6q256_arena_body, s1_arena_bytes
 from .s1_role import qli_v2_s1_role_body
 from .topk import (
     LD_ARENA_BYTES,
@@ -172,6 +172,7 @@ def qli_v2_single_main(
     key_prefetch: tla.Constexpr[bool],
     implicit_pa: tla.Constexpr[bool],
     phase: tla.Constexpr[int],
+    fp32_qk: tla.Constexpr[bool] = False,
 ) -> None:
     arena = tla.allocate(arena_bytes, tla.UInt8, tla.AddressSpace.ub, 256)
 
@@ -293,6 +294,7 @@ def qli_v2_single_main(
                 local_topk,
                 data_stride,
                 implicit_pa,
+                fp32_qk,
             )
 
     # Task-local TopK already consumed its keys; the pre-LD barrier suffices.
@@ -364,10 +366,10 @@ def qli_v2_single_main(
             )
 
 
-def single_arena_bytes(topk: int, trunk: int, parts_per_round: int) -> int:
+def single_arena_bytes(topk: int, trunk: int, parts_per_round: int, *, fp32_qk: bool = False) -> int:
     return max(
         INIT_ARENA_BYTES,
-        S1_ARENA_BYTES,
+        s1_arena_bytes(fp32_qk),
         TOPK_ARENA_BYTES,
         LD_ARENA_BYTES,
     )

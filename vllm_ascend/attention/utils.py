@@ -92,6 +92,13 @@ def is_glm_loop_sfa(text_config: Any) -> bool:
     ) == ["Glm54DummyForCausalLM"]
 
 
+def sort_sparse_token_indices(indices: torch.Tensor) -> torch.Tensor:
+    """Order selected logical positions and place invalid slots at the end."""
+    sentinel = torch.iinfo(torch.int32).max
+    ordered = torch.where(indices >= 0, indices, sentinel).sort(dim=-1).values
+    return torch.where(ordered == sentinel, -1, ordered)
+
+
 def sfa_uses_model_rope(text_config: Any) -> bool:
     return is_glm_loop_sfa(text_config) and "mrope_section" in (getattr(text_config, "rope_parameters", None) or {})
 

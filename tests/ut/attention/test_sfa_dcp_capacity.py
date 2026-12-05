@@ -34,6 +34,7 @@ def _config(max_len, interleave):
         scheduler_config=SimpleNamespace(max_num_seqs=30, max_num_batched_tokens=120),
         model_config=SimpleNamespace(max_model_len=max_len, hf_text_config=SimpleNamespace()),
         speculative_config=SimpleNamespace(num_speculative_tokens=3),
+        kv_transfer_config=None,
     )
 
 

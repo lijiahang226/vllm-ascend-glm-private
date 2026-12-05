@@ -115,13 +115,14 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
 )
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import global_te
 from vllm_ascend.distributed.parallel_state import init_ascend_model_parallel
-from vllm_ascend.models.glm54.cache_config import is_glm54_cache_groups
+from vllm_ascend.models.glm54.cache_config import is_glm54_cache_groups, is_glm54_model
 from vllm_ascend.observability.runtime_guard.hooks import runtime_guard_idle_step
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 from vllm_ascend.patch.worker.patch_async_output import AscendAsyncOutput
 from vllm_ascend.platform import NPUPlatform, allows_dcp_kv_interleave_auto_resolution
 from vllm_ascend.profiler.torch_npu_profiler import TorchNPUProfilerWrapper
 from vllm_ascend.utils import (
+    bootstrap_custom_op_env,
     check_ascend_device_type,
     enable_custom_op,
     enable_sp,
@@ -608,6 +609,15 @@ class NPUWorker(GPUWorker):
 
         if enable_custom_op():
             register_device_print()
+        elif (
+            envs.VLLM_BATCH_INVARIANT
+            and is_glm54_model(self.vllm_config)
+            and get_current_hardware_profile().supports(HardwareCapability.RUNTIME_CUSTOM_OPS)
+        ):
+            # GLM-5.4 native attention calls _C_ascend ops directly. Register their
+            # schemas after binding the device, while leaving the BI fusion guard active.
+            bootstrap_custom_op_env()
+            import vllm_ascend.vllm_ascend_C  # noqa: F401
 
         # Import _inductor for graph mode execution with triton
         # This lazy import avoids torch_npu re-initialization in patch

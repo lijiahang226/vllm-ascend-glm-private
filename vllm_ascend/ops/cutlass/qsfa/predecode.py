@@ -39,20 +39,20 @@ def ping64_decode_physical_pages(kv: tla.Tensor, out: tla.Tensor, chunks: tla.In
         decoded = tla.allocate(2 * _ROWS * 576, tla.BFloat16, tla.AddressSpace.ub, 256)
         layout = tla.arch.RowMajor
         loaded = (
-            tla.flag("load0", tla.arch.MTE2, tla.arch.VECTOR, id=0),
-            tla.flag("load1", tla.arch.MTE2, tla.arch.VECTOR, id=1),
+            tla.flag("load0", tla.pipes.MTE2, tla.pipes.VECTOR, id=0),
+            tla.flag("load1", tla.pipes.MTE2, tla.pipes.VECTOR, id=1),
         )
         expanded = (
-            tla.flag("expand0", tla.arch.VECTOR, tla.arch.MTE3, id=0),
-            tla.flag("expand1", tla.arch.VECTOR, tla.arch.MTE3, id=1),
+            tla.flag("expand0", tla.pipes.VECTOR, tla.pipes.MTE3, id=0),
+            tla.flag("expand1", tla.pipes.VECTOR, tla.pipes.MTE3, id=1),
         )
         raw_free = (
-            tla.flag("raw0", tla.arch.VECTOR, tla.arch.MTE2, id=0),
-            tla.flag("raw1", tla.arch.VECTOR, tla.arch.MTE2, id=1),
+            tla.flag("raw0", tla.pipes.VECTOR, tla.pipes.MTE2, id=0),
+            tla.flag("raw1", tla.pipes.VECTOR, tla.pipes.MTE2, id=1),
         )
         out_free = (
-            tla.flag("out0", tla.arch.MTE3, tla.arch.VECTOR, id=0),
-            tla.flag("out1", tla.arch.MTE3, tla.arch.VECTOR, id=1),
+            tla.flag("out0", tla.pipes.MTE3, tla.pipes.VECTOR, id=0),
+            tla.flag("out1", tla.pipes.MTE3, tla.pipes.VECTOR, id=1),
         )
         for bank in static_range(2):
             tla.set_flag(raw_free[bank])

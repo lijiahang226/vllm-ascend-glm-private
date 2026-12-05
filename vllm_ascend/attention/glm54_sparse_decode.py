@@ -1,15 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from functools import lru_cache
+from os import getenv
 from typing import TYPE_CHECKING
 
 import torch
 import torch.nn.functional as F
 from vllm.config.compilation import CUDAGraphMode
 from vllm.forward_context import get_forward_context
+from vllm.logger import logger
 
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
-from vllm_ascend.attention.utils import has_requests_to_run_as_prefill
+from vllm_ascend.attention.utils import apply_prefill_as_decode_mask, has_requests_to_run_as_prefill
 from vllm_ascend.device.device_config import is_950
 
 if TYPE_CHECKING:
@@ -19,18 +21,19 @@ if TYPE_CHECKING:
     from vllm_ascend.ops.tilelang.qli import Indexer
     from vllm_ascend.ops.tilelang.qsfa import QSFA
 
-
 PAGE_SIZE = 128
 TOPK = 2048
 CATLASS_QLI_MAX_TOPK = 8192
 CATLASS_QLI_HEADS = 32
 CATLASS_QLI_HEAD_DIM = 128
+CATLASS_QLI_EXTERNAL_MAX_BATCH = 100
+CATLASS_QLI_EXTERNAL_DECODE_QUERY_LEN = 6
+CATLASS_QLI_EXTERNAL_QUERY_LENGTHS = (CATLASS_QLI_EXTERNAL_DECODE_QUERY_LEN, 2048)
+CATLASS_QLI_EXTERNAL_KEY_LENGTHS = (131072, 262144, 900000)
 QSFA_QUERY_TOKENS = 6
 QSFA_MAX_BATCH = 50
 QSFA_TABLE_WIDTH = 1024
 CATLASS_QSFA_TABLE_WIDTH = 8192
-# The physical-slot HiSparse kernel uses a separate page-table layout.
-CATLASS_PHYSICAL_TABLE_WIDTH = 1280
 CATLASS_QSFA_HEADS = 64
 CATLASS_TP8_HEADS = 8
 QSFA_SCALE = 0.0625
@@ -52,6 +55,67 @@ def supports_glm54_sparse_decode(
         and (allow_pcp or parallel.prefill_context_parallel_size == 1)
         and parallel.decode_context_parallel_size == 1
         and is_950()
+    )
+
+
+def require_catlass_d_attention(vllm_config: "VllmConfig", layer_names: list[str], *, is_draft: bool) -> bool:
+    transfer = vllm_config.kv_transfer_config
+    if not (
+        not is_draft
+        and getenv("GLM54_REQUIRE_CATLASS_ATTENTION") == "1"
+        and transfer is not None
+        and transfer.kv_role == "kv_consumer"
+        and vllm_config.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
+        and supports_glm54_sparse_decode(vllm_config)
+    ):
+        return False
+    # KVCacheSpec.is_draft does not participate in equality. Check actual
+    # layer ownership so a shared metadata object never changes draft routing.
+    layers = vllm_config.compilation_config.static_forward_context
+    draft_layers = [layers[name].is_draft_layer for name in layer_names]
+    if any(draft_layers):
+        if not all(draft_layers):
+            logger.warning_once("CATLASS D single-token strict mode skipped a mixed target/draft attention group")
+        return False
+    return True
+
+
+def require_catlass_p_attention(vllm_config: "VllmConfig") -> bool:
+    transfer = vllm_config.kv_transfer_config
+    parallel = vllm_config.parallel_config
+    return (
+        getenv("GLM54_REQUIRE_CATLASS_ATTENTION") == "1"
+        and transfer is not None
+        and transfer.kv_role == "kv_producer"
+        and parallel.prefill_context_parallel_size > 1
+        and parallel.tensor_parallel_size == parallel.decode_context_parallel_size == 1
+        and getattr(vllm_config.model_config.hf_text_config, "model_type", None) == "glm_loop_text"
+    )
+
+
+def is_live_d_attention(metadata: "AscendCommonAttentionMetadata") -> bool:
+    return (
+        metadata.num_reqs > 0
+        and metadata.num_actual_tokens > 0
+        and metadata.pcp_context is None
+        and not getattr(metadata, "offload_dummy", False)
+        and getattr(metadata, "copy_sfa_draft_index", None) is None
+    )
+
+
+def is_live_d_single_token(metadata: "AscendCommonAttentionMetadata") -> bool:
+    return (
+        is_live_d_attention(metadata)
+        and metadata.num_reqs == metadata.num_actual_tokens == metadata.num_input_tokens == metadata.max_query_len == 1
+    )
+
+
+def is_d_single_token_suffix(metadata: "AscendCommonAttentionMetadata") -> bool:
+    # A remotely cached prompt tail can still carry the original prefill label.
+    return (
+        metadata.causal is True
+        and metadata.attn_state in (AscendAttentionState.DecodeOnly, AscendAttentionState.SpecDecoding)
+        and tuple(metadata.query_start_loc_cpu[:2].tolist()) == (0, 1)
     )
 
 
@@ -96,13 +160,25 @@ def qsfa_fits_page_table(
 
 
 def get_catlass_qsfa_query_offsets(
-    metadata: "AscendCommonAttentionMetadata", table_width: int
+    metadata: "AscendCommonAttentionMetadata", table_width: int, *, allow_pcp_prefill: bool = False
 ) -> tuple[int, ...] | None:
-    if not (
-        table_width > 0
-        and is_unpadded_causal_decode(metadata)
-        and qsfa_fits_page_table(metadata, table_width, max_table_width=CATLASS_QSFA_TABLE_WIDTH)
-    ):
+    if not is_unpadded_causal_decode(metadata):
+        context = metadata.pcp_context if allow_pcp_prefill else None
+        if (
+            context is None
+            or context.global_batch.is_dummy
+            or metadata.causal is not True
+            or not 0 < metadata.num_actual_tokens <= metadata.num_input_tokens
+        ):
+            return None
+        batch = context.global_batch
+        prefills = apply_prefill_as_decode_mask(
+            batch.is_prefilling_np, getattr(batch, "prefill_runs_as_decode_np", None)
+        )
+        if not prefills.size or not prefills.all():
+            return None
+        # Each rank-local PCP span carries its own page-table row and causal KV end.
+    if not (table_width > 0 and qsfa_fits_page_table(metadata, table_width, max_table_width=CATLASS_QSFA_TABLE_WIDTH)):
         return None
     num_offsets = metadata.num_reqs + 1
     offsets = tuple(metadata.query_start_loc_cpu[:num_offsets].tolist())
@@ -128,6 +204,35 @@ def get_fixed_qli_length(metadata: "AscendCommonAttentionMetadata") -> int | Non
     if length in QLI_KV_LENGTHS and bool((lengths == length).all()):
         return length
     return None
+
+
+def get_catlass_qli_host_lengths(
+    metadata: "AscendCommonAttentionMetadata",
+) -> tuple[tuple[int, ...], tuple[int, ...]] | None:
+    batch = metadata.num_reqs
+    if not (
+        1 <= batch <= CATLASS_QLI_EXTERNAL_MAX_BATCH
+        and metadata.causal is True
+        and metadata.num_input_tokens == metadata.num_actual_tokens
+        and metadata.seq_lens_cpu_is_exact
+        and metadata.seq_lens_cpu is not None
+    ):
+        return None
+
+    starts = tuple(metadata.query_start_loc_cpu[: batch + 1].tolist())
+    if len(starts) != batch + 1 or starts[0] != 0 or starts[-1] != metadata.num_actual_tokens:
+        return None
+    queries = tuple(end - start for start, end in zip(starts, starts[1:]))
+    keys = tuple(metadata.seq_lens_cpu[:batch].tolist())
+    if (
+        len(keys) != batch
+        or max(keys) not in CATLASS_QLI_EXTERNAL_KEY_LENGTHS
+        or any(query not in CATLASS_QLI_EXTERNAL_QUERY_LENGTHS for query in queries)
+        or queries.count(2048) > 1
+        or any(key < query for query, key in zip(queries, keys))
+    ):
+        return None
+    return queries, keys
 
 
 class _SparseDecodeWorkspace:
@@ -157,9 +262,9 @@ def _is_eager_npu(query: torch.Tensor) -> bool:
 
 
 def qsfa_enabled(metadata):
-    return (
-        getattr(metadata, "use_tilelang_qsfa", False) is True
-        or getattr(metadata, "catlass_qsfa_query_offsets", None) is not None
+    return getattr(metadata, "catlass_qsfa_query_offsets", None) is not None or (
+        getattr(metadata, "catlass_qsfa_required", False) is not True
+        and getattr(metadata, "use_tilelang_qsfa", False) is True
     )
 
 
@@ -199,7 +304,10 @@ def try_qsfa(
 ) -> torch.Tensor | None:
     physical = table is None
     catlass_query_offsets = getattr(metadata, "catlass_qsfa_query_offsets", None)
-    use_tilelang = getattr(metadata, "use_tilelang_qsfa", False) is True
+    use_tilelang = (
+        getattr(metadata, "catlass_qsfa_required", False) is not True
+        and getattr(metadata, "use_tilelang_qsfa", False) is True
+    )
     query_start_loc = metadata.query_start_loc
     if physical:
         if q_latent.shape[1] != CATLASS_QSFA_HEADS:
@@ -231,10 +339,11 @@ def try_qsfa(
     ):
         return None
     catlass = (
-        catlass_query_offsets is not None
+        not physical
+        and catlass_query_offsets is not None
         and len(catlass_query_offsets) == batch + 1
         and catlass_query_offsets[-1] == rows
-        and (physical or 0 < table.shape[1] <= CATLASS_QSFA_TABLE_WIDTH)
+        and 0 < table.shape[1] <= CATLASS_QSFA_TABLE_WIDTH
         and query_start_loc is not None
         and query_start_loc.shape == (batch + 1,)
         and query_start_loc.dtype == torch.int32
@@ -249,39 +358,20 @@ def try_qsfa(
     ):
         return None
     if physical:
-        width = CATLASS_PHYSICAL_TABLE_WIDTH if catlass else QSFA_TABLE_WIDTH
+        width = QSFA_TABLE_WIDTH
         if cache.shape[0] <= width:
             table = torch.arange(cache.shape[0], dtype=torch.int32, device=cache.device).expand(batch, -1)
         else:
             # The referenced page count can change on every replay.
             if not _is_eager_npu(q_latent):
                 return None
-            offsets = catlass_query_offsets if catlass else range(0, rows + 1, QSFA_QUERY_TOKENS)
+            offsets = range(0, rows + 1, QSFA_QUERY_TOKENS)
             compact = _compact_qsfa_pages(indices, offsets, width)
             if compact is None:
                 return None
             indices, table = compact
-        if not catlass:
-            # Resolver slots are causal already. Keep every slot and TopK column visible to all six queries.
-            lengths = indices.new_full((batch,), max(table.shape[1] * PAGE_SIZE, TOPK) + QSFA_QUERY_TOKENS - 1)
-    if catlass and physical:
-        from vllm_ascend.ops.cutlass.mixed_quant_sparse_flash_mla_quant_mode2 import run
-
-        output, _ = run(
-            torch.cat((q_latent, q_rope), dim=-1),
-            2,
-            ori_kv=cache,
-            ori_sparse_indices=indices.contiguous(),
-            ori_block_table=table.contiguous(),
-            cu_seqlens_q=query_start_loc.contiguous(),
-            seqused_ori_kv=lengths.contiguous(),
-            softmax_scale=scale,
-            ori_mask_mode=0,
-            layout_q="TND",
-            layout_kv="PA_BSND",
-            query_offsets_cpu=catlass_query_offsets,
-        )
-        return output
+        # Resolver slots are causal already. Keep every slot and TopK column visible to all six queries.
+        lengths = indices.new_full((batch,), max(table.shape[1] * PAGE_SIZE, TOPK) + QSFA_QUERY_TOKENS - 1)
     if catlass:
         from vllm_ascend.ops.cutlass.qsfa.model_attention import model_attention
 
@@ -318,8 +408,13 @@ def try_catlass_qli(
     query_start_loc: torch.Tensor | None,
     lengths: torch.Tensor,
     topk: int,
+    *,
+    host_lengths: tuple[tuple[int, ...], tuple[int, ...]] | None = None,
+    external_graph_decode: bool = False,
+    allow_device_fallback: bool = True,
+    fp32_qk: bool = False,
 ) -> torch.Tensor | None:
-    rows, batch = query.shape[0], table.shape[0]
+    rows = query.shape[0]
     if (
         not _is_npu(query)
         or query.shape != (rows, CATLASS_QLI_HEADS, CATLASS_QLI_HEAD_DIM)
@@ -336,10 +431,70 @@ def try_catlass_qli(
         or table.ndim != 2
         or table.shape[1] == 0
         or table.dtype != torch.int32
+        or not 1 <= topk <= CATLASS_QLI_MAX_TOPK
+    ):
+        return None
+
+    batch = table.shape[0]
+    if external_graph_decode:
+        from vllm_ascend.ops.cutlass.quant_lightning_indexer_v2.quant_lightning_indexer_v2_single import (
+            quant_lightning_indexer_v2_external,
+        )
+
+        indices, _ = quant_lightning_indexer_v2_external(
+            query.contiguous(),
+            key,
+            weights.to(torch.float32).contiguous(),
+            query_scale.contiguous(),
+            key_scale,
+            table.contiguous(),
+            (CATLASS_QLI_EXTERNAL_DECODE_QUERY_LEN,) * batch,
+            lengths.to(torch.int32).contiguous(),
+            topk=topk,
+            return_value=False,
+        )
+        if torch.npu.is_current_stream_capturing():
+            logger.info_once(
+                "CATLASS QLI captured quant_lightning_indexer_v2_external (batch=%d, rows=%d)",
+                batch,
+                rows,
+            )
+        return indices
+    if host_lengths is not None and topk == TOPK and _is_eager_npu(query):
+        query_lengths, key_lengths = host_lengths
+        pages = (max(key_lengths) + PAGE_SIZE - 1) // PAGE_SIZE
+        if batch == len(query_lengths) and rows == sum(query_lengths) and table.shape[1] >= pages:
+            from vllm_ascend.ops.cutlass.quant_lightning_indexer_v2.quant_lightning_indexer_v2_single import (
+                quant_lightning_indexer_v2_external,
+                supports_quant_lightning_indexer_v2_external,
+            )
+
+            if supports_quant_lightning_indexer_v2_external():
+                logger.info_once(
+                    "CATLASS QLI entering quant_lightning_indexer_v2_external (batch=%d, max_q=%d, max_k=%d)",
+                    batch,
+                    max(query_lengths),
+                    max(key_lengths),
+                )
+                indices, _ = quant_lightning_indexer_v2_external(
+                    query.contiguous(),
+                    key,
+                    weights.to(torch.float32).contiguous(),
+                    query_scale.view(torch.uint8).contiguous(),
+                    key_scale,
+                    table[:, :pages].contiguous(),
+                    query_lengths,
+                    key_lengths,
+                    topk=topk,
+                    return_value=False,
+                )
+                return indices.contiguous()
+            logger.warning_once("CATLASS external QLI is unavailable with the loaded DSL runtime")
+    if (
+        not allow_device_fallback
         or query_start_loc is None
         or query_start_loc.shape != (batch + 1,)
         or lengths.shape != (batch,)
-        or not 1 <= topk <= CATLASS_QLI_MAX_TOPK
     ):
         return None
     from vllm_ascend.ops.cutlass.quant_lightning_indexer_v2.quant_lightning_indexer_v2_single import (
@@ -358,6 +513,7 @@ def try_catlass_qli(
         quant_mode=3,
         topk=topk,
         mask_mode=3,
+        fp32_qk=fp32_qk,
     )
     return indices.contiguous()
 

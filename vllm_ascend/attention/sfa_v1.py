@@ -42,9 +42,14 @@ from vllm_ascend.attention.glm54_sparse_decode import (
     QSFA_MAX_BATCH,
     QSFA_QUERY_TOKENS,
     get_catlass_qsfa_query_offsets,
+    is_d_single_token_suffix,
+    is_live_d_attention,
+    is_live_d_single_token,
     is_uniform_decode,
     qsfa_enabled,
     qsfa_fits_page_table,
+    require_catlass_d_attention,
+    require_catlass_p_attention,
     supports_glm54_sparse_decode,
     try_qsfa,
 )
@@ -71,6 +76,7 @@ from vllm_ascend.attention.utils import (
     maybe_save_kv_layer_to_connector,
     notify_kv_cache_written,
     sfa_uses_model_rope,
+    sort_sparse_token_indices,
     split_decodes_and_prefills,
     trans_rope_weight,
     transdata,
@@ -109,6 +115,7 @@ from vllm_ascend.utils import (
     enable_pcp_o_proj_weight_sharding,
     enable_sfa_dcp_replicated_indexer,
     enable_sp,
+    is_internal_npu_format,
     is_mtp_layer,
     is_rl_weight_update_enabled,
     maybe_trans_nz,
@@ -214,9 +221,7 @@ def sparse_mla(query, cache, indices, metadata, scale, *, hif8_scales=None):
     if metadata.smla_metadata is not None:
         # The A5 DMA merges adjacent columns. Preserve the selected set while
         # sorting token positions and moving invalid padding to the end.
-        sentinel = torch.iinfo(torch.int32).max
-        sorted_indices = torch.where(indices >= 0, indices, sentinel).sort(dim=-1).values
-        sorted_indices = torch.where(sorted_indices == sentinel, -1, sorted_indices)
+        sorted_indices = sort_sparse_token_indices(indices)
         if metadata.smla_sinks is None:
             raise RuntimeError("Sparse MLA requires persistent sinks owned by SparseMLAMetadataState.")
         # MTP and shared indexers can reuse selections while positions advance.
@@ -610,6 +615,8 @@ class AscendSFAMetadata:
     use_tilelang_qsfa: bool = False
     catlass_qsfa_query_offsets: tuple[int, ...] | None = None
     catlass_csa_batch: CatlassCsaBatch | None = None
+    catlass_qsfa_required: bool = False
+    catlass_csa_required: bool = False
 
 
 M = TypeVar("M", bound=AscendSFAMetadata)
@@ -703,9 +710,22 @@ class AscendSFAMetadataBuilder(MLACommonMetadataBuilder[AscendSFAMetadata]):
             and kv_cache_spec.dtype == torch.float8_e4m3fn
             and supports_glm54_sparse_decode(vllm_config, allow_pcp=True, allow_tp8=True)
         )
+        self._require_catlass_d_attention = require_catlass_d_attention(
+            vllm_config, layer_names, is_draft=kv_cache_spec.is_draft
+        )
+        self._require_catlass_p_attention = require_catlass_p_attention(vllm_config)
+        self.use_pcp = vllm_config.parallel_config.prefill_context_parallel_size > 1
+        transfer = vllm_config.kv_transfer_config
+        catlass_pcp_producer = (
+            self.use_pcp
+            and transfer is not None
+            and transfer.is_kv_producer
+            and getattr(text_config, "model_type", None) == "glm_loop_text"
+        )
+        self._require_pcp_qsfa = catlass_pcp_producer and enable_catlass_qsfa
+        self._require_pcp_csa = catlass_pcp_producer and fusion.fusion_ops_catlass_qsmla_csa
         self.nope_states: dict[int | None, SparseMLAMetadataState] = {}
 
-        self.use_pcp = vllm_config.parallel_config.prefill_context_parallel_size > 1
         self.is_pcp_decode_sharded = vllm_config.parallel_config.pcp_shard_decode_requests
         self.speculative_config = vllm_config.speculative_config
         self.decode_threshold = 1
@@ -838,6 +858,63 @@ class AscendSFAMetadataBuilder(MLACommonMetadataBuilder[AscendSFAMetadata]):
         else:
             cos, sin = get_cos_and_sin_mla(input_positions, use_cache=(draft_index is None), use_rope=self.use_rope)
 
+        require_catlass_d = (
+            self._require_catlass_d_attention and draft_index is None and is_live_d_attention(common_attn_metadata)
+        )
+        strict_single_token = require_catlass_d and is_live_d_single_token(common_attn_metadata)
+        pcp_prefill = pcp_context is not None and has_requests_to_run_as_prefill(pcp_context.global_batch)
+        real_pcp_batch = (
+            (self._require_catlass_p_attention or self._require_pcp_qsfa or self._require_pcp_csa)
+            and pcp_context is not None
+            and num_actual_tokens > 0
+            and not pcp_context.global_batch.is_dummy
+        )
+        real_pcp_prefill = real_pcp_batch and pcp_prefill
+        require_catlass_p = real_pcp_batch and draft_index is None and self._require_catlass_p_attention
+        single_token_offsets = None
+        if (
+            strict_single_token
+            and is_d_single_token_suffix(common_attn_metadata)
+            and 0 < block_table.shape[1] <= CATLASS_QSFA_TABLE_WIDTH
+            and qsfa_fits_page_table(
+                common_attn_metadata, block_table.shape[1], max_table_width=CATLASS_QSFA_TABLE_WIDTH
+            )
+        ):
+            single_token_offsets = (0, 1)
+        catlass_qsfa_query_offsets = None
+        if getattr(self, "_use_catlass_qsfa", False):
+            catlass_qsfa_query_offsets = (
+                single_token_offsets
+                if strict_single_token
+                else get_catlass_qsfa_query_offsets(
+                    common_attn_metadata,
+                    block_table.shape[1],
+                    allow_pcp_prefill=real_pcp_prefill and draft_index is None,
+                )
+            )
+
+        catlass_csa_batch = None
+        if (
+            getattr(self, "_use_catlass_csa", False)
+            and draft_index is None
+            and (not strict_single_token or single_token_offsets is not None)
+        ):
+            catlass_csa_batch = get_catlass_csa_batch(
+                common_attn_metadata,
+                block_table.shape[1],
+                speculative=self.speculative_config is not None,
+                pcp=self.use_pcp,
+                allow_pcp_prefill=real_pcp_prefill,
+            )
+            if catlass_csa_batch is None:
+                if single_token_offsets is not None:
+                    catlass_csa_batch = CatlassCsaBatch(single_token_offsets, None)
+                elif require_catlass_p and not pcp_prefill:
+                    # A cached prompt tail can have exact KV lengths on the device only.
+                    catlass_csa_batch = get_catlass_csa_decode_batch(
+                        common_attn_metadata, block_table.shape[1], pcp=self.use_pcp
+                    )
+
         metadata = self.metadata_cls(  # type: ignore
             num_input_tokens=num_input_tokens,
             num_actual_tokens=num_actual_tokens,
@@ -849,9 +926,7 @@ class AscendSFAMetadataBuilder(MLACommonMetadataBuilder[AscendSFAMetadata]):
             uses_pcp_sharded_layout=(
                 pcp_context is not None and uses_pcp_sharded_layout(common_attn_metadata, self.use_pcp)
             ),
-            pcp_has_global_prefill=bool(
-                pcp_context is not None and has_requests_to_run_as_prefill(pcp_context.global_batch)
-            ),
+            pcp_has_global_prefill=pcp_prefill,
             head_dim=self.model_config.get_head_size(),
             attn_mask=self.attn_mask_builder.get_attention_mask(common_attn_metadata.causal, self.model_config),
             attn_state=common_attn_metadata.attn_state,
@@ -868,21 +943,12 @@ class AscendSFAMetadataBuilder(MLACommonMetadataBuilder[AscendSFAMetadata]):
                 and is_uniform_decode(common_attn_metadata, QSFA_QUERY_TOKENS, QSFA_MAX_BATCH)
                 and qsfa_fits_page_table(common_attn_metadata, block_table.shape[1])
             ),
-            catlass_qsfa_query_offsets=(
-                get_catlass_qsfa_query_offsets(common_attn_metadata, block_table.shape[1])
-                if getattr(self, "_use_catlass_qsfa", False)
-                else None
-            ),
-            catlass_csa_batch=(
-                get_catlass_csa_batch(
-                    common_attn_metadata,
-                    block_table.shape[1],
-                    speculative=self.speculative_config is not None,
-                    pcp=self.use_pcp,
-                )
-                if getattr(self, "_use_catlass_csa", False) and draft_index is None
-                else None
-            ),
+            catlass_qsfa_query_offsets=catlass_qsfa_query_offsets,
+            catlass_csa_batch=catlass_csa_batch,
+            catlass_qsfa_required=require_catlass_d
+            or require_catlass_p
+            or (real_pcp_prefill and self._require_pcp_qsfa),
+            catlass_csa_required=require_catlass_d or require_catlass_p or (real_pcp_prefill and self._require_pcp_csa),
         )
         (
             metadata.num_decodes,
@@ -923,6 +989,10 @@ class AscendSFAMetadataBuilder(MLACommonMetadataBuilder[AscendSFAMetadata]):
             metadata.catlass_csa_batch = get_catlass_csa_decode_batch(
                 common_attn_metadata, metadata.block_table.shape[1], pcp=self.use_pcp
             )
+        if kwargs.get("draft_index") is None and getattr(common_attn_metadata, "copy_sfa_draft_index", None) is None:
+            if self._require_catlass_d_attention:
+                metadata.catlass_qsfa_required = True
+                metadata.catlass_csa_required = True
         return metadata
 
     def build_for_graph_capture(
@@ -1189,16 +1259,38 @@ class AscendSFAImpl(MLAAttentionImpl):
         # sfa does not need to update graph params
         pass
 
+    def _kv_b_proj_for_absorption(self, act_dtype: torch.dtype) -> torch.Tensor:
+        projection = self.kv_b_proj
+        weight = projection.weight.data
+        if weight.dtype == act_dtype:
+            return torch_npu.npu_format_cast(weight, ACL_FORMAT_FRACTAL_ND).T
+
+        scheme = self._get_layer_quant_method(projection)
+        assert (
+            type(scheme) is AscendW8A8MXFP8DynamicLinearMethod
+            and weight.dtype == torch.float8_e4m3fn
+            and projection._mxfp8_transformed
+            and not projection._mxfp8_gmm_nz_layout
+        ), f"SFA cannot absorb kv_b_proj in {weight.dtype} from {type(scheme).__name__}"
+        in_features, out_features = weight.shape
+        group_size = scheme.group_size
+        assert in_features == self.kv_lora_rank and in_features % group_size == 0
+        group_count = in_features // group_size
+        scales = projection.weight_scale.data
+        assert scales.dtype == torch.uint8 and scales.shape == (cdiv(group_count, 2), out_features, 2)
+
+        # The linear method packed the weight as [in, out] and paired the input-group scales.
+        if is_internal_npu_format(weight):
+            weight = torch_npu.npu_format_cast(weight, ACL_FORMAT_FRACTAL_ND, customize_dtype=weight.dtype)
+        packed_scales = scales.cpu().transpose(0, 1).reshape(out_features, -1)
+        decoded_scales = packed_scales[:, :group_count].contiguous().view(torch.float8_e8m0fnu).float()
+        # Materialize one projection in FP32 on CPU, leaving the loaded parameters intact for reload.
+        values = weight.cpu().T.float().reshape(out_features, group_count, group_size)
+        dense = values.mul_(decoded_scales.unsqueeze(-1)).flatten(1).to(act_dtype)
+        return dense.T.contiguous().to(weight.device)
+
     def process_weights_after_loading(self, act_dtype: torch.dtype):
-        # kv_b_proj is absorbed into W_UK/W_UV below and then disposed, so it never runs a
-        # matmul. What matters is that whichever quant method owns it left a dense weight
-        # behind; a quantized one would have replaced it with a layout we cannot split.
-        assert self.kv_b_proj.weight.dtype == act_dtype, (
-            f"SFA absorbs kv_b_proj and needs it dense in {act_dtype}, "
-            f"got {self.kv_b_proj.weight.dtype} from {type(self.kv_b_proj.quant_method).__name__}"
-        )
-        # NOTE: Weight will be reshaped next, we need to revert and transpose it.
-        kv_b_proj_weight = torch_npu.npu_format_cast(self.kv_b_proj.weight.data, ACL_FORMAT_FRACTAL_ND).T
+        kv_b_proj_weight = self._kv_b_proj_for_absorption(act_dtype)
         assert kv_b_proj_weight.shape == (
             self.kv_lora_rank,
             self.local_num_heads * (self.qk_nope_head_dim + self.v_head_dim),
@@ -2158,7 +2250,8 @@ class AscendSFAImpl(MLAAttentionImpl):
         actual_seq_lengths_key,
         block_table=None,
     ):
-        if self.enable_sparse_sfa_turboquant:
+        require_catlass = getattr(attn_metadata, "catlass_qsfa_required", False) is True
+        if not require_catlass and self.enable_sparse_sfa_turboquant:
             attn_out, _, _ = self._turboquant_sfa(
                 self._tq_rotate_query(ql_nope, q_pe),
                 kv_cache[0],
@@ -2170,7 +2263,7 @@ class AscendSFAImpl(MLAAttentionImpl):
             )
             assert self.turboquant is not None
             return self.turboquant.inverse(attn_out)
-        if self.qk_rope_head_dim == 0 and not self.enable_sparse_sfa_c8:
+        if not require_catlass and self.qk_rope_head_dim == 0 and not self.enable_sparse_sfa_c8:
             hif8_scales = None
             if self.enable_sparse_sfa_hif8:
                 hif8_scales = (self.hif8_q_scale_reciprocal, self.hif8_q_descale, self.hif8_kv_descale)
@@ -2180,18 +2273,32 @@ class AscendSFAImpl(MLAAttentionImpl):
             cache = kv_cache[0]
             kv_cache = (cache.view(-1, attn_metadata.block_size, *cache.shape[2:]), *kv_cache[1:])
         if block_table is None and qsfa_enabled(attn_metadata):
+            offsets = getattr(attn_metadata, "catlass_qsfa_query_offsets", None)
+            input_rows = ql_nope.shape[0]
+            live_rows = offsets[-1] if offsets is not None else input_rows
             output = try_qsfa(
-                ql_nope,
-                q_pe,
+                ql_nope[:live_rows] if live_rows < input_rows else ql_nope,
+                q_pe[:live_rows] if q_pe is not None and live_rows < input_rows else q_pe,
                 kv_cache[0],
-                topk_indices,
+                topk_indices[:live_rows] if live_rows < input_rows else topk_indices,
                 attn_metadata.block_table,
                 actual_seq_lengths_key,
                 self.scale,
                 attn_metadata,
             )
             if output is not None:
+                if live_rows < input_rows:
+                    # O-projection collectives use the padded PCP row count.
+                    output = torch.nn.functional.pad(output, (0, 0, 0, 0, 0, input_rows - live_rows))
+                if require_catlass and input_rows == 1 and not attn_metadata.uses_pcp_sharded_layout:
+                    logger.info_once("CATLASS QSFA executed for GLM-5.4 D target single-token input")
                 return output
+        if require_catlass:
+            raise RuntimeError(
+                f"CATLASS QSFA is required for GLM-5.4 at {self.layer_name}: "
+                f"query={tuple(ql_nope.shape)}, table={tuple(attn_metadata.block_table.shape)}, "
+                f"query_offsets={getattr(attn_metadata, 'catlass_qsfa_query_offsets', None)}"
+            )
         output = DeviceOperator.execute_sparse_flash_attention_process(
             self,
             ql_nope,
