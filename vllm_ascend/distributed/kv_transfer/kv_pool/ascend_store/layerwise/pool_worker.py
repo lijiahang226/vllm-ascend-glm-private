@@ -421,8 +421,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             )
             # Byte offsets within each GVA object:
             #   PP: stages have distinct keys, so no PP byte offset is added.
-            #   DCP (shard-major): ranks sharing a key, including TP1 MLA
-            #       across PCP ranks, hold shards of the same logical block
+            #   DCP (shard-major): ranks sharing a key hold shards of the same logical block
             #       and share ONE region; shard d's payload starts at d * shard_stride
             #       within [d * shard_stride, (d+1) * shard_stride), where the stride
             #       is the group byte total aligned up to the GVA hugepage

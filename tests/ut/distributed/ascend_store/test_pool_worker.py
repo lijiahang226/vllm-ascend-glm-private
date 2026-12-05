@@ -205,6 +205,8 @@ def make_worker(
     if pp_partition is not None or (use_layerwise and dcp_size > 1):
         config.parallel_config.cp_kv_cache_interleave_size = 1
         config.load_config = None
+        config.model_config.revision = None
+        config.model_config.code_revision = None
         config.model_config.compute_hash.return_value = "test-model-config"
         config.cache_config.compute_hash.return_value = "test-cache-config"
         # Exercise main's native hash protocol while retaining the release

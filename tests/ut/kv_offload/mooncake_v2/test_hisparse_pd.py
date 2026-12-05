@@ -425,8 +425,8 @@ def test_pull_c8_pages_preserves_shared_slab_padding(indexer, dtype, scale_dtype
         0, 0, 0, 1, 2, 1, {(0, 0): [("r", [1, 2], [2, 4])]}, remote, local, peer_addrs, sizes
     )
     assert callback is None
-    for dst, src, size in zip(local, peer_addrs, sizes, strict=True):
-        ctypes.memmove(int(dst), int(src), int(size))
+    for dst, src, size in zip(*_flatten_chunks(local, peer_addrs, sizes), strict=True):
+        ctypes.memmove(dst, src, size)
     expected = torch.full_like(backing, 255)
     expected[1, 0] = torch.cat([part[2] for part in source])
     expected[2, 0] = torch.cat([part[4] for part in source])

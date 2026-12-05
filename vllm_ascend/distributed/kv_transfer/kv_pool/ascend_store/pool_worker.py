@@ -643,7 +643,12 @@ class BaseKVPoolWorker(ABC):
         Head replicas may share a key. TP1 with PCP=DCP uses one key per shard.
         Replicated groups, such as GLM-5.4 windows, need only one payload.
         """
-        return self.dcp_size > 1 and group_id not in getattr(self, "dcp_replicated_group_ids", ()) and self.put_step > 1
+        if self.dcp_size <= 1 or group_id in getattr(self, "dcp_replicated_group_ids", ()):
+            return False
+        keys = getattr(self, "layerwise_keys", None)
+        if keys is not None and keys.uses_dcp_keys(group_id):
+            return False
+        return self.put_step > 1 or (getattr(self, "use_mla", False) and self.tp_size == 1)
 
     def _global_group_alloc_size(self, group_id: int) -> int:
         gbl = self.group_block_len.get(group_id) or []
@@ -1169,7 +1174,10 @@ class BaseKVPoolWorker(ABC):
         align_state = group_id < len(self.group_uses_align_state) and self.group_uses_align_state[group_id]
         if getattr(self, "use_layerwise_transfer", False) and group_id in getattr(self, "dcp_replicated_group_ids", ()):
             return max(1, self.put_step) * pcp_size
-        if getattr(self, "use_layerwise_transfer", False) and self._uses_shared_dcp_region(group_id):
+        keys = getattr(self, "layerwise_keys", None)
+        if getattr(self, "use_layerwise_transfer", False) and (
+            self._uses_shared_dcp_region(group_id) or (keys is not None and keys.uses_dcp_keys(group_id))
+        ):
             # DCP reuses PCP/TP ranks. Only duplicates of the same shard
             # may be folded out of the number of required writer reports.
             return max(1, self.put_step * pcp_size // self.dcp_size)

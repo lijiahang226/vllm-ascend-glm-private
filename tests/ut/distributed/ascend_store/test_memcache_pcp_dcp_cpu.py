@@ -195,6 +195,8 @@ class TestMemcachePCPDCP(unittest.TestCase):
                     num_kv_cache_groups=1,
                     pp_size=4,
                     tp_size=1,
+                    use_mla=True,
+                    layerwise_keys=keys,
                     put_step=1,
                     dcp_size=8,
                     dcp_rank=rank,

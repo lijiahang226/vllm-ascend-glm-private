@@ -39,15 +39,18 @@ def capture_runtime(tmp_path, monkeypatch):
     MixtralConfig(
         architectures=["MixtralForCausalLM"], num_hidden_layers=2, num_local_experts=64, num_experts_per_tok=2
     ).save_pretrained(tmp_path)
-    # Registry inspection runs in a fresh interpreter outside the parent fixture.
-    monkeypatch.setenv("VLLM_TARGET_DEVICE", "cpu")
-    monkeypatch.setenv("VLLM_PLUGINS", "")
     monkeypatch.setattr("vllm.platforms.current_platform", CpuPlatform())
     monkeypatch.setattr("vllm.model_executor.layers.fused_moe.routed_experts_capturer.current_platform", CpuPlatform())
-    config = VllmConfig(
-        model_config=ModelConfig(model=str(tmp_path), dtype="float32", max_model_len=32, skip_tokenizer_init=True),
-        device_config=DeviceConfig(device="cpu"),
-    )
+    # Inspect the real model in the same CPU runtime as the routing test.
+    from vllm.model_executor.models.mixtral import MixtralForCausalLM
+    from vllm.model_executor.models.registry import ModelRegistry
+
+    with patch.dict(ModelRegistry.models):
+        ModelRegistry.register_model("MixtralForCausalLM", MixtralForCausalLM)
+        config = VllmConfig(
+            model_config=ModelConfig(model=str(tmp_path), dtype="float32", max_model_len=32, skip_tokenizer_init=True),
+            device_config=DeviceConfig(device="cpu"),
+        )
     moe_config = FusedMoEConfig(
         num_experts=64,
         experts_per_token=2,

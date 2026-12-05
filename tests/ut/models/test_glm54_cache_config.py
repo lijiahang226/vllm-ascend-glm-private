@@ -190,7 +190,13 @@ def test_hisparse_groups_keep_loop_windows_on_device(monkeypatch, use_ascend_sto
     groups = builder.get_kv_cache_groups(config, builder_inputs(specs))
 
     host, indexer, resident, hot, window = groups
-    assert host.role is KVCacheGroupRole.HISPARSE_SOURCE and host.host_resident
+    assert host.host_resident
+    if vllm_version_is("0.34.0"):
+        assert host.role is KVCacheGroupRole.HISPARSE_SOURCE
+    else:
+        from vllm.v1.core.single_type_kv_cache_manager import HiSparseSourceManager
+
+        assert host.manager_cls is HiSparseSourceManager
     assert host.layer_names == ["model.layers.0.attn"]
     assert indexer.role is KVCacheGroupRole.HISPARSE_INDEXER
     if use_ascend_store:

@@ -146,7 +146,7 @@ def test_hisparse_planner_keeps_source_hot_and_window_owners():
     value.model_config.hf_config.model_type = "glm_loop_text"
     specs = {}
     for group in original.kv_cache_groups:
-        if group.role in ("hisparse_source", "hisparse_indexer"):
+        if group.host_resident or group.role == "hisparse_indexer":
             specs.update(get_group_layer_layouts(group))
     specs["window"] = Glm54WindowCacheSpec(
         block_size=128,
@@ -159,7 +159,8 @@ def test_hisparse_planner_keeps_source_hot_and_window_owners():
     )
     builder = AscendKVCacheConfigBuilder()
     groups = builder.get_kv_cache_groups(value, builder_inputs(specs))
-    assert set(specs) == {name for group in groups for name in group.layer_names}
+    expected = {name for group in original.kv_cache_groups for name in group.layer_names} | {"window"}
+    assert expected == {name for group in groups for name in group.layer_names}
     window = next(group for group in groups if "window" in group.layer_names)
     assert not window.host_resident
     assert get_group_layout(window).uses_packed_sfa_main_cache
