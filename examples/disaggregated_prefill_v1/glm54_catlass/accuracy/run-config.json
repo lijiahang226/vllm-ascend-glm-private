@@ -1,0 +1,42 @@
+{
+  "gsm8k": {
+    "questions": 1319,
+    "data": "gsm8k/test.jsonl",
+    "data_sha256": "3730d312f6e3440559ace48831e51066acaca737f6eabec99bccb9e4b3c39d14",
+    "aisbench_config": "gsm8k.gsm8k_gen_0_shot_cot_chat_prompt",
+    "sampling": {
+      "temperature": 1.0,
+      "top_p": 0.95,
+      "top_k": 2,
+      "seed": 0,
+      "max_tokens": 2048
+    },
+    "concurrency": 16
+  },
+  "aime2026": {
+    "questions": 30,
+    "data": "aime2026/aime2026.jsonl",
+    "data_sha256": "55da4dbe0a4277344a3bb51bde32106f3bd9750c9b3289124b8fcc2a57286db3",
+    "aisbench_config": "aime2026.aime2026_gen_0_shot_chat_prompt",
+    "sampling": {
+      "temperature": 0.6,
+      "top_p": 0.95,
+      "seed": 0,
+      "max_tokens": 131072
+    },
+    "concurrency": 8
+  },
+  "gpqa": {
+    "questions": 198,
+    "data": "gpqa/gpqa_diamond.csv",
+    "data_sha256": "41d1213cd7a4998605a26c2798500652572007161b3a92817ba46b35befcd305",
+    "aisbench_config": "gpqa.gpqa_gen_0_shot_cot_chat_prompt",
+    "sampling": {
+      "temperature": 1.0,
+      "top_p": 0.95,
+      "seed": 0,
+      "max_tokens": 131072
+    },
+    "concurrency": 16
+  }
+}
