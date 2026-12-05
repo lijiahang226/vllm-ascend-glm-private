@@ -63,7 +63,7 @@ class BaseDeviceAdaptor:
         return None
 
     @staticmethod
-    def get_indexer_metadata_op():
+    def get_indexer_metadata_op(*, fp32_ranking: bool = False):
         raise NotImplementedError("This device does not use CANN V2 indexer metadata")
 
     @staticmethod
@@ -589,6 +589,8 @@ class BaseDeviceAdaptor:
         use_torch_npu_lightning_indexer: bool,
         *,
         topk: int = 2048,
+        enable_sparse_li_mxfp8: bool = False,
+        fp32_ranking: bool = False,
     ) -> torch.Tensor:
         indexer_cache_idx = indexer_k_cache_idx
         if enable_sparse_li_c4:
@@ -1168,6 +1170,19 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
             return QLIMetadataConfig(
                 hf_config.index_n_heads, hf_config.index_head_dim, 5, topk=getattr(hf_config, "index_topk", 2048)
             )
+        if getattr(cache_spec, "cache_sparse_li_mxfp8", False):
+            import vllm.envs as vllm_envs
+
+            from vllm_ascend.attention.utils import is_glm_loop_sfa
+
+            topk = getattr(hf_config, "index_topk", 2048)
+            return QLIMetadataConfig(
+                hf_config.index_n_heads,
+                hf_config.index_head_dim,
+                3,
+                topk=topk,
+                fp32_ranking=topk == 2048 and is_glm_loop_sfa(hf_config) and vllm_envs.VLLM_BATCH_INVARIANT,
+            )
         if not getattr(cache_spec, "cache_sparse_li_c8", False):
             return None
         if cache_spec.dtype != torch.float8_e4m3fn:
@@ -1177,9 +1192,10 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         )
 
     @staticmethod
-    def get_indexer_metadata_op():
-        metadata_op, _ = A5DeviceAdaptor._load_cann_quant_lightning_indexer_ops()
-        return metadata_op
+    def get_indexer_metadata_op(*, fp32_ranking: bool = False):
+        if fp32_ranking:
+            return A5DeviceAdaptor._load_native_fp32_indexer_ops()[0]
+        return A5DeviceAdaptor._load_cann_quant_lightning_indexer_ops()[0]
 
     @staticmethod
     def _scatter_cache(var, indices, updates) -> bool:
@@ -1211,6 +1227,15 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
     def _load_cann_quant_lightning_indexer_ops():
         ops = import_module("cann_ops_transformer.ops")
         return ops.quant_lightning_indexer_metadata, ops.quant_lightning_indexer
+
+    @staticmethod
+    @lru_cache(maxsize=1)
+    def _load_native_fp32_indexer_ops():
+        # The GLM Batch Invariant indexer explicitly opts into this AscendC op.
+        # Keep the general Batch Invariant custom-op gate unchanged.
+        import_module("vllm_ascend.vllm_ascend_C")
+        ops = torch.ops._C_ascend
+        return ops.npu_quant_lightning_indexer_v2_metadata, ops.npu_quant_lightning_indexer_v2
 
     @staticmethod
     def host_register_flags() -> int:
@@ -1896,48 +1921,49 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         use_torch_npu_lightning_indexer: bool,
         *,
         topk: int = 2048,
+        enable_sparse_li_mxfp8: bool = False,
+        fp32_ranking: bool = False,
     ) -> torch.Tensor:
         indexer_cache_idx = indexer_k_cache_idx
         indexer_scale_cache_idx = indexer_scale_cache_idx
 
-        if enable_sparse_li_c4:
+        if enable_sparse_li_c4 or enable_sparse_li_mxfp8:
             assert len(kv_cache) == 2
             assert q_li_shape_ori is not None
             assert q_li_scale is not None
 
-            # C4 uses cann_ops_transformer.quant_lightning_indexer (V2 API)
-            # with quant_mode=5: q/k=float4_e2m1, scale=float8_e8m0, w=float32.
-            # V2 API uses: topk (not sparse_count), mask_mode (not sparse_mode),
-            # cu_seqlens_q/seqused_k (not actual_seq_lengths_*),
-            # and requires metadata from quant_lightning_indexer_metadata.
-            # k_descale (PA_BBND, quant_mode=5): (block_num, block_size, k_n, d/64, 2)
+            # MXFP4 and MXFP8 share the grouped E8M0 QLI V2 contract.
             key_dequant_scale = kv_cache[indexer_scale_cache_idx]
-            # quant_mode=5 requires weights to be float32.
-            weights_c4 = weights.to(torch.float32)
+            quant_mode = 3 if enable_sparse_li_mxfp8 else 5
 
             from vllm_ascend.attention.indexer import QLIMetadataConfig, get_qli_metadata
 
-            metadata_op, quant_li_op = A5DeviceAdaptor._load_cann_quant_lightning_indexer_ops()
+            metadata_op, quant_li_op = (
+                A5DeviceAdaptor._load_native_fp32_indexer_ops()
+                if fp32_ranking
+                else A5DeviceAdaptor._load_cann_quant_lightning_indexer_ops()
+            )
             inputs = get_qli_metadata(
                 getattr(attn_metadata, "qli_inputs", None),
-                QLIMetadataConfig(q_li_shape_ori[1], q_li_shape_ori[-1], 5, topk=topk),
+                QLIMetadataConfig(
+                    q_li_shape_ori[1], q_li_shape_ori[-1], quant_mode, topk=topk, fp32_ranking=fp32_ranking
+                ),
                 actual_seq_lengths_query,
                 actual_seq_lengths_key,
                 metadata_op,
             )
 
-            # FP4 (float4_e2m1fn_x2) packs 2 values per byte: npu_dynamic_mx_quant
-            # returns half the elements.  View q_li to the packed shape (d/2)
-            # rather than the original logical shape (d).
-            q_li_packed_shape = (*q_li_shape_ori[:-1], q_li_shape_ori[-1] // 2)
+            # MXFP4 packs two values per byte. MXFP8 has one value per byte.
+            q_li_width = q_li_shape_ori[-1] if enable_sparse_li_mxfp8 else q_li_shape_ori[-1] // 2
+            q_li_packed_shape = (*q_li_shape_ori[:-1], q_li_width)
             topk_indices, _ = quant_li_op(
                 q_li.view(q_li_packed_shape),
                 kv_cache[indexer_cache_idx],
-                weights_c4,
+                weights.to(torch.float32),
                 q_li_scale,
                 key_dequant_scale,
                 topk=inputs.config.topk,
-                quant_mode=5,
+                quant_mode=quant_mode,
                 cu_seqlens_q=inputs.query_start_loc,
                 seqused_k=inputs.seq_lens,
                 block_table=attn_metadata.block_table,

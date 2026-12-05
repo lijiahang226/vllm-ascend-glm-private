@@ -104,11 +104,13 @@ class TestCacheLayoutHelpers(unittest.TestCase):
 
     def test_infer_group_block_sizes(self):
         groups = [
-            SimpleNamespace(kv_cache_spec=SimpleNamespace(block_size=16)),
-            SimpleNamespace(kv_cache_spec=SimpleNamespace(block_size=32)),
+            SimpleNamespace(kv_cache_spec=SimpleNamespace(block_size=16, dcp_sharded=True)),
+            SimpleNamespace(kv_cache_spec=SimpleNamespace(block_size=32, dcp_sharded=False)),
         ]
         self.assertEqual(infer_group_block_sizes(8, groups), [16, 32])
+        self.assertEqual(infer_group_block_sizes(8, groups, dcp_size=8), [128, 32])
         self.assertEqual(infer_group_block_sizes(8, None), [8])
+        self.assertEqual(infer_group_block_sizes(8, None, dcp_size=8), [64])
 
     def test_get_group_cache_family(self):
         self.assertEqual(get_group_cache_family(["c1", "c2"], 1), "c2")

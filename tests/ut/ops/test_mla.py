@@ -167,6 +167,7 @@ class TestAscendSFAIndexerBackend(TestBase):
     def _make_forward_indexer(self):
         indexer = AscendSFAIndexerBackend.__new__(AscendSFAIndexerBackend)
         indexer.topk_tokens = 2048
+        indexer._sort_native_topk = False
         indexer.head_dim = 128
         indexer.n_head = 2
         indexer.qk_rope_head_dim = 64
@@ -218,9 +219,11 @@ class TestAscendSFAIndexerBackend(TestBase):
         indexer.write_cache = MagicMock(side_effect=lambda *args, **kwargs: calls.append("write_cache"))
         expected_topk = torch.zeros(2, 2048, dtype=torch.int32)
 
-        def _select(*args, topk):
+        def _select(*args, topk, enable_sparse_li_mxfp8, fp32_ranking):
             calls.append("select")
             self.assertEqual(topk, expected_topk.shape[-1])
+            self.assertIs(enable_sparse_li_mxfp8, False)
+            self.assertIs(fp32_ranking, False)
             return expected_topk
 
         hidden_states = torch.zeros(2, 32)

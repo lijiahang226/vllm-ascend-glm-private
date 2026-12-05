@@ -388,7 +388,8 @@ def test_hisparse_graph_masks_window_rows_using_live_query_end(attention_update,
     assert torch.all(second[1] == 0)
 
 
-def test_later_slot_dispatches_with_source_bank_and_its_own_metadata(monkeypatch):
+@pytest.mark.parametrize("csa_mode", ["disabled", "available", "unavailable"])
+def test_later_slot_dispatches_with_source_bank_and_its_own_metadata(monkeypatch, csa_mode):
     impl = AscendSFAImpl.__new__(AscendSFAImpl)
     impl._parallel_o_proj = None
     impl.pcp_enabled = False
@@ -413,6 +414,7 @@ def test_later_slot_dispatches_with_source_bank_and_its_own_metadata(monkeypatch
         block_table=torch.tensor([[1]]),
         query_start_loc=torch.tensor([0, 2]),
         seq_lens=torch.tensor([2]),
+        catlass_csa_batch=object() if csa_mode != "disabled" else None,
     )
     window = SimpleNamespace(
         num_input_tokens=2,
@@ -429,14 +431,26 @@ def test_later_slot_dispatches_with_source_bank_and_its_own_metadata(monkeypatch
         lambda: SimpleNamespace(ascend_fusion_config=SimpleNamespace(fusion_ops_two_bank_mla=False)),
     )
     attention = Mock(return_value=query)
+    csa = Mock(return_value=query if csa_mode == "available" else None)
     monkeypatch.setattr(loop_module, "two_bank_mla", attention)
+    monkeypatch.setattr(loop_module, "try_catlass_csa", csa)
     output = torch.empty(2, 4)
     cache.impl.forward(cache.layer_name, torch.ones(2, 4), cache.kv_cache, window, output)
     torch.testing.assert_close(output, torch.ones_like(output))
-    assert attention.call_args.args[2] is source.kv_cache
-    assert attention.call_args.args[3] is cache.kv_cache
-    assert attention.call_args.args[5] is main.block_table
-    assert attention.call_args.kwargs["local_block_table"] is window.block_table
+    if csa_mode == "disabled":
+        csa.assert_not_called()
+    else:
+        assert csa.call_args.args[2] is source.kv_cache
+        assert csa.call_args.args[3] is cache.kv_cache
+        assert csa.call_args.args[5].block_table is main.block_table
+        assert csa.call_args.args[6] is window
+    if csa_mode == "available":
+        attention.assert_not_called()
+    else:
+        assert attention.call_args.args[2] is source.kv_cache
+        assert attention.call_args.args[3] is cache.kv_cache
+        assert attention.call_args.args[5] is main.block_table
+        assert attention.call_args.kwargs["local_block_table"] is window.block_table
     assert impl.preprocess_kv_reuse.call_args.kwargs["attn_metadata"] is window
     assert main.cos is None and main.sin is None
     impl.kv_reuse_prolog_weight_uk = torch.empty(3)
@@ -526,8 +540,20 @@ def test_loop2_preprocessing_writes_only_window_slots(monkeypatch, attention_upd
         seq_lens=torch.tensor([2]),
     )
     window = SimpleNamespace(slot_mapping=torch.tensor([8, 9, -1]), block_table=torch.tensor([[2]]))
+    if mode == "pcp-prefill":
+        main.num_input_tokens = main.num_actual_tokens
+        main.positions = torch.tensor([0, 1, -1])
+        for metadata in (main, window):
+            metadata.uses_pcp_sharded_layout = True
+            metadata.num_prefills = 0
+            metadata.pcp_has_global_prefill = True
+        window.pcp_prolog_local_slots = window.pcp_slot_mapping = window.slot_mapping[:2]
     context = SimpleNamespace(attn_metadata={"loop": window})
     monkeypatch.setattr(loop_module, "get_forward_context", lambda: context)
+    wait_window = Mock()
+    save_window = Mock()
+    monkeypatch.setattr(loop_module, "wait_for_kv_layer_from_connector", wait_window)
+    monkeypatch.setattr(loop_module, "maybe_save_kv_layer_to_connector", save_window)
     tilelang = Mock(return_value=query + 4)
     torch_banks = Mock(return_value=query + 4)
     monkeypatch.setattr(tilelang_module, "two_bank_mla_tilelang", tilelang)
@@ -538,7 +564,8 @@ def test_loop2_preprocessing_writes_only_window_slots(monkeypatch, attention_upd
         lambda: SimpleNamespace(ascend_fusion_config=SimpleNamespace(fusion_ops_two_bank_mla=True)),
     )
     impl = AscendSFAImpl.__new__(AscendSFAImpl)
-    impl.pcp_enabled = False
+    impl.pcp_enabled = mode == "pcp-prefill"
+    impl.is_pcp_decode_sharded = False
     impl.kv_reuse_prolog_weight_uk = weight_uk if use_prolog else None
     impl.enable_sparse_sfa_c8 = mode != "decode-c16"
     impl.enable_sparse_sfa_turboquant = False
@@ -553,6 +580,21 @@ def test_loop2_preprocessing_writes_only_window_slots(monkeypatch, attention_upd
     impl._start_o_proj_weight_gather = Mock()
     impl._finalize_o_proj = Mock()
     impl._v_up_proj = Mock()
+
+    def gather_window(cache, metadata):
+        assert cache is window_cache and metadata is window
+        save_window.assert_not_called()
+        cache[0][2, 2].fill_(9)
+
+    impl._sync_pcp_kv_cache = Mock(side_effect=gather_window)
+
+    def check_save(*_):
+        impl._finalize_o_proj.assert_called_once()
+        if use_prolog and mode == "pcp-prefill":
+            impl._sync_pcp_kv_cache.assert_called_once_with(window_cache, window)
+            assert (window_cache[0][2, 2] == 9).all()
+
+    save_window.side_effect = check_save
     source = Mock(impl=impl)
     config = SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context={}))
     loop = loop_module.LoopKVCache(source, "loop", 128, config)
@@ -561,6 +603,8 @@ def test_loop2_preprocessing_writes_only_window_slots(monkeypatch, attention_upd
     before = backing.clone()
 
     def write_window(cache, slots, attn_metadata):
+        wait_window.assert_called_once_with(loop.layer_name)
+        save_window.assert_not_called()
         assert cache is window_cache
         assert attn_metadata is window
         torch.testing.assert_close(slots, window.slot_mapping[:2])
@@ -610,7 +654,12 @@ def test_loop2_preprocessing_writes_only_window_slots(monkeypatch, attention_upd
         assert kwargs["separate_banks"]
         assert kwargs["quant_block_size"] == (None if mode == "decode-c16" else impl.sfa_qsfa_tile_size)
     torch.testing.assert_close(impl._v_up_proj.call_args.args[0], query + 4)
+    save_window.assert_called_once()
+    saved_name, saved_cache = save_window.call_args.args
+    assert saved_name == loop.layer_name and saved_cache[0] is window_cache[0]
     before[2, :2].fill_(7)
+    if use_prolog and mode == "pcp-prefill":
+        before[2, 2].fill_(9)
     torch.testing.assert_close(backing, before, rtol=0, atol=0)
 
 
@@ -921,7 +970,9 @@ def test_physical_loop_layout_from_full_checkpoint():
     )
     assert LoopConfig.from_hf_config(config) == LoopConfig(26, 54, 128)
     config.loop_cycles = 3
-    with pytest.raises(ValueError, match="two loop cycles"):
+    assert LoopConfig.from_hf_config(config) == LoopConfig(26, 54, 128, cycles=3)
+    config.loop_cycles = 1
+    with pytest.raises(ValueError, match="at least two loop cycles"):
         LoopConfig.from_hf_config(config)
 
 
