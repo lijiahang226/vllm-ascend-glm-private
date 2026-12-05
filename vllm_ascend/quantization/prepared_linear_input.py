@@ -28,3 +28,9 @@ class PreparedLinearInput:
     quantized: torch.Tensor
     scale: torch.Tensor | None
     output_dtype: torch.dtype
+
+    @property
+    def ndim(self) -> int:
+        # vLLM's linear wrapper checks rank before passing 2D inputs through
+        # unchanged. Keep quantization scales and output dtype with the input.
+        return self.quantized.ndim

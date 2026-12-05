@@ -8,3 +8,7 @@ entries:
       scheduler combinations now fail at startup.
       Continued generation with GVA shared-buffer offload keeps current-step
       writes enabled when restoring the preceding step's snapshot.
+  - category: bugfix
+    text: >-
+      Fixed prepared quantized linear inputs failing the verified vLLM main
+      wrapper's dimensionality check during shared-expert execution.
