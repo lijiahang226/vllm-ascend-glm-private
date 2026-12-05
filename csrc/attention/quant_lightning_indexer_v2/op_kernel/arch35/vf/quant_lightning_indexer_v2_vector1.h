@@ -971,72 +971,8 @@ __aicore__ inline void BatchMulWeightAndReduceSum(const LocalTensor<SCORE_T> &ou
 
 // per_tensor与MX共用的weight加权归约实现，WITH_SCALE控制是否额外应用scalar scale
 // float in uint16 out
-// Keep the FP32 accumulator until the radix selection is complete.
-__simd_callee__ inline void StoreFp32RankKeys(__ubuf__ uint32_t *out, Reg::RegTensor<float> &low,
-                                            Reg::RegTensor<float> &high, Reg::MaskReg &mask)
-{
-    Reg::RegTensor<uint32_t> key;
-    liV2Vector1::FloatSortConstCtx<float> ctx;
-    liV2Vector1::InitFloatSortConstCtx(ctx, mask);
-    liV2Vector1::FloatToSortableKey<float>(key, low, ctx, mask);
-    Reg::StoreAlign<uint32_t, Reg::StoreDist::DIST_NORM>(out, key, mask);
-    liV2Vector1::FloatToSortableKey<float>(key, high, ctx, mask);
-    Reg::StoreAlign<uint32_t, Reg::StoreDist::DIST_NORM>(out + 64, key, mask);
-}
-
-// Keep the public score output BF16. This cast is downstream of selection.
-__simd_vf__ void Fp32KeysToBf16Scores(__ubuf__ bfloat16_t *out, __ubuf__ uint32_t *in,
-                                      uint32_t loops)
-{
-    auto mask32 = Reg::CreateMask<float, Reg::MaskPattern::ALL>();
-    auto mask16 = Reg::CreateMask<bfloat16_t, Reg::MaskPattern::ALL>();
-    liV2Vector1::UIntSortConstCtx<float> ctx;
-    liV2Vector1::InitUIntSortConstCtx(ctx, mask32);
-    constexpr static Reg::CastTrait even = {Reg::RegLayout::ZERO, Reg::SatMode::NO_SAT,
-                                            Reg::MaskMergeMode::MERGING, RoundMode::CAST_ROUND};
-    constexpr static Reg::CastTrait odd = {Reg::RegLayout::ONE, Reg::SatMode::NO_SAT,
-                                           Reg::MaskMergeMode::ZEROING, RoundMode::CAST_ROUND};
-    for (uint32_t i = 0; i < loops; ++i) {
-        Reg::RegTensor<uint32_t> key;
-        Reg::RegTensor<float> low, high;
-        Reg::LoadAlign<uint32_t>(key, in + i * 128);
-        liV2Vector1::UIntToSortableKey<float>(low, key, ctx, mask32);
-        Reg::LoadAlign<uint32_t>(key, in + i * 128 + 64);
-        liV2Vector1::UIntToSortableKey<float>(high, key, ctx, mask32);
-        Reg::RegTensor<uint32_t> zero, negInf;
-        Reg::Duplicate(zero, 0U, mask32);
-        Reg::Duplicate(negInf, 0xff800000U, mask32);
-        Reg::MaskReg invalid;
-        Reg::LoadAlign<uint32_t>(key, in + i * 128);
-        Reg::Compare<uint32_t, CMPMODE::EQ>(invalid, key, zero, mask32);
-        Reg::Select((Reg::RegTensor<uint32_t> &)low, negInf, (Reg::RegTensor<uint32_t> &)low, invalid);
-        Reg::LoadAlign<uint32_t>(key, in + i * 128 + 64);
-        Reg::Compare<uint32_t, CMPMODE::EQ>(invalid, key, zero, mask32);
-        Reg::Select((Reg::RegTensor<uint32_t> &)high, negInf, (Reg::RegTensor<uint32_t> &)high, invalid);
-        Reg::DeInterleave(low, high, low, high);
-        Reg::RegTensor<bfloat16_t> scores;
-        Reg::Cast<bfloat16_t, float, odd>(scores, high, mask32);
-        Reg::Cast<bfloat16_t, float, even>(scores, low, mask32);
-        Reg::StoreAlign<bfloat16_t>(out + i * 128, scores, mask16);
-    }
-}
-
-__aicore__ inline void UIntToFloatReturnValue(const LocalTensor<bfloat16_t> &out,
-                                              const LocalTensor<uint32_t> &in, uint32_t topK)
-{
-    Fp32KeysToBf16Scores((__ubuf__ bfloat16_t *)out.GetPhyAddr(),
-                       (__ubuf__ uint32_t *)in.GetPhyAddr(), (topK + 127) / 128);
-}
-
-__aicore__ inline void UIntToFloatReturnValueWithInfMask(const LocalTensor<bfloat16_t> &out,
-                                                         const LocalTensor<uint32_t> &in,
-                                                         uint32_t topK, uint16_t)
-{
-    UIntToFloatReturnValue(out, in, topK);
-}
-
-template <bool WITH_SCALE, typename ScoreT>
-__simd_vf__ void MulWeightAndReduceSumOptionalScaleGSizeEvenVF(__ubuf__ ScoreT *out, __ubuf__ float *qk,
+template <bool WITH_SCALE>
+__simd_vf__ void MulWeightAndReduceSumOptionalScaleGSizeEvenVF(__ubuf__ uint16_t *out, __ubuf__ float *qk,
                                                                uint32_t qkVLStride, __ubuf__ float *weight,
                                                                float kScaleValue, float qScaleValue, uint16_t gSize)
 {
@@ -1090,24 +1026,20 @@ __simd_vf__ void MulWeightAndReduceSumOptionalScaleGSizeEvenVF(__ubuf__ ScoreT *
         Reg::Muls(regSum0[1], regSum0[1], kScaleValue, maskAllB32);
     }
 
-    if constexpr (std::is_same_v<ScoreT, uint32_t>) {
-        StoreFp32RankKeys(out, regSum0[0], regSum0[1], maskAllB32);
-    } else {
-        Reg::RegTensor<bfloat16_t> regSumBF16;
-        // interleave cast ==> regSum[1] high regSum[0] low
-        Reg::DeInterleave(regSum0[0], regSum0[1], regSum0[0], regSum0[1]);
-        Reg::Cast<bfloat16_t, float, castTraitF32ToF16_ODD>(regSumBF16, regSum0[1], maskAllB32);
-        Reg::Cast<bfloat16_t, float, castTraitF32ToF16_EVEN>(regSumBF16, regSum0[0], maskAllB32);
+    Reg::RegTensor<bfloat16_t> regSumBF16;
+    // interleave cast ==> regSum[1] high regSum[0] low
+    Reg::DeInterleave(regSum0[0], regSum0[1], regSum0[0], regSum0[1]);
+    Reg::Cast<bfloat16_t, float, castTraitF32ToF16_ODD>(regSumBF16, regSum0[1], maskAllB32);
+    Reg::Cast<bfloat16_t, float, castTraitF32ToF16_EVEN>(regSumBF16, regSum0[0], maskAllB32);
 
-        Reg::RegTensor<uint16_t> regOut;
-        liV2Vector1::FloatToSortableKey<bfloat16_t>(regOut, regSumBF16, bf16Ctx, maskAllB16);
-        // normal store
-        Reg::StoreAlign<uint16_t, Reg::StoreDist::DIST_NORM>(out, regOut, maskAllB16);
-    }
+    Reg::RegTensor<uint16_t> regOut;
+    liV2Vector1::FloatToSortableKey<bfloat16_t>(regOut, regSumBF16, bf16Ctx, maskAllB16);
+    // normal store
+    Reg::StoreAlign<uint16_t, Reg::StoreDist::DIST_NORM>(out, regOut, maskAllB16);
 }
 
-template <bool WITH_SCALE, typename ScoreT>
-__simd_vf__ void MulWeightAndReduceSumOptionalScaleGSizeOddVF(__ubuf__ ScoreT *out, __ubuf__ float *qk,
+template <bool WITH_SCALE>
+__simd_vf__ void MulWeightAndReduceSumOptionalScaleGSizeOddVF(__ubuf__ uint16_t *out, __ubuf__ float *qk,
                                                               uint32_t qkVLStride, __ubuf__ float *weight,
                                                               float kScaleValue, float qScaleValue, uint16_t gSize)
 {
@@ -1166,25 +1098,21 @@ __simd_vf__ void MulWeightAndReduceSumOptionalScaleGSizeOddVF(__ubuf__ ScoreT *o
         Reg::Muls(regSum0[1], regSum0[1], kScaleValue, maskAllB32);
     }
 
-    if constexpr (std::is_same_v<ScoreT, uint32_t>) {
-        StoreFp32RankKeys(out, regSum0[0], regSum0[1], maskAllB32);
-    } else {
-        Reg::RegTensor<bfloat16_t> regSumBF16;
-        // interleave cast ==> regSum[1] high regSum[0] low
-        Reg::DeInterleave(regSum0[0], regSum0[1], regSum0[0], regSum0[1]);
-        Reg::Cast<bfloat16_t, float, castTraitF32ToF16_ODD>(regSumBF16, regSum0[1], maskAllB32);
-        Reg::Cast<bfloat16_t, float, castTraitF32ToF16_EVEN>(regSumBF16, regSum0[0], maskAllB32);
+    Reg::RegTensor<bfloat16_t> regSumBF16;
+    // interleave cast ==> regSum[1] high regSum[0] low
+    Reg::DeInterleave(regSum0[0], regSum0[1], regSum0[0], regSum0[1]);
+    Reg::Cast<bfloat16_t, float, castTraitF32ToF16_ODD>(regSumBF16, regSum0[1], maskAllB32);
+    Reg::Cast<bfloat16_t, float, castTraitF32ToF16_EVEN>(regSumBF16, regSum0[0], maskAllB32);
 
-        Reg::RegTensor<uint16_t> regOut;
-        liV2Vector1::FloatToSortableKey<bfloat16_t>(regOut, regSumBF16, bf16Ctx, maskAllB16);
-        // normal store
-        Reg::StoreAlign<uint16_t, Reg::StoreDist::DIST_NORM>(out, regOut, maskAllB16);
-    }
+    Reg::RegTensor<uint16_t> regOut;
+    liV2Vector1::FloatToSortableKey<bfloat16_t>(regOut, regSumBF16, bf16Ctx, maskAllB16);
+    // normal store
+    Reg::StoreAlign<uint16_t, Reg::StoreDist::DIST_NORM>(out, regOut, maskAllB16);
 }
 
-template <bool WITH_SCALE, typename ScoreT>
+template <bool WITH_SCALE>
 __aicore__ inline void MulWeightAndReduceSumOptionalScaleImpl(
-    const LocalTensor<ScoreT> &out_, // out    [S2Base]     [128   ]
+    const LocalTensor<uint16_t> &out_, // out    [S2Base]     [128   ]
     const LocalTensor<float> &qk_,     // q*k^t  [G, S2Base]  [64 128]
     const uint32_t qkVLStride,
     const LocalTensor<float> &weight_, // w      [G]          [64    ]
@@ -1192,7 +1120,7 @@ __aicore__ inline void MulWeightAndReduceSumOptionalScaleImpl(
     const float qScaleValue,           // qScale scalar
     const int gSize)                   // G 64
 {
-    __ubuf__ ScoreT *out = (__ubuf__ ScoreT *)out_.GetPhyAddr();
+    __ubuf__ uint16_t *out = (__ubuf__ uint16_t *)out_.GetPhyAddr();
     __ubuf__ float *weight = (__ubuf__ float *)weight_.GetPhyAddr();
     __ubuf__ float *qk = (__ubuf__ float *)qk_.GetPhyAddr();
     if (gSize % 2 == 0) {
@@ -1215,8 +1143,7 @@ __aicore__ inline void MulWeightAndReduceSumPerTensor(const LocalTensor<uint16_t
     MulWeightAndReduceSumOptionalScaleImpl<true>(out_, qk_, qkVLStride, weight_, kScaleValue, qScaleValue, gSize);
 }
 
-template <typename ScoreT>
-__aicore__ inline void MulWeightAndReduceSumMX(const LocalTensor<ScoreT> &out_, // out    [S2Base]     [128   ]
+__aicore__ inline void MulWeightAndReduceSumMX(const LocalTensor<uint16_t> &out_, // out    [S2Base]     [128   ]
                                                const LocalTensor<float> &qk_,     // q*k^t  [G, S2Base]  [64 128]
                                                const uint32_t qkVLStride,
                                                const LocalTensor<float> &weight_, // w      [G]          [64    ]
@@ -1227,8 +1154,8 @@ __aicore__ inline void MulWeightAndReduceSumMX(const LocalTensor<ScoreT> &out_, 
 
 // 计算S1=2
 // float in uint16 out
-template <bool WITH_SCALE, typename ScoreT>
-__simd_vf__ void MulWeightAndReduceSumOptionalScale2VF(__ubuf__ ScoreT *out0, __ubuf__ ScoreT *out1,
+template <bool WITH_SCALE>
+__simd_vf__ void MulWeightAndReduceSumOptionalScale2VF(__ubuf__ uint16_t *out0, __ubuf__ uint16_t *out1,
                                                        __ubuf__ float *qk0, __ubuf__ float *qk1, uint32_t qkVLStride,
                                                        __ubuf__ float *weight0, __ubuf__ float *weight1,
                                                        __ubuf__ float *weightTemp, float kScaleValue, float qScaleValue,
@@ -1296,30 +1223,25 @@ __simd_vf__ void MulWeightAndReduceSumOptionalScale2VF(__ubuf__ ScoreT *out0, __
         Reg::Muls(regSum1[1], regSum1[1], kScaleValue, maskAllB32);
     }
 
-    if constexpr (std::is_same_v<ScoreT, uint32_t>) {
-        StoreFp32RankKeys(out0, regSum0[0], regSum0[1], maskAllB32);
-        StoreFp32RankKeys(out1, regSum1[0], regSum1[1], maskAllB32);
-    } else {
-        // Convert to bfloat16 and store output channel
-        Reg::RegTensor<bfloat16_t> regSumBF16[2];
-        Reg::RegTensor<uint16_t> regOut[2];
-        Reg::DeInterleave(regSum0[0], regSum0[1], regSum0[0], regSum0[1]);
-        Reg::DeInterleave(regSum1[0], regSum1[1], regSum1[0], regSum1[1]);
-        Reg::Cast<bfloat16_t, float, castTraitF32ToF16_ODD>(regSumBF16[0], regSum0[1], maskAllB32);
-        Reg::Cast<bfloat16_t, float, castTraitF32ToF16_ODD>(regSumBF16[1], regSum1[1], maskAllB32);
-        Reg::Cast<bfloat16_t, float, castTraitF32ToF16_EVEN>(regSumBF16[0], regSum0[0], maskAllB32);
-        Reg::Cast<bfloat16_t, float, castTraitF32ToF16_EVEN>(regSumBF16[1], regSum1[0], maskAllB32);
+    // Convert to bfloat16 and store output channel
+    Reg::RegTensor<bfloat16_t> regSumBF16[2];
+    Reg::RegTensor<uint16_t> regOut[2];
+    Reg::DeInterleave(regSum0[0], regSum0[1], regSum0[0], regSum0[1]);
+    Reg::DeInterleave(regSum1[0], regSum1[1], regSum1[0], regSum1[1]);
+    Reg::Cast<bfloat16_t, float, castTraitF32ToF16_ODD>(regSumBF16[0], regSum0[1], maskAllB32);
+    Reg::Cast<bfloat16_t, float, castTraitF32ToF16_ODD>(regSumBF16[1], regSum1[1], maskAllB32);
+    Reg::Cast<bfloat16_t, float, castTraitF32ToF16_EVEN>(regSumBF16[0], regSum0[0], maskAllB32);
+    Reg::Cast<bfloat16_t, float, castTraitF32ToF16_EVEN>(regSumBF16[1], regSum1[0], maskAllB32);
 
-        liV2Vector1::FloatX2ToSortableKey<bfloat16_t>(regOut[0], regOut[1], regSumBF16[0], regSumBF16[1], bf16Ctx,
-                                                      maskAllB16);
-        Reg::StoreAlign<uint16_t, Reg::StoreDist::DIST_NORM>(out0, regOut[0], maskAllB16);
-        Reg::StoreAlign<uint16_t, Reg::StoreDist::DIST_NORM>(out1, regOut[1], maskAllB16);
-    }
+    liV2Vector1::FloatX2ToSortableKey<bfloat16_t>(regOut[0], regOut[1], regSumBF16[0], regSumBF16[1], bf16Ctx,
+                                                  maskAllB16);
+    Reg::StoreAlign<uint16_t, Reg::StoreDist::DIST_NORM>(out0, regOut[0], maskAllB16);
+    Reg::StoreAlign<uint16_t, Reg::StoreDist::DIST_NORM>(out1, regOut[1], maskAllB16);
 }
 
-template <bool WITH_SCALE, typename ScoreT>
+template <bool WITH_SCALE>
 __aicore__ inline void MulWeightAndReduceSumOptionalScale2Impl(
-    const LocalTensor<ScoreT> &out_, // out    [2, S2Base]     [128   ]
+    const LocalTensor<uint16_t> &out_, // out    [2, S2Base]     [128   ]
     uint32_t outStride,
     const LocalTensor<float> &qk_, // q*k^t  [2, G, S2Base]  [64 128]
     uint32_t qkVLStride, uint32_t qkStride,
@@ -1332,11 +1254,11 @@ __aicore__ inline void MulWeightAndReduceSumOptionalScale2Impl(
     __ubuf__ float *weight0 = (__ubuf__ float *)weight_.GetPhyAddr();
     __ubuf__ float *weightTemp = (__ubuf__ float *)weightTemp_.GetPhyAddr();
     __ubuf__ float *qk0 = (__ubuf__ float *)qk_.GetPhyAddr();
-    __ubuf__ ScoreT *out0 = (__ubuf__ ScoreT *)out_.GetPhyAddr();
+    __ubuf__ uint16_t *out0 = (__ubuf__ uint16_t *)out_.GetPhyAddr();
 
     __ubuf__ float *weight1 = weight0 + weightStride;
     __ubuf__ float *qk1 = qk0 + qkStride;
-    __ubuf__ ScoreT *out1 = out0 + outStride;
+    __ubuf__ uint16_t *out1 = out0 + outStride;
 
     MulWeightAndReduceSumOptionalScale2VF<WITH_SCALE>(out0, out1, qk0, qk1, qkVLStride, weight0, weight1, weightTemp,
                                                       kScaleValue, qScaleValue, (uint16_t)gSize);
@@ -1357,8 +1279,7 @@ __aicore__ inline void MulWeightAndReduceSumPerTensor2(
                                                   weightTemp_, kScaleValue, qScaleValue, gSize);
 }
 
-template <typename ScoreT>
-__aicore__ inline void MulWeightAndReduceSumMX2(const LocalTensor<ScoreT> &out_, // out    [2, S2Base]     [128   ]
+__aicore__ inline void MulWeightAndReduceSumMX2(const LocalTensor<uint16_t> &out_, // out    [2, S2Base]     [128   ]
                                                 uint32_t outStride,
                                                 const LocalTensor<float> &qk_, // q*k^t  [2, G, S2Base]  [64 128]
                                                 uint32_t qkVLStride, uint32_t qkStride,
@@ -1502,14 +1423,7 @@ __aicore__ inline void BatchMulWeightAndReduceSumMX(const LocalTensor<SCORE_T> &
     if (batch != 2 && batch != 1) {
         return;
     }
-    if constexpr (std::is_same_v<SCORE_T, uint32_t>) {
-        // Use the same head reduction for a row regardless of how many
-        // query rows the vector core receives in this tile.
-        MulWeightAndReduceSumMX(out_, qk_, qkVLStride, weight_, gSize);
-        if (batch == 2) {
-            MulWeightAndReduceSumMX(out_[outStride], qk_[qkStride], qkVLStride, weight_[weightStride], gSize);
-        }
-    } else if (batch == 2) {
+    if (batch == 2) {
         MulWeightAndReduceSumMX2(out_, outStride, qk_, qkVLStride, qkStride, weight_, weightStride, weightTemp_, gSize);
     } else {
         MulWeightAndReduceSumMX(out_, qk_, qkVLStride, weight_, gSize);

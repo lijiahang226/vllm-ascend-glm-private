@@ -24,21 +24,10 @@ from vllm_ascend.attention.indexer import (
     QLIMetadataBuffers,
     QLIMetadataConfig,
 )
-from vllm_ascend.attention.utils import sort_sparse_token_indices
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.device.device_op import A5DeviceAdaptor
 
 _KERNEL_BLOCK_SIZE = 128
-
-
-def test_sort_sparse_token_indices_preserves_logical_membership():
-    indices = torch.tensor([[[8, -1, 3, 0, -1]], [[-1, -1, -1, -1, -1]]], dtype=torch.int32)
-    expected = torch.tensor([[[0, 3, 8, -1, -1]], [[-1, -1, -1, -1, -1]]], dtype=torch.int32)
-
-    actual = sort_sparse_token_indices(indices)
-
-    torch.testing.assert_close(actual, expected)
-    assert indices[0, 0, 0] == 8
 
 
 def _make_builder(

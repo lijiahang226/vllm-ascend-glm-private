@@ -66,7 +66,6 @@ from vllm_ascend.attention.utils import (
     get_tq_fused_slot_bytes,
     get_tq_packed_bytes,
     has_requests_to_run_as_prefill,
-    is_glm_loop_sfa,
     maybe_save_kv_layer_to_connector,
     notify_kv_cache_written,
     sfa_uses_model_rope,
@@ -109,6 +108,7 @@ from vllm_ascend.utils import (
     enable_pcp_o_proj_weight_sharding,
     enable_sfa_dcp_replicated_indexer,
     enable_sp,
+    is_internal_npu_format,
     is_mtp_layer,
     is_rl_weight_update_enabled,
     maybe_trans_nz,
@@ -938,7 +938,6 @@ class AscendSFAImpl(MLAAttentionImpl):
     supports_pcp: ClassVar[bool] = True
     o_proj_full_pools: ClassVar[dict[Any, torch.Tensor]] = {}
     o_proj_weight_switch_pool_key = "sfa_pcp_o_proj"
-    force_native_preprocess: bool = False
     has_kv_reuse_cache: bool = False
     kv_reuse_prolog_weight_uk: torch.Tensor | None = None
     position_rope: tuple[torch.Tensor, torch.Tensor] | None = None
@@ -1016,7 +1015,6 @@ class AscendSFAImpl(MLAAttentionImpl):
         self.layer_name = kwargs.get("layer_name")
         hf_config = self.vllm_config.model_config.hf_config
         hf_text_config = getattr(self.vllm_config.model_config, "hf_text_config", None)
-        self.force_native_preprocess = is_glm_loop_sfa(hf_text_config)
         self.is_kimi_k31 = hf_config.model_type == "kimi_k31" or getattr(type(hf_config), "is_kimi_k31", False)
         self._decode_o_proj_out = (
             self.is_kimi_k31
@@ -1156,16 +1154,41 @@ class AscendSFAImpl(MLAAttentionImpl):
         # sfa does not need to update graph params
         pass
 
-    def process_weights_after_loading(self, act_dtype: torch.dtype):
-        # kv_b_proj is absorbed into W_UK/W_UV below and then disposed, so it never runs a
-        # matmul. What matters is that whichever quant method owns it left a dense weight
-        # behind; a quantized one would have replaced it with a layout we cannot split.
-        assert self.kv_b_proj.weight.dtype == act_dtype, (
-            f"SFA absorbs kv_b_proj and needs it dense in {act_dtype}, "
-            f"got {self.kv_b_proj.weight.dtype} from {type(self.kv_b_proj.quant_method).__name__}"
+    def _kv_b_proj_for_absorption(self, act_dtype: torch.dtype) -> torch.Tensor:
+        projection = self.kv_b_proj
+        weight = projection.weight.data
+        if weight.dtype == act_dtype:
+            return torch_npu.npu_format_cast(weight, ACL_FORMAT_FRACTAL_ND).T
+
+        scheme = self._get_layer_quant_method(projection)
+        assert (
+            type(scheme) is AscendW8A8MXFP8DynamicLinearMethod
+            and weight.dtype == torch.float8_e4m3fn
+            and projection._mxfp8_transformed
+            and not projection._mxfp8_gmm_nz_layout
+        ), (
+            f"SFA cannot absorb kv_b_proj in {weight.dtype} "
+            f"from {type(scheme).__name__}"
         )
-        # NOTE: Weight will be reshaped next, we need to revert and transpose it.
-        kv_b_proj_weight = torch_npu.npu_format_cast(self.kv_b_proj.weight.data, ACL_FORMAT_FRACTAL_ND).T
+        in_features, out_features = weight.shape
+        group_size = scheme.group_size
+        assert in_features == self.kv_lora_rank and in_features % group_size == 0
+        group_count = in_features // group_size
+        scales = projection.weight_scale.data
+        assert scales.dtype == torch.uint8 and scales.shape == (cdiv(group_count, 2), out_features, 2)
+
+        # The linear method packed the weight as [in, out] and paired the input-group scales.
+        if is_internal_npu_format(weight):
+            weight = torch_npu.npu_format_cast(weight, ACL_FORMAT_FRACTAL_ND, customize_dtype=weight.dtype)
+        packed_scales = scales.cpu().transpose(0, 1).reshape(out_features, -1)
+        decoded_scales = packed_scales[:, :group_count].contiguous().view(torch.float8_e8m0fnu).float()
+        # Materialize one projection in FP32 on CPU, leaving the loaded parameters intact for reload.
+        values = weight.cpu().T.float().reshape(out_features, group_count, group_size)
+        dense = values.mul_(decoded_scales.unsqueeze(-1)).flatten(1).to(act_dtype)
+        return dense.T.contiguous().to(weight.device)
+
+    def process_weights_after_loading(self, act_dtype: torch.dtype):
+        kv_b_proj_weight = self._kv_b_proj_for_absorption(act_dtype)
         assert kv_b_proj_weight.shape == (
             self.kv_lora_rank,
             self.local_num_heads * (self.qk_nope_head_dim + self.v_head_dim),
@@ -1198,6 +1221,8 @@ class AscendSFAImpl(MLAAttentionImpl):
             dispose_layer(self.kv_b_proj)
         self.preprocess_type = self._resolve_preprocess_type(act_dtype)
 
+        if self.has_kv_reuse_cache and self.preprocess_type == PreprocessType.PROLOG_V3:
+            self.kv_reuse_prolog_weight_uk = self.W_UK_T
         if self.preprocess_type == PreprocessType.NATIVE:
             if self.has_kv_reuse_cache:
                 self._prepare_kv_reuse_prolog()
@@ -1279,10 +1304,10 @@ class AscendSFAImpl(MLAAttentionImpl):
 
     def _fused_preprocess_type(self) -> PreprocessType | None:
         """Return the enabled fused preprocess type, or None if it cannot run."""
-        if self.force_native_preprocess:
-            return None
         quant_method = self._get_layer_quant_method(self.fused_qkv_a_proj)
         qt = type(quant_method) if quant_method is not None else None
+        if getattr(quant_method, "use_mxfp8", False):
+            qt = type(quant_method.mxfp8_method)
 
         # PROLOG_V3 takes precedence over MLAPO and is the default fused
         # preprocessing for quantized SFA layers in every deployment (plain
@@ -1316,6 +1341,9 @@ class AscendSFAImpl(MLAAttentionImpl):
             self._nope_native_indexer_query = (
                 self.qk_rope_head_dim == 0 and self.has_indexer and not hasattr(self.indexer.wq_b, "weight_scale")
             )
+            if getattr(self._get_layer_quant_method(self.fused_qkv_a_proj), "use_mxfp8", False):
+                self._prepare_kv_reuse_prolog()
+                return self.kv_reuse_prolog_weight_uk is not None
             self._process_weights_for_fused_prolog_v3()
         else:
             self._process_weights_for_fused_mlapo(act_dtype)

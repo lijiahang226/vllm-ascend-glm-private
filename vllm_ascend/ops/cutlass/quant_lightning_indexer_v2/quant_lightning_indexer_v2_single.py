@@ -345,9 +345,10 @@ def clear_qli_v2_single_caches() -> None:
 
 
 def supports_quant_lightning_indexer_v2_external() -> bool:
-    return all(
-        callable(getattr(tla.arch, name, None)) for name in ("set_ctrl", "mul_inplace_add", "clear_ar", "get_ar")
-    ) and hasattr(tla.params.PostMode, "POST_MODE_UPDATE_NBYTES")
+    return (
+        all(callable(getattr(tla.arch, name, None)) for name in ("set_ctrl", "mul_inplace_add", "clear_ar", "get_ar"))
+        and hasattr(tla.params.PostMode, "POST_MODE_UPDATE_NBYTES")
+    )
 
 
 def _check_external_inputs(q, k, topk):
@@ -382,7 +383,9 @@ def _prepare_external_backend(
     pages = (max(keys) + 127) // 128
     table = block_table[: len(queries)] if block_table is not None else None
     if table is None or tuple(table.shape) != (len(queries), pages):
-        raise ValueError("external backend requires contiguous block_table[B,ceil(max_k/128)]")
+        raise ValueError(
+            "external backend requires contiguous block_table[B,ceil(max_k/128)]"
+        )
     width = int(q.shape[-1])
     if width != 128:
         raise ValueError("external backend currently requires MXFP8 width 128")
@@ -406,7 +409,11 @@ class _PreparedExternal:
         self._stream = stream
         self._prepared = prepared
         self._indices = prepared.indices.unsqueeze(1)
-        self._values = prepared.values.unsqueeze(1) if return_value else prepared.values.reshape(-1)[:0]
+        self._values = (
+            prepared.values.unsqueeze(1)
+            if return_value
+            else prepared.values.reshape(-1)[:0]
+        )
 
     @property
     def indices(self):
@@ -452,14 +459,8 @@ def prepare_quant_lightning_indexer_v2_external(
         raise ValueError("prepare external QLI on the current NPU device")
     stream = torch.npu.current_stream(q.device).npu_stream
     prepared = _prepare_external_backend(
-        q,
-        k,
-        w,
-        descale_q,
-        descale_k,
-        block_table,
-        query_lengths=query_lengths,
-        key_lengths=key_lengths,
+        q, k, w, descale_q, descale_k, block_table,
+        query_lengths=query_lengths, key_lengths=key_lengths,
     )
     return _PreparedExternal(prepared, return_value=return_value, device=q.device, stream=stream)
 
@@ -507,14 +508,8 @@ def quant_lightning_indexer_v2_external(
         return indices.unsqueeze(1), values.unsqueeze(1) if return_value else values.reshape(-1)[:0]
     # vLLM creates fresh Q and weights on every layer. Keep its eager workspace per call.
     prepared = _prepare_external_backend(
-        q,
-        k,
-        w,
-        descale_q,
-        descale_k,
-        block_table,
-        query_lengths=query_lengths,
-        key_lengths=key_lengths,
+        q, k, w, descale_q, descale_k, block_table,
+        query_lengths=query_lengths, key_lengths=key_lengths,
     )
     indices, values = prepared()
     return indices.unsqueeze(1), values.unsqueeze(1) if return_value else values.reshape(-1)[:0]

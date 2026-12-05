@@ -347,7 +347,8 @@ def try_catlass_qli(
 
             if supports_quant_lightning_indexer_v2_external():
                 logger.info_once(
-                    "CATLASS QLI entering quant_lightning_indexer_v2_external (batch=%d, max_q=%d, max_k=%d)",
+                    "CATLASS QLI entering quant_lightning_indexer_v2_external "
+                    "(batch=%d, max_q=%d, max_k=%d)",
                     batch,
                     max(query_lengths),
                     max(key_lengths),
@@ -365,7 +366,9 @@ def try_catlass_qli(
                     return_value=False,
                 )
                 return indices.contiguous()
-            logger.warning_once("CATLASS external QLI is unavailable with the loaded DSL runtime")
+            logger.warning_once(
+                "CATLASS external QLI is unavailable with the loaded DSL runtime"
+            )
     if (
         not allow_device_fallback
         or query_start_loc is None

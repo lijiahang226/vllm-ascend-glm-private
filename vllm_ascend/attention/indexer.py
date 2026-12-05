@@ -1747,7 +1747,9 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
             **kwargs,
         )
 
-    def build_for_cudagraph_capture(self, common_attn_metadata: CommonAttentionMetadata) -> AscendSFAIndexerMetadata:
+    def build_for_cudagraph_capture(
+        self, common_attn_metadata: CommonAttentionMetadata
+    ) -> AscendSFAIndexerMetadata:
         # MRv2 calls this hook for both the warmup and the recording forward.
         metadata = super().build_for_cudagraph_capture(common_attn_metadata)
         batch = common_attn_metadata.num_reqs

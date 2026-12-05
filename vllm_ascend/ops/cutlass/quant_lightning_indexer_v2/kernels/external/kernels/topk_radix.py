@@ -5,8 +5,8 @@ from __future__ import annotations
 import catlass.tla as tla
 
 # ---- TopK 常量（全部与 max_k 无关） ---------------------------------------
-CHUNK = 128  # 一次向量处理的元素数
-N_BINS = 256  # 8-bit 直方图 bin 数
+CHUNK = 128          # 一次向量处理的元素数
+N_BINS = 256         # 8-bit 直方图 bin 数
 SIMT_THREADS = 256
 MAX_SHARE = 8
 
@@ -43,7 +43,9 @@ def _load_score_block(load_t, scores_row, key_block, max_k, block_elems=BLOCK_EL
 @tla.jit
 def _score_key(bits):
     sign = tla.full(-32768, tla.Int16).bitcast(tla.UInt16)
-    return tla.where(tla.cmp(bits, sign, "ge"), tla.bitwise_not(bits), tla.bitwise_xor(bits, sign))
+    return tla.where(
+        tla.cmp(bits, sign, "ge"), tla.bitwise_not(bits), tla.bitwise_xor(bits, sign)
+    )
 
 
 @tla.jit
@@ -89,7 +91,9 @@ def _accumulate_cdf(load_t, hist_t, vis, base, high_bin, digit, complete):
                 cdf0 = tla.histograms(high, cdf0, params0, mask=valid)
                 cdf1 = tla.histograms(high, cdf1, params1, mask=valid)
             else:
-                low = tla.where(half, tla.pack(key0, part=tla.RegPart.LOW), tla.pack(key1, part=tla.RegPart.HIGH))
+                low = tla.where(
+                    half, tla.pack(key0, part=tla.RegPart.LOW), tla.pack(key1, part=tla.RegPart.HIGH)
+                )
                 hit = tla.bitwise_and(valid, tla.cmp(high, match_high, "eq"))
                 cdf0 = tla.histograms(low, cdf0, params0, mask=hit)
                 cdf1 = tla.histograms(low, cdf1, params1, mask=hit)
@@ -100,17 +104,7 @@ def _accumulate_cdf(load_t, hist_t, vis, base, high_bin, digit, complete):
 
 @tla.jit
 def _radix_cdf(
-    load_t,
-    hist_t,
-    cdf_t,
-    scores_row,
-    first,
-    last,
-    vis,
-    high_bin,
-    digit,
-    max_k,
-    cached=False,
+    load_t, hist_t, cdf_t, scores_row, first, last, vis, high_bin, digit, max_k, cached=False,
 ):
     with tla.vec.func(mode="simt", thread_block_dim=SIMT_THREADS):
         tid_zero, _, _ = tla.arch.thread_idx()
@@ -142,6 +136,7 @@ def _radix_cdf(
             tid_add, _, _ = tla.arch.thread_idx()
             cdf_t[tid_add] = cdf_t[tid_add] + hist_t[tid_add].to(tla.Int32)
         tla.pipe_barrier(tla.pipes.ALL)
+
 
 
 @tla.jit
@@ -225,22 +220,9 @@ def _pack_matching_lanes(load_t, packed_lanes, base, vis, threshold, complete, c
 
 @tla.jit
 def _emit_block(
-    load_t,
-    gt_lane_t,
-    eq_lane_t,
-    idx_t,
-    val_t,
-    eq_idx_t,
-    base,
-    vis,
-    offset,
-    threshold,
-    quota,
-    used_gt,
-    used_eq,
-    complete,
-    source_idx,
-    compact,
+    load_t, gt_lane_t, eq_lane_t, idx_t, val_t, eq_idx_t,
+    base, vis, offset, threshold, quota, used_gt, used_eq,
+    complete, source_idx, compact,
 ):
     ng = _pack_matching_lanes(load_t, gt_lane_t, base, vis, threshold, complete, "gt")
     ne = _pack_matching_lanes(load_t, eq_lane_t, base, vis, threshold, complete, "eq")
@@ -273,7 +255,9 @@ def _emit_block(
 def _write_topk(out_idx, out_val, idx_t, val_t, row, topk):
     layout_topk = tla.make_layout(tla.make_shape(topk), tla.make_stride(1))
     tla.copy(tla.make_tensor(out_idx.ptr + row * topk, layout_topk), idx_t)
-    tla.copy(tla.make_tensor(tla.recast_ptr(out_val.ptr, dtype=tla.Int16) + row * topk, layout_topk), val_t)
+    tla.copy(tla.make_tensor(
+        tla.recast_ptr(out_val.ptr, dtype=tla.Int16) + row * topk, layout_topk
+    ), val_t)
     tla.pipe_barrier(tla.pipes.ALL)
 
 
@@ -451,7 +435,9 @@ def _filter_score_block(load_t, packed_lanes, width, raw_cutoff, complete, posit
             post_mode=tla.params.PostMode.POST_MODE_UPDATE_NBYTES,
         )
         for ch in tla.range(0, FILTER_CHUNKS, 1):
-            bits = tla.tile_view(load_t, tla.make_shape(CHUNK), tla.make_coord(ch)).load().bitcast(tla.Int16)
+            bits = tla.tile_view(
+                load_t, tla.make_shape(CHUNK), tla.make_coord(ch)
+            ).load().bitcast(tla.Int16)
             if tla.const_expr(positive):
                 keep = tla.cmp(bits, target, "ge")
             else:
@@ -465,7 +451,8 @@ def _filter_score_block(load_t, packed_lanes, width, raw_cutoff, complete, posit
                 valid, _ = tla.update_mask(n_valid, tla.Int16)
                 keep = tla.bitwise_and(keep, valid)
             packed_lanes.store(
-                tla.squeeze(lane + tla.full((ch * CHUNK).to(tla.Int16), tla.Int16), keep, record_nbytes=True),
+                tla.squeeze(lane + tla.full((ch * CHUNK).to(tla.Int16), tla.Int16),
+                            keep, record_nbytes=True),
                 append,
             )
     tla.pipe_barrier(tla.pipes.ALL)
@@ -474,17 +461,8 @@ def _filter_score_block(load_t, packed_lanes, width, raw_cutoff, complete, posit
 
 @tla.jit
 def _filter_scores(
-    scores_row,
-    load_t,
-    packed_lanes,
-    compact_scores,
-    compact_idx,
-    first,
-    last,
-    vis,
-    offset,
-    pivot,
-    max_k,
+    scores_row, load_t, packed_lanes, compact_scores, compact_idx,
+    first, last, vis, offset, pivot, max_k,
 ):
     src_bits = tla.make_tensor(
         tla.recast_ptr(load_t.ptr, dtype=tla.Int16),
@@ -545,16 +523,14 @@ def _filter_is_exact(filled, active, shard, share, cand_ptr, topk, count_t):
                 if tid_count < 8:
                     count_t[tid_count] = filled
             tla.pipe_barrier(tla.pipes.ALL)
-            tla.copy(
-                tla.make_tensor(filter_count_ptr + shard * stride, count_layout),
-                tla.make_tensor(count_t.ptr, count_layout),
-            )
+            tla.copy(tla.make_tensor(filter_count_ptr + shard * stride, count_layout),
+                     tla.make_tensor(count_t.ptr, count_layout))
         tla.sync_all_aiv()
         # Spare blocks in the launch read row 0's result and still join every
         # subsequent barrier. The row owners never read these counts again.
-        counts = tla.make_tensor(
-            filter_count_ptr, tla.make_layout(tla.make_shape((MAX_SHARE - 1) * stride + 8), tla.make_stride(1))
-        )
+        counts = tla.make_tensor(filter_count_ptr, tla.make_layout(
+            tla.make_shape((MAX_SHARE - 1) * stride + 8), tla.make_stride(1)
+        ))
         with tla.vec.func(mode="simt", thread_block_dim=SIMT_THREADS):
             tid_check, _, _ = tla.arch.thread_idx()
             if tid_check == 0:
@@ -587,13 +563,13 @@ def _compact_cdf(compact_scores, hist_t, cdf_t, filled, high_bin, digit):
 
 @tla.kernel
 def qli_topk(
-    scores: tla.Tensor,  # bf16 [rows, max_k], max_k is page-aligned
-    visible: tla.Tensor,  # i32 [rows], valid prefix length
-    offsets: tla.Tensor,  # i32 [rows], logical index of the first score
-    rpart: tla.Tensor,  # i32 [rows, 2 * MAX_SHARE * N_BINS]
+    scores: tla.Tensor,     # bf16 [rows, max_k], max_k is page-aligned
+    visible: tla.Tensor,    # i32 [rows], valid prefix length
+    offsets: tla.Tensor,    # i32 [rows], logical index of the first score
+    rpart: tla.Tensor,      # i32 [rows, 2 * MAX_SHARE * N_BINS]
     candidates: tla.Tensor,  # i32 [rows, MAX_SHARE * (3 * topk + 8)] for split rows
-    out_idx: tla.Tensor,  # i32 [rows, topk]
-    out_val: tla.Tensor,  # bf16 [rows, topk]
+    out_idx: tla.Tensor,    # i32 [rows, topk]
+    out_val: tla.Tensor,    # bf16 [rows, topk]
     rows: tla.Constexpr[int],
     max_k: tla.Constexpr[int],
     topk: tla.Constexpr[int],
@@ -621,7 +597,9 @@ def qli_topk(
     cache_row = rows >= 64 and topk < max_k <= 32768
     cache_size = ((max_k + BLOCK_ELEMS - 1) // BLOCK_ELEMS * BLOCK_ELEMS) if cache_row else 1
     cache_ptr = tla.allocate(cache_size, tla.BFloat16, tla.AddressSpace.ub, 256)
-    use_candidate_filter = enable_candidate_filter and not cache_row and max_k >= filter_threshold and topk == 2048
+    use_candidate_filter = (
+        enable_candidate_filter and not cache_row and max_k >= filter_threshold and topk == 2048
+    )
     filter_size = FILTER_ELEMS if use_candidate_filter else 1
     filter_layout = tla.make_layout(tla.make_shape(filter_size), tla.make_stride(1))
     # The prefilter and output emission run in separate phases. Reuse UB
@@ -634,8 +612,12 @@ def qli_topk(
     eq_lane_t = tla.make_tensor(scratch + BLOCK_ELEMS, layout_block)
     compact_size = FILTER_CAPACITY if use_candidate_filter else 1
     compact_layout = tla.make_layout(tla.make_shape(compact_size), tla.make_stride(1))
-    compact_scores = tla.make_tensor(tla.allocate(compact_size, tla.BFloat16, tla.AddressSpace.ub, 256), compact_layout)
-    compact_idx = tla.make_tensor(tla.allocate(compact_size, tla.Int32, tla.AddressSpace.ub, 256), compact_layout)
+    compact_scores = tla.make_tensor(
+        tla.allocate(compact_size, tla.BFloat16, tla.AddressSpace.ub, 256), compact_layout
+    )
+    compact_idx = tla.make_tensor(
+        tla.allocate(compact_size, tla.Int32, tla.AddressSpace.ub, 256), compact_layout
+    )
 
     with tla.vector():
         blocks = tla.arch.block_num()
@@ -671,7 +653,9 @@ def qli_topk(
 
             scores_row = tla.make_tensor(scores.ptr + row.to(tla.Int64) * tla.Int64(max_k), layout_row)
             if max_k <= topk or (share == 1 and vis <= topk):
-                _write_visible_prefix(scores_row, out_idx, out_val, idx_t, val_t, row, vis, offset, max_k, topk)
+                _write_visible_prefix(
+                    scores_row, out_idx, out_val, idx_t, val_t, row, vis, offset, max_k, topk
+                )
             else:
                 part_ptr = rpart.ptr + row * 2 * MAX_SHARE * N_BINS
                 high_part = tla.make_tensor(part_ptr, layout_parts)
@@ -685,13 +669,7 @@ def qli_topk(
                         # A larger sample reduces full-scan fallback on long prefill rows.
                         if tla.const_expr(rows >= 4096 and max_k >= 524288):
                             cut = _sample_cutoff(
-                                scores_row,
-                                filter_load,
-                                hist_t,
-                                cdf_t,
-                                vis,
-                                topk,
-                                sample_blocks=2,
+                                scores_row, filter_load, hist_t, cdf_t, vis, topk, sample_blocks=2,
                             )
                         else:
                             cut = _sample_cutoff(scores_row, load_t, hist_t, cdf_t, vis, topk)
@@ -701,17 +679,8 @@ def qli_topk(
                         if not active:
                             filter_last = filter_first
                         filled = _filter_scores(
-                            scores_row,
-                            filter_load,
-                            filter_lanes,
-                            compact_scores,
-                            compact_idx,
-                            filter_first,
-                            filter_last,
-                            vis,
-                            offset,
-                            cut,
-                            max_k,
+                            scores_row, filter_load, filter_lanes, compact_scores, compact_idx,
+                            filter_first, filter_last, vis, offset, cut, max_k,
                         )
                     # Both branches feed the same collective at each digit.
                     # This lets different rows fall back independently.
@@ -733,17 +702,7 @@ def qli_topk(
                         _compact_cdf(compact_scores, hist_t, cdf_t, filled, high_bin, digit)
                     else:
                         _radix_cdf(
-                            load_t,
-                            hist_t,
-                            cdf_t,
-                            cache,
-                            first,
-                            last,
-                            vis,
-                            high_bin,
-                            digit,
-                            max_k,
-                            cache_row,
+                            load_t, hist_t, cdf_t, cache, first, last, vis, high_bin, digit, max_k, cache_row,
                         )
                     partial_digit = high_part if digit == 0 else low_part
                     _reduce_partials(cdf_t, partial_digit, active, shard, share)
@@ -755,24 +714,13 @@ def qli_topk(
 
                 if use_candidate_filter and use_filter != 0:
                     for cb in tla.range(0, (filled + BLOCK_ELEMS - 1) // BLOCK_ELEMS, 1):
-                        compact_block = tla.make_tensor(compact_scores.ptr + cb * BLOCK_ELEMS, layout_block)
+                        compact_block = tla.make_tensor(
+                            compact_scores.ptr + cb * BLOCK_ELEMS, layout_block
+                        )
                         used_gt, used_eq = _emit_block(
-                            compact_block,
-                            gt_lane_t,
-                            eq_lane_t,
-                            idx_t,
-                            val_t,
-                            eq_idx_t,
-                            cb * BLOCK_ELEMS,
-                            filled,
-                            offset,
-                            threshold,
-                            quota,
-                            used_gt,
-                            used_eq,
-                            False,
-                            compact_idx,
-                            True,
+                            compact_block, gt_lane_t, eq_lane_t, idx_t, val_t, eq_idx_t,
+                            cb * BLOCK_ELEMS, filled, offset, threshold, quota, used_gt, used_eq,
+                            False, compact_idx, True,
                         )
                 else:
                     for emit_block in tla.range(first, last, 1):
@@ -783,41 +731,13 @@ def qli_topk(
                             emit_load = load_t
                         if (emit_block + 1) * BLOCK_ELEMS <= vis:
                             used_gt, used_eq = _emit_block(
-                                emit_load,
-                                gt_lane_t,
-                                eq_lane_t,
-                                idx_t,
-                                val_t,
-                                eq_idx_t,
-                                emit_block * BLOCK_ELEMS,
-                                vis,
-                                offset,
-                                threshold,
-                                quota,
-                                used_gt,
-                                used_eq,
-                                True,
-                                idx_t,
-                                False,
+                                emit_load, gt_lane_t, eq_lane_t, idx_t, val_t, eq_idx_t,
+                                emit_block * BLOCK_ELEMS, vis, offset, threshold, quota, used_gt, used_eq, True, idx_t, False,
                             )
                         else:
                             used_gt, used_eq = _emit_block(
-                                emit_load,
-                                gt_lane_t,
-                                eq_lane_t,
-                                idx_t,
-                                val_t,
-                                eq_idx_t,
-                                emit_block * BLOCK_ELEMS,
-                                vis,
-                                offset,
-                                threshold,
-                                quota,
-                                used_gt,
-                                used_eq,
-                                False,
-                                idx_t,
-                                False,
+                                emit_load, gt_lane_t, eq_lane_t, idx_t, val_t, eq_idx_t,
+                                emit_block * BLOCK_ELEMS, vis, offset, threshold, quota, used_gt, used_eq, False, idx_t, False,
                             )
 
                 if share > 1:
@@ -836,18 +756,21 @@ def qli_topk(
                                 cdf_t[tid_count] = count
                         tla.pipe_barrier(tla.pipes.ALL)
                         layout_count = tla.make_layout(tla.make_shape(8), tla.make_stride(1))
-                        tla.copy(tla.make_tensor(slot_ptr, layout_count), tla.make_tensor(cdf_t.ptr, layout_count))
+                        tla.copy(tla.make_tensor(slot_ptr, layout_count),
+                                 tla.make_tensor(cdf_t.ptr, layout_count))
                         tla.copy(tla.make_tensor(slot_ptr + 8, layout_topk), idx_t)
-                        tla.copy(
-                            tla.make_tensor(tla.recast_ptr(slot_ptr + 8 + topk, dtype=tla.Int16), layout_topk), val_t
-                        )
+                        tla.copy(tla.make_tensor(
+                            tla.recast_ptr(slot_ptr + 8 + topk, dtype=tla.Int16), layout_topk
+                        ), val_t)
                         tla.copy(tla.make_tensor(slot_ptr + 8 + 2 * topk, layout_topk), eq_idx_t)
                     tla.sync_all_aiv()
                     if active and shard == 0:
-                        work = tla.make_tensor(
-                            cand_ptr, tla.make_layout(tla.make_shape(MAX_SHARE * stride), tla.make_stride(1))
+                        work = tla.make_tensor(cand_ptr, tla.make_layout(
+                            tla.make_shape(MAX_SHARE * stride), tla.make_stride(1)
+                        ))
+                        _merge_candidates(
+                            work, idx_t, val_t, cdf_t, share, quota, threshold, want, topk
                         )
-                        _merge_candidates(work, idx_t, val_t, cdf_t, share, quota, threshold, want, topk)
                         _write_topk(out_idx, out_val, idx_t, val_t, row, topk)
                 else:
                     with tla.vec.func(mode="simt", thread_block_dim=SIMT_THREADS):

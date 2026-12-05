@@ -52,7 +52,6 @@ public:
     using SCORE_T = typename QLIV2T::scoreType;
     using WEIGHT_T = typename QLIV2T::weightType;
     static constexpr bool IS_MX = QLIV2T::isMx;
-    static constexpr bool FP32_RANK = std::is_same_v<SCORE_T, uint32_t>;
     static constexpr bool IS_MXFP4 = QLIV2T::isMxFp4;
     using SCALE_T = typename QLIV2T::scaleType;
     static constexpr bool IS_WEIGHT_FP16 = QLIV2T::isWeightFP16;
@@ -250,10 +249,9 @@ __aicore__ inline void QLIV2Vector<QLIV2T>::InitLDBuffers(TPipe *pipe,
     constexpr uint32_t OUTPUT_PAD_BYTES = 64 * (sizeof(uint32_t) + sizeof(SCORE_T) + sizeof(bfloat16_t));
     const uint32_t fixedBytes = TOPK_FIXED_BYTES + OUTPUT_PAD_BYTES;
 
-    const uint32_t reserved = FP32_RANK ?
-        26 * topkCountAlign256_ + (5 * 256 + 128) * sizeof(uint32_t) + OUTPUT_PAD_BYTES :
-        20 * topkCountAlign256_ + fixedBytes;
-    const uint32_t availForTrunk = LD_UB_TARGET_BYTES > reserved ? LD_UB_TARGET_BYTES - reserved : 0;
+    uint32_t availForTrunk = (LD_UB_TARGET_BYTES > 20 * topkCountAlign256_ + fixedBytes) ?
+                                 (LD_UB_TARGET_BYTES - 20 * topkCountAlign256_ - fixedBytes) :
+                                 0;
     trunkLenLd_ = availForTrunk / 8;
     // trunkLenLd_向下对齐到256，确保LD阶段UB不超限且满足topk直方图对齐要求
     trunkLenLd_ = (trunkLenLd_ / 256) * 256;
@@ -307,9 +305,6 @@ __aicore__ inline void QLIV2Vector<QLIV2T>::InitParams(const struct QLIV2Common:
                 constInfo.sparseCount <= TOPK_5K ? TRUNK_LEN_4K :
                 constInfo.sparseCount <= TOPK_6K ? TRUNK_LEN_2K :
                                                    TRUNK_LEN_12K;
-    if constexpr (FP32_RANK) {
-        trunkLen_ = TRUNK_LEN_8K;
-    }
     // 尾迭代合并: 按该核最大可能行宽对齐 trunkLen, 避免最后一段只剩极小尾巴时
     // 仍走完整 trunk 的 DataCopy+事件对+TopK 开销 (如 L=33792/topk=2048 时 16K*2+1024
     // 变成 17K*2, 调用数不变但末段不再只有 1/16 的数据)。
@@ -583,9 +578,8 @@ __aicore__ inline void QLIV2Vector<QLIV2T>::ProcessVec1(const QLIV2Common::RunIn
     CrossCoreWaitFlag<QLIV2Common::ConstInfo::QLIV2_SYNC_MODE4, PIPE_V>(
         QLIV2Common::ConstInfo::CROSS_CV_EVENT + info.loop % 2); // V核等C核计算完mm1，mm1Res已搬运到UB
 
-    const uint32_t scoreStride = FP32_RANK ? s2BaseSize_ : UB_BANK_DEPTH_STRIDE / sizeof(SCORE_T);
-    const uint32_t scoreBank = FP32_RANK ? CeilDiv(s1BaseSize_, 2) * s2BaseSize_ : UB_BANK_STRIDE / sizeof(SCORE_T);
-    auto outBase = vec1OutUB_[pingpong * scoreBank];
+    static_assert(std::is_same_v<SCORE_T, uint16_t>);
+    auto outBase = vec1OutUB_[pingpong * (UB_BANK_STRIDE / sizeof(SCORE_T))];
     auto weightBase = weightUB_[qScalepingpong * (UB_BANK_STRIDE / sizeof(WEIGHT_T))];
     auto weightTempBase = weightTempUB_[qScalepingpong * (UB_BANK_STRIDE / sizeof(float))];
 
@@ -596,7 +590,7 @@ __aicore__ inline void QLIV2Vector<QLIV2T>::ProcessVec1(const QLIV2Common::RunIn
                                                  (uint32_t)(gSize_ * UB_BANK_DEPTH_STRIDE / sizeof(QK_T)), weightBase,
                                                  UB_BANK_DEPTH_STRIDE / sizeof(WEIGHT_T), gSize_, curAivS1ProcNum);
     } else if constexpr (IS_MX) {
-        vector1::BatchMulWeightAndReduceSumMX(outBase, scoreStride, qkBase, qkVLstride,
+        vector1::BatchMulWeightAndReduceSumMX(outBase, UB_BANK_DEPTH_STRIDE / sizeof(SCORE_T), qkBase, qkVLstride,
                                               (uint32_t)(gSize_ * UB_BANK_DEPTH_STRIDE / sizeof(QK_T)), weightBase,
                                               UB_BANK_DEPTH_STRIDE / sizeof(WEIGHT_T), weightTempBase, gSize_,
                                               curAivS1ProcNum);
@@ -645,7 +639,7 @@ __aicore__ inline void QLIV2Vector<QLIV2T>::ProcessVec1(const QLIV2Common::RunIn
     DataCopyExtParams copyOutParams;
     copyOutParams.blockCount = curAivS1ProcNum;
     copyOutParams.blockLen = s2BaseSize_ * sizeof(SCORE_T);
-    copyOutParams.srcStride = (scoreStride * sizeof(SCORE_T) - copyOutParams.blockLen) / 32;
+    copyOutParams.srcStride = (UB_BANK_DEPTH_STRIDE - copyOutParams.blockLen) / 32;
     copyOutParams.dstStride =
         (QLIV2Common::Align((uint64_t)constInfo_.kSeqSize, (uint64_t)s2BaseSize_) - s2BaseSize_) * sizeof(SCORE_T);
     DataCopyPad(scoreGm[vec1OutGmOffset], outBase, copyOutParams);

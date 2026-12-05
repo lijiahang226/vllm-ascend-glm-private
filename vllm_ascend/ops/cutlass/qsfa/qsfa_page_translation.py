@@ -2,18 +2,11 @@
 # Distributed under the CANN Open Software License Agreement Version 2.0.
 # See LICENSE in this directory.
 """Wide-page-table resolver. The short-attention kernel keeps its existing UB budget."""
-
 import catlass.tla as tla
 from .qsfa_launch import launch_args
 import torch
 from .mixed_quant_sparse_flash_mla_prefill import (
-    _signal_pipe,
-    _vector_layout,
-    _vector_tensor,
-    _vector_view,
-    _cube_cores,
-    NPU_ARCH,
-    VL,
+    _signal_pipe, _vector_layout, _vector_tensor, _vector_view, _cube_cores, NPU_ARCH, VL,
 )
 
 _cache = {}
@@ -47,19 +40,10 @@ def _translate_tile(logical, mapped, table, offset, count, visible, pages):
 
 
 @tla.kernel
-def qsfa_translate_paged_topk(
-    indices: tla.Tensor,
-    block_table: tla.Tensor,
-    cu: tla.Tensor,
-    lengths: tla.Tensor,
-    output: tla.Tensor,
-    rows: tla.Int32,
-    batch: tla.Int32,
-    q_span: tla.Int32,
-    width: tla.Int32,
-    pages: tla.Int32,
-    causal: tla.Constexpr[bool],
-):
+def qsfa_translate_paged_topk(indices: tla.Tensor, block_table: tla.Tensor, cu: tla.Tensor,
+                              lengths: tla.Tensor, output: tla.Tensor, rows: tla.Int32,
+                              batch: tla.Int32, q_span: tla.Int32, width: tla.Int32,
+                              pages: tla.Int32, causal: tla.Constexpr[bool]):
     logical = tla.allocate(TOPK, tla.Int32, tla.AddressSpace.ub, 256)
     mapped = tla.allocate(TOPK, tla.Int32, tla.AddressSpace.ub, 256)
     table = tla.allocate(SEG, tla.Int32, tla.AddressSpace.ub, 256)
@@ -102,6 +86,7 @@ def resolve(indices, table, cu, lengths, q_span, pages, causal):
     tensors = (indices, table, cu, lengths, out)
     scalars = tuple(map(tla.Int32, (rows, table.shape[0], q_span, table.shape[1], pages)))
     key = str(indices.device), causal
-    executor, args = launch_args(_cache, key, qsfa_translate_paged_topk, tensors, scalars, (causal,), NPU_ARCH)
+    executor, args = launch_args(_cache, key, qsfa_translate_paged_topk, tensors,
+                                 scalars, (causal,), NPU_ARCH)
     executor(*args, block_num=min(rows, _cube_cores(indices.device)))
     return out

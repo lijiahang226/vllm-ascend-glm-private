@@ -431,31 +431,18 @@ class LoopKVCache(AscendMLAAttention):
         )
         positions = metadata.seq_lens[request_ids] - query_lens[request_ids] + token_ids - query_start[request_ids]
         window = _cann_window_state(
-            q_latent,
-            q_rope,
-            self.kv_cache,
-            window_metadata.block_table,
-            metadata.cum_query_lens,
-            metadata.seq_lens,
-            positions,
-            sinks,
-            impl.scale,
+            q_latent, q_rope, self.kv_cache, window_metadata.block_table,
+            metadata.cum_query_lens, metadata.seq_lens, positions, sinks, impl.scale,
         )
         if window is None:
             return None
         main, maximum, mass = DeviceOperator.execute_sparse_flash_attention_process(
-            impl,
-            q_latent,
-            q_rope,
-            main_cache,
-            impl._get_indexcache_topk_indices(num_tokens),
-            metadata,
-            metadata.cum_query_lens,
-            metadata.seq_lens,
-            return_lse=True,
+            impl, q_latent, q_rope, main_cache, impl._get_indexcache_topk_indices(num_tokens),
+            metadata, metadata.cum_query_lens, metadata.seq_lens, return_lse=True,
         )
         main_lse = sfa_softmax_lse(maximum, mass).masked_fill(positions[:, None, None] < 0, -torch.inf)
         return merge_bank_attention(main, main_lse, window[0], window[1].unsqueeze(-1))
+
 
     def _use_fused_attention(self, metadata: AscendSFAMetadata, q_latent: torch.Tensor, q_rope: torch.Tensor) -> bool:
         return (
