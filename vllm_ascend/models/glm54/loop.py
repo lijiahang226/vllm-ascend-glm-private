@@ -2,6 +2,7 @@
 
 import weakref
 from copy import copy
+from dataclasses import replace
 
 import torch
 from torch import nn
@@ -510,6 +511,13 @@ class LoopKVCache(AscendMLAAttention):
             dcp_sharded=False,
             source_layer_index=extract_layer_index(layer.layer_name),
         )
+
+    def get_kv_cache_config(self, vllm_config):
+        from vllm_ascend.core.kv_cache_compat import legacy_manager_config
+
+        source = self._source_ref().get_kv_cache_config(vllm_config)
+        spec = self.get_kv_cache_spec(vllm_config)
+        return replace(source, manager_config=legacy_manager_config(spec), spec=spec)
 
     def process_weights_after_loading(self, act_dtype=None):
         # The physical layer owns projection weights and their postprocessing.

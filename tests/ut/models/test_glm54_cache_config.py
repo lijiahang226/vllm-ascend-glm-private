@@ -12,20 +12,31 @@ from vllm.v1.core.kv_cache_planning import _pool_bytes_per_block_from_builder
 from vllm.v1.core.single_type_kv_cache_manager import (
     FullAttentionManager,
     SlidingWindowManager,
-    register_all_kvcache_specs,
 )
 from vllm.v1.kv_cache_interface import (
-    HiSparseHotSpec,
-    HiSparseResidentSpec,
     KVCacheGroupRole,
     MLAAttentionSpec,
-    SlidingWindowSpec,
     SparseCacheRole,
 )
 from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.worker.utils import AttentionGroup
 
+from tests.ut.core.test_kv_cache_config_builder import builder_inputs
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend
+from vllm_ascend.core.kv_cache_compat import (
+    SlidingWindowSpec,
+    get_group_layer_layouts,
+    get_group_layout,
+    register_all_kvcache_specs,
+)
+from vllm_ascend.utils import vllm_version_is
+
+if vllm_version_is("0.34.0"):
+    from vllm.v1.kv_cache_interface import HiSparseHotSpec, HiSparseResidentSpec
+else:
+    from vllm.v1.kv_cache_interface import HiSparseHotPageSpec as HiSparseHotSpec
+    from vllm.v1.kv_cache_interface import HiSparsePageSpec as HiSparseResidentSpec
+
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.core.kv_cache_interface import (
     AscendMLAAttentionSpec,
@@ -83,6 +94,7 @@ def make_config(specs):
             hf_config=SimpleNamespace(architectures=["Glm54DummyForCausalLM"], model_type="glm_moe_dsa"),
             max_model_len=1024,
         ),
+        attention_config=SimpleNamespace(hisparse_config=None),
         scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
         cache_config=SimpleNamespace(num_gpu_blocks_override=None, prefix_cache_retention_interval=None),
         compilation_config=SimpleNamespace(
@@ -173,7 +185,7 @@ def test_hisparse_groups_keep_loop_windows_on_device(monkeypatch, use_ascend_sto
         monkeypatch.setattr(core_hisparse_backend, "current_platform", NPUPlatform)
 
     builder = AscendKVCacheConfigBuilder()
-    groups = builder.get_kv_cache_groups(config, specs)
+    groups = builder.get_kv_cache_groups(config, builder_inputs(specs))
 
     host, indexer, resident, hot, window = groups
     assert host.role is KVCacheGroupRole.HISPARSE_SOURCE and host.host_resident
@@ -184,8 +196,8 @@ def test_hisparse_groups_keep_loop_windows_on_device(monkeypatch, use_ascend_sto
             AscendStoreHiSparseResidentSpec,
         )
     resident_spec_type = AscendStoreHiSparseResidentSpec if use_ascend_store else HiSparseResidentSpec
-    assert type(resident.kv_cache_spec) is resident_spec_type
-    assert isinstance(hot.kv_cache_spec, HiSparseHotSpec)
+    assert type(get_group_layout(resident)) is resident_spec_type
+    assert isinstance(get_group_layout(hot), HiSparseHotSpec)
     assert window.layer_names == ["model.layers.1.attn"] and not window.host_resident
     assert not is_glm54_cache_groups(groups)
     placement = builder.get_kv_cache_config_from_groups(config, groups, num_blocks=32)
@@ -250,15 +262,17 @@ def test_c8_hisparse_slab_preserves_whole_indexer_pages(monkeypatch, model_type)
     )
     monkeypatch.setattr("vllm.v1.hisparse.layout.use_shared_hisparse_host_pool", lambda _: False)
     builder = AscendKVCacheConfigBuilder()
-    groups = builder.get_kv_cache_groups(config, align_hisparse_indexer_specs(specs, packed_row_bytes=656))
+    groups = builder.get_kv_cache_groups(
+        config, builder_inputs(align_hisparse_indexer_specs(specs, packed_row_bytes=656))
+    )
 
     (indexer,) = [group for group in groups if group.role is KVCacheGroupRole.HISPARSE_INDEXER]
-    assert indexer.kv_cache_spec.block_size == 128
-    assert all(spec.block_size == 128 for spec in indexer.kv_cache_spec.kv_cache_specs.values())
+    assert get_group_layout(indexer).block_size == 128
+    assert all(spec.block_size == 128 for spec in get_group_layer_layouts(indexer).values())
     window_names = {name for name in specs if name.endswith(".loop")}
     windows = [group for group in groups if window_names.intersection(group.layer_names)]
     assert sorted(name for group in windows for name in group.layer_names) == sorted(window_names)
-    assert all(group.kv_cache_spec.block_size == 128 for group in windows)
+    assert all(get_group_layout(group).block_size == 128 for group in windows)
 
     stride = _pool_bytes_per_block_from_builder(builder, config, groups)
     spec = specs["model.layers.0.indexer"]
@@ -320,7 +334,7 @@ def test_full_checkpoint_uses_two_retention_groups_with_native_page_sizes():
             )
     config = make_config(specs)
     config.model_config.hf_config = SimpleNamespace(model_type="glm_loop_text")
-    groups = AscendKVCacheConfigBuilder().get_kv_cache_groups(config, specs)
+    groups = AscendKVCacheConfigBuilder().get_kv_cache_groups(config, builder_inputs(specs))
     assert [len(group.layer_names) for group in groups] == [99, 28]
     assert {spec.page_size_bytes for spec in specs.values()} == {144 * 1024, 32 * 1024}
     assert glm54_pool_bytes(groups) == (78 * 144 + 21 * 32) * 1024
@@ -518,7 +532,7 @@ def test_builder_uses_the_same_native_cost_for_planning_and_materialization(over
     specs = make_specs()
     config = make_config(specs)
     builder = AscendKVCacheConfigBuilder()
-    groups = builder.get_kv_cache_groups(config, specs)
+    groups = builder.get_kv_cache_groups(config, builder_inputs(specs))
     config.attention_config = SimpleNamespace(hisparse_config=None)
     config.kv_transfer_config = None
     assert _pool_bytes_per_block_from_builder(builder, config, groups) == 983040

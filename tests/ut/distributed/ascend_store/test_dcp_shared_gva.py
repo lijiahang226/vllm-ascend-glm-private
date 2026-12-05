@@ -8,9 +8,9 @@ from unittest import TestCase
 import numpy as np
 import pytest
 import torch
-from vllm.v1.kv_cache_interface import KVCacheGroupSpec
 
 from tests.ut.distributed.ascend_store.test_pool_worker import make_worker
+from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSlidingWindowMLASpec
 
 

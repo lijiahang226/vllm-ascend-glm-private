@@ -7,12 +7,14 @@ import pytest
 import torch
 from vllm.config import KVTransferConfig
 from vllm.v1.core.kv_cache_planning import _pool_bytes_per_block
-from vllm.v1.kv_cache_interface import MLAAttentionSpec, SparseCacheRole, UniformTypeKVCacheSpecs
+from vllm.v1.kv_cache_interface import MLAAttentionSpec, SparseCacheRole
 
 from tests.ut.core.test_hisparse_admission import _cache_configs
+from tests.ut.core.test_kv_cache_config_builder import builder_inputs
 from tests.ut.models.test_glm54_model import config
 from vllm_ascend.attention.sfa_hisparse import AscendHiSparseImpl
 from vllm_ascend.attention.sfa_v1 import AscendSFAImpl
+from vllm_ascend.core.kv_cache_compat import get_group_layer_layouts, get_group_layout
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.hisparse.binding import _bind_glm54_window_views
@@ -144,9 +146,7 @@ def test_hisparse_planner_keeps_source_hot_and_window_owners():
     value.model_config.hf_config.model_type = "glm_loop_text"
     specs = {}
     for group in original.kv_cache_groups:
-        for name in group.layer_names:
-            spec = group.kv_cache_spec
-            specs[name] = spec.kv_cache_specs[name] if isinstance(spec, UniformTypeKVCacheSpecs) else spec
+        specs.update(get_group_layer_layouts(group))
     specs["window"] = Glm54WindowCacheSpec(
         block_size=128,
         num_kv_heads=1,
@@ -157,11 +157,11 @@ def test_hisparse_planner_keeps_source_hot_and_window_owners():
         block_stride_alignment=128 * 656,
     )
     builder = AscendKVCacheConfigBuilder()
-    groups = builder.get_kv_cache_groups(value, specs)
+    groups = builder.get_kv_cache_groups(value, builder_inputs(specs))
     assert set(specs) == {name for group in groups for name in group.layer_names}
     window = next(group for group in groups if "window" in group.layer_names)
     assert not window.host_resident
-    assert window.kv_cache_spec.uses_packed_sfa_main_cache
+    assert get_group_layout(window).uses_packed_sfa_main_cache
     result = builder.get_kv_cache_config_from_groups(value, groups, num_blocks=14)
     assert any(t.host_resident for t in result.kv_cache_tensors)
     window_tensor = next(t for t in result.kv_cache_tensors if "window" in t.layers)
@@ -211,13 +211,13 @@ def test_window_layers_do_not_inflate_shared_hisparse_pages(dtype):
         }
     )
     builder = AscendKVCacheConfigBuilder()
-    groups = builder.get_kv_cache_groups(value, specs)
-    windows = [group for group in groups if isinstance(group.kv_cache_spec, Glm54WindowCacheSpec)]
-    others = [group for group in groups if not isinstance(group.kv_cache_spec, Glm54WindowCacheSpec)]
+    groups = builder.get_kv_cache_groups(value, builder_inputs(specs))
+    windows = [group for group in groups if isinstance(get_group_layout(group), Glm54WindowCacheSpec)]
+    others = [group for group in groups if not isinstance(get_group_layout(group), Glm54WindowCacheSpec)]
     names = [name for group in windows for name in group.layer_names]
     assert len(names) == len(set(names)) == 28
     assert set(names) == {name for name in specs if name.endswith(".window")}
-    assert all(not group.host_resident and group.kv_cache_spec.uses_packed_sfa_main_cache for group in windows)
+    assert all(not group.host_resident and get_group_layout(group).uses_packed_sfa_main_cache for group in windows)
     # Window pages may add alignment, but must not multiply the page width
     # of the full-length Indexer or the existing Resident/Hot groups.
     assert _pool_bytes_per_block(value, groups) <= 2 * _pool_bytes_per_block(value, others)
