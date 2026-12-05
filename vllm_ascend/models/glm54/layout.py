@@ -72,9 +72,13 @@ def map_quantization_layers(quant, layout, *, expand):
             prefix, index, suffix = match.groups()
             index = int(index)
             if expand:
-                slots = [slot for slot in range(layout.effective_layers) if layout.physical_layer(slot) == index]
+                if index < layout.physical_layers:
+                    slots = [slot for slot in range(layout.effective_layers) if layout.physical_layer(slot) == index]
+                else:
+                    # Keep exclusions for the draft after the expanded target.
+                    slots = [index + layout.coda_shift]
             else:
-                slots = [layout.physical_layer(index)] if index < layout.effective_layers else [index]
+                slots = [layout.physical_layer(index)]
             names.extend(f"{prefix}{slot}{suffix or ''}" for slot in slots)
         quant[key] = list(dict.fromkeys(names))
     return quant

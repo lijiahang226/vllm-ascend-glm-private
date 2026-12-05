@@ -73,6 +73,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     is_kv_save_role,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_worker import BaseKVPoolWorker
+from vllm_ascend.models.glm54.cache_config import is_glm54_cache_groups
 
 # PERF-TUNE switch: defer the last layer's save drain out of the forward
 # critical path; the drain runs at the start of the next step's start_load_kv.
@@ -84,6 +85,8 @@ _LW_DEFER_LAST_SAVE = os.environ.get("VLLM_ASCEND_LW_DEFER_LAST_SAVE", "0") == "
 
 
 class LayerwiseKVPoolWorker(BaseKVPoolWorker):
+    glm54_window_groups: frozenset[int] = frozenset()
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -411,18 +414,17 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             )
             # Byte offsets within each GVA object:
             #   PP: stages have distinct keys, so no PP byte offset is added.
-            #   DCP (shard-major): ranks sharing head_or_tp_rank (put_step>1)
-            #       hold different context shards of the same logical block
+            #   DCP (shard-major): ranks sharing a key, including TP1 MLA
+            #       across PCP ranks, hold shards of the same logical block
             #       and share ONE region; shard d's payload starts at d * shard_stride
             #       within [d * shard_stride, (d+1) * shard_stride), where the stride
             #       is the group byte total aligned up to the GVA hugepage
             #       size (unaligned strides yield misaligned GVA addresses).
-            #       With put_step == 1 every rank owns a distinct region key
-            #       and no shard separation is needed.
+            #       Independent head keys need no shard separation.
             layer_byte_offset = 0
             gbl = self.group_block_len.get(group_id) or []
             if not self.use_block_key_layerwise and gbl and group_num_layers > 0:
-                if self.dcp_size > 1 and self.put_step > 1:
+                if self._uses_shared_dcp_region(group_id):
                     # Derive shard origins from the same aligned allocation size.
                     shard_stride = group_page_size // self.dcp_size
                     shard_idx = self.dcp_rank
@@ -510,6 +512,12 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             self.layer_save_tasks = [[] for _ in range(self.num_layers)]
         if self._transfer_threads_started:
             return
+        if self.kv_cache_config is not None:
+            self.glm54_window_groups = frozenset(
+                group_id
+                for group_id, group in enumerate(self.kv_cache_config.kv_cache_groups)
+                if is_glm54_cache_groups([group])
+            )
         self.layer_load_finished_events = [threading.Event() for i in range(self.num_layers)]
         self.layer_save_finished_events = [threading.Event() for i in range(self.num_layers)]
         self.sync_save_events = [torch.npu.Event() for i in range(self.num_layers)]
@@ -698,8 +706,13 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         if self.dcp_size <= 1:
             return self.tp_rank % self.put_step == 0
         head = self.tp_rank // self.put_step
+        # DCP spans PCP first, then TP. Ranks with the same PCP coordinate
+        # and TP position inside a DCP group hold the same context shard.
+        dcp_tp_size = max(1, self.dcp_size // getattr(self, "pcp_size", 1))
         peers = [
-            t for t in range(head * self.put_step, (head + 1) * self.put_step) if t % self.dcp_size == self.dcp_rank
+            t
+            for t in range(head * self.put_step, (head + 1) * self.put_step)
+            if t % dcp_tp_size == self.tp_rank % dcp_tp_size
         ]
         if not peers:
             return True
@@ -716,6 +729,10 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         # Each rank must save its own Mamba state shard.
         if group_id in self.sharded_mamba_group_ids:
             return True
+
+        if group_id in getattr(self, "dcp_replicated_group_ids", ()) and self.use_layerwise_transfer:
+            # Replicated windows need one writer per head, across TP/PCP replicas.
+            return self.tp_rank % self.put_step == 0 and self.pcp_rank == 0
 
         # Deduplicate PCP replicas only when DCP does not shard their KV.
         if self.dcp_size == 1 and self.pcp_rank != 0:
@@ -1528,6 +1545,17 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             num_local = self.num_layers
         self._wait_for_final_layer_save(num_local)
 
+    def _mask_freed_glm54_window_blocks(self, request: ReqMeta) -> None:
+        block_ids = request.block_ids_by_group
+        masks = list(request.store_masks) if request.store_masks is not None else [None] * len(block_ids)
+        for group_id in self.glm54_window_groups:
+            selected = masks[group_id]
+            masks[group_id] = [
+                block_id > 0 and (selected is None or i >= len(selected) or selected[i])
+                for i, block_id in enumerate(block_ids[group_id])
+            ]
+        request.store_masks = tuple(masks)
+
     def process_layer_data(self, requests: list[ReqMeta]) -> None:
         self._masked_runs_cache.clear()
         # Keep this method safe for direct callers as well as metadata binding.
@@ -1544,6 +1572,8 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             num_local = self.num_layers
         for request in requests:
             request.store_masks = self._compute_reachable_store_masks(request)
+            if self.glm54_window_groups and request.can_save:
+                self._mask_freed_glm54_window_blocks(request)
         group_requests = self._data_plane.prepare_sessions(requests)
         for local_layer in range(num_local):
             for group_id, layer_idx_in_group in self._groups_for_layerwise_transfer(local_layer):
@@ -1792,6 +1822,11 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                 self.kv_recv_thread.raise_if_failed()
             elif self.external_slot_release_waiter is not None:
                 self.external_slot_release_waiter(self.current_layer)
+            if self.glm54_window_groups:
+                with self._invalid_block_ids_lock:
+                    restore_failed = bool(self._failed_requests or self._invalid_block_ids)
+                if restore_failed or self.kv_recv_thread.load_disabled.is_set():
+                    raise RuntimeError("GLM-5.4 cannot use a partially restored KV prefix")
             if getattr(self, "layerwise_offload", False) or getattr(self, "block_key_hybrid", False):
                 self._check_hybrid_load_errors()
         except Exception:

@@ -15,6 +15,7 @@ from vllm_ascend.models.glm54.config import (
     Glm54Config,
     Glm54ModelConfig,
     Glm54MTPArchitecture,
+    LoopConfig,
     draft_hf_config,
 )
 from vllm_ascend.models.glm54.layout import Glm54Layout
@@ -76,6 +77,45 @@ def test_config_expands_execution_slots_and_preserves_checkpoint_hyperparameters
     assert Glm54MTPArchitecture(draft, draft).get_num_hidden_layers() == 1
     assert draft.quantization_config["modules_to_not_convert"][0] == "model.layers.54.self_attn.q_b_proj"
     assert config.text_config.model_type == "glm_loop_text"
+
+
+def test_checkpoint_defaults_and_physical_mtp_exclusions():
+    config = Glm54Config(
+        text_config={
+            "num_hidden_layers": 3,
+            "loop_prelude_layers": 1,
+            "loop_layers": 1,
+            "loop_coda_layers": 1,
+            "loop_cycles": 3,
+            "loop_swa_window": 128,
+            "mlp_layer_types": ["dense", "sparse", "sparse"],
+            "swiglu_limit": 7.0,
+            "num_nextn_predict_layers": 1,
+            "quantization_config": {"quant_method": "mxfp8", "modules_to_not_convert": ["model.layers.3.eh_proj"]},
+        }
+    )
+    text = config.text_config
+    assert text.index_topk_pattern == "FFF"
+    assert text.position_embedding_type == "mrope-interleave"
+    assert text.rope_interleave and text.indexer_rope_interleave
+    assert text.rope_parameters["mrope_section"] == [8, 12, 12]
+    assert text.first_k_dense_replace == 1
+    assert not hasattr(text, "swiglu_limit")
+    assert LoopConfig.from_hf_config(text).cycles == 3
+    model_config = SimpleNamespace(hf_config=config, hf_text_config=text, get_model_arch_config=Mock())
+    Glm54ModelConfig.verify_and_update_model_config(model_config)
+    assert text.num_hidden_layers == 5
+    assert text.index_topk_pattern == "FFSSF"
+    assert text.quantization_config["modules_to_not_convert"] == ["model.layers.5.eh_proj"]
+    draft = draft_hf_config(config)
+    assert draft.num_hidden_layers == 3
+    assert draft.quantization_config["modules_to_not_convert"] == ["model.layers.3.eh_proj"]
+
+
+def test_mtp_requires_a_trained_predictor():
+    config = Glm54Config(text_config={"num_nextn_predict_layers": 0})
+    with pytest.raises(ValueError, match="num_nextn_predict_layers > 0"):
+        draft_hf_config(config)
 
 
 def test_modelslim_looks_up_physical_checkpoint_layers_for_expanded_slots(monkeypatch):

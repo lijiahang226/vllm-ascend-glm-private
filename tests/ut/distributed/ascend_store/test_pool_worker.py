@@ -382,7 +382,7 @@ class TestPCPPoolWorker(unittest.TestCase):
         model.get_num_layers.assert_not_called()
 
     def test_nonzero_pcp_rank_keeps_dcp_save_leader(self):
-        for dcp_size, tp_rank, expected in ((1, 0, False), (2, 1, True), (2, 3, False)):
+        for dcp_size, tp_rank, expected in ((1, 0, False), (2, 0, True), (2, 1, False), (2, 3, False)):
             with self.subTest(dcp_size=dcp_size, tp_rank=tp_rank):
                 worker = make_worker(
                     self,

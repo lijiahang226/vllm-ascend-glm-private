@@ -20,7 +20,13 @@ from vllm_ascend.attention.sfa_v1 import (
     AscendSFAMetadataBuilder,
     needs_pcp_kv_gather,
 )
-from vllm_ascend.attention.utils import SFA_QSFA_TILE_SIZE, get_cann_sfa_lse_op, merge_prefill_chunks
+from vllm_ascend.attention.utils import (
+    SFA_QSFA_TILE_SIZE,
+    get_cann_sfa_lse_op,
+    maybe_save_kv_layer_to_connector,
+    merge_prefill_chunks,
+    wait_for_kv_layer_from_connector,
+)
 from vllm_ascend.device.device_config import AscendDeviceType, get_ascend_device_type
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.hisparse import cache_ops
@@ -452,7 +458,7 @@ class Glm54WindowSFABackend(AscendSFABackend):
 
 
 class LoopKVCache(AscendMLAAttention):
-    """An independently managed window cache for the second loop pass."""
+    """An independently managed window cache for a later loop pass."""
 
     def __init__(self, source: AscendMLAAttention, prefix: str, window: int, vllm_config):
         nn.Module.__init__(self)
@@ -567,6 +573,12 @@ class LoopKVCache(AscendMLAAttention):
         return self.window_sinks
 
     def attend(self, hidden_states, main_cache, metadata, output):
+        wait_for_kv_layer_from_connector(self.layer_name)
+        result = self._attend(hidden_states, main_cache, metadata, output)
+        maybe_save_kv_layer_to_connector(self.layer_name, list(self.kv_cache))
+        return result
+
+    def _attend(self, hidden_states, main_cache, metadata, output):
         impl = self._source_ref().impl
         hisparse = isinstance(impl, AscendHiSparseImpl)
         num_tokens = metadata.num_actual_tokens
