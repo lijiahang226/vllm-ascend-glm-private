@@ -176,7 +176,7 @@ Both `Qwen3.5-27B` and `Qwen3.6-27B` share the same MTP head design, so the `qwe
 
         ```bash
         #!/bin/sh
-        # MODEL_PATH can be a ModelScope model id (e.g., Eco-Tech/Qwen3.5-27B-w8a8-mtp) or a local directory path
+        # Load model from ModelScope to speed up download
         export MODEL_PATH=Eco-Tech/Qwen3.5-27B-w8a8-mtp
         export VLLM_USE_MODELSCOPE=True
         export HCCL_BUFFSIZE=512
@@ -184,6 +184,11 @@ Both `Qwen3.5-27B` and `Qwen3.6-27B` share the same MTP head design, so the `qwe
         sysctl -w vm.swappiness=0
         sysctl -w kernel.numa_balancing=0
         sysctl kernel.sched_migration_cost_ns=50000
+        # To reduce memory fragmentation and avoid out of memory
+        # Size of the shared buffer (in MB) used by HCCL for NPU-to-NPU collective communication
+
+        # Model weight path; can be a ModelScope model id (e.g., Eco-Tech/Qwen3.5-27B-w8a8-mtp) or a local directory path
+        # Ensure the model path matches the directory recorded during download
 
         vllm serve $MODEL_PATH \
             --host 0.0.0.0 \
@@ -214,7 +219,7 @@ Both `Qwen3.5-27B` and `Qwen3.6-27B` share the same MTP head design, so the `qwe
 
         ```bash
         #!/bin/sh
-        # MODEL_PATH can be a ModelScope model id (e.g., Eco-Tech/Qwen3.6-27B-w8a8) or a local directory path
+        # Load model from ModelScope to speed up download
         export MODEL_PATH=Eco-Tech/Qwen3.6-27B-w8a8
         export VLLM_USE_MODELSCOPE=True
         export HCCL_BUFFSIZE=512
@@ -222,6 +227,11 @@ Both `Qwen3.5-27B` and `Qwen3.6-27B` share the same MTP head design, so the `qwe
         sysctl -w vm.swappiness=0
         sysctl -w kernel.numa_balancing=0
         sysctl kernel.sched_migration_cost_ns=50000
+        # To reduce memory fragmentation and avoid out of memory
+        # Size of the shared buffer (in MB) used by HCCL for NPU-to-NPU collective communication
+
+        # Model weight path; can be a ModelScope model id (e.g., Eco-Tech/Qwen3.6-27B-w8a8) or a local directory path
+        # Ensure the model path matches the directory recorded during download
 
         vllm serve $MODEL_PATH \
             --host 0.0.0.0 \
@@ -281,9 +291,12 @@ Both `Qwen3.5-27B` and `Qwen3.6-27B` share the same MTP head design, so the `qwe
 
         ```bash
         #!/bin/sh
-        # MODEL_PATH can be a ModelScope model id (e.g., Eco-Tech/Qwen3.5-27B-w8a8-mtp) or a local directory path
+        # Load model from ModelScope to speed up download
         export MODEL_PATH=Eco-Tech/Qwen3.5-27B-w8a8-mtp
         export VLLM_USE_MODELSCOPE=True
+
+        # Model weight path; can be a ModelScope model id (e.g., Eco-Tech/Qwen3.5-27B-w8a8-mtp) or a local directory path
+        # Ensure the model path matches the directory recorded during download
 
         vllm serve $MODEL_PATH \
             --host 0.0.0.0 \
@@ -308,9 +321,12 @@ Both `Qwen3.5-27B` and `Qwen3.6-27B` share the same MTP head design, so the `qwe
 
         ```bash
         #!/bin/sh
-        # MODEL_PATH can be a ModelScope model id (e.g., Eco-Tech/Qwen3.6-27B-w8a8-310p) or a local directory path
+        # Load model from ModelScope to speed up download
         export MODEL_PATH=Eco-Tech/Qwen3.6-27B-w8a8-310p
         export VLLM_USE_MODELSCOPE=True
+
+        # Model weight path; can be a ModelScope model id (e.g., Eco-Tech/Qwen3.6-27B-w8a8-310p) or a local directory path
+        # Ensure the model path matches the directory recorded during download
 
         vllm serve $MODEL_PATH \
             --host 0.0.0.0 \
@@ -353,7 +369,7 @@ Both `Qwen3.5-27B` and `Qwen3.6-27B` share the same MTP head design, so the `qwe
 
         ```bash
         #!/bin/sh
-        # MODEL_PATH can be a ModelScope model id (e.g., Eco-Tech/Qwen3.6-27B-w8a8c8-mxfp8) or a local directory path
+        # Load model from ModelScope to speed up download
         export MODEL_PATH=Eco-Tech/Qwen3.6-27B-w8a8c8-mxfp8
         export VLLM_USE_MODELSCOPE=True
         export HCCL_BUFFSIZE=1024
@@ -361,6 +377,11 @@ Both `Qwen3.5-27B` and `Qwen3.6-27B` share the same MTP head design, so the `qwe
         sysctl -w vm.swappiness=0
         sysctl -w kernel.numa_balancing=0
         sysctl kernel.sched_migration_cost_ns=50000
+        # To reduce memory fragmentation and avoid out of memory
+        # Size of the shared buffer (in MB) used by HCCL for NPU-to-NPU collective communication
+
+        # Model weight path; can be a ModelScope model id (e.g., Eco-Tech/Qwen3.6-27B-w8a8c8-mxfp8) or a local directory path
+        # Ensure the model path matches the directory recorded during download
 
         vllm serve $MODEL_PATH \
             --host 0.0.0.0 \
@@ -566,10 +587,6 @@ Refer to [vLLM Benchmark](https://docs.vllm.ai/en/latest/benchmarking/) for more
 > For complete startup commands and parameter descriptions, please refer to the deployment examples in [Section 5](#5-online-service-deployment).
 
 ### 9.2 Tuning Guidelines
-
-**Prefix cache retention.** With prefix caching enabled, try adding [`--prefix-cache-retention-interval None`](https://docs.vllm.ai/en/latest/configuration/engine_args/#-prefix-cache-retention-interval) to the serving command
-for cold requests that share a long prefix and have different suffixes.
-Check HBM usage, since retaining more checkpoints can increase cache use.
 
 #### 9.2.1 General Tuning Reference
 

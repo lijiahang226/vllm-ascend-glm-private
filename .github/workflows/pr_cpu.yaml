@@ -146,11 +146,7 @@ jobs:
           UV_INDEX_STRATEGY: unsafe-best-match
         run: |
           uv pip install nanobind==2.9.2
-          nightly=https://repo.huaweicloud.com/ascend/repos/pypi/nightly
-          CMAKE_PREFIX_PATH="$(python -m nanobind --cmake_dir)" uv pip install -r requirements-dev.txt \
-            --find-links "$nightly/memfabric-hybrid/" \
-            --find-links "$nightly/memcache-hybrid/" \
-            --find-links "$nightly/mindie-motor-coord/"
+          CMAKE_PREFIX_PATH="$(python -m nanobind --cmake_dir)" uv pip install -r requirements-dev.txt
           uv pip install --no-deps flash-linear-attention-npu-a3==26.11.0.dev20261126
           uv pip install --no-deps --no-build-isolation -e .
 

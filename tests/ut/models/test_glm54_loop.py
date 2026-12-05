@@ -74,23 +74,13 @@ def test_cann_window_uses_own_pages_and_masks_graph_padding(monkeypatch, packed)
 
 
 def test_window_spec_accepts_core_mla_spec():
-    from vllm_ascend.utils import vllm_version_is
-
     source = Mock(layer_name="model.layers.2.attn")
-    source_spec = MLAAttentionSpec(block_size=128, num_kv_heads=1, head_size=576, dtype=torch.bfloat16)
+    source.get_kv_cache_spec.return_value = MLAAttentionSpec(
+        block_size=128, num_kv_heads=1, head_size=576, dtype=torch.bfloat16
+    )
     config = SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context={}))
     cache = loop_module.LoopKVCache(source, "model.layers.4.attn", 128, config)
-    if vllm_version_is("0.34.0"):
-        source.get_kv_cache_spec.return_value = source_spec
-        spec = cache.get_kv_cache_spec(config)
-    else:
-        from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
-
-        source.get_kv_cache_config.return_value = FullAttentionManager.layer_config(source_spec)
-        result = cache.get_kv_cache_config(config)
-        assert result.manager_cls is SlidingWindowManager
-        source.get_kv_cache_spec.assert_not_called()
-        spec = result.spec
+    spec = cache.get_kv_cache_spec(config)
     assert spec.block_size == spec.sliding_window == 128
     assert spec.source_layer_index == 2
     assert not spec.uses_packed_sfa_main_cache

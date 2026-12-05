@@ -8,9 +8,9 @@ from unittest import TestCase
 import numpy as np
 import pytest
 import torch
+from vllm.v1.kv_cache_interface import KVCacheGroupSpec
 
 from tests.ut.distributed.ascend_store.test_pool_worker import make_worker
-from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSlidingWindowMLASpec
 
 
@@ -86,16 +86,10 @@ def test_shared_main_shards_round_trip_and_windows_remain_replicated(tp_size, pc
                 )
                 for group, builder in enumerate(worker._build_group_layer_builders()):
                     key = worker._make_layerwise_full_key(group, "hash")
-                    hit_keys = worker.layerwise_keys.make_hit_check_keys(group, "hash", 1)
-                    separate_shards = group == 0 and tp_size == 1 and pcp_size == dcp_size
-                    if separate_shards:
-                        assert key.endswith(f"@dcp_rank:{dcp_rank}")
-                        assert len(set(hit_keys)) == dcp_size and key in hit_keys
-                    else:
-                        assert "@dcp_rank:" not in key
-                        assert hit_keys == [key]
-                    shared_region = group == 0 and not separate_shards
-                    assert builder.page_size_bytes == (dcp_size * 2 * 1024 * 1024 if shared_region else 24)
+                    assert key.endswith("@hash@0")
+                    assert "@dcp_rank:" not in key
+                    assert worker.layerwise_keys.make_hit_check_keys(group, "hash", 1) == [key]
+                    assert builder.page_size_bytes == (dcp_size * 2 * 1024 * 1024 if group == 0 else 24)
                     region = regions.setdefault(key, ctypes.create_string_buffer(builder.page_size_bytes))
                     addresses, sizes, pool_addresses = builder._build_transfer_arrays(
                         np.array([1]), np.array([ctypes.addressof(region)]), 0

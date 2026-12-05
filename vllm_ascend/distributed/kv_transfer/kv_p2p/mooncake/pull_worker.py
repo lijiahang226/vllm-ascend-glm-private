@@ -12,7 +12,6 @@ from typing import Any, TypeVar
 
 import msgspec
 import numpy as np
-import numpy.typing as npt
 import torch
 import zmq
 from vllm.config import VllmConfig
@@ -21,17 +20,15 @@ from vllm.logger import logger
 from vllm.utils.math_utils import cdiv
 from vllm.utils.network_utils import make_zmq_path
 from vllm.v1.kv_cache_interface import (
+    FullAttentionSpec,
     KVCacheConfig,
     KVCacheSpec,
     MambaSpec,
     MLAAttentionSpec,
-)
-
-from vllm_ascend.core.kv_cache_compat import (
-    FullAttentionSpec,
     SlidingWindowMLASpec,
     SlidingWindowSpec,
 )
+
 from vllm_ascend.core.kv_cache_interface import (
     AscendSFAIndexerCacheSpec,
     is_circular_kv_cache_spec,
@@ -48,7 +45,6 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     ReqMeta,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.stats import MooncakeKVConnectorStats
-from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.transport import _MemFabricTransport
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     SizedDict,
     ensure_zmq_recv,
@@ -56,12 +52,10 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     worker_rank_to_dcp_rank,
     zmq_ctx,
 )
-from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import (
-    batch_transfer_sync_read,
-)
-from vllm_ascend.distributed.kv_transfer.utils.utils import (
-    as_uint64_transfer_array,
-    concat_uint64_chunks,
+from vllm_ascend.distributed.kv_transfer.utils.memfabric_transfer_engine import (
+    MEMFABRIC_ROLE_DECODE,
+    MEMFABRIC_ROLE_PREFILL,
+    global_memfabric_te,
 )
 
 
@@ -896,9 +890,10 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         is_replicated_sfa_indexer = isinstance(spec, AscendSFAIndexerCacheSpec) and (
             spec.sfa_dcp_replicated_indexer_size > 1 or remote_indexer_replication_size > 1
         )
-        full_attention = isinstance(spec, (FullAttentionSpec, MLAAttentionSpec))
         is_dcp_transfer = (
-            (local_dcp_size > 1 or remote_dcp_size > 1) and full_attention and not is_replicated_sfa_indexer
+            (local_dcp_size > 1 or remote_dcp_size > 1)
+            and isinstance(spec, FullAttentionSpec)
+            and not is_replicated_sfa_indexer
         )
         if is_circular_kv_cache_spec(spec):
             if len(local_group_block_ids) != 1 or len(remote_group_block_ids) != 1:
@@ -935,7 +930,7 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
             remote_kernel_block_ids = self._expand_block_ids(
                 remote_group_block_ids[start_idx - remote_start_idx :], remote_block_size_scale
             )
-        elif full_attention:
+        elif isinstance(spec, FullAttentionSpec):
             if is_dcp_transfer:
                 local_kernel_block_size = local_block_size // local_block_size_scale
                 remote_kernel_block_size = remote_block_size // remote_block_size_scale
@@ -1072,9 +1067,9 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         local_block_stride: int,
         remote_block_stride: int,
         transfer_len: int,
-        src_list: list[npt.NDArray[np.uint64]],
-        dst_list: list[npt.NDArray[np.uint64]],
-        length_list: list[npt.NDArray[np.uint64]],
+        src_list: list[int],
+        dst_list: list[int],
+        length_list: list[int],
         local_inner_offset: int = 0,
         remote_inner_offset: int = 0,
         address_components_cache: dict[tuple[str, tuple[str, bool] | None, int], Any] | None = None,
@@ -1085,19 +1080,9 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         if transfer_len <= 0 or not local_starts.size:
             return
         if local_starts.size == 1:
-            src_list.append(
-                np.array(
-                    [local_base_addr + int(local_starts[0]) * local_block_stride + local_inner_offset],
-                    dtype=np.uint64,
-                )
-            )
-            dst_list.append(
-                np.array(
-                    [remote_base_addr + int(remote_starts[0]) * remote_block_stride + remote_inner_offset],
-                    dtype=np.uint64,
-                )
-            )
-            length_list.append(np.array([transfer_len * int(block_counts[0])], dtype=np.uint64))
+            src_list.append(local_base_addr + int(local_starts[0]) * local_block_stride + local_inner_offset)
+            dst_list.append(remote_base_addr + int(remote_starts[0]) * remote_block_stride + remote_inner_offset)
+            length_list.append(transfer_len * int(block_counts[0]))
             return
         if address_components_cache is None:
             address_components_cache = {}
@@ -1113,16 +1098,14 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         if remote_offsets is None:
             remote_offsets = remote_starts * np.uint64(remote_block_stride)
             address_components_cache[remote_key] = remote_offsets
-        src_addrs = local_offsets + np.uint64(local_base_addr + local_inner_offset)
-        dst_addrs = remote_offsets + np.uint64(remote_base_addr + remote_inner_offset)
+        src_list.extend((local_offsets + np.uint64(local_base_addr + local_inner_offset)).tolist())
+        dst_list.extend((remote_offsets + np.uint64(remote_base_addr + remote_inner_offset)).tolist())
         length_key = ("lengths", request_cache_key, transfer_len)
         lengths = address_components_cache.get(length_key)
         if lengths is None:
-            lengths = block_counts * np.uint64(transfer_len)
+            lengths = (block_counts * np.uint64(transfer_len)).tolist()
             address_components_cache[length_key] = lengths
-        src_list.append(src_addrs)
-        dst_list.append(dst_addrs)
-        length_list.append(lengths)
+        length_list.extend(lengths)
 
     def _append_spec_transfer_addresses(
         self,
@@ -1134,16 +1117,13 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         remote_dcp_size: int,
         transfer_entries_by_layer: dict[tuple[int, int], list[tuple[str, list[int], list[int]]]],
         remote_metadata: MooncakePPTransferMetadata,
-        src_list: list[npt.NDArray[np.uint64]],
-        dst_list: list[npt.NDArray[np.uint64]],
-        length_list: list[npt.NDArray[np.uint64]],
+        src_list: list[int],
+        dst_list: list[int],
+        length_list: list[int],
     ) -> Callable[[], None] | None:
         """Append all layers and requests belonging to one local spec."""
         spec = self.kv_cache_specs[spec_index]
         if isinstance(spec, MambaSpec):
-            mamba_src: list[int] = []
-            mamba_dst: list[int] = []
-            mamba_lengths: list[int] = []
             self._append_mamba_transfer_addresses(
                 spec,
                 remote_pcp_rank,
@@ -1151,14 +1131,10 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                 remote_tp_size,
                 transfer_entries_by_layer,
                 remote_metadata,
-                mamba_src,
-                mamba_dst,
-                mamba_lengths,
+                src_list,
+                dst_list,
+                length_list,
             )
-            if mamba_src:
-                src_list.append(as_uint64_transfer_array(mamba_src))
-                dst_list.append(as_uint64_transfer_array(mamba_dst))
-                length_list.append(as_uint64_transfer_array(mamba_lengths))
             return None
 
         block_ids_by_request: dict[str, tuple[list[int], list[int]]] = {}
@@ -1384,9 +1360,9 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         then to ``(request_id, local_block_ids, remote_block_ids)`` records.
         """
         post_read_actions: list[Callable[[], None]] = []
-        src_chunks: list[npt.NDArray[np.uint64]] = []
-        dst_chunks: list[npt.NDArray[np.uint64]] = []
-        length_chunks: list[npt.NDArray[np.uint64]] = []
+        src_list: list[int] = []
+        dst_list: list[int] = []
+        length_list: list[int] = []
         for spec_index, transfer_entries_by_layer in transfer_entries_by_spec.items():
             post_read_action = self._append_spec_transfer_addresses(
                 spec_index=spec_index,
@@ -1397,18 +1373,15 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
                 remote_dcp_size=remote_dcp_size,
                 transfer_entries_by_layer=transfer_entries_by_layer,
                 remote_metadata=remote_metadata,
-                src_list=src_chunks,
-                dst_list=dst_chunks,
-                length_list=length_chunks,
+                src_list=src_list,
+                dst_list=dst_list,
+                length_list=length_list,
             )
             if post_read_action is not None:
                 post_read_actions.append(post_read_action)
 
-        src_addrs = concat_uint64_chunks(src_chunks)
-        if not src_addrs.size:
+        if not src_list:
             return
-        dst_addrs = concat_uint64_chunks(dst_chunks)
-        lengths = concat_uint64_chunks(length_chunks)
         tp_metadata = remote_metadata.metadata_by_pcp_rank[remote_pcp_rank].metadata_by_tp_rank[remote_tp_rank]
         session_id = f"{tp_metadata.local_ip}:{tp_metadata.te_rpc_port}"
         request_ids = sorted(
@@ -1420,7 +1393,7 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
             }
         )
         transfer_start_time = time.perf_counter()
-        ret = batch_transfer_sync_read(self.engine, session_id, src_addrs, dst_addrs, lengths)
+        ret = self.engine.batch_transfer_sync_read(session_id, src_list, dst_list, length_list)
         if ret < 0:
             raise RuntimeError(
                 "Mooncake KV transfer failed for remote "
@@ -1429,7 +1402,7 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
         for action in post_read_actions:
             action()
         transfer_duration = time.perf_counter() - transfer_start_time
-        transferred_bytes = int(lengths.sum())
+        transferred_bytes = sum(length_list)
         with self.transfer_stats_lock:
             self.transfer_stats.record_transfer(transfer_duration, transferred_bytes)
         logger.info(
@@ -1437,7 +1410,7 @@ class MooncakePullRecvingThread(threading.Thread, MooncakeTransferAddressMixin):
             "local_ip %s local_device_id %s remote_session_id %s",
             request_ids,
             transfer_duration * 1000,
-            int(lengths.size),
+            len(length_list),
             transferred_bytes,
             self.local_metadata.local_ip,
             self.tp_rank,
@@ -1658,5 +1631,16 @@ __all__ = [
 ]
 
 
-class _MemFabricPullWorker(_MemFabricTransport, MooncakePullConnectorWorker):
-    pass
+class _MemFabricPullWorker(MooncakePullConnectorWorker):
+    def _get_transfer_engine(self, device_name: str | None):
+        extra = self.kv_transfer_config.kv_connector_extra_config or {}
+        protocol = extra.get("memfabric_transfer_protocol", "device_urma")
+        global_memfabric_te.configure(
+            role=MEMFABRIC_ROLE_DECODE if self.kv_transfer_config.is_kv_consumer else MEMFABRIC_ROLE_PREFILL,
+            device_id=torch.npu.current_device(),
+            transfer_protocol=protocol,
+        )
+        return global_memfabric_te.get_transfer_engine(self.side_channel_host)
+
+    def _register_transfer_buffers(self, ptrs: list[int], lengths: list[int]) -> None:
+        global_memfabric_te.register_buffer(ptrs, lengths)

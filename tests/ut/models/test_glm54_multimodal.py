@@ -270,9 +270,6 @@ def test_glm54_wrapper_protocols_weight_mapping_and_device_norm(monkeypatch, tmp
     def fake_tower(*args, **kwargs):
         captured["kwargs"] = kwargs
         tower = nn.Module()
-        from vllm.v1.attention.backends.registry import AttentionBackendEnum
-
-        tower.attn_backend = AttentionBackendEnum.FLASH_ATTN
         tower.out_hidden_size = 6144
         tower.input_norm = kwargs["input_norm"]
         return tower

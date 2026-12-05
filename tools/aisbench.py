@@ -189,13 +189,11 @@ class AisbenchRunner:
             self.input_throughput_baseline = aisbench_config.get("input_throughput_baseline", 1)
             if self.task_type == "accuracy":
                 self.threshold = aisbench_config.get("threshold", 1)
-                self.verify_mode = aisbench_config.get("verify_mode", "ge")
-                if self.verify_mode == "range":
-                    self._accuracy_verify()
-                elif self.verify_mode == "ge":
+                self.verify_mode = aisbench_config.get("verify_mode", "range")
+                if self.verify_mode == "ge":
                     self._accuracy_verify_ge()
                 else:
-                    raise ValueError(f"Invalid verify_mode: {self.verify_mode}. Expected 'ge' or 'range'.")
+                    self._accuracy_verify()
             if self.task_type == "performance":
                 self.threshold = aisbench_config.get("threshold")
                 self.input_throughput_threshold = aisbench_config.get("input_throughput_threshold")
@@ -381,7 +379,7 @@ class AisbenchRunner:
         if not results:
             raise RuntimeError(f"AISBench exited without a {self.task_type} result; log: {self.stdout_file}")
         self.result_line = results[-1]
-        print(output, end="" if output.endswith("\n") else "\n", flush=True)
+        print(self.result_line)
 
     def _check_runtime_stdout(self):
         output = self.stdout_file.read_text(encoding="utf-8", errors="replace")
@@ -455,24 +453,11 @@ class AisbenchRunner:
     def _accuracy_verify_ge(self):
         self._get_result_accuracy()
         acc_value = self.result
-        # threshold widens the lower bound only (baseline - threshold); the
-        # upper bound is never enforced - a result above baseline only logs a
-        # re-baselining hint, per the team review decision that accuracy
-        # exceeding the upper bound should not fail a case.
-        lower_bound = self.baseline - self.threshold if self.threshold is not None else self.baseline
-        assert acc_value >= lower_bound, (
+        assert acc_value >= self.baseline, (
             "Accuracy verification failed. "
             f"The accuracy of {self.dataset_path} is {acc_value}, "
-            f"which is not greater than or equal to the lower bound {lower_bound}."
+            f"which is not greater than or equal to baseline {self.baseline}."
         )
-        if self.threshold is not None and acc_value > self.baseline + self.threshold:
-            logging.warning(
-                "Accuracy of %s is %s, above baseline %s + threshold %s; consider re-baselining this case.",
-                self.dataset_path,
-                acc_value,
-                self.baseline,
-                self.threshold,
-            )
 
     def _spec_decode_verify(self):
         from tools.spec_decode_metrics import (

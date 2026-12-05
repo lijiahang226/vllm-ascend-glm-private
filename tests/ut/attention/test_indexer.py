@@ -12,7 +12,7 @@ import torch_npu
 from vllm.config import ParallelConfig
 from vllm.v1.attention.backend import AttentionCGSupport, MultipleOf
 from vllm.v1.attention.ops import pcp
-from vllm.v1.kv_cache_interface import SparseCacheRole
+from vllm.v1.kv_cache_interface import FullAttentionSpec, MLAAttentionSpec, SparseCacheRole
 
 from vllm_ascend.ascend_config import AscendFusionConfig
 from vllm_ascend.attention import indexer as indexer_module
@@ -24,7 +24,6 @@ from vllm_ascend.attention.indexer import (
     QLIMetadataBuffers,
     QLIMetadataConfig,
 )
-from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, LegacyMLAAttentionSpec
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.device.device_op import A5DeviceAdaptor
 
@@ -79,6 +78,10 @@ def _make_builder(
             return_value=_KERNEL_BLOCK_SIZE,
         ),
         patch("vllm_ascend.attention.indexer.enable_sfa_dcp_sharded_indexer", return_value=sharded_dcp),
+        patch(
+            "vllm_ascend.attention.indexer.get_dcp_group",
+            return_value=SimpleNamespace(ranks=[0, 4, 1, 5, 2, 6, 3, 7] if dcp_size == 8 else list(range(dcp_size))),
+        ),
     ):
         builder_cls = AscendSFAIndexerMetadataBuilder
         if hisparse_stride is not None:
@@ -555,49 +558,6 @@ def test_c4_cache_write_preserves_packed_bytes(monkeypatch):
     assert scatter_op.call_count == 2
 
 
-@pytest.mark.parametrize("contiguous_cache,scale_tail_stride", [(False, 1), (False, 7), (True, 1)])
-def test_c8_fp8_cache_write_uses_strided_store(monkeypatch, contiguous_cache, scale_tail_stride):
-    block_size, width = _KERNEL_BLOCK_SIZE, 128
-    page_stride = block_size * (width + 4)
-    raw = torch.zeros(2 * page_stride, dtype=torch.uint8)
-    key_cache = raw.view(torch.float8_e4m3fn).as_strided((2, block_size, 1, width), (page_stride, width, width, 1))
-    scale_cache = raw.view(torch.float32).as_strided(
-        (2, block_size, 1, 1), (page_stride // 4, 1, 1, scale_tail_stride), block_size * width // 4
-    )
-    if contiguous_cache:
-        key_cache, scale_cache = key_cache.contiguous(), scale_cache.contiguous()
-    indexer = AscendSFAIndexerBackend.__new__(AscendSFAIndexerBackend)
-    indexer.enable_sparse_li_c8, indexer.enable_sparse_li_c4 = True, False
-    indexer.k_cache = SimpleNamespace(kv_cache=(key_cache, scale_cache))
-    key_bytes = torch.arange(3 * width).to(torch.uint8).view(3, width)
-    scales = torch.ones(3, 1, dtype=torch.float32)
-    slots = torch.tensor([0, block_size + 1, -1], dtype=torch.int32)
-    store, scatter = Mock(), Mock()
-    monkeypatch.setattr(indexer_module, "HAS_TRITON", True)
-    monkeypatch.setattr(indexer_module, "store_indexer_key_scale", store)
-    monkeypatch.setattr(indexer_module.DeviceOperator, "scatter_cache", scatter)
-
-    indexer.write_cache(key_bytes.view(torch.float8_e4m3fn), scales, slots)
-
-    if contiguous_cache:
-        store.assert_not_called()
-        assert scatter.call_count == 2
-        return
-    store.assert_called_once()
-    key_arg, scale_arg, slots_arg, cache_arg, scale_cache_arg = store.call_args.args
-    assert key_arg.dtype == cache_arg.dtype == torch.uint8
-    assert key_arg.data_ptr() == key_bytes.data_ptr()
-    assert cache_arg.data_ptr() == key_cache.data_ptr()
-    assert torch.equal(key_arg, key_bytes)
-    assert scale_arg is scales and slots_arg is slots and scale_cache_arg is scale_cache
-    assert store.call_args.kwargs == {
-        "block_size": block_size,
-        "key_block_stride": key_cache.stride(0),
-        "scale_block_stride": scale_cache.stride(0),
-    }
-    scatter.assert_not_called()
-
-
 @pytest.mark.parametrize("query_lengths,key_lengths", [([2, 3], [2, 3]), ([1, 1], [31, 65])])
 def test_c4_a5_selector_operator_contract(monkeypatch, query_lengths, key_lengths):
     tokens, heads, head_dim = sum(query_lengths), 64, 128
@@ -750,12 +710,10 @@ def test_replicated_pcp_draft_invalidates_captured_padding_when_live_prefix_shri
     torch.testing.assert_close(captured, torch.tensor([[3, 127], [-1, 127], [-1, 127], [-1, 127]]))
 
 
-@pytest.mark.parametrize(
-    "c4,c8,mxfp8",
-    [(False, False, False), (False, True, False), (True, False, False), (True, True, False), (False, False, True)],
-)
+@pytest.mark.parametrize("c4", [False, True])
+@pytest.mark.parametrize("c8", [False, True])
 @pytest.mark.parametrize("replicas", [1, 4])
-def test_indexer_owner_reports_data_scale_and_replication(monkeypatch, c4, c8, mxfp8, replicas):
+def test_indexer_owner_reports_data_scale_and_replication(monkeypatch, c4, c8, replicas):
     config = SimpleNamespace(
         cache_config=SimpleNamespace(block_size=128, cache_dtype="auto"),
         model_config=SimpleNamespace(dtype=torch.bfloat16),
@@ -769,10 +727,9 @@ def test_indexer_owner_reports_data_scale_and_replication(monkeypatch, c4, c8, m
     torch.nn.Module.__init__(backend)
     backend.head_dim = 128
     backend.enable_sparse_li_c4, backend.enable_sparse_li_c8 = c4, c8
-    backend.enable_sparse_li_mxfp8 = mxfp8
     backend.c4_k_cache_dtype, backend.c4_k_scale_cache_dtype = torch.uint8, torch.float8_e8m0fnu
     backend.c8_k_cache_dtype, backend.c8_k_scale_cache_dtype = torch.int8, torch.float16
-    source = LegacyMLAAttentionSpec(
+    source = MLAAttentionSpec(
         block_size=128,
         num_kv_heads=1,
         head_size=132,
@@ -785,12 +742,9 @@ def test_indexer_owner_reports_data_scale_and_replication(monkeypatch, c4, c8, m
     assert isinstance(spec, AscendSFAIndexerCacheSpec)
     assert spec.cache_role is source.cache_role and spec.is_draft
     assert spec.sfa_dcp_replicated_indexer_size == replicas
-    assert spec.scale_dim == (4 if c4 or mxfp8 else 1 if c8 else 0)
+    assert spec.scale_dim == (4 if c4 else 1 if c8 else 0)
     assert spec.head_size == (64 if c4 else 128)
-    assert spec.page_size_bytes == replicas * 128 * (68 if c4 else 132 if mxfp8 else 130 if c8 else 256)
-    if c4 or mxfp8:
-        _, scales = backend.get_runtime_shapes(spec, 2, None)
-        assert scales == (2 * replicas, 1, 128, 2, 2)
+    assert spec.page_size_bytes == replicas * 128 * (68 if c4 else 130 if c8 else 256)
 
     prefix = "model.layers.0.self_attn.indexer.k_cache"
     old_owner = SimpleNamespace(head_dim=132, prefix=prefix, kv_cache=torch.empty(0), cache_config=config.cache_config)
