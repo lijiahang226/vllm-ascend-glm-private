@@ -605,6 +605,8 @@ def test_a3_qsmla_uses_separate_kv_ends_for_pcp_spans(monkeypatch, pcp_prefill, 
     fused_output = object()
     fused = Mock(return_value=(fused_output, None))
     monkeypatch.setattr(loop_module, "get_ascend_device_type", lambda: loop_module.AscendDeviceType.A3)
+    can_run = Mock(return_value=True)
+    monkeypatch.setattr(loop_module, "can_run_a3_qsmla_csa", can_run)
     monkeypatch.setattr(loop_module, "a3_qsmla_available", lambda: True)
     monkeypatch.setattr(loop_module, "run_a3_qsmla_csa", fused)
 
@@ -612,10 +614,12 @@ def test_a3_qsmla_uses_separate_kv_ends_for_pcp_spans(monkeypatch, pcp_prefill, 
 
     if dcp_mode == "sharded":
         assert output is None
+        can_run.assert_not_called()
         fused.assert_not_called()
         impl._finish_dcp_kv_gather.assert_not_called()
     else:
         assert output is fused_output
+        can_run.assert_called_once()
         fused.assert_called_once()
         args, kwargs = fused.call_args
         assert args[2] is main_bank and args[3] is window_cache[0]
