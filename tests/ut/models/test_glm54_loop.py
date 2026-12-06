@@ -385,6 +385,13 @@ def test_day0_csa_launches_with_prebuilt_physical_rows(monkeypatch, heads, slots
     executor.assert_called_once_with(block_num=2)
 
 
+def test_day0_csa_skips_launch_without_catlass(monkeypatch):
+    from vllm_ascend.models.glm54.qsmla_csa import _launch_prebuilt
+
+    monkeypatch.setitem(sys.modules, "catlass.tla", None)
+    assert _launch_prebuilt(None, None, None, None, 1.0) is None
+
+
 @pytest.mark.parametrize("sharded", [False, True])
 def test_catlass_csa_window_rows_reuse_metadata(monkeypatch, sharded):
     from vllm_ascend.models.glm54.qsmla_csa import _window_rows

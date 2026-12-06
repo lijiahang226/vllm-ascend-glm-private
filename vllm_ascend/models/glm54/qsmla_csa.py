@@ -1,8 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 
-from functools import cache
-from importlib.metadata import PackageNotFoundError, version
-
 import torch
 import torch.nn.functional as F
 
@@ -48,18 +45,13 @@ def _window_rows(table, metadata, tokens, cache, *, num_pages):
     return cache[key][1:]
 
 
-@cache
-def _has_catlass():
-    try:
-        return version("ascend-catlass-dsl") == "2.2.1"
-    except PackageNotFoundError:
-        return False
-
-
 def _launch_prebuilt(query, window_cache, history, desc, scale):
-    import catlass.tla as tla
+    try:
+        import catlass.tla as tla
 
-    from vllm_ascend.ops.cutlass import qsmla_csa
+        from vllm_ascend.ops.cutlass import qsmla_csa
+    except ImportError:
+        return None
 
     # Use the Day0 attention stage directly. Its resolver is only needed when
     # the caller starts with logical TopK and request page tables.
@@ -122,9 +114,6 @@ def try_decode(impl, q_latent, q_rope, metadata, window_cache, window_table, win
     if history.dtype != torch.float8_e4m3fn or slots.shape[1] not in range(_WINDOW, 2049, _WINDOW):
         return None
 
-    if not _has_catlass():
-        return None
-
     history, block, stride, capacity = c8_storage_view(history)
     slots = slots[:tokens]
     if impl.hisparse_cache.runtime.cache_ops.attention_capacity == 0:
@@ -132,5 +121,7 @@ def try_decode(impl, q_latent, q_rope, metadata, window_cache, window_table, win
     window_rows, live = _window_rows(window_table, metadata, tokens, cache, num_pages=window_cache.shape[0])
     desc = torch.cat((window_rows, slots.masked_fill(~live[:, None], -1)), dim=1)
     output = _launch_prebuilt(torch.cat((q_latent, q_rope), dim=-1), window_cache, history, desc, impl.scale)
+    if output is None:
+        return None
     impl._loop_decode_kv = None
     return output.masked_fill(~live[:, None, None], 0)
