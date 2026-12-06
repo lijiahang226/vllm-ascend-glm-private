@@ -341,6 +341,7 @@ class _HiSparseDestinationCaches(MooncakeBaseConnectorWorker):
         config = self.kv_cache_config
         context = self.vllm_config.compilation_config.static_forward_context
         host_group_ids = transfer_group_ids.intersection(config.host_group_ids)
+        self._indexer_pages_per_block = {}
         source_parts = [
             cache
             for group_id in host_group_ids
@@ -359,7 +360,11 @@ class _HiSparseDestinationCaches(MooncakeBaseConnectorWorker):
             for name in group.layer_names:
                 stride = getattr(context[name], "hisparse_block_stride", 1)
                 if stride > 1:
-                    caches[name] = [cache[::stride] for cache in as_kv_cache_tensors(caches[name])]
+                    parts = as_kv_cache_tensors(caches[name])
+                    if group.role == "hisparse_indexer":
+                        manager_size = getattr(context[name], "hisparse_manager_block_size", parts[0].shape[1])
+                        self._indexer_pages_per_block[name] = manager_size // parts[0].shape[1]
+                    caches[name] = [cache[::stride] for cache in parts]
 
     def _set_host_handshake_layout(self) -> None:
         metadata = self.xfer_handshake_metadata
@@ -373,6 +378,8 @@ class _HiSparseDestinationCaches(MooncakeBaseConnectorWorker):
             if group_id in host_groups:
                 parts = as_kv_cache_tensors(self.kv_caches[name])
                 scales[index] = [cache.shape[0] // host_blocks for cache in parts[: len(scales[index])]]
+            elif name in getattr(self, "_indexer_pages_per_block", {}):
+                scales[index] = [self._indexer_pages_per_block[name]] * len(scales[index])
         host_layers = tuple(sorted(name for i in host_groups for name in config.kv_cache_groups[i].layer_names))
         self.xfer_handshake_metadata = replace(
             metadata,
@@ -502,6 +509,29 @@ class _MemFabricPushWorker(_MemFabricTransport, MooncakePushConnectorWorker):
         local_bases = local.kv_caches_base_addr[local_index]
         sources = planes(local, local_index, local_bases)
         destinations = planes(pp, remote_index, remote_bases)
+        remote_scale = pp.block_size_scales[remote_index][0]
+        if remote_scale > 1:
+            page_bytes = sum(sizes)
+            manager_stride = destinations[0][1]
+            physical_pages, remainder = divmod(manager_stride, page_bytes)
+            if (
+                remainder
+                or physical_pages < remote_scale
+                or any(stride != manager_stride for _, stride in destinations)
+            ):
+                raise ValueError("HiSparse Push Indexer manager page does not contain whole K/scale pages")
+            # Push picks logical 128-token pages, but D advertises one byte
+            # stride per manager page. Resolve the slab gap before writing.
+            requests = tuple(
+                replace(
+                    req,
+                    remote_block_ids=tuple(
+                        block // remote_scale * physical_pages + block % remote_scale for block in req.remote_block_ids
+                    ),
+                )
+                for req in requests
+            )
+            destinations = [(base, page_bytes) for base, _ in destinations]
         if len(local_bases) == len(remote_bases) == 1:
             transfers = [(sources[0], destinations[0], widths)]
         else:
