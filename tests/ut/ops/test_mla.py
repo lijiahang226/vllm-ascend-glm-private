@@ -15,6 +15,7 @@ from vllm_ascend.attention.indexer import (
 )
 from vllm_ascend.attention.sfa_v1 import PreprocessType
 from vllm_ascend.ops.mla import AscendMultiHeadLatentAttention, IndexerWrapper
+from vllm_ascend.utils import vllm_version_is
 
 
 class TestAscendSFAIndexerBackend(TestBase):
@@ -39,9 +40,13 @@ class TestAscendSFAIndexerBackend(TestBase):
         mock_indexer.k_cache = MagicMock()
         mock_indexer.k_cache.prefix = "model.layers.0.indexer"
         mock_indexer.k_cache.head_dim = 132
-        mock_indexer.k_cache.get_kv_cache_spec.return_value = MLAAttentionSpec(
-            block_size=128, num_kv_heads=1, head_size=132, dtype=torch.uint8
-        )
+        spec = MLAAttentionSpec(block_size=128, num_kv_heads=1, head_size=132, dtype=torch.uint8)
+        if vllm_version_is("0.34.0"):
+            mock_indexer.k_cache.get_kv_cache_spec.return_value = spec
+        else:
+            from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+
+            mock_indexer.k_cache.get_kv_cache_config.return_value = FullAttentionManager.layer_config(spec)
         return mock_indexer
 
     @patch("vllm_ascend.attention.indexer.get_current_vllm_config")
@@ -167,6 +172,7 @@ class TestAscendSFAIndexerBackend(TestBase):
     def _make_forward_indexer(self):
         indexer = AscendSFAIndexerBackend.__new__(AscendSFAIndexerBackend)
         indexer.topk_tokens = 2048
+        indexer._sort_native_topk = False
         indexer.head_dim = 128
         indexer.n_head = 2
         indexer.qk_rope_head_dim = 64
@@ -218,10 +224,11 @@ class TestAscendSFAIndexerBackend(TestBase):
         indexer.write_cache = MagicMock(side_effect=lambda *args, **kwargs: calls.append("write_cache"))
         expected_topk = torch.zeros(2, 2048, dtype=torch.int32)
 
-        def _select(*args, topk, enable_sparse_li_mxfp8):
+        def _select(*args, topk, enable_sparse_li_mxfp8, fp32_ranking):
             calls.append("select")
             self.assertEqual(topk, expected_topk.shape[-1])
             self.assertIs(enable_sparse_li_mxfp8, False)
+            self.assertIs(fp32_ranking, False)
             return expected_topk
 
         hidden_states = torch.zeros(2, 32)

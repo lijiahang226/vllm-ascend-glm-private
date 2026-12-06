@@ -63,7 +63,7 @@ class BaseDeviceAdaptor:
         return None
 
     @staticmethod
-    def get_indexer_metadata_op():
+    def get_indexer_metadata_op(*, fp32_ranking: bool = False):
         raise NotImplementedError("This device does not use CANN V2 indexer metadata")
 
     @staticmethod
@@ -199,11 +199,9 @@ class BaseDeviceAdaptor:
 
     @staticmethod
     def host_register_flags() -> int:
-        """ACL host registration flags for the standard runtime ABI."""
-        # PINNED prevents paging while MAPPED exposes the host allocation to
-        # NPU kernels. Both flags are required by the standard runtime path.
-        # TODO: unify flags when supported CANN runtimes accept the same ABI.
-        return ACL_HOST_REG_MAPPED | ACL_HOST_REG_PINNED
+        """ACL host registration flags for all Ascend device families."""
+        # PINNED is unnecessary for UVA and can fail on newer HDK versions.
+        return ACL_HOST_REG_MAPPED
 
     @staticmethod
     def rms_norm_cast(x, weight, epsilon):
@@ -590,6 +588,7 @@ class BaseDeviceAdaptor:
         *,
         topk: int = 2048,
         enable_sparse_li_mxfp8: bool = False,
+        fp32_ranking: bool = False,
     ) -> torch.Tensor:
         indexer_cache_idx = indexer_k_cache_idx
         if enable_sparse_li_c4:
@@ -1170,8 +1169,17 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
                 hf_config.index_n_heads, hf_config.index_head_dim, 5, topk=getattr(hf_config, "index_topk", 2048)
             )
         if getattr(cache_spec, "cache_sparse_li_mxfp8", False):
+            import vllm.envs as vllm_envs
+
+            from vllm_ascend.attention.utils import is_glm_loop_sfa
+
+            topk = getattr(hf_config, "index_topk", 2048)
             return QLIMetadataConfig(
-                hf_config.index_n_heads, hf_config.index_head_dim, 3, topk=getattr(hf_config, "index_topk", 2048)
+                hf_config.index_n_heads,
+                hf_config.index_head_dim,
+                3,
+                topk=topk,
+                fp32_ranking=topk == 2048 and is_glm_loop_sfa(hf_config) and vllm_envs.VLLM_BATCH_INVARIANT,
             )
         if not getattr(cache_spec, "cache_sparse_li_c8", False):
             return None
@@ -1182,9 +1190,10 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         )
 
     @staticmethod
-    def get_indexer_metadata_op():
-        metadata_op, _ = A5DeviceAdaptor._load_cann_quant_lightning_indexer_ops()
-        return metadata_op
+    def get_indexer_metadata_op(*, fp32_ranking: bool = False):
+        if fp32_ranking:
+            return A5DeviceAdaptor._load_native_fp32_indexer_ops()[0]
+        return A5DeviceAdaptor._load_cann_quant_lightning_indexer_ops()[0]
 
     @staticmethod
     def _scatter_cache(var, indices, updates) -> bool:
@@ -1218,10 +1227,13 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         return ops.quant_lightning_indexer_metadata, ops.quant_lightning_indexer
 
     @staticmethod
-    def host_register_flags() -> int:
-        # A5 runtime rejects the redundant PINNED hint with error 107000.
-        # MAPPED works for both malloc-host allocations and shared mappings.
-        return ACL_HOST_REG_MAPPED
+    @lru_cache(maxsize=1)
+    def _load_native_fp32_indexer_ops():
+        # The GLM Batch Invariant indexer explicitly opts into this AscendC op.
+        # Keep the general Batch Invariant custom-op gate unchanged.
+        import_module("vllm_ascend.vllm_ascend_C")
+        ops = torch.ops._C_ascend
+        return ops.npu_quant_lightning_indexer_v2_metadata, ops.npu_quant_lightning_indexer_v2
 
     @staticmethod
     def get_dsv41_packed_cache_ops() -> type["MixedQuantPackedCacheOps"]:
@@ -1902,6 +1914,7 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         *,
         topk: int = 2048,
         enable_sparse_li_mxfp8: bool = False,
+        fp32_ranking: bool = False,
     ) -> torch.Tensor:
         indexer_cache_idx = indexer_k_cache_idx
         indexer_scale_cache_idx = indexer_scale_cache_idx
@@ -1917,10 +1930,16 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
 
             from vllm_ascend.attention.indexer import QLIMetadataConfig, get_qli_metadata
 
-            metadata_op, quant_li_op = A5DeviceAdaptor._load_cann_quant_lightning_indexer_ops()
+            metadata_op, quant_li_op = (
+                A5DeviceAdaptor._load_native_fp32_indexer_ops()
+                if fp32_ranking
+                else A5DeviceAdaptor._load_cann_quant_lightning_indexer_ops()
+            )
             inputs = get_qli_metadata(
                 getattr(attn_metadata, "qli_inputs", None),
-                QLIMetadataConfig(q_li_shape_ori[1], q_li_shape_ori[-1], quant_mode, topk=topk),
+                QLIMetadataConfig(
+                    q_li_shape_ori[1], q_li_shape_ori[-1], quant_mode, topk=topk, fp32_ranking=fp32_ranking
+                ),
                 actual_seq_lengths_query,
                 actual_seq_lengths_key,
                 metadata_op,

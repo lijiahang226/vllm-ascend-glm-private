@@ -29,10 +29,10 @@ def qsfa_translate_groups(
     logical = tla.allocate(_GROUP * TOPK, tla.Int32, tla.AddressSpace.ub, 256)
     mapped = tla.allocate(_GROUP * TOPK, tla.Int32, tla.AddressSpace.ub, 256)
     table = tla.allocate(SEG, tla.Int32, tla.AddressSpace.ub, 256)
-    m2v = tla.flag("pt_group_m2v", tla.arch.MTE2, tla.arch.VECTOR, id=1)
-    v2m = tla.flag("pt_group_v2m", tla.arch.VECTOR, tla.arch.MTE2, id=1)
-    v2s = tla.flag("pt_group_v2s", tla.arch.VECTOR, tla.arch.MTE3, id=1)
-    s2v = tla.flag("pt_group_s2v", tla.arch.MTE3, tla.arch.VECTOR, id=1)
+    m2v = tla.flag("pt_group_m2v", tla.pipes.MTE2, tla.pipes.VECTOR, id=1)
+    v2m = tla.flag("pt_group_v2m", tla.pipes.VECTOR, tla.pipes.MTE2, id=1)
+    v2s = tla.flag("pt_group_v2s", tla.pipes.VECTOR, tla.pipes.MTE3, id=1)
+    s2v = tla.flag("pt_group_s2v", tla.pipes.MTE3, tla.pipes.VECTOR, id=1)
     with tla.vector():
         last_seq = tla.as_numeric(-1)
         for group in tla.range(tla.arch.block_idx(), rows // _GROUP, tla.arch.block_num()):

@@ -725,6 +725,7 @@ class TestAscendSFAKPathFusion(TestBase):
         indexer.is_rope_neox_style = False
         indexer.enable_sparse_li_c8 = False
         indexer.enable_sparse_li_c4 = False
+        indexer.enable_sparse_li_mxfp8 = False
         indexer.n_head = n_head
         indexer.wq_b = MagicMock(return_value=(torch.randn(num_tokens, n_head * head_dim), None))
         indexer.use_torch_npu_lightning_indexer = False
@@ -733,6 +734,7 @@ class TestAscendSFAKPathFusion(TestBase):
         indexer._use_fused_cache_store = False
         indexer._sharded_dcp = False
         indexer._local_topk = False
+        indexer._sort_native_topk = False
         indexer.write_cache = MagicMock()
 
         hidden_states = torch.randn(num_tokens, head_dim + weights_dim)
@@ -740,6 +742,7 @@ class TestAscendSFAKPathFusion(TestBase):
         sin = torch.randn(num_tokens, 1, 1, 64)
         indexer_metadata = SimpleNamespace(
             num_actual_tokens=num_tokens,
+            catlass_qli_required=False,
             kv_gather_block_ids=None,
             cos=cos,
             sin=sin,
@@ -1252,7 +1255,6 @@ class TestAscendSFAImpl(TestBase):
                 output = torch.empty_like(hidden)
                 with (
                     patch.object(sfa_v1, "wait_for_kv_layer_from_connector"),
-                    patch.object(sfa_v1, "notify_kv_cache_written"),
                     patch.object(sfa_v1, "attention_transfer_window"),
                     patch.object(sfa_v1, "maybe_save_kv_layer_to_connector"),
                 ):

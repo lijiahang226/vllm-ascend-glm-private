@@ -75,6 +75,7 @@ class FakeDecodeMetadata:
 def _speculator(monkeypatch, kind, architecture, width, padded, step, use_dcp=True):
     config = SimpleNamespace(
         attention_config=AttentionConfig(),
+        kv_transfer_config=None,
         model_config=SimpleNamespace(max_model_len=128),
         parallel_config=SimpleNamespace(
             decode_context_parallel_size=8 if use_dcp else 1,
@@ -174,9 +175,10 @@ def _speculator(monkeypatch, kind, architecture, width, padded, step, use_dcp=Tr
     class RecordingAttnGroup:
         # Both supported vLLM lanes (#56723) call the group's build_metadata.
         layer_names = ["draft.layer"]
+        metadata_builders = [RecordingBuilder()]
 
         def get_metadata_builder(self, ubatch_idx=0):
-            return RecordingBuilder()
+            return self.metadata_builders[ubatch_idx]
 
         def build_metadata(self, common_attn_metadata, ubatch_idx=0, **kwargs):
             return self.get_metadata_builder(ubatch_idx).build(0, common_attn_metadata)

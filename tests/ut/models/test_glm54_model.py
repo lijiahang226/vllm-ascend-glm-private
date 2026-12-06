@@ -62,6 +62,7 @@ def config():
         quant_config=None,
         speculative_config=None,
         kv_transfer_config=None,
+        additional_config={},
     )
 
 
@@ -161,6 +162,9 @@ def test_mooncake_v2_pd_fp8_kv_requires_matching_mxfp8_layout(producer, pcp, inv
         assert validate_glm54_config(value) == LoopConfig(2, 4, 128)
     elif invalid_field is None:
         assert validate_glm54_config(value) == LoopConfig(2, 4, 128)
+    elif invalid_field == "role":
+        with pytest.raises(ValueError, match="exactly one KV transfer role"):
+            validate_glm54_config(value)
     else:
         with pytest.raises(ValueError, match="FP8 KV with an MXFP8 indexer requires"):
             validate_glm54_config(value)
@@ -177,6 +181,46 @@ def test_supported_config(tp_size, dp_size, enable_eplb):
     value.cache_config.enable_prefix_caching = True
     value.quant_config = SimpleNamespace(get_name=lambda: "fp8")
     assert validate_glm54_config(value) == LoopConfig(2, 4, 128)
+
+
+def test_glm54_store_accepts_context_parallelism():
+    value = config()
+    value.parallel_config.prefill_context_parallel_size = 8
+    value.parallel_config.decode_context_parallel_size = 8
+    value.kv_transfer_config = SimpleNamespace(
+        kv_connector="AscendStoreConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={"backend": "memcache", "use_layerwise": True},
+    )
+    assert validate_glm54_config(value) == LoopConfig(2, 4, 128)
+
+
+@pytest.mark.parametrize(
+    ("pd_name", "pd_role"),
+    [
+        ("MooncakePullConnector", "kv_producer"),
+        ("MooncakeConnectorV2", "kv_consumer"),
+        ("MooncakeConnectorV2", "kv_both"),
+    ],
+)
+def test_glm54_multi_preserves_child_roles_and_pd_validation(pd_name, pd_role):
+    value = config()
+    children = [
+        {
+            "kv_connector": "AscendStoreConnector",
+            "kv_role": "kv_both",
+            "kv_connector_extra_config": {"backend": "memcache", "use_layerwise": True},
+        },
+        {"kv_connector": pd_name, "kv_role": pd_role},
+    ]
+    value.kv_transfer_config = SimpleNamespace(
+        kv_connector="MultiConnector", kv_role="kv_both", kv_connector_extra_config={"connectors": children}
+    )
+    if pd_role == "kv_both":
+        with pytest.raises(ValueError, match="exactly one KV transfer role"):
+            validate_glm54_config(value)
+    else:
+        assert validate_glm54_config(value) == LoopConfig(2, 4, 128)
 
 
 @pytest.mark.parametrize("dp_size", [1, 2])

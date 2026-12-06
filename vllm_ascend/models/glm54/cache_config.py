@@ -7,11 +7,10 @@ from vllm.model_executor.models.utils import extract_layer_index
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheGroupRole,
-    KVCacheGroupSpec,
     KVCacheTensor,
-    UniformTypeKVCacheSpecs,
 )
 
+from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec, UniformTypeKVCacheSpecs, get_group_layer_layouts
 from vllm_ascend.core.kv_cache_interface import (
     AscendMLAAttentionSpec,
     AscendSFAIndexerCacheSpec,
@@ -40,18 +39,22 @@ def is_glm54_model(config):
     ]
 
 
+def glm54_pd_child_index(children) -> int | None:
+    """Return the unique PD reader's index in MultiConnector construction order."""
+    matches = [
+        i
+        for i, child in enumerate(children)
+        if child.get("kv_connector") in ("MooncakeConnectorV2", "MooncakePullConnector")
+    ]
+    return matches[0] if len(matches) == 1 else None
+
+
 def is_glm54_cache_groups(groups):
     """Identify the native GLM-5.4 layout, whose windows can alias MLA slots."""
     if any(group.role is KVCacheGroupRole.HISPARSE_INDEXER for group in groups):
         return False
     return any(
-        isinstance(spec, Glm54WindowCacheSpec)
-        for group in groups
-        for spec in (
-            group.kv_cache_spec.kv_cache_specs.values()
-            if isinstance(group.kv_cache_spec, UniformTypeKVCacheSpecs)
-            else (group.kv_cache_spec,)
-        )
+        isinstance(spec, Glm54WindowCacheSpec) for group in groups for spec in get_group_layer_layouts(group).values()
     )
 
 
@@ -96,8 +99,7 @@ def glm54_cache_slots(groups):
     slots = defaultdict(list)
     for group in groups:
         owner_counts = defaultdict(int)
-        for name in group.layer_names:
-            spec = group.kv_cache_spec.kv_cache_specs[name]
+        for name, spec in get_group_layer_layouts(group).items():
             role = "indexer" if isinstance(spec, AscendSFAIndexerCacheSpec) else "mla"
             source_index = getattr(spec, "source_layer_index", None)
             owner = extract_layer_index(name) if source_index is None else source_index
@@ -130,9 +132,7 @@ def glm54_cache_config(config, groups, num_blocks):
 
 def allocate_glm54_cache(config, cache_config, allocate):
     specs = {
-        name: group.kv_cache_spec.kv_cache_specs[name]
-        for group in cache_config.kv_cache_groups
-        for name in group.layer_names
+        name: spec for group in cache_config.kv_cache_groups for name, spec in get_group_layer_layouts(group).items()
     }
     context = config.compilation_config.static_forward_context
     result = {}

@@ -427,7 +427,7 @@ def _mode2_fixed_tiles(
                     final_step,
                 )
             with tla.cube():
-                _set_both_aiv(sync.kv_l1_free, tla.arch.MTE1)
+                _set_both_aiv(sync.kv_l1_free, tla.pipes.MTE1)
             if not early_guard:
                 if final_step:
                     if tla.const_expr(not split_output):
@@ -492,7 +492,7 @@ def _mode2_fixed_tiles(
                 right_free,
             )
         with tla.cube():
-            _set_both_aiv(sync.kv_l1_free, tla.arch.MTE1)
+            _set_both_aiv(sync.kv_l1_free, tla.pipes.MTE1)
         _mode2_consume_output_halves(sync, bufs, out, lse, task, right_ready, right_free, want_lse)
 
 
@@ -828,13 +828,13 @@ def sparse_flash_mla_quant_mode2_kernel(
         bufs.l1_q,
         tla.make_layout_with_tag((m, _MODE2_QUERY_DIM - D_CHUNK), dt, tla.arch.zN),
     )
-    prob_l0_free = tla.flag("mode2_prob_l0_free", tla.arch.CUBE, tla.arch.MTE1, id=6)
+    prob_l0_free = tla.flag("mode2_prob_l0_free", tla.pipes.CUBE, tla.pipes.MTE1, id=6)
     init_sync(sync)
     with tla.cube():
         tla.set_flag(prob_l0_free)
-        _set_both_aiv(sync.p_free, tla.arch.MTE1)
+        _set_both_aiv(sync.p_free, tla.pipes.MTE1)
         for _ in static_range(KV_SLOTS):
-            _set_both_aiv(sync.kv_l1_free, tla.arch.MTE1)
+            _set_both_aiv(sync.kv_l1_free, tla.pipes.MTE1)
 
     guard = tla.allocate(64, tla.Int32, tla.AddressSpace.ub, 256)
     right_locks = (
@@ -851,7 +851,7 @@ def sparse_flash_mla_quant_mode2_kernel(
     right_free = tla.cross_flag("mode2_output_right_free", mode=4) if split_output else None
     if right_free is not None:
         with tla.vector():
-            _set_both_aiv(right_free, tla.arch.VECTOR)
+            _set_both_aiv(right_free, tla.pipes.VECTOR)
     with tla.vector():
         guard_view = _vector_tensor(guard, 64, 1)
         with tla.vec.func(mode="simd"):
