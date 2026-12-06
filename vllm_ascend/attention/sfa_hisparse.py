@@ -155,7 +155,7 @@ class AscendHiSparseMetadataBuilder(AscendSFAMetadataBuilder):
     def __init__(self, kv_cache_spec, layer_names, vllm_config, device, **kwargs):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device, metadata_cls=AscendHiSparseMetadata, **kwargs)
         self._use_catlass_qsfa_gather = (
-            get_ascend_config().ascend_fusion_config.fusion_ops_catlass_qsfa_gather
+            get_ascend_config().ascend_fusion_config.fusion_ops_catlass_qsfa is True
             and supports_glm54_sparse_decode(vllm_config, allow_pcp=True, allow_tp8=True)
         )
         _TRITON_SCATTER_MIN_REPRESENTATIVES.register_warmup(vllm_config)
