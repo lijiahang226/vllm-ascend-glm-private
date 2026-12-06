@@ -129,6 +129,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         )
         self.use_block_key_layerwise = self.layerwise_data_plane == "block_key"
         self.use_layerwise_transfer = self.layerwise_data_plane == "gva"
+        self.layerwise_max_transfer_blocks = int(extra_config.get("layerwise_max_transfer_blocks", 0))
         self.has_shared_kv = has_shared_kv_sources(vllm_config)
         # Limit early submission to eager forward with independent KV sources.
         self._enable_early_tail_save = (
@@ -868,6 +869,10 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             return None
 
         return full_blocks, get_saved_key
+
+    def _layerwise_key_batches(self, keys: list[str]) -> list[list[str]]:
+        batch_size = self.layerwise_max_transfer_blocks if self.layerwise_max_transfer_blocks > 0 else max(1, len(keys))
+        return [keys[start : start + batch_size] for start in range(0, len(keys), batch_size)]
 
     def _probe_pool_missing_keys(self, keys: list[str], exists, error_context: str) -> list[str]:
         """Batched existence probe returning the keys not yet in the pool.

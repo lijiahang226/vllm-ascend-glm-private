@@ -4269,6 +4269,25 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
             block_ids_by_group_np=[block_ids.copy() for _ in range(num_groups)],
         )
 
+    def test_temporary_cross_layer_saves_batch_non_padding_blocks(self):
+        for limit, expected_sizes in [(0, [3]), (2, [2, 1])]:
+            with self.subTest(limit=limit):
+                worker = self._make_gva_worker()
+                self.assertEqual(worker.layerwise_max_transfer_blocks, 0)
+                worker.layerwise_max_transfer_blocks = limit
+                request = self._make_hash_save_request([b"h0", b"h1", b"h2", b"h3"])
+                worker.m_store.batch_alloc.side_effect = lambda keys, *_: [
+                    100 + int(key.rsplit("/", 1)[-1]) for key in keys
+                ]
+
+                saved = worker._data_plane.allocate_temporary_saves([request], 0)
+
+                self.assertEqual(saved.block_ids_arr.tolist(), [1, 2, 3])
+                self.assertEqual(saved.block_gvas_arr.tolist(), [101, 102, 103])
+                self.assertEqual(
+                    [len(call.args[0]) for call in worker.m_store.batch_alloc.call_args_list], expected_sizes
+                )
+
     def test_save_hash_conversion_empty_single_and_long_prompt(self):
         for count in (0, 1, 4, 4096):
             with self.subTest(blocks=count):
