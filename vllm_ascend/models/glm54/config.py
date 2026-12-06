@@ -278,12 +278,6 @@ def validate_glm54_config(vllm_config):
                 "FP8 KV with an MXFP8 indexer requires "
                 "V2 Mooncake layerwise push, TP1/PP1/DCP1, block size 128, and PCP8 producer / PCP1 consumer."
             )
-        if (
-            cache_dtype == "int8"
-            and connector == "MooncakeConnectorV2"
-            and transfer.kv_connector_extra_config.get("use_layerwise", False)
-        ):
-            raise ValueError("GLM-5.4 PD INT8 KV cache requires Mooncake pull mode")
         if bool(getattr(transfer, "is_kv_producer", False)) == bool(getattr(transfer, "is_kv_consumer", False)):
             raise ValueError("GLM-5.4 PD requires exactly one KV transfer role")
     if getattr(parallel, "enable_dbo", False):
