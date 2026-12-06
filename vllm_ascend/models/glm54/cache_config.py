@@ -139,10 +139,13 @@ def allocate_glm54_cache(config, cache_config, allocate):
     # Different groups own disjoint pool IDs. Their layer views may share a
     # backing slot, but layers in the same group always use different slots.
     for tensor in cache_config.kv_cache_tensors:
+        # Replanned descriptors carry the total backing size for budget accounting.
+        # This allocator gives each slot its own correctly shaped component buffers.
+        slot_bytes = cache_config.num_blocks * tensor.block_stride
         name = tensor.layers[0]
         spec = specs[name]
         if getattr(spec, "uses_packed_sfa_main_cache", False):
-            parts = allocate(tensor.size)
+            parts = allocate(slot_bytes)
         elif isinstance(spec, AscendSFAIndexerCacheSpec):
             scale_bytes = (
                 cache_config.num_blocks
@@ -152,7 +155,7 @@ def allocate_glm54_cache(config, cache_config, allocate):
                 * spec.scale_dim
                 * spec.scale_dtype.itemsize
             )
-            parts = (allocate(tensor.size - scale_bytes),)
+            parts = (allocate(slot_bytes - scale_bytes),)
             if scale_bytes:
                 parts += (allocate(scale_bytes),)
         else:
@@ -162,7 +165,7 @@ def allocate_glm54_cache(config, cache_config, allocate):
             latent_bytes = (
                 cache_config.num_blocks * spec.block_size * spec.num_kv_heads * layer.kv_lora_rank * spec.dtype.itemsize
             )
-            parts = (allocate(latent_bytes), allocate(tensor.size - latent_bytes))
+            parts = (allocate(latent_bytes), allocate(slot_bytes - latent_bytes))
         for owner in tensor.layers:
             result[owner] = parts
     return result

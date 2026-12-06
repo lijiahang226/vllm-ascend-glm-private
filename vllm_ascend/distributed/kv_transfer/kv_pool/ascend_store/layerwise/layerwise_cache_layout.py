@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Collection, Mapping
 from copy import copy
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from math import lcm
 from typing import Any
 
@@ -30,6 +30,10 @@ SpecReuseRules = Mapping[type[KVCacheSpec], bool | Callable[[KVCacheSpec], bool]
 class CacheReusePolicy:
     spec_reuse_rules: SpecReuseRules
     supported_backends: tuple[str, ...] = ()
+    preserve_native_cache_entry_bindings: bool = False
+    resolve_source_kv_entry_dependencies: (
+        Callable[[Mapping[str, KVCacheSpec], Mapping[str, int]], dict[str, tuple[str, ...]]] | None
+    ) = None
 
 
 @dataclass(frozen=True)
@@ -48,6 +52,8 @@ class LayerwiseReuseLayout:
     num_prefetch_layers: int
     reused_cache_names: frozenset[str]
     draft_entry_names: frozenset[str]
+    # Only readers whose source will have been overwritten need a transfer.
+    restore_entries: dict[int, tuple[str, ...]] = field(default_factory=dict)
 
     @property
     def has_layer_reuse(self) -> bool:
