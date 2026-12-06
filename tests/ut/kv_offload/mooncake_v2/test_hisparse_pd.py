@@ -21,6 +21,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.hisparse_pd import (
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import transport
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_worker import MooncakePullConnectorWorker
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.push_worker import LayerTransferRequest
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.stats import MooncakeKVConnectorStats
 from vllm_ascend.distributed.kv_transfer.utils.utils import concat_uint64_chunks
 from vllm_ascend.hisparse.binding import _bind_indexer_views
@@ -525,6 +526,36 @@ def test_push_writes_only_valid_host_rows(packed):
     expected[32 + 2 * width : 32 + 4 * width] = rows[6] + rows[7]
     expected[16 : 16 + width] = rows[0]
     assert target.raw[:48] == expected
+
+
+@pytest.mark.parametrize("dtype,scale_dtype", [(torch.int8, torch.float16), (torch.float8_e4m3fn, torch.float32)])
+def test_push_writes_k_and_scale_across_expanded_indexer_pages(dtype, scale_dtype):
+    worker = _MemFabricPushWorker.__new__(_MemFabricPushWorker)
+    tokens = 128
+    spec = replace(make_sfa_indexer_spec(tokens, 1), head_size=128, dtype=dtype, scale_dim=1, scale_dtype=scale_dtype)
+    sizes = [128 * tokens, scale_dtype.itemsize * tokens]
+    page_bytes = sum(sizes)
+    source = [ctypes.create_string_buffer(bytes([33 + i]) * (3 * size)) for i, size in enumerate(sizes)]
+    target = ctypes.create_string_buffer(bytes([255]) * (7 * page_bytes))
+    base = ctypes.addressof(target)
+    worker.transfer_metadata = NS(
+        kv_caches_base_addr=[[ctypes.addressof(buf) for buf in source]],
+        block_lens=[sizes],
+        block_strides=[sizes],
+    )
+    peer = NS(block_lens=[sizes], block_strides=[[5 * page_bytes] * 2], block_size_scales=[[2, 2]])
+    request = LayerTransferRequest("cross-page", (0, 1, 2), (0, 1, 2), 127, 257)
+    writes = worker._indexer_write_addresses((request,), tokens, spec, 0, peer, 0, [base, base + sizes[0]])
+    for src, dst, moved in zip(*writes, strict=True):
+        ctypes.memmove(int(dst), int(src), int(moved))
+    expected = bytearray([255]) * (7 * page_bytes)
+    for page, start, stop in ((0, 127, 128), (1, 0, 128), (5, 0, 1)):
+        offset = page * page_bytes
+        for i, size in enumerate(sizes):
+            width = size // tokens
+            expected[offset + start * width : offset + stop * width] = bytes([33 + i]) * ((stop - start) * width)
+            offset += size
+    assert target.raw[: len(expected)] == expected
 
 
 def _push_addresses(layer, spec, requests, src, dst, sizes_p, sizes_d, strides_p, strides_d):
