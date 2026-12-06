@@ -13,6 +13,7 @@ from vllm.logger import logger
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.utils import apply_prefill_as_decode_mask, has_requests_to_run_as_prefill
 from vllm_ascend.device.device_config import is_950
+from vllm_ascend.hisparse.c8 import C8_ROW_BYTES, c8_storage_view
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -265,6 +266,56 @@ def qsfa_enabled(metadata):
     return getattr(metadata, "catlass_qsfa_query_offsets", None) is not None or (
         getattr(metadata, "catlass_qsfa_required", False) is not True
         and getattr(metadata, "use_tilelang_qsfa", False) is True
+    )
+
+
+def try_hisparse_qsfa_gather(query, rope, cache, physical, runtime, miss_counts, scale):
+    if (
+        miss_counts is None
+        or miss_counts.numel() != 2 * query.shape[0]
+        or rope is None
+        or query.dtype != torch.bfloat16
+        or rope.dtype != query.dtype
+        or rope.shape != (*query.shape[:2], 64)
+        or not 0 < query.shape[1] <= CATLASS_QSFA_HEADS
+        or query.shape[2] != 512
+        or cache.dtype != torch.float8_e4m3fn
+        or not _is_eager_npu(query)
+        or physical.shape != (query.shape[0], TOPK)
+        or not physical.is_contiguous()
+    ):
+        return None
+
+    rows, block, _, _ = c8_storage_view(cache)
+    host_cache = runtime.host_cache
+    mapping = runtime.cache_ops.host_mapping
+    if (
+        block != PAGE_SIZE
+        or rows.shape[0] % PAGE_SIZE
+        or mapping is None
+        or not 0 < host_cache.shape[0] <= 8193 * PAGE_SIZE
+    ):
+        return None
+
+    try:
+        from vllm_ascend.ops.cutlass.qsfa_gather_kernel import run_full_miss_fused
+    except ImportError:
+        return None
+
+    hot = rows.view(torch.uint8).view(-1, PAGE_SIZE, 1, C8_ROW_BYTES)
+    # Core's copy-stream event makes every mapped row readable before attention.
+    # With zero misses, the Host IDs are ignored and the per-query Hot IDs are unchanged.
+    return run_full_miss_fused(
+        torch.cat((query, rope), dim=-1),
+        mapping.address_of(host_cache),
+        host_cache.shape[0],
+        hot,
+        physical,
+        physical,
+        miss_counts=miss_counts[: query.shape[0]],
+        softmax_scale=scale,
+        sparse_mode=0,
+        decode_batch=True,
     )
 
 

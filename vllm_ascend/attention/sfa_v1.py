@@ -711,7 +711,7 @@ class AscendSFAMetadataBuilder(MLACommonMetadataBuilder[AscendSFAMetadata]):
             and supports_glm54_sparse_decode(vllm_config, allow_pcp=True, allow_tp8=True)
         )
         self._require_catlass_d_attention = require_catlass_d_attention(
-            vllm_config, layer_names, is_draft=kv_cache_spec.is_draft
+            vllm_config, layer_names, is_draft=getattr(kv_cache_spec, "is_draft", False)
         )
         self._require_catlass_p_attention = require_catlass_p_attention(vllm_config)
         self.use_pcp = vllm_config.parallel_config.prefill_context_parallel_size > 1
@@ -719,7 +719,7 @@ class AscendSFAMetadataBuilder(MLACommonMetadataBuilder[AscendSFAMetadata]):
         catlass_pcp_producer = (
             self.use_pcp
             and transfer is not None
-            and transfer.is_kv_producer
+            and transfer.kv_role == "kv_producer"
             and getattr(text_config, "model_type", None) == "glm_loop_text"
         )
         self._require_pcp_qsfa = catlass_pcp_producer and enable_catlass_qsfa

@@ -100,6 +100,7 @@ def test_unsupported_execution_is_rejected(field):
         ("MooncakePullConnector", False, "int8", 1),
         ("MooncakeConnectorV2", False, "int8", 1),
         ("MooncakeConnectorV2", False, "int8", 8),
+        ("MooncakeConnectorV2", True, "int8", 16),
     ],
 )
 def test_mooncake_pd_connectors_are_accepted(connector, use_layerwise, cache_dtype, pcp_size):
@@ -113,16 +114,6 @@ def test_mooncake_pd_connectors_are_accepted(connector, use_layerwise, cache_dty
     value.parallel_config.prefill_context_parallel_size = pcp_size
     value.cache_config.cache_dtype = cache_dtype
     assert validate_glm54_config(value) == LoopConfig(2, 4, 128)
-
-
-def test_mooncake_v2_pd_rejects_layerwise_int8():
-    value = config()
-    value.kv_transfer_config = SimpleNamespace(
-        kv_connector="MooncakeConnectorV2", kv_connector_extra_config={"use_layerwise": True}
-    )
-    value.cache_config.cache_dtype = "int8"
-    with pytest.raises(ValueError, match="requires Mooncake pull mode"):
-        validate_glm54_config(value)
 
 
 @pytest.mark.parametrize("cache_dtype", ["fp8", "int8"])

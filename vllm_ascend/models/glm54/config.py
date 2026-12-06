@@ -235,8 +235,6 @@ def _validate_glm54_transfer(vllm_config, transfer):
     cache_dtype = vllm_config.cache_config.cache_dtype
     if cache_dtype not in ("auto", "bfloat16", "fp8", "int8"):
         raise ValueError("GLM-5.4 PD supports BF16, FP8 and INT8 KV cache")
-    if cache_dtype == "int8" and connector == "MooncakeConnectorV2" and extra.get("use_layerwise", False):
-        raise ValueError("GLM-5.4 PD INT8 KV cache requires Mooncake pull mode")
     if bool(getattr(transfer, "is_kv_producer", False)) == bool(getattr(transfer, "is_kv_consumer", False)):
         raise ValueError("GLM-5.4 PD requires exactly one KV transfer role")
 
@@ -282,8 +280,8 @@ def validate_glm54_config(vllm_config):
             raise ValueError("GLM-5.4 supports only local HiSparse KV transfer")
         if cache_dtype not in ("int8", "fp8"):
             raise ValueError("GLM-5.4 HiSparse requires packed C8 KV")
-        if parallel.prefill_context_parallel_size != 1 or parallel.decode_context_parallel_size != 1:
-            raise ValueError("GLM-5.4 HiSparse requires PCP=1 and DCP=1")
+        if parallel.decode_context_parallel_size != 1:
+            raise ValueError("GLM-5.4 HiSparse requires DCP=1")
     elif transfer is not None:
         _validate_glm54_transfer(vllm_config, transfer)
         if getattr(

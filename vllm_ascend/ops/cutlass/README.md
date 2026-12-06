@@ -49,3 +49,9 @@ receive FP32 log-sum-exp values of shape `[1, T, 64]`.
 
 For capture and replay, use the fixed-shape buffer rules above. Each replay
 reads both banks' current sequence lengths and page tables from those buffers.
+
+## Standalone gather + QSFA
+
+[Gather + QSFA](qsfa_gather.md) provides the upstream CATLASS fused operator
+and independent launch/capture entry points. It has no model or HiSparse
+runtime dispatch in this repository.

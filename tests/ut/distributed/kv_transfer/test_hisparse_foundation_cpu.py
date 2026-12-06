@@ -937,7 +937,8 @@ def test_capture_metadata_prevents_warmup_host_mirrors(monkeypatch):
     assert submitted == [True]
 
 
-def test_metadata_builder_registers_representative_warmup(monkeypatch):
+@pytest.mark.parametrize("catlass_qsfa", [False, True])
+def test_metadata_builder_registers_representative_warmup(monkeypatch, catlass_qsfa):
     config = make_mock_vllm_config()
     config.compilation_config.max_cudagraph_capture_size = 0
     registry = make_registry(config)
@@ -945,8 +946,13 @@ def test_metadata_builder_registers_representative_warmup(monkeypatch):
     monkeypatch.setattr(
         AscendSFAMetadataBuilder, "__init__", lambda self, *args, **kwargs: setattr(self, "use_pcp", False)
     )
+    monkeypatch.setattr(
+        sfa_hisparse, "get_ascend_config", lambda: NS(ascend_fusion_config=NS(fusion_ops_catlass_qsfa=catlass_qsfa))
+    )
+    monkeypatch.setattr(sfa_hisparse, "supports_glm54_sparse_decode", lambda *args, **kwargs: True)
     with registry.activate():
-        AscendHiSparseMetadataBuilder(NS(block_size=128), ["layer"], config, torch.device("cpu"))
+        builder = AscendHiSparseMetadataBuilder(NS(block_size=128), ["layer"], config, torch.device("cpu"))
+    assert builder._use_catlass_qsfa_gather is catlass_qsfa
     launcher = sfa_hisparse._TRITON_SCATTER_MIN_REPRESENTATIVES
     assert registry._registrations[launcher] == [((config,), {})]
 
