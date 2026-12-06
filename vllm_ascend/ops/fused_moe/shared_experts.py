@@ -805,7 +805,18 @@ class AscendSharedExperts:
         hidden_states: torch.Tensor,
         down_input: LinearInput,
     ):
-        shared_out, _ = self.layer.down_proj(down_input)  # type: ignore
+        down_proj = self.layer.down_proj
+        if (
+            isinstance(down_input, PreparedLinearInput)
+            and down_proj.tp_size == 1
+            and down_proj.input_is_parallel
+            and down_proj.custom_op is None
+        ):
+            # The Core tensor flattener does not accept prepared activation wrappers.
+            bias = None if down_proj.skip_bias_add else down_proj.bias
+            shared_out = down_proj.quant_method.apply(down_proj, down_input, bias)
+        else:
+            shared_out, _ = down_proj(down_input)  # type: ignore
         return self._apply_output_gate(hidden_states, shared_out)
 
     def _apply_output_gate(self, hidden_states: torch.Tensor, shared_out: torch.Tensor) -> torch.Tensor:

@@ -57,7 +57,7 @@ def _output(q, kv, indices, table, kv_lengths, scale, query_starts=None, host_of
 
 @torch.library.impl(_lib, "model_attention", "PrivateUse1")
 def _npu(q, kv, indices, table, kv_lengths, scale, query_starts=None, host_offsets=None):
-    from .updated.qsfa import run
+    from .updated.qsfa_group_wide import run
 
     _check(q, kv, indices, table, kv_lengths, query_starts, host_offsets)
     uniform = query_starts is None

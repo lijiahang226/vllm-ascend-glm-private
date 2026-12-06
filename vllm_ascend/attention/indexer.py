@@ -1499,7 +1499,7 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
             self.decode_threshold += speculative_config.num_speculative_tokens
         kv_transfer_config = vllm_config.kv_transfer_config
         self._require_catlass_d_attention = require_catlass_d_attention(
-            vllm_config, layer_names, is_draft=kv_cache_spec.is_draft
+            vllm_config, layer_names, is_draft=getattr(kv_cache_spec, "is_draft", False)
         )
         self._require_catlass_p_attention = require_catlass_p_attention(vllm_config)
         self.use_pcp = vllm_config.parallel_config.prefill_context_parallel_size > 1

@@ -179,7 +179,11 @@ class AscendHiSparseMetadataBuilder(AscendSFAMetadataBuilder):
     ):
         metadata = cast(AscendHiSparseMetadata, super()._build(common_attn_metadata, draft_index, pcp_context))
         metadata.num_reqs = common_attn_metadata.num_reqs
-        if self._use_catlass_qsfa_gather and is_unpadded_pcp_decode(common_attn_metadata):
+        if (
+            self._use_catlass_qsfa_gather
+            and not common_attn_metadata.offload_dummy
+            and is_unpadded_pcp_decode(common_attn_metadata)
+        ):
             # next_task = task + block_num can read into the zero tail on the last wave.
             metadata.qsfa_gather_zero_counts = torch.zeros(
                 2 * metadata.num_decode_tokens, dtype=torch.int32, device=self.device
