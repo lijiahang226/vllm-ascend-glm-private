@@ -8,6 +8,7 @@ import pytest
 import torch
 from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
+from vllm_ascend.attention import sfa_v1
 from vllm_ascend.attention import utils as attention_utils
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.context_parallel.sfa_cp import AscendSFADCPImpl
@@ -98,6 +99,7 @@ def test_window_spec_accepts_core_mla_spec():
     assert cache.hisparse_cache is None
 
 
+@pytest.mark.parametrize("use_prolog", [False, True])
 @pytest.mark.parametrize(
     "fused_enabled,pcp_enabled,kernel_view,actual_tokens,require_catlass",
     [
@@ -110,7 +112,7 @@ def test_window_spec_accepts_core_mla_spec():
     ],
 )
 def test_hisparse_fp8_loop_uses_resolved_history_and_its_own_window(
-    monkeypatch, attention_update, kernel_view, pcp_enabled, actual_tokens, fused_enabled, require_catlass
+    monkeypatch, attention_update, kernel_view, pcp_enabled, actual_tokens, fused_enabled, require_catlass, use_prolog
 ):
     impl = AscendHiSparseImpl.__new__(AscendHiSparseImpl)
     impl.pcp_enabled = pcp_enabled
@@ -118,11 +120,15 @@ def test_hisparse_fp8_loop_uses_resolved_history_and_its_own_window(
     impl.enable_sparse_sfa_c8 = True
     impl.c8_cache_dtype = torch.float8_e4m3fn
     impl.enable_sparse_sfa_turboquant = False
+    impl.kv_reuse_prolog_weight_uk = torch.empty(0) if use_prolog else None
     impl.scale = 0.0625
     impl.sfa_qsfa_tile_size = 128
     history = torch.zeros(2, 128, 656, dtype=torch.uint8).view(torch.float8_e4m3fn)
     indices = torch.tensor([[1], [0]], dtype=torch.int32)
-    retained = torch.tensor([[129]], dtype=torch.int32)
+    decode_only = not fused_enabled and not pcp_enabled
+    decode_tokens = actual_tokens if decode_only else int(bool(actual_tokens))
+    capture = decode_only and use_prolog
+    retained = torch.full((decode_tokens, 1), 129, dtype=torch.int32)
     impl.topk_indices_buffer = indices
     impl._loop_decode_kv = (history, retained) if actual_tokens else None
     impl.hisparse_cache = Mock()
@@ -154,15 +160,24 @@ def test_hisparse_fp8_loop_uses_resolved_history_and_its_own_window(
     assert spec.uses_packed_sfa_main_cache
     assert spec.get_block_stride_alignment() % 656 == 0
 
-    window = torch.zeros_like(history.view(torch.uint8)).view(torch.float8_e4m3fn)
+    stride = 2 if use_prolog and pcp_enabled else 1
+    cache.hisparse_block_stride = stride
+    window = torch.zeros(1 + stride, 128, 656, dtype=torch.uint8).view(torch.float8_e4m3fn)
     cache.kv_cache = window if kernel_view else window.unsqueeze(1)
     assert cache.get_attn_backend().get_builder_cls() is loop_module.AscendSFAMetadataBuilder
     table = torch.tensor([[0], [1]], dtype=torch.int32)
     local = SimpleNamespace(slot_mapping=torch.tensor([1, 130]), block_table=table, catlass_csa_batch=None)
+    local.uses_pcp_sharded_layout = pcp_enabled
+    local.pcp_has_global_prefill = pcp_enabled
+    local.num_decode_tokens = int(bool(actual_tokens))
     local.pcp_slot_mapping = torch.tensor([1, 130, -1, 133] if actual_tokens else [-1, -1, 130, 133])
+    local.pcp_prolog_local_slots = local.pcp_slot_mapping[:2]
+    local.pcp_prolog_global_slots = local.pcp_slot_mapping
     gather = Mock(side_effect=lambda payload, dim: torch.cat((payload, payload ^ 1), dim=dim))
     monkeypatch.setattr(loop_module, "get_pcp_group", lambda: SimpleNamespace(all_gather=gather))
-    monkeypatch.setattr(loop_module, "get_forward_context", lambda: SimpleNamespace(attn_metadata={"loop": local}))
+    monkeypatch.setattr(sfa_v1, "get_pcp_group", lambda: SimpleNamespace(all_gather=gather))
+    context = SimpleNamespace(attn_metadata={"loop": local}, additional_kwargs={})
+    monkeypatch.setattr(loop_module, "get_forward_context", lambda: context)
     scatter = Mock()
     monkeypatch.setattr(loop_module.cache_ops, "scatter_packed_kv", scatter)
     save = Mock()
@@ -170,9 +185,10 @@ def test_hisparse_fp8_loop_uses_resolved_history_and_its_own_window(
     metadata = SimpleNamespace(
         num_actual_tokens=actual_tokens,
         num_input_tokens=2,
-        num_decode_tokens=int(bool(actual_tokens)),
+        num_decode_tokens=decode_tokens,
         num_decodes=int(bool(actual_tokens)),
-        num_prefills=int(bool(actual_tokens)),
+        num_prefills=int(bool(actual_tokens) and not decode_only),
+        hisparse_for_capture=capture,
         pcp_has_global_prefill=pcp_enabled,
         uses_pcp_sharded_layout=pcp_enabled,
         block_table=table,
@@ -188,12 +204,44 @@ def test_hisparse_fp8_loop_uses_resolved_history_and_its_own_window(
         sin=q_rope,
     )
 
+    if capture:
+        metadata.query_start_loc[-1] = 1
+
     monkeypatch.setattr(
         loop_module,
         "get_ascend_config",
-        lambda: SimpleNamespace(ascend_fusion_config=SimpleNamespace(fusion_ops_two_bank_mla=fused_enabled)),
+        lambda: SimpleNamespace(
+            ascend_fusion_config=SimpleNamespace(
+                fusion_ops_two_bank_mla=fused_enabled, fusion_ops_catlass_qsmla_csa=False
+            )
+        ),
     )
     from vllm_ascend.device.device_op import DeviceOperator
+
+    # Model Prolog KV writes and the standard PCP copy/scatter at their device boundary.
+    window_bytes = window.view(torch.int8).view(-1, 656)
+
+    def write_prolog(hidden, target, cos, sin, slots, *, attn_metadata, weight_uk, use_indexer):
+        assert target[0].shape == (*window.shape[:2], 1, 656)
+        assert target[0].data_ptr() == window.data_ptr()
+        assert weight_uk is impl.kv_reuse_prolog_weight_uk and not use_indexer
+        target[0].view(torch.int8).view_as(window_bytes)[slots[slots >= 0]] = 7
+        return hidden, q_latent, q_rope, None
+
+    def read_pcp(target, slots):
+        assert target[0].data_ptr() == window.data_ptr()
+        return window_bytes[slots.clamp_min(0)].masked_fill(slots[:, None] < 0, 0)
+
+    def write_pcp(*, key, value, key_cache, value_cache, slot_mapping):
+        assert key_cache.data_ptr() == value_cache.data_ptr() == window.data_ptr()
+        valid = slot_mapping >= 0
+        key_cache.view_as(window_bytes)[slot_mapping[valid]] = key[valid, 0]
+
+    prolog = Mock(side_effect=write_prolog)
+    cache.impl._sfa_preprocess_prolog_v3 = prolog
+    monkeypatch.setattr(sfa_v1, "copy_pcp_kv_cache", read_pcp)
+    pcp_write = Mock(side_effect=write_pcp)
+    monkeypatch.setattr(DeviceOperator, "reshape_and_cache", pcp_write)
 
     def bank(query):
         stats = torch.zeros(1, *query.shape[:2])
@@ -211,6 +259,7 @@ def test_hisparse_fp8_loop_uses_resolved_history_and_its_own_window(
         impl._c8_physical_attention.assert_not_called()
         swa.assert_not_called()
         save.assert_not_called()
+        assert prolog.call_count == int(use_prolog)
         return
     cache.attend(torch.ones(2, 4), None, metadata, output)
     saved = save.call_args.args[1]
@@ -220,13 +269,35 @@ def test_hisparse_fp8_loop_uses_resolved_history_and_its_own_window(
     impl.hisparse_cache.swap_in.assert_not_called()
     fused.assert_not_called()
     if actual_tokens:
-        impl._stage_prefill_topk.assert_called_once()
-        assert impl._c8_physical_attention.call_count == 2
+        assert impl._stage_prefill_topk.call_count == int(not decode_only)
+        assert impl._c8_physical_attention.call_count == (1 if decode_only else 2)
         assert impl._c8_physical_attention.call_args_list[0].args[3].data_ptr() == retained.data_ptr()
         assert swa.call_args.args[3][0].data_ptr() == window.data_ptr()
     else:
         impl._stage_prefill_topk.assert_not_called()
         swa.assert_not_called()
+    if use_prolog:
+        prolog.assert_called_once()
+        impl._project_native_qkv.assert_not_called()
+        scatter.assert_not_called()
+        if pcp_enabled:
+            gather.assert_called_once()
+            pcp_write.assert_called_once()
+            expected = local.pcp_slot_mapping.tolist()
+            expected = [slot + slot // 128 * 128 if slot >= 0 else -1 for slot in expected]
+            assert pcp_write.call_args.kwargs["slot_mapping"].tolist() == expected
+            assert (window_bytes[261] == (7 ^ 1 if actual_tokens else 1)).all()
+            assert local.pcp_prolog_local_slots.data_ptr() == local.pcp_slot_mapping.data_ptr()
+            assert torch.count_nonzero(window_bytes[128:256]) == 0
+        else:
+            gather.assert_not_called()
+            pcp_write.assert_not_called()
+            assert (window_bytes[local.slot_mapping[0]] == 7).all()
+            assert (window_bytes[local.slot_mapping[1]] == (0 if capture else 7)).all()
+        assert torch.count_nonzero(history.view(torch.uint8)) == 0
+        torch.testing.assert_close(output, torch.full_like(output, 3 if actual_tokens else 0))
+        return
+
     assert scatter.call_args.args[2].data_ptr() == window.data_ptr()
     payload, _, _, slots, valid_rows = scatter.call_args.args
     assert valid_rows is None
@@ -539,12 +610,13 @@ def test_loop2_preprocessing_writes_only_window_slots(monkeypatch, attention_upd
         save_window.assert_not_called()
         cache[0][2, 2].fill_(9)
 
-    impl._sync_pcp_kv_cache = Mock(side_effect=gather_window)
+    sync_window = Mock(side_effect=gather_window)
+    monkeypatch.setattr(AscendSFAImpl, "_sync_pcp_kv_cache", sync_window)
 
     def check_save(*_):
         impl._finalize_o_proj.assert_called_once()
         if use_prolog and mode == "pcp-prefill":
-            impl._sync_pcp_kv_cache.assert_called_once_with(window_cache, window)
+            sync_window.assert_called_once_with(window_cache, window)
             assert (window_cache[0][2, 2] == 9).all()
 
     save_window.side_effect = check_save

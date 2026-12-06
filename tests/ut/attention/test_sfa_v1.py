@@ -1462,7 +1462,7 @@ class TestAscendSFAImpl(TestBase):
     def test_process_weights_for_fused_prolog_v3_mxfp(self):
         self._run_prolog_v3_weight_test(AscendW8A8MXFP8DynamicLinearMethod, True)
 
-    def test_prolog_v3_keeps_sources_for_fp8_hisparse_loop(self):
+    def test_prolog_v3_disposes_sources_for_fp8_hisparse_loop(self):
         self.impl.is_kv_consumer = True
         self.impl.rl_weight_update_enabled = False
         self.impl.has_kv_reuse_cache = True
@@ -1474,7 +1474,7 @@ class TestAscendSFAImpl(TestBase):
             patch("torch.npu.empty_cache"),
         ):
             self._run_prolog_v3_weight_test(AscendW8A8MXFP8DynamicLinearMethod, True)
-        dispose.assert_not_called()
+        assert dispose.call_count == 2
 
     def test_prolog_v3_binding_follows_rope_mode(self):
         cann = MagicMock()

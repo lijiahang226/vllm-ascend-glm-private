@@ -330,6 +330,10 @@ def two_bank_mla(
     return output
 
 
+def _scale_window_slots(slots: torch.Tensor, page: int, stride: int) -> torch.Tensor:
+    return torch.where(slots >= 0, slots // page * (page * stride) + slots % page, -1)
+
+
 class LoopAttentionImpl:
     """Slot-local execution with projections prepared by the first-cycle owner."""
 
@@ -343,6 +347,7 @@ class LoopAttentionImpl:
     _finish_native_qkv = AscendSFAImpl._finish_native_qkv
     _store_packed_kv_cache = AscendSFAImpl._store_packed_kv_cache
     _sfa_preprocess_prolog_v3 = AscendSFAImpl._sfa_preprocess_prolog_v3
+    _sync_pcp_kv_cache = AscendSFAImpl._sync_pcp_kv_cache
 
     def __init__(self, cache):
         self._cache_ref = weakref.ref(cache)
@@ -581,31 +586,45 @@ class LoopKVCache(AscendMLAAttention):
         int8_hisparse = hisparse and impl.c8_cache_dtype == torch.int8
         window_table = local_metadata.block_table if hisparse else None
         stride = self.hisparse_block_stride
-        if hisparse and stride != 1:
-            page = local_cache[0].shape[1]
-            slots = torch.where(slots >= 0, slots // page * (page * stride) + slots % page, -1)
-            if int8_hisparse:
-                window_table = window_table * stride
-            else:
-                cache = get_forward_context().additional_kwargs.setdefault("glm54_window_tables", {})
-                window_table = scaled_window_table(window_table, stride, cache)
-        if int8_hisparse and not gather_kv:
-            q_latent, q_rope = self.impl.preprocess_kv_reuse(
-                hidden_states[:input_tokens],
-                cos,
-                sin,
-                target_cache=local_cache,
-                slot_mapping=slots,
-                attn_metadata=local_metadata,
-            )
-        elif hisparse:
-            # Core allocates [blocks, heads, tokens, width]. The window owns
-            # ordinary slots and must never write through the source handle.
+        use_fp8_prolog = (
+            hisparse and impl.c8_cache_dtype == torch.float8_e4m3fn and impl.kv_reuse_prolog_weight_uk is not None
+        )
+        if hisparse and (not int8_hisparse or gather_kv):
+            # Use the Window's own cache, exposed as contiguous physical pages.
             if isinstance(local_cache, tuple):
                 packed_window = local_cache[0].squeeze(2)
             else:
                 packed_window = local_cache.squeeze(1) if local_cache.ndim == 4 else local_cache
             local_cache = (packed_window,)
+        if hisparse and stride != 1:
+            page = local_cache[0].shape[1]
+            slots = _scale_window_slots(slots, page, stride)
+            if int8_hisparse:
+                window_table = window_table * stride
+            else:
+                cache = get_forward_context().additional_kwargs.setdefault("glm54_window_tables", {})
+                window_table = scaled_window_table(window_table, stride, cache)
+                if use_fp8_prolog and gather_kv:
+                    local_metadata = copy(local_metadata)
+                    local_metadata.pcp_prolog_local_slots = _scale_window_slots(
+                        local_metadata.pcp_prolog_local_slots, page, stride
+                    )
+                    local_metadata.pcp_prolog_global_slots = _scale_window_slots(
+                        local_metadata.pcp_prolog_global_slots, page, stride
+                    )
+        if use_fp8_prolog or (int8_hisparse and not gather_kv):
+            if use_fp8_prolog and not gather_kv and getattr(metadata, "hisparse_for_capture", False):
+                rows = torch.arange(input_tokens, device=slots.device)
+                slots = slots.masked_fill(rows >= metadata.query_start_loc[-1:], -1)
+            q_latent, q_rope = self.impl.preprocess_kv_reuse(
+                hidden_states[:input_tokens],
+                cos,
+                sin,
+                target_cache=(packed_window.unsqueeze(2),) if use_fp8_prolog else local_cache,
+                slot_mapping=slots,
+                attn_metadata=local_metadata,
+            )
+        elif hisparse:
             q_c, kv = impl._project_native_qkv(hidden_states[:input_tokens])
             rope, latent, scales = AscendSFAImpl._exec_kv_local(impl, kv, cos, sin, local_cache, slots, local_metadata)
             payload = pack_c8_components(latent.contiguous(), rope.contiguous(), scales.contiguous())
