@@ -297,7 +297,5 @@ def get_layerwise_kv_cache_specs(
 ) -> dict[str, KVCacheSpec]:
     """Expand group specs into a cache spec for every logical layer."""
     return {
-        name: spec
-        for group in kv_cache_config.kv_cache_groups
-        for name, spec in get_group_layer_layouts(group).items()
+        name: spec for group in kv_cache_config.kv_cache_groups for name, spec in get_group_layer_layouts(group).items()
     }

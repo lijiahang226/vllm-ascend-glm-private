@@ -317,13 +317,18 @@ def test_native_groups_preserve_source_dependencies_for_equal_window_layouts():
     from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
         get_layerwise_kv_cache_specs,
     )
+
     main_names = [f"model.layers.{index}.attn" for index in (26, 27)]
     window_names = [f"model.layers.{index}.attn" for index in (54, 55)]
     main = AscendMLAAttentionSpec(block_size=128, num_kv_heads=1, head_size=656, dtype=torch.int8)
     windows = {
         name: _SourceWindowCacheSpec(
-            block_size=128, num_kv_heads=1, head_size=656, dtype=torch.int8,
-            sliding_window=128, source_layer_index=source,
+            block_size=128,
+            num_kv_heads=1,
+            head_size=656,
+            dtype=torch.int8,
+            sliding_window=128,
+            source_layer_index=source,
         )
         for name, source in zip(window_names, (26, 27))
     }

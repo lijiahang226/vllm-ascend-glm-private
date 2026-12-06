@@ -11,6 +11,7 @@ import pytest
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401
 
 # isort: split
+from vllm_ascend.core.kv_cache_compat import UniformTypeKVCacheSpecs
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise import (
     cache_planner,
     layerwise_cache_layout,
@@ -34,15 +35,10 @@ class Spec:
         return self.block_size // self.tokens_per_state * self.head_size * 2
 
 
-class Uniform(NS):
-    pass
-
-
 @pytest.fixture
 def make_plan(monkeypatch):
     policy = layerwise_cache_layout.CacheReusePolicy(spec_reuse_rules={Spec: True}, supported_backends=("mooncake",))
     monkeypatch.setattr(cache_planner, "resolve_obj_by_qualname", lambda _: policy)
-    monkeypatch.setattr(layerwise_cache_layout, "UniformTypeKVCacheSpecs", Uniform)
     monkeypatch.setattr(layerwise_cache_layout, "get_dtype_size", lambda dtype: 2)
     monkeypatch.setattr(cache_planner, "round_up", lambda size, alignment: -(-size // alignment) * alignment)
 
@@ -116,7 +112,11 @@ def groups():
             full[prefix + ".indexer.k_cache"] = Spec(128, head_size=4)
             auxiliary[prefix + ".indexer.compressor.state_cache"] = Spec(2, tokens_per_state=1, sliding_window=2)
     return [
-        NS(layer_names=list(specs), kv_cache_spec=Uniform(kv_cache_specs=specs), prefix_cacheable=True)
+        NS(
+            layer_names=list(specs),
+            kv_cache_spec=UniformTypeKVCacheSpecs(block_size=128, kv_cache_specs=specs),
+            prefix_cacheable=True,
+        )
         for specs in (full, auxiliary)
     ]
 
