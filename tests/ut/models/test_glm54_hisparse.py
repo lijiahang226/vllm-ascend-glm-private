@@ -254,7 +254,7 @@ def test_fp8_prefill_preserves_resident_and_staging(monkeypatch, decode, residen
 
 
 @pytest.mark.parametrize("dtype", ["fp8", "int8"])
-def test_hisparse_colocated_accepts_pcp(dtype, monkeypatch):
+def test_hisparse_accepts_pcp(dtype, monkeypatch):
     from vllm_ascend.models.glm54 import config as config_module
 
     monkeypatch.setattr(
@@ -276,8 +276,7 @@ def test_hisparse_colocated_accepts_pcp(dtype, monkeypatch):
             {"kv_connector": "MooncakeConnectorV2", "kv_role": "kv_consumer"},
         ]
     }
-    with pytest.raises(ValueError, match="PD decode requires PCP=1"):
-        validate_glm54_config(value)
+    validate_glm54_config(value)
 
 
 def test_hisparse_configuration_retains_transfer_boundary():

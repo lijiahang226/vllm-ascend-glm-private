@@ -282,12 +282,6 @@ def validate_glm54_config(vllm_config):
             raise ValueError("GLM-5.4 HiSparse requires packed C8 KV")
         if parallel.decode_context_parallel_size != 1:
             raise ValueError("GLM-5.4 HiSparse requires DCP=1")
-        if (
-            parallel.prefill_context_parallel_size != 1
-            and transfer is not None
-            and any(transfer.has_connector(name) for name in ("MooncakeConnectorV2", "MooncakePullConnector"))
-        ):
-            raise ValueError("GLM-5.4 HiSparse PD decode requires PCP=1")
     elif transfer is not None:
         _validate_glm54_transfer(vllm_config, transfer)
         if getattr(
