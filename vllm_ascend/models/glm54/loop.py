@@ -544,6 +544,9 @@ class LoopKVCache(AscendMLAAttention):
         context = metadata.dcp_context if isinstance(impl, AscendSFADCPImpl) else None
         gather_kv = context is not None and context.kv_gather_block_ids is not None
         sharded = context is not None and not gather_kv
+        if sharded and metadata.uses_pcp_sharded_layout and metadata.pcp_has_global_prefill:
+            return None
+        # PCP prefill gives each contiguous query span its own row and causal KV end.
         main_table = metadata.block_table
         main_lengths = metadata.seq_lens
         if gather_kv:
@@ -569,12 +572,6 @@ class LoopKVCache(AscendMLAAttention):
         ):
             return None
         if not a3_qsmla_available():
-            return None
-        if metadata.uses_pcp_sharded_layout and metadata.pcp_has_global_prefill:
-            # V8 derives each row's window from a contiguous query suffix. PCP
-            # prefill can hold disjoint global positions on one rank; the
-            # position-aware DCP fallback uses the actual positions instead.
-            logger.info_once("GLM-5.4 PCP prefill uses explicit-position window attention")
             return None
 
         main_bank = main_cache[0]
@@ -824,16 +821,16 @@ class LoopKVCache(AscendMLAAttention):
             and impl.enable_sparse_sfa_c8
             and not hisparse
             and main_cache[0].dtype == torch.int8
-            and not gather_kv
+            and (not gather_kv or (metadata.uses_pcp_sharded_layout and metadata.pcp_has_global_prefill))
             and not self._use_fused_attention(metadata, q_latent, q_rope)
             and (q_latent.shape[-1], q_rope.shape[-1]) == (_FUSED_LATENT_DIM, _FUSED_ROPE_DIM)
         ):
-            from vllm_ascend.models.glm54.attention import two_bank_mla_quant
-
             latent_output = self._try_attend_qsmla(
                 impl, q_latent, q_rope, main_cache, first_indices, metadata, local_metadata
             )
-            if latent_output is None:
+            if latent_output is None and not gather_kv:
+                from vllm_ascend.models.glm54.attention import two_bank_mla_quant
+
                 latent_output = two_bank_mla_quant(
                     q_latent,
                     q_rope,
@@ -849,7 +846,7 @@ class LoopKVCache(AscendMLAAttention):
                     quant_block_size=quant_block_size,
                     sfa_impl=impl,
                 )
-        elif not hisparse and getattr(metadata, "catlass_csa_batch", None) is not None:
+        if latent_output is None and not hisparse and getattr(metadata, "catlass_csa_batch", None) is not None:
             latent_output = try_catlass_csa(
                 q_latent,
                 q_rope,

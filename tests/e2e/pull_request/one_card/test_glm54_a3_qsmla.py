@@ -41,9 +41,15 @@ def _gather(bank, table, positions):
         (32, 2048, 2, True, False),
     ],
 )
-@pytest.mark.parametrize("query_lens,kv_lens", [((1, 3), (257, 129)), ((5, 2), (2305, 2048))])
+@pytest.mark.parametrize(
+    "query_lens,kv_lens,shared_pages",
+    [((1, 3), (129, 258), True), ((5, 2), (2305, 2048), False)],
+    ids=["pcp-head-tail", "separate-requests"],
+)
 @torch.inference_mode()
-def test_glm54_a3_qsmla_matches_joint_softmax(heads, topk, padding, main_causal, return_lse, query_lens, kv_lens):
+def test_glm54_a3_qsmla_matches_joint_softmax(
+    heads, topk, padding, main_causal, return_lse, query_lens, kv_lens, shared_pages
+):
     if get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3):
         pytest.skip("requires arch22")
     if not hasattr(torch.ops._C_ascend, "npu_mixed_quant_sparse_flash_mla_a3"):
@@ -58,8 +64,13 @@ def test_glm54_a3_qsmla_matches_joint_softmax(heads, topk, padding, main_causal,
     # A non-owner DCP rank contributes only its sparse Main KV.
     window_lengths = main_lengths if main_causal else torch.zeros_like(main_lengths)
     rows = sum(query_lens)
-    window, window_table, window_ref = _make_bank(kv_lens, rng)
-    main, main_table, main_ref = _make_bank(kv_lens, rng)
+    bank_lens = (max(kv_lens),) if shared_pages else kv_lens
+    window, window_table, window_ref = _make_bank(bank_lens, rng)
+    main, main_table, main_ref = _make_bank(bank_lens, rng)
+    if shared_pages:
+        # The two spans of a PCP request share pages but end at different positions.
+        window_table = window_table.expand(len(kv_lens), -1).contiguous()
+        main_table = main_table.expand(len(kv_lens), -1).contiguous()
     query = torch.randn((rows + padding, heads, 576), generator=rng).to(torch.bfloat16)
     indices = torch.full((rows + padding, 1, topk), -1, dtype=torch.int32)
     expected, expected_lse = [], []
