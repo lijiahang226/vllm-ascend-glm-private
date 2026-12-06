@@ -100,6 +100,8 @@ def test_unsupported_execution_is_rejected(field):
         ("MooncakePullConnector", False, "int8", 1),
         ("MooncakeConnectorV2", False, "int8", 1),
         ("MooncakeConnectorV2", False, "int8", 8),
+        ("MooncakeConnectorV2", True, "int8", 1),
+        ("MooncakeConnectorV2", True, "int8", 16),
     ],
 )
 def test_mooncake_pd_connectors_are_accepted(connector, use_layerwise, cache_dtype, pcp_size):
@@ -115,14 +117,33 @@ def test_mooncake_pd_connectors_are_accepted(connector, use_layerwise, cache_dty
     assert validate_glm54_config(value) == LoopConfig(2, 4, 128)
 
 
-def test_mooncake_v2_pd_rejects_layerwise_int8():
+@pytest.mark.parametrize("producer", [True, False])
+def test_glm54_int8_layerwise_pd_with_store(producer):
     value = config()
-    value.kv_transfer_config = SimpleNamespace(
-        kv_connector="MooncakeConnectorV2", kv_connector_extra_config={"use_layerwise": True}
+    role = "kv_producer" if producer else "kv_consumer"
+    value.kv_transfer_config = KVTransferConfig(
+        kv_connector="MultiConnector",
+        kv_role=role,
+        kv_connector_extra_config={
+            "connectors": [
+                {
+                    "kv_connector": "MooncakeConnectorV2",
+                    "kv_role": role,
+                    "kv_connector_extra_config": {"use_layerwise": True},
+                },
+                {
+                    "kv_connector": "AscendStoreConnector",
+                    "kv_role": role,
+                    "kv_connector_extra_config": {"backend": "memcache", "use_layerwise": producer},
+                },
+            ]
+        },
     )
+    value.parallel_config.tensor_parallel_size = 1 if producer else 8
+    value.parallel_config.prefill_context_parallel_size = 16 if producer else 1
+    value.parallel_config.decode_context_parallel_size = 1 if producer else 8
     value.cache_config.cache_dtype = "int8"
-    with pytest.raises(ValueError, match="requires Mooncake pull mode"):
-        validate_glm54_config(value)
+    assert validate_glm54_config(value) == LoopConfig(2, 4, 128)
 
 
 @pytest.mark.parametrize("cache_dtype", ["fp8", "int8"])

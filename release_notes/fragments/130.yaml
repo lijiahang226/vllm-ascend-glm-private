@@ -12,3 +12,16 @@ entries:
     text: >-
       Fixed prepared quantized linear inputs failing the verified vLLM main
       wrapper's dimensionality check during shared-expert execution.
+  - category: bugfix
+    text: >-
+      Allowed GLM-5.4 INT8 KV to use Mooncake V2 layerwise push, reusing
+      packed-page byte transfers and shared-buffer reuse completion fences.
+  - category: bugfix
+    text: >-
+      Retained the resolved layerwise reuse layout on the worker so source-KV
+      restore registration remains active after the cache-config API update.
+      Preserved its key-batch callback using the current full-batch backend contract.
+  - category: bugfix
+    text: >-
+      Preserved each cache entry's source-layer metadata when equal physical
+      layouts share a native group, keeping loop source-KV dependencies distinct.

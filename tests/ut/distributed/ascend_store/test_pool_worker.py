@@ -1903,6 +1903,10 @@ class TestKVPoolWorkerHelpers(unittest.TestCase):
         )
         worker._init_layerwise_config()
 
+        self.assertIs(
+            worker._layerwise_reuse_layout,
+            worker.kv_cache_config.kv_transfer_config.kv_connector_extra_config["_layerwise_reuse_layout"],
+        )
         self.assertEqual(worker.num_layers, 5)
         self.assertEqual(worker.physical_layer_to_group_layers[4], [(0, 4)])
         self.assertTrue(worker.layerwise_offload)

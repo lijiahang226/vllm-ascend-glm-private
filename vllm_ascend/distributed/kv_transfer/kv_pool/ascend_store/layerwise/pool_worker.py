@@ -202,6 +202,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
 
     def _init_layerwise_config(self) -> None:
         reuse_layout = get_layerwise_reuse_layout(self.kv_cache_config)
+        self._layerwise_reuse_layout = reuse_layout
 
         # Build mapping: physical_layer -> [(group_id, layer_idx_in_group), ...]
         # layer_idx_in_group is the index of the physical layer within the
@@ -832,6 +833,11 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             return None
 
         return full_blocks, get_saved_key
+
+    @staticmethod
+    def _layerwise_key_batches(keys: list[str]) -> list[list[str]]:
+        """Keep source-read plane batching compatible with full-batch backend APIs."""
+        return [keys] if keys else []
 
     def _probe_pool_missing_keys(self, keys: list[str], exists, error_context: str) -> list[str]:
         """Batched existence probe returning the keys not yet in the pool.

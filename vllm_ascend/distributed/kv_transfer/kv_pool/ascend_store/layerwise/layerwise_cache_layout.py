@@ -20,10 +20,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheTensor,
 )
 
-from vllm_ascend.core.kv_cache_compat import (
-    UniformTypeKVCacheSpecs,
-    get_group_layout,
-)
+from vllm_ascend.core.kv_cache_compat import get_group_layer_layouts
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 
 SpecReuseRules = Mapping[type[KVCacheSpec], bool | Callable[[KVCacheSpec], bool]]
@@ -299,12 +296,8 @@ def get_layerwise_kv_cache_specs(
     kv_cache_config: KVCacheConfig,
 ) -> dict[str, KVCacheSpec]:
     """Expand group specs into a cache spec for every logical layer."""
-    layer_specs: dict[str, KVCacheSpec] = {}
-    for group in kv_cache_config.kv_cache_groups:
-        group_spec = get_group_layout(group)
-        for layer_name in group.layer_names:
-            if isinstance(group_spec, UniformTypeKVCacheSpecs):
-                layer_specs[layer_name] = group_spec.kv_cache_specs[layer_name]
-            else:
-                layer_specs[layer_name] = group_spec
-    return layer_specs
+    return {
+        name: spec
+        for group in kv_cache_config.kv_cache_groups
+        for name, spec in get_group_layer_layouts(group).items()
+    }
