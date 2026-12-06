@@ -125,7 +125,7 @@ def test_pass1_routes_catlass_qsfa_in_eager_and_graph_modes(monkeypatch, eager, 
     monkeypatch.setattr(glm54_sparse_decode, "_is_npu", lambda _: True)
     monkeypatch.setattr(glm54_sparse_decode, "_is_eager_npu", lambda _: eager)
     output = torch.empty(3, 64, 512, dtype=torch.bfloat16)
-    module_name = "vllm_ascend.ops.cutlass.qsfa.updated.qsfa"
+    module_name = "vllm_ascend.ops.cutlass.qsfa.updated.qsfa_group_wide"
     kernel = ModuleType(module_name)
     kernel.run = Mock(return_value=(output, None))
     monkeypatch.setitem(sys.modules, module_name, kernel)
