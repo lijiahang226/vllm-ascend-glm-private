@@ -98,10 +98,6 @@ class _LayerRevokeTask:
     keys: tuple[str, ...]
 
 
-# GET_DATA_FOR_LAYER_WISE in the Memcache batch_copy API.
-MEMCACHE_LAYERWISE_G2L = 1
-
-
 class LayerBatchBuilder:
     def __init__(
         self,
