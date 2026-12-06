@@ -1831,6 +1831,16 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
              &vllm_ascend::meta::npu_generic_block_sparse_attention_metadata_meta);
     ops.impl("npu_sparse_flash_mla_metadata", &vllm_ascend::meta::npu_sparse_flash_mla_metadata_meta);
     ops.impl("npu_sparse_flash_mla", &vllm_ascend::meta::npu_sparse_flash_mla_meta);
+    ops.impl("npu_mixed_quant_sparse_flash_mla_a3",
+             +[](const at::Tensor &query, const at::Tensor &, const at::Tensor &, const at::Tensor &,
+                 const at::Tensor &, const at::Tensor &, const at::Tensor &, const at::Tensor &,
+                 const at::Tensor &, double, bool return_lse, bool) {
+                 auto output = at::empty_symint({query.sym_size(0), query.sym_size(1), 512}, query.options());
+                 auto options = query.options().dtype(at::kFloat);
+                 auto lse = return_lse ? at::empty_symint({1, query.sym_size(0), query.sym_size(1)}, options)
+                                       : at::empty({0}, options);
+                 return std::make_tuple(output, lse);
+             });
     ops.impl("npu_k2q_csr", &vllm_ascend::meta::npu_k2q_csr_meta);
     ops.impl("npu_sparse_attention_score_prefill",
              &vllm_ascend::meta::npu_sparse_attention_score_prefill_meta);
