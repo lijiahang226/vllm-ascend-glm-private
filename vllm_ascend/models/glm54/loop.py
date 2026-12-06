@@ -570,6 +570,12 @@ class LoopKVCache(AscendMLAAttention):
             return None
         if not a3_qsmla_available():
             return None
+        if metadata.uses_pcp_sharded_layout and metadata.pcp_has_global_prefill:
+            # V8 derives each row's window from a contiguous query suffix. PCP
+            # prefill can hold disjoint global positions on one rank; the
+            # position-aware DCP fallback uses the actual positions instead.
+            logger.info_once("GLM-5.4 PCP prefill uses explicit-position window attention")
+            return None
 
         main_bank = main_cache[0]
         if gather_kv:
