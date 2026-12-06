@@ -1898,6 +1898,7 @@ class TestKVPoolWorkerHelpers(unittest.TestCase):
                     num_prefetch_layers=2,
                     cache_layer_indices={name: layer for layer, name in enumerate(main_names)},
                     reused_cache_names=frozenset((main_names[1], main_names[3])),
+                    restore_entries={3: (main_names[1],)},
                 )
             }
         )
@@ -1909,6 +1910,8 @@ class TestKVPoolWorkerHelpers(unittest.TestCase):
         self.assertEqual(worker._reused_layers_by_group, {0: {1, 3}})
         self.assertEqual(len(worker.layer_load_tasks), 5)
         self.assertEqual(len(worker.layer_save_tasks), 5)
+        worker._register_entry_reads()
+        self.assertEqual(worker._restore_sources_by_group, {0: {main_names[1]: [3]}})
 
 
 class TestKVPoolWorkerInit(unittest.TestCase):

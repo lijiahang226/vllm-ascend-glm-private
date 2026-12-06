@@ -209,6 +209,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
 
     def _init_layerwise_config(self) -> None:
         reuse_layout = get_layerwise_reuse_layout(self.kv_cache_config)
+        self._layerwise_reuse_layout = reuse_layout
 
         # Build mapping: physical_layer -> [(group_id, layer_idx_in_group), ...]
         # layer_idx_in_group is the index of the physical layer within the
