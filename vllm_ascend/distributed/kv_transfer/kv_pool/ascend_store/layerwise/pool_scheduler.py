@@ -139,9 +139,12 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         skip_save: bool | None,
     ) -> ReqMeta | None:
         request_tuple = self._unfinished_requests.get(request_tracker.req_id)
-        if self.layerwise_offload and request_tuple is not None:
+        if self.layerwise_offload and not self.use_layerwise_transfer and request_tuple is not None:
             # Verifier rows have no corresponding input KV or state to snapshot.
             request_tracker.token_len = min(request_tracker.token_len, len(request_tuple[0].all_token_ids))
+        # GVA offload snapshots include this step's scheduled input KV. With
+        # async scheduling, all_token_ids can still describe an older step;
+        # clamping to it reuses an already committed, immutable snapshot GVA.
         return super()._build_req_meta(request_tracker, block_hashes, load_spec, prompt_token_ids, skip_save)
 
     def get_running_target_token_len(self, request: Request, num_new_tokens: int) -> int:

@@ -1311,7 +1311,8 @@ class TestKVPoolSchedulerBuildMeta(unittest.TestCase):
                 scheduler = self._make_offload_scheduler(config)
                 self._set_running_chunk(scheduler)
                 request, _ = scheduler._unfinished_requests["r1"]
-                # Verifier rows past the known input must not extend the saved checkpoint.
+                # GVA snapshots cover scheduled KV even when async token IDs lag.
+                # Preserve the block-key backend's existing checkpoint boundary.
                 request.all_token_ids = range(32)
                 output = self._make_running_chunk_output([])
                 output.num_scheduled_tokens["r1"] = 19
@@ -1320,7 +1321,7 @@ class TestKVPoolSchedulerBuildMeta(unittest.TestCase):
 
                 self.assertTrue(scheduler.layerwise_offload)
                 self.assertEqual(len(meta.requests), 1)
-                self.assertEqual(meta.requests[0].target_token_len, 32)
+                self.assertEqual(meta.requests[0].target_token_len, 35 if backend == "memcache" else 32)
                 self.assertEqual(meta.snapshot_batch_id is not None, backend == "mooncake")
                 load_spec = meta.requests[0].load_spec
                 self.assertIsNotNone(load_spec)
@@ -1328,6 +1329,31 @@ class TestKVPoolSchedulerBuildMeta(unittest.TestCase):
                 self.assertEqual(load_spec.kvpool_cached_tokens, 16)
                 self.assertTrue(load_spec.can_load)
                 self.assertTrue(load_spec.layerwise_previous_step)
+
+    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
+    def test_gva_decode_snapshot_advances_past_async_request_history(self, mock_client_cls):
+        config = self._make_config(
+            extra_config={"backend": "memcache", "layerwise_num_shared_buffers": 1}, num_layers=4
+        )
+        scheduler = self._make_offload_scheduler(config)
+        self._set_running_chunk(scheduler)
+        request, _ = scheduler._unfinished_requests["r1"]
+        request.num_computed_tokens = 17
+        request.num_prompt_tokens = 17
+        request.prompt_token_ids = list(range(17))
+        request.all_token_ids = list(range(17))
+        request.block_hashes = [b"h0"]
+        tracker = scheduler._request_trackers["r1"]
+        tracker.token_len = tracker.num_prompt_tokens = tracker.prefill_end_tokens = 17
+        output = self._make_running_chunk_output([], num_computed_tokens=17)
+        output.num_scheduled_tokens["r1"] = 2
+
+        meta = self._build_connector_meta(scheduler, output).requests[0]
+
+        self.assertEqual(meta.target_token_len, 19)
+        self.assertEqual(meta.load_spec.kvpool_cached_tokens, 17)
+        self.assertEqual(meta.computed_prefix_tokens, 17)
+        self.assertEqual(len(request.all_token_ids), 17)
 
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
     def test_running_prefill_preserves_partial_block_with_layer_reuse(self, mock_client_cls):
