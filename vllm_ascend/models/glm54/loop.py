@@ -8,6 +8,7 @@ import torch
 from torch import nn
 from vllm.distributed import get_pcp_group
 from vllm.forward_context import get_forward_context, is_forward_context_available
+from vllm.logger import logger
 from vllm.model_executor.models.utils import extract_layer_index
 
 from vllm_ascend.ascend_config import get_ascend_config
@@ -566,6 +567,12 @@ class LoopKVCache(AscendMLAAttention):
         ):
             return None
         if not a3_qsmla_available():
+            return None
+        if metadata.uses_pcp_sharded_layout and metadata.pcp_has_global_prefill:
+            # V8 derives each row's window from a contiguous query suffix. PCP
+            # prefill can hold disjoint global positions on one rank; the
+            # position-aware DCP fallback uses the actual positions instead.
+            logger.info_once("GLM-5.4 PCP prefill uses explicit-position window attention")
             return None
 
         main_bank = main_cache[0]
