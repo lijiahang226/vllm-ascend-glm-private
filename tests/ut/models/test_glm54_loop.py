@@ -313,7 +313,8 @@ def test_hisparse_fp8_loop_uses_resolved_history_and_its_own_window(
     torch.testing.assert_close(output, torch.full_like(output, 3 if actual_tokens else 0))
 
 
-def test_hisparse_loop1_retains_exact_decode_view_and_indices():
+@pytest.mark.parametrize("use_gather", [False, True])
+def test_hisparse_loop1_retains_exact_decode_view_and_indices(monkeypatch, use_gather):
     impl = AscendHiSparseImpl.__new__(AscendHiSparseImpl)
     impl.has_kv_reuse_cache = True
     impl.enable_sparse_sfa_c8 = False
@@ -324,7 +325,7 @@ def test_hisparse_loop1_retains_exact_decode_view_and_indices():
     impl.hisparse_cache = SimpleNamespace(
         source_block_table=torch.tensor([[0]]),
         swap_in=Mock(return_value=physical),
-        runtime=SimpleNamespace(cache_ops=SimpleNamespace(attention_capacity=0)),
+        runtime=SimpleNamespace(cache_ops=SimpleNamespace(attention_capacity=int(use_gather))),
     )
     query = torch.ones(1, 1, 2)
     impl._attention_physical = Mock(return_value=query)
@@ -334,9 +335,26 @@ def test_hisparse_loop1_retains_exact_decode_view_and_indices():
         req_id_per_token=torch.tensor([0]),
         query_start_loc=torch.tensor([0, 1]),
         block_size=2,
+        hisparse_for_capture=False,
+        qsfa_gather_zero_counts=torch.zeros(2, dtype=torch.int32) if use_gather else None,
     )
 
-    impl._execute_sparse_flash_attention_process(query, None, None, physical, metadata, None, None)
+    impl.scale = 0.0625
+    gathered = query * 2
+
+    def read_resolved(*args):
+        impl.hisparse_cache.swap_in.assert_called_once()
+        assert args[2] is cache and args[3] is physical
+        return gathered
+
+    from vllm_ascend.attention import sfa_hisparse
+
+    gather = Mock(side_effect=read_resolved)
+    monkeypatch.setattr(sfa_hisparse, "try_hisparse_qsfa_gather", gather)
+    output = impl._execute_sparse_flash_attention_process(query, None, None, physical, metadata, None, None)
+    torch.testing.assert_close(output, gathered if use_gather else query)
+    assert gather.call_count == int(use_gather)
+    assert impl._attention_physical.call_count == int(not use_gather)
 
     impl.hisparse_cache.swap_in.assert_called_once()
     retained_cache, retained_indices = impl._loop_decode_kv

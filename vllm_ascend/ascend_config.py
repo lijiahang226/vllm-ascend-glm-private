@@ -181,6 +181,7 @@ class AscendFusionConfig:
     fusion_ops_gmmswigluquant: bool = True
     fusion_ops_two_bank_mla: bool = False
     fusion_ops_catlass_qsfa: bool = False
+    fusion_ops_catlass_qsfa_gather: bool = False
     fusion_ops_catlass_qsmla_csa: bool = False
     fusion_ops_catlass_qli: bool = False
     fusion_ops_tilelang_qsfa: bool = False

@@ -289,6 +289,9 @@ def test_pcp_builder_reuses_state_input_without_per_draft_buffers(monkeypatch):
 
     monkeypatch.setattr(AscendSFAMetadataBuilder, "__init__", init)
     monkeypatch.setattr(AscendSFAMetadataBuilder, "_build", build)
+    monkeypatch.setattr(
+        sfa_hisparse, "get_ascend_config", lambda: NS(ascend_fusion_config=NS(fusion_ops_catlass_qsfa_gather=False))
+    )
     monkeypatch.setattr(sfa_hisparse, "get_pcp_group", lambda: NS(world_size=2))
     monkeypatch.setattr(sfa_hisparse, "needs_pcp_kv_gather", lambda *args: True)
     monkeypatch.setattr(sfa_hisparse, "compute_token_to_req_indices", lambda q, out, n, size: out[:size].zero_())

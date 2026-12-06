@@ -945,6 +945,9 @@ def test_metadata_builder_registers_representative_warmup(monkeypatch):
     monkeypatch.setattr(
         AscendSFAMetadataBuilder, "__init__", lambda self, *args, **kwargs: setattr(self, "use_pcp", False)
     )
+    monkeypatch.setattr(
+        sfa_hisparse, "get_ascend_config", lambda: NS(ascend_fusion_config=NS(fusion_ops_catlass_qsfa_gather=False))
+    )
     with registry.activate():
         AscendHiSparseMetadataBuilder(NS(block_size=128), ["layer"], config, torch.device("cpu"))
     launcher = sfa_hisparse._TRITON_SCATTER_MIN_REPRESENTATIVES
