@@ -1515,7 +1515,7 @@ def _mode2_guard_empty_rows(sums, maxima, q_rows: tla.Constexpr[int] = 64):
 def _mode2_stage_read(
     kv, resolved, row, raw, cache_mode, refill_hot, refill_base, contiguous_refill: tla.Constexpr[bool], refill_count
 ):
-    """装载 ``_MODE2_GATHER_ROWS`` 条记录：有 refill 时按 ``split`` 混合读，否则单池直读。"""
+    """Read one group of records, splitting Host misses from Hot hits."""
     rows = tla.Int32(_MODE2_GATHER_ROWS)
     if tla.const_expr(refill_hot is not None):
         split = _clamp_row_count(refill_count - row, _MODE2_GATHER_ROWS)
@@ -1546,13 +1546,7 @@ def _mode2_stage_tile(
     contiguous_refill: tla.Constexpr[bool] = False,
     refill_count=None,
 ):
-    """在线 softmax 重算分支的单 tile 装载。
-
-    融合入口里 ``kv`` 绑的是注册的 Host 池，命中行必须从 Hot 读；因此这一路也要像
-    ``_mode2_fixed_tiles`` 一样按 ``split`` 做混合读，否则命中行会从 Host 的错误位置取值。
-    ``physical_indices`` 也必须透传：重算分支的 id 已经过解析器的物理行号，不能再按
-    逻辑 id + 页表解释。
-    """
+    """Load an online softmax tile using the resolver's physical row IDs."""
     with tla.vector():
         index_layout = _vector_layout(KV_BLOCK, 1)
         tla.copy(tla.make_tensor(ids, index_layout), tla.make_tensor(indices.ptr + first, index_layout))
@@ -1758,9 +1752,7 @@ def _mode2_fixed_softmax(
             p1 = tla.exp(tla.sub(s1, anchor, mask=f32), mask=mask1)
             a = p0.to(tla.BFloat16, narrow, mask=f32)
             b = p1.to(tla.BFloat16, narrow, mask=f32)
-            # 分母必须用**存进 P 的那批 bf16 值**求和：原实现用未舍入的 fp32 exp 求和，
-            # 于是 Σ round_bf16(eᵢ)/Σeᵢ ≠ 1（常数数据实测逐 (row,head) 偏到 0.49%），
-            # 输出被整体缩放。改成同批值后 Σp ≡ 1（至多一次最终除法舍入）。
+            # Sum the same rounded BF16 weights used by PV.
             total = tla.add(
                 a.to(tla.Float32, _mode2_bf16_cast(tla.params.RegSlot.ZERO), mask=bf),
                 b.to(tla.Float32, _mode2_bf16_cast(tla.params.RegSlot.ZERO), mask=bf),
@@ -1914,10 +1906,7 @@ def _mode2_resolve_query(
     physical_indices: tla.Constexpr[bool] = False,
 ):
     with tla.vector():
-        # 暂存 id 必须用 ``resolved`` 自己，不能借用 ``input_banks[0]``：后者正是
-        # ``_mode2_prefetch_half`` 的 raw 记录 bank，MTE2 预取会按 672 B 行距覆盖同
-        # 一块 UB，偶发把某个 lane 的 id 换成记录字节（小整数仍合法，于是静默读错
-        # Host 行）。原地解析按 chunk 先 load 后 store，lane 之间没有跨依赖。
+        # Keep IDs in resolved: MTE2 prefetch can overwrite the raw-record input bank.
         raw = tla.recast_ptr(resolved, dtype=tla.Int32)
         record_lock = sync.m_dq_rec0
         width = tiles * KV_BLOCK
@@ -1975,10 +1964,7 @@ def _mode2_gather(dst, src, resolved, rows, pair_descriptors, cache_policy):
     for row in tla.range(0, rows, 2):
         a = ids[row]
         output = dst + row * _MODE2_UB_RECORD_BYTES
-        # 段长可能是奇数（``split = miss - abs_left``）。此时最后一条不能走「两条一组」：
-        # 那会读到 ``ids[row + 1]``——它已属于下一段（Host 前缀溢进 Hot 后缀，或 Hot
-        # 后缀越过本 bank 末尾溢进相邻 bank 的 lane 0），并且一次两条的 MTE2 会写到
-        # ``dst + (row + 1) * 672``，同样越界。改为单条搬运。
+        # An odd-length segment ends with a single record to avoid crossing the segment boundary.
         if row + 1 < rows:
             b = ids[row + 1]
             if tla.const_expr(pair_descriptors):
@@ -2919,8 +2905,7 @@ def _mode2_fixed_tiles(
                     tla.as_numeric(0),
                 )
             if carry_next and step + 1 == tiles:
-                # refill 的目的基址必须按 tile 偏移：scatter 内部只加 ``start``
-                # （sub-block 内的半 bank 偏移），tile 偏移由调用方加在基址上。
+                # Offset the destination by tile; scatter only adds the sub-block offset.
                 _mode2_prefetch_tile(
                     sync,
                     kv,
@@ -3313,7 +3298,7 @@ def _mode2_query_range(
             )
         else:
             vec_init_from_sinks(sync, bufs, sinks, task, m, rows, dt, has_sinks=int(has_sinks))
-            # 重算分支同样需要 refill 上下文：物理行号 + Hot 池 + 本行 miss 数。
+            # Reuse the refill plan when recomputing attention.
             stage_base = None
             if tla.const_expr(refill_hot is not None):
                 stage_base = refill_dst.ptr + task * _MODE2_TOPK
@@ -3363,8 +3348,7 @@ def _mode2_query_range(
                         physical_indices,
                         refill_hot,
                         refill_dst.ptr + task * _MODE2_TOPK + pos if tla.const_expr(refill_hot is not None) else None,
-                        # 传入「行内剩余 miss」，使 split 的基准与本 tile 的行内绝对偏移一致：
-                        # 固定路径用的是 abs_left = refill_first + start，这里等价于 miss − pos − row。
+                        # Pass the miss count remaining from the start of this tile.
                         contiguous_refill,
                         _clamp_row_count(miss - pos, _MODE2_TOPK),
                     )
@@ -4004,19 +3988,10 @@ def run_full_miss_fused(
     early_guard = False
     split_startup = False
     masked_cast = False
-    # 传入 miss_counts 时必须禁用成对描述符：一对描述符对应**相邻两列**，而混合读按
-    # ``split = miss - abs_left`` 逐列切分池，一对完全可能「第 0 项读 Host、第 1 项读 Hot」。
-    # 成对 MTE2 拷贝只有一个基地址 + 一个步长，表达不了两个池；若描述符仍是成对编码
-    # （奇数 lane = ``delta | -2^31``），``_mode2_gather`` 会把该负 tag 掩码成巨大字节偏移
-    # 去读 Host，直接 aicore 越界。融合路径永远带 refill，故此处恒为 False。
+    # Paired descriptors cannot span Host and Hot memory.
     pair_descriptors = False
-    # enable_streaming=False 是给定位用的逃生门：关掉后与 01cf4856 的编译产物等价。
     stream_queries = bool(enable_streaming) and waves >= 2
-    # column_sums 把 PV 留在 L0C、行和暂存 ub_o、归一化推迟到行末：归一化的累加顺序
-    # 与非流式路径不同，会让个别元素落在不同的 bf16 舍入点上（实测 decode B=32/48，
-    # waves==2，1–5 个元素差 1–2 ULP；waves>=3 时它本来就是 off，新旧逐位相同）。
-    # 它对本轮收益零贡献（-21.8%/-23.0% 那两例 waves=4/10 都没用它），因此关掉，
-    # 换取「开启 stream_queries 后输出与关闭时逐位一致」。
+    # Use the same normalization order for streamed and non-streamed queries.
     column_sums = False
     bypass_kv_cache = tune_b1 or (stream_queries and waves >= 3)
     # Submitting through the prepacked launcher is a *transport* choice, not an
@@ -4032,9 +4007,7 @@ def run_full_miss_fused(
     # ``tune_b1`` because those *do* change the algorithm.
     use_fast_launch = bool(fast_launch)
     use_direct_c = use_fast_launch and bool(direct_c_launch)
-    # 描述符自带掩码：``_mode2_tile_weights`` 每 tile 要写 128 lane 再读回，改成
-    # 直接看描述符高字节（无效描述符全 0xff）可以省掉这一对向量访存。前提是
-    # 「物理行号直接当描述符」（未开成对描述符）且行号 < 0xff000000。
+    # Physical row descriptors below 0xff000000 carry their own validity mask.
     descriptor_mask = (not pair_descriptors) and int(hot.shape[0]) * _MODE2_PAGE_SIZE <= 0xFF000000
     constants = (
         int(sparse_mode) == 3,
@@ -4071,9 +4044,7 @@ def run_full_miss_fused(
         constants,
     )
     executor = _EXECUTOR_CACHE.get(executor_key)
-    # ``rows`` 与 ``blocks`` 必须进键：缓存里存的是 launcher + args + 按 rows 分配的 ``out``，
-    # 而 caching allocator 会把同一地址还给不同尺寸的下一次分配（6 行释放后 12 行很可能拿到
-    # 相同的 q/hot 指针），其余分量全同就会命中上一次的 6 行启动参数与输出缓冲。
+    # Include rows and blocks because the allocator can reuse pointers across launch shapes.
     run_key = (
         str(device),
         int(host_device_address),
