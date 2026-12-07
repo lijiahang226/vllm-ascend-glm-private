@@ -808,28 +808,13 @@ class AscendHiSparseImpl(AscendSFAImpl):
             # Keep mixed prefill/decode batches on the NPU residency resolver.
             # The generic index-group resident shortcut uses the CUDA sparse
             # index converter when a batch also contains prefill tokens.
-            ops = cache.runtime.cache_ops
-            mapped = ops.attention_capacity > 0
-            fused_refill = mapped and not metadata.num_prefills and getattr(metadata, "use_qsfa_gather", False)
-            swap_args = dict(
+            physical = cache.swap_in(
+                metadata.req_id_per_token[:num_decode],
                 block_table=cache.source_block_table,
                 logical_topk_indices=logical[:num_decode],
                 block_size=metadata.block_size,
                 num_valid_rows=metadata.query_start_loc[-1:],
             )
-            request_ids = metadata.req_id_per_token[:num_decode]
-            refill_plans = ()
-            if fused_refill:
-                # The fusion needs this layer's query. Do not stage follower copies here.
-                prefetch = cache.prefetch_decode_group
-                cache.prefetch_decode_group = False
-                try:
-                    with ops.defer_compact_refill() as refill_plans:
-                        physical = cache.swap_in(request_ids, **swap_args)
-                finally:
-                    cache.prefetch_decode_group = prefetch
-            else:
-                physical = cache.swap_in(request_ids, **swap_args)
             decode_cache = self.index_group.physical_kv_cache(self.index_group_index)
             if self.on_hisparse_decode_selected is not None:
                 self.on_hisparse_decode_selected(physical, cache.runtime.cache_ops.attention_capacity > 0)
@@ -840,23 +825,19 @@ class AscendHiSparseImpl(AscendSFAImpl):
                 query_lengths, key_length = cache.runtime.cache_ops.attention_lengths
                 lengths = query_lengths[num_decode : num_decode + 1], key_length
             decoded = None
-            if refill_plans:
-                (refill_plan,) = refill_plans
+            mapped = cache.runtime.cache_ops.attention_capacity > 0
+            if mapped and not metadata.num_prefills and getattr(metadata, "use_qsfa_gather", False):
                 decoded = try_hisparse_qsfa_gather(
                     ql_nope[:num_decode],
                     q_pe[:num_decode] if q_pe is not None else None,
                     decode_cache,
                     physical,
-                    refill_plan,
-                    ops,
-                    self._attention_physical,
-                    lengths,
                     self.scale,
+                    attention=self._attention_physical,
+                    lengths=lengths,
                     for_graph=metadata.hisparse_for_capture,
                 )
-                if decoded is None:
-                    ops.hisparse_gather_compact(*refill_plan)
-                elif metadata.hisparse_for_capture:
+                if decoded is not None and metadata.hisparse_for_capture:
                     rows = torch.arange(num_decode, device=decoded.device)
                     decoded = decoded.masked_fill((rows >= metadata.query_start_loc[-1])[:, None, None], 0)
             if (

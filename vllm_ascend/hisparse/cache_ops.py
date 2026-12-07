@@ -9,7 +9,6 @@ replay. Workspaces are owned by the bound cache operations.
 from __future__ import annotations
 
 import math
-from contextlib import contextmanager
 
 import torch
 from vllm.triton_utils import triton
@@ -132,7 +131,6 @@ class HiSparseNPUOps:
         self.attention_capacity = attention_capacity
         self.attention_block_stride = attention_block_stride
         self.attention_lengths = attention_lengths
-        self._deferred_compact_refills = None
 
     def hisparse_resolve_residency(
         self,
@@ -291,25 +289,10 @@ class HiSparseNPUOps:
             self.attention_capacity,
         )
 
-    @contextmanager
-    def defer_compact_refill(self):
-        """Let the current layer consume the plan after Core's copy-stream wait."""
-        assert self._deferred_compact_refills is None
-        plans = []
-        self._deferred_compact_refills = plans
-        try:
-            yield plans
-        finally:
-            self._deferred_compact_refills = None
-
     def hisparse_gather_compact(
         self, host_cache, hot_cache, miss_global_indices, miss_hot_indices, miss_counts
     ) -> None:
-        plan = (host_cache, hot_cache, miss_global_indices, miss_hot_indices, miss_counts)
-        if self._deferred_compact_refills is not None:
-            self._deferred_compact_refills.append(plan)
-            return
-        self._gather(*plan, None, None, None, 0)
+        self._gather(host_cache, hot_cache, miss_global_indices, miss_hot_indices, miss_counts, None, None, None, 0)
 
     def hisparse_gather_plan(
         self,

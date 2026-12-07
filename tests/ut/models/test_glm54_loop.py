@@ -313,10 +313,8 @@ def test_hisparse_fp8_loop_uses_resolved_history_and_its_own_window(
     torch.testing.assert_close(output, torch.full_like(output, 3 if actual_tokens else 0))
 
 
-@pytest.mark.parametrize(("use_gather", "fused_result"), [(False, False), (True, False), (True, True)])
-def test_hisparse_loop1_retains_exact_decode_view_and_indices(monkeypatch, use_gather, fused_result):
-    from vllm_ascend.hisparse.cache_ops import HiSparseNPUOps
-
+@pytest.mark.parametrize("use_gather", [False, True])
+def test_hisparse_loop1_retains_exact_decode_view_and_indices(monkeypatch, use_gather):
     impl = AscendHiSparseImpl.__new__(AscendHiSparseImpl)
     impl.has_kv_reuse_cache = True
     impl.enable_sparse_sfa_c8 = False
@@ -324,20 +322,10 @@ def test_hisparse_loop1_retains_exact_decode_view_and_indices(monkeypatch, use_g
     cache, physical = torch.empty(2, 2, 3), torch.tensor([[1, 0]], dtype=torch.int32)
     impl.index_group = Mock()
     impl.index_group.physical_kv_cache.return_value = cache
-    ops = HiSparseNPUOps(Mock(), attention_capacity=int(use_gather))
-    ops._gather = Mock()
-    plan = (Mock(), Mock(), Mock(), Mock(), Mock())
-
-    def swap_in(*args, **kwargs):
-        assert impl.hisparse_cache.prefetch_decode_group is not use_gather
-        ops.hisparse_gather_compact(*plan)
-        return physical
-
     impl.hisparse_cache = SimpleNamespace(
         source_block_table=torch.tensor([[0]]),
-        prefetch_decode_group=True,
-        swap_in=Mock(side_effect=swap_in),
-        runtime=SimpleNamespace(cache_ops=ops),
+        swap_in=Mock(return_value=physical),
+        runtime=SimpleNamespace(cache_ops=SimpleNamespace(attention_capacity=int(use_gather))),
     )
     query = torch.ones(1, 1, 2)
     impl._attention_physical = Mock(return_value=query)
@@ -354,25 +342,21 @@ def test_hisparse_loop1_retains_exact_decode_view_and_indices(monkeypatch, use_g
     impl.scale = 0.0625
     gathered = query * 2
 
-    def read_resolved(query, rope, kv, slots, refill_plan, cache_ops, attention, lengths, scale, *, for_graph):
+    def read_resolved(query, rope, kv, slots, scale, *, attention, lengths, for_graph):
         impl.hisparse_cache.swap_in.assert_called_once()
         assert kv is cache and slots is physical
-        assert refill_plan == plan and cache_ops is ops
-        assert attention is impl._attention_physical
+        assert attention is impl._attention_physical and lengths is None
         assert not for_graph
-        ops._gather.assert_not_called()
-        return gathered if fused_result else None
+        return gathered
 
     from vllm_ascend.attention import sfa_hisparse
 
     gather = Mock(side_effect=read_resolved)
     monkeypatch.setattr(sfa_hisparse, "try_hisparse_qsfa_gather", gather)
     output = impl._execute_sparse_flash_attention_process(query, None, None, physical, metadata, None, None)
-    torch.testing.assert_close(output, gathered if fused_result else query)
+    torch.testing.assert_close(output, gathered if use_gather else query)
     assert gather.call_count == int(use_gather)
-    assert impl._attention_physical.call_count == int(not fused_result)
-    assert ops._gather.call_count == int(not fused_result)
-    assert impl.hisparse_cache.prefetch_decode_group
+    assert impl._attention_physical.call_count == int(not use_gather)
 
     impl.hisparse_cache.swap_in.assert_called_once()
     retained_cache, retained_indices = impl._loop_decode_kv
