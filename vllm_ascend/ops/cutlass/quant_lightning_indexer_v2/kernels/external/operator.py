@@ -184,10 +184,7 @@ def run_graph_decode(q, k, sq, sk, weights, block_table, key_lengths):
             TOPK,
             options=OPTION,
         )
-        # A single request splits its KV pages across Cube cores before global Top-K.
-        score_blocks = AIC
-        if batch == 1:
-            score_blocks = int(torch.npu.get_device_properties(device).cube_core_num)
+        score_blocks = int(torch.npu.get_device_properties(device).cube_core_num)
         kernels = GraphDecodeKernels(score, topk, causal_offsets, block_offsets, score_blocks)
 
     kernels.score(*score_views, block_num=kernels.score_blocks)
