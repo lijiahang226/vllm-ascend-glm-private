@@ -336,15 +336,16 @@ def test_hisparse_loop1_retains_exact_decode_view_and_indices(monkeypatch, use_g
         query_start_loc=torch.tensor([0, 1]),
         block_size=2,
         hisparse_for_capture=False,
-        qsfa_gather_zero_counts=torch.zeros(2, dtype=torch.int32) if use_gather else None,
+        use_qsfa_gather=use_gather,
     )
 
     impl.scale = 0.0625
     gathered = query * 2
 
-    def read_resolved(*args):
+    def read_resolved(query, rope, kv, slots, scale, *, for_graph):
         impl.hisparse_cache.swap_in.assert_called_once()
-        assert args[2] is cache and args[3] is physical
+        assert kv is cache and slots is physical
+        assert not for_graph
         return gathered
 
     from vllm_ascend.attention import sfa_hisparse

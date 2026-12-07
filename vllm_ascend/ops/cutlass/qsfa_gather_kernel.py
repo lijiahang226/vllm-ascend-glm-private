@@ -1529,12 +1529,13 @@ def _mode2_stage_tile(
     pages,
     slot,
     cache_mode,
+    physical_indices: tla.Constexpr[bool] = False,
 ):
     with tla.vector():
         index_layout = _vector_layout(KV_BLOCK, 1)
         tla.copy(tla.make_tensor(ids, index_layout), tla.make_tensor(indices.ptr + first, index_layout))
         _signal_pipe(sync.phy_m2v)
-        _mode2_resolve_records(ids, table, resolved, weights, count, visible, pages, KV_BLOCK, False)
+        _mode2_resolve_records(ids, table, resolved, weights, count, visible, pages, KV_BLOCK, False, physical_indices)
         _signal_pipe(sync.phy_vs)
         start = tla.arch.sub_block_idx() * (KV_BLOCK // 2)
         raw_first = tla.recast_ptr(bufs.ub_kv0, dtype=tla.UInt8)
@@ -3281,6 +3282,7 @@ def _mode2_query_range(
                 pages,
                 0,
                 cache_mode,
+                physical_indices,
             )
             for tile in tla.range(tiles):
                 slot = tile % 2
@@ -3304,6 +3306,7 @@ def _mode2_query_range(
                         pages,
                         next_slot,
                         cache_mode,
+                        physical_indices,
                     )
                 _mode2_softmax(
                     sync,
@@ -3863,6 +3866,7 @@ def run_full_miss_fused(
     fast_launch=True,
     direct_c_launch=True,
     block_num=None,
+    hot_only=False,
 ):
     """Consume a resolver compact miss plan, attend from Host, and refill Hot.
 
@@ -3875,7 +3879,8 @@ def run_full_miss_fused(
     only plan columns ``< miss_counts[r]`` are copied into Hot; the columns at
     or past it are Hot-resident hits whose bytes must survive untouched.  The
     attention span is always the full TOPK, so a partial plan changes refill
-    traffic only.  Omitting it keeps full-refill behaviour.
+    traffic only.  Omitting it keeps full-refill behaviour unless ``hot_only``
+    is set, in which case Core's resolved rows address Hot directly.
     """
     _check_tensor("q", q, torch.bfloat16, 3)
     heads = int(q.shape[1])
@@ -3892,6 +3897,8 @@ def run_full_miss_fused(
         if tuple(value.shape) != (rows, _MODE2_TOPK):
             raise ValueError(f"{name} must be [T,2048]")
     gated_refill = miss_counts is not None
+    if hot_only and (gated_refill or sparse_mode != 0):
+        raise ValueError("hot_only requires a non-causal plan without refill")
     if gated_refill:
         _check_tensor("miss_counts", miss_counts, torch.int32, 1)
         if miss_counts.numel() != rows:
@@ -3906,7 +3913,9 @@ def run_full_miss_fused(
     ):
         raise ValueError("q/hot/index tensors must be contiguous on one NPU")
     device = q.device
-    table, cu_q, used = _full_miss_metadata(device, rows, int(host_rows), decode_batch)
+    table, cu_q, used = _full_miss_metadata(
+        device, rows, _MODE2_PAGE_SIZE if hot_only else int(host_rows), decode_batch
+    )
     if rows == 0:
         return torch.empty((0, q_rows, HEAD_DIM), dtype=torch.bfloat16, device=device)
     scale = HEAD_DIM**-0.5 if softmax_scale is None else float(softmax_scale)
@@ -3936,7 +3945,7 @@ def run_full_miss_fused(
     early_guard = False
     split_startup = False
     masked_cast = False
-    pair_descriptors = tune_b1
+    pair_descriptors = tune_b1 and not hot_only
     stream_queries = waves >= 2
     column_sums = stream_queries and waves <= 2
     bypass_kv_cache = tune_b1 or (stream_queries and waves >= 3)
@@ -3971,14 +3980,16 @@ def run_full_miss_fused(
         False,
         pair_descriptors,
         descriptor_mask,
-        True,
-        True,  # resolver compact plans always contain Host physical rows
+        not hot_only,
+        True,  # resolver plans contain physical rows
         bool(contiguous_refill),
         gated_refill,
         q_rows,
     )
     batch = rows if decode_batch else 1
     q_span = 1 if decode_batch else rows
+    # Core already refilled these plans, so their physical IDs address Hot.
+    physical_pages = hot.shape[0] if hot_only else (int(host_rows) + 127) // 128
     # The flat Hot extent is a dynamic ABI argument. Keep it in the launch
     # binding key so different layer views can share the compiled executor.
     executor_key = (
@@ -4003,6 +4014,7 @@ def run_full_miss_fused(
         q.data_ptr(),
         hot.data_ptr(),
         hot.numel(),
+        physical_pages,
         miss_host_physical_rows.data_ptr(),
         miss_device_physical_rows.data_ptr(),
         0 if miss_counts is None else miss_counts.data_ptr(),
@@ -4022,7 +4034,6 @@ def run_full_miss_fused(
     out = torch.empty((rows, q_rows, HEAD_DIM), dtype=torch.bfloat16, device=device)
     guard_ws = torch.empty((blocks, 16), dtype=torch.float32, device=device)
     dummy = _dummy(device, torch.float32)
-    host_t = _bind_registered_host(host_device_address, int(host_rows))
     torch_inputs = (
         q,
         miss_host_physical_rows,
@@ -4041,12 +4052,14 @@ def run_full_miss_fused(
         from_dlpack(tensor, layout_tag=tla.arch.RowMajor, origin_shape=(tensor.numel(),)).mark_layout_dynamic()
         for tensor in torch_inputs
     )
-    args = (bound[0], host_t, *bound[1:]) + (
+    # Both the fixed-exponent and online-softmax paths read this KV binding.
+    kv_t = bound[7] if hot_only else _bind_registered_host(host_device_address, int(host_rows))
+    args = (bound[0], kv_t, *bound[1:]) + (
         tla.Float32(scale),
         tla.Int32(rows),
         tla.Int32(batch),
         tla.Int32(q_span),
-        tla.Int32((int(host_rows) + 127) // 128),
+        tla.Int32(physical_pages),
         tla.Int32(table.shape[1]),
     )
     if executor is None:

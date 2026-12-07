@@ -141,7 +141,7 @@ class AscendHiSparseMetadata(AscendSFAMetadata):
     prefill: AscendHiSparsePrefillMetadata | None = None
     prefill_valid_token_mask: torch.Tensor | None = None
     hisparse_for_capture: bool = False
-    qsfa_gather_zero_counts: torch.Tensor | None = None
+    use_qsfa_gather: bool = False
 
 
 class AscendHiSparseMetadataBuilder(AscendSFAMetadataBuilder):
@@ -150,8 +150,7 @@ class AscendHiSparseMetadataBuilder(AscendSFAMetadataBuilder):
     def build_for_cudagraph_capture(self, common_attn_metadata, **kwargs):
         metadata = cast(AscendHiSparseMetadata, super().build_for_cudagraph_capture(common_attn_metadata, **kwargs))
         metadata.hisparse_for_capture = True
-        if self._qsfa_gather_zero_counts is not None and not self.use_pcp and not metadata.num_prefills:
-            metadata.qsfa_gather_zero_counts = self._qsfa_gather_zero_counts[: 2 * metadata.num_decode_tokens]
+        metadata.use_qsfa_gather = self._use_catlass_qsfa_gather and not self.use_pcp and not metadata.num_prefills
         return metadata
 
     def __init__(self, kv_cache_spec, layer_names, vllm_config, device, **kwargs):
@@ -172,12 +171,6 @@ class AscendHiSparseMetadataBuilder(AscendSFAMetadataBuilder):
             vllm_config.scheduler_config.max_num_batched_tokens,
             vllm_config.compilation_config.max_cudagraph_capture_size or 0,
         )
-        # The resolver already refills Hot. Capture and replay share immutable zero counts.
-        self._qsfa_gather_zero_counts = (
-            torch.zeros(2 * self._row_capacity, dtype=torch.int32, device=device)
-            if self._use_catlass_qsfa_gather
-            else None
-        )
 
     def _build(
         self,
@@ -187,13 +180,11 @@ class AscendHiSparseMetadataBuilder(AscendSFAMetadataBuilder):
     ):
         metadata = cast(AscendHiSparseMetadata, super()._build(common_attn_metadata, draft_index, pcp_context))
         metadata.num_reqs = common_attn_metadata.num_reqs
-        if (
-            self._qsfa_gather_zero_counts is not None
+        metadata.use_qsfa_gather = (
+            self._use_catlass_qsfa_gather
             and not common_attn_metadata.offload_dummy
             and is_unpadded_pcp_decode(common_attn_metadata)
-        ):
-            # next_task = task + block_num can read into the zero tail on the last wave.
-            metadata.qsfa_gather_zero_counts = self._qsfa_gather_zero_counts[: 2 * metadata.num_decode_tokens]
+        )
         if draft_index not in self._request_row_buffers:
             self._request_row_buffers[draft_index] = torch.empty(
                 self._row_capacity, device=self.device, dtype=torch.int32
@@ -830,15 +821,12 @@ class AscendHiSparseImpl(AscendSFAImpl):
                 lengths = query_lengths[num_decode : num_decode + 1], key_length
             decoded = None
             mapped = cache.runtime.cache_ops.attention_capacity > 0
-            zero_counts = getattr(metadata, "qsfa_gather_zero_counts", None)
-            if mapped and not metadata.num_prefills and zero_counts is not None:
+            if mapped and not metadata.num_prefills and getattr(metadata, "use_qsfa_gather", False):
                 decoded = try_hisparse_qsfa_gather(
                     ql_nope[:num_decode],
                     q_pe[:num_decode] if q_pe is not None else None,
                     decode_cache,
                     physical,
-                    cache.runtime,
-                    zero_counts,
                     self.scale,
                     for_graph=metadata.hisparse_for_capture,
                 )

@@ -359,26 +359,16 @@ def test_hisparse_qsfa_gather_reuses_resolved_slots_without_refill(monkeypatch, 
     hot = slab[:, 1]
     physical = torch.full((2, 2048), -1, dtype=torch.int32)
     physical[:, 0] = 256  # Two queries read the same row after Core's one refill.
-    counts = torch.zeros(4, dtype=torch.int32)
-    address_of = Mock(return_value=1234)
-    runtime = SimpleNamespace(
-        host_cache=torch.empty((8194 * 128 if for_graph else 1024, 656), dtype=torch.uint8, device="meta"),
-        cache_ops=SimpleNamespace(host_mapping=SimpleNamespace(address_of=address_of)),
-    )
     query = torch.empty((2, 8, 512), dtype=torch.bfloat16)
     rope = torch.empty((2, 8, 64), dtype=torch.bfloat16)
 
-    assert try_hisparse_qsfa_gather(query, rope, hot, physical, runtime, counts, 0.0625, for_graph=for_graph) is result
+    assert try_hisparse_qsfa_gather(query, rope, hot, physical, 0.0625, for_graph=for_graph) is result
 
     args, kwargs = module.run_full_miss_fused.call_args
-    assert args[2] == (8193 * 128 if for_graph else 1024)
+    assert args[1:3] == (0, 0)
     assert kwargs["fast_launch"] is not for_graph
+    assert kwargs["hot_only"] is True
     assert args[3].shape == (3, 128, 1, 656)
     assert args[3].is_contiguous() and args[3].data_ptr() == hot.data_ptr()
     assert args[4] is physical and args[5] is physical
-    live_counts = kwargs["miss_counts"]
-    assert live_counts.shape == (2,) and live_counts.is_contiguous()
-    assert live_counts.data_ptr() == counts.data_ptr()
-    assert live_counts.untyped_storage().nbytes() == 4 * counts.element_size()
-    assert not counts.any()
-    address_of.assert_called_once_with(runtime.host_cache)
+    assert "miss_counts" not in kwargs

@@ -269,11 +269,9 @@ def qsfa_enabled(metadata):
     )
 
 
-def try_hisparse_qsfa_gather(query, rope, cache, physical, runtime, miss_counts, scale, *, for_graph=False):
+def try_hisparse_qsfa_gather(query, rope, cache, physical, scale, *, for_graph=False):
     if (
-        miss_counts is None
-        or miss_counts.numel() != 2 * query.shape[0]
-        or rope is None
+        rope is None
         or query.dtype != torch.bfloat16
         or rope.dtype != query.dtype
         or rope.shape != (*query.shape[:2], 64)
@@ -287,13 +285,7 @@ def try_hisparse_qsfa_gather(query, rope, cache, physical, runtime, miss_counts,
         return None
 
     rows, block, _, _ = c8_storage_view(cache)
-    host_cache = runtime.host_cache
-    mapping = runtime.cache_ops.host_mapping
-    host_rows = host_cache.shape[0]
-    if for_graph:
-        # Capture uses immutable zero counts, so the Host bank is never read.
-        host_rows = min(host_rows, 8193 * PAGE_SIZE)
-    if block != PAGE_SIZE or rows.shape[0] % PAGE_SIZE or mapping is None or not 0 < host_rows <= 8193 * PAGE_SIZE:
+    if block != PAGE_SIZE or rows.shape[0] % PAGE_SIZE:
         return None
 
     try:
@@ -303,19 +295,18 @@ def try_hisparse_qsfa_gather(query, rope, cache, physical, runtime, miss_counts,
 
     hot = rows.view(torch.uint8).view(-1, PAGE_SIZE, 1, C8_ROW_BYTES)
     # Core's copy-stream event makes every mapped row readable before attention.
-    # With zero misses, the Host IDs are ignored and the per-query Hot IDs are unchanged.
     return run_full_miss_fused(
         torch.cat((query, rope), dim=-1),
-        mapping.address_of(host_cache),
-        host_rows,
+        0,
+        0,
         hot,
         physical,
         physical,
-        miss_counts=miss_counts[: query.shape[0]],
         softmax_scale=scale,
         sparse_mode=0,
         decode_batch=True,
         fast_launch=not for_graph,
+        hot_only=True,
     )
 
 
