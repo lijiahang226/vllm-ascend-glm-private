@@ -1,0 +1,6 @@
+pr: 92
+entries:
+  - category: feature
+    text: GLM-5.4 PD disaggregation now supports native FP8 KV cache on A5.
+    model: glm-5.4
+    hardware: [A5]

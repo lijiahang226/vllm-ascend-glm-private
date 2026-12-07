@@ -1,0 +1,4 @@
+pr: 101
+entries:
+  - category: feature
+    text: GLM-5.4 now supports fused MLA Prolog preprocessing for supported quantized Loop1 layers and shares the prepared projection weights with Loop2.

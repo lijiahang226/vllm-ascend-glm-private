@@ -181,3 +181,107 @@ def test_qli_requires_matching_exact_kv_lengths(length):
     assert get_fixed_qli_length(replace(metadata, seq_lens_cpu=torch.tensor([length, length - 1]))) is None
     assert get_fixed_qli_length(replace(metadata, num_input_tokens=15)) is None
     assert get_fixed_qli_length(_metadata(6, length)) is None
+
+
+@pytest.mark.parametrize(
+    "enabled,pages,eager,hits",
+    [(True, 3, False, True), (False, 3, True, False), (True, 1281, False, False), (True, 1281, True, True)],
+)
+def test_hisparse_catlass_decode_uses_resolved_rows(monkeypatch, enabled, pages, eager, hits):
+    from vllm_ascend.attention.sfa_hisparse import AscendHiSparseImpl
+
+    monkeypatch.setattr(glm54_sparse_decode, "_is_npu", lambda _: True)
+    monkeypatch.setattr(glm54_sparse_decode, "_is_eager_npu", lambda _: eager)
+    name = "vllm_ascend.ops.cutlass.mixed_quant_sparse_flash_mla_quant_mode2"
+    kernel = ModuleType(name)
+    query = torch.zeros(3, 64, 512, dtype=torch.bfloat16)
+    kernel.run = Mock(return_value=(query, None))
+    monkeypatch.setitem(sys.modules, name, kernel)
+    impl = Mock(enable_sparse_sfa_c8=True, has_kv_reuse_cache=True, on_hisparse_decode_selected=None, scale=0.0625)
+    cache = torch.empty(pages, 128, 656, dtype=torch.float8_e4m3fn)
+    impl.index_group.physical_kv_cache.return_value = cache
+    ops = impl.hisparse_cache.runtime.cache_ops
+    ops.attention_capacity = pages * 128
+    ops.attention_lengths = torch.arange(4, dtype=torch.int32), torch.tensor([pages * 128], dtype=torch.int32)
+    logical = torch.zeros(3, 2048, dtype=torch.int32)
+    slots = torch.full_like(logical, -1)
+    slots[:2, 0] = (pages - 1) * 128 + 1
+    impl.hisparse_cache.swap_in.return_value = slots
+    impl._attention_physical.return_value = query
+    offsets = (0, 1, 3)
+    metadata = SimpleNamespace(
+        num_prefills=0,
+        num_decode_tokens=3,
+        block_size=128,
+        req_id_per_token=torch.tensor([0, 1, 1]),
+        query_start_loc=torch.tensor(offsets, dtype=torch.int32),
+        catlass_qsfa_query_offsets=offsets if enabled else None,
+        use_tilelang_qsfa=True,
+    )
+    out = AscendHiSparseImpl._execute_sparse_flash_attention_process(
+        impl, query, query[..., :64], (), logical, metadata, None, None
+    )
+    assert out is query and impl._loop_decode_kv[1] is slots
+    assert impl._attention_physical.call_count == int(not hits)
+    assert kernel.run.call_count == int(hits)
+    if hits:
+        args = kernel.run.call_args.kwargs
+        assert args["ori_kv"].data_ptr() == cache.data_ptr()
+        if pages <= CATLASS_QSFA_TABLE_WIDTH:
+            assert args["ori_sparse_indices"].data_ptr() == slots.data_ptr()
+            torch.testing.assert_close(args["ori_block_table"], torch.arange(pages, dtype=torch.int32).repeat(2, 1))
+        else:
+            torch.testing.assert_close(args["ori_block_table"], torch.full((2, 1), pages - 1, dtype=torch.int32))
+            torch.testing.assert_close(args["ori_sparse_indices"][:, 0], torch.where(slots >= 0, slots % 128, -1))
+        torch.testing.assert_close(args["seqused_ori_kv"], ops.attention_lengths[1].expand(2))
+        assert args["ori_mask_mode"] == 0 and args["query_offsets_cpu"] == offsets
+
+
+@pytest.mark.parametrize("physical", [False, True])
+@pytest.mark.parametrize("eager", [False, True])
+def test_tilelang_qsfa_switch_for_both_cache_layouts(monkeypatch, physical, eager):
+    monkeypatch.setattr(glm54_sparse_decode, "_is_npu", lambda _: True)
+    monkeypatch.setattr(glm54_sparse_decode, "_is_eager_npu", lambda _: eager)
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(current_stream=lambda _: None), raising=False)
+    q = torch.zeros(6, 64, 512, dtype=torch.bfloat16)
+    op = Mock(batch=1, return_value=q)
+    monkeypatch.setattr(glm54_sparse_decode, "_workspace", lambda _: SimpleNamespace(qsfa=op))
+    metadata = SimpleNamespace(use_tilelang_qsfa=True, query_start_loc=torch.tensor([0, 6], dtype=torch.int32))
+    cache = torch.empty(1025, 128, 1, 656, dtype=torch.float8_e4m3fn)
+    idx = torch.full((6, 1, 2048), -1, dtype=torch.int32)
+    idx[:, 0, 0] = 1024 * 128 + 7 if physical else 7
+    table = None if physical else torch.tensor([[1024]], dtype=torch.int32)
+    lengths = torch.tensor([cache.shape[0] * 128 if physical else 16], dtype=torch.int32)
+    out = glm54_sparse_decode.try_qsfa(q, q[..., :64], cache, idx, table, lengths, 0.0625, metadata)
+    if not eager:
+        assert out is None
+        op.assert_not_called()
+        return
+    assert out is q
+    _, kv, mapped, pages, lens = op.call_args.args
+    assert kv.data_ptr() == cache.data_ptr() and pages.shape == (1, 1024)
+    assert pages[0, 0] == 1024
+    torch.testing.assert_close(mapped, torch.where(idx >= 0, idx % 128, -1))
+    assert lens.item() == (2048 + 5 if physical else 16)
+
+
+@pytest.mark.parametrize("extra_page", [False, True])
+def test_catlass_compaction_counts_distinct_pages_per_request(extra_page):
+    width = CATLASS_QSFA_TABLE_WIDTH
+    pages = torch.arange(width, dtype=torch.int32) + 7000
+    slots = torch.full((4, 1, 2048), -1, dtype=torch.int32)
+    slots[0, 0, :640] = pages[:640] * 128 + 127
+    slots[1, 0, :640] = pages[640:] * 128 + 3
+    slots[1, 0, -2:] = slots[0, 0, 0]
+    slots[2, 0, 0] = 5
+    if extra_page:
+        slots[1, 0, 640] = (pages[-1] + 1) * 128
+    result = glm54_sparse_decode._compact_qsfa_pages(slots, (0, 2, 3, 4), width)
+    if extra_page:
+        assert result is None
+        return
+    mapped, table = result
+    assert table.shape == (3, width)
+    reqs = torch.tensor([0, 0, 1, 2])[:, None, None]
+    decoded = table[reqs, mapped.clamp_min(0).long() // 128] * 128 + mapped % 128
+    torch.testing.assert_close(torch.where(mapped >= 0, decoded, -1), slots)

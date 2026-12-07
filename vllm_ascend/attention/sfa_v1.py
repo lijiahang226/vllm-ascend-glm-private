@@ -38,6 +38,7 @@ from vllm_ascend.attention.glm54_sparse_decode import (
     QSFA_QUERY_TOKENS,
     get_catlass_qsfa_query_offsets,
     is_uniform_decode,
+    qsfa_enabled,
     qsfa_fits_page_table,
     supports_glm54_sparse_decode,
     try_qsfa,
@@ -55,13 +56,13 @@ from vllm_ascend.attention.utils import (
     MLAPO_MAX_SUPPORTED_TOKENS,
     SFA_QSFA_TILE_SIZE,
     AscendCommonAttentionMetadata,
+    KVCacheRuntimeShapes,
     PreprocessType,
     ascend_chunked_prefill_workspace_size,
     get_sfa_qsfa_packed_head_dim,
     get_tq_fused_slot_bytes,
     get_tq_packed_bytes,
     has_requests_to_run_as_prefill,
-    is_glm_loop_sfa,
     maybe_save_kv_layer_to_connector,
     notify_kv_cache_written,
     sfa_uses_model_rope,
@@ -415,6 +416,39 @@ def _get_config_bool(configs: tuple[Any, ...], attr: str) -> bool:
 
 class AscendSFABackend(AttentionBackend):
     accept_output_buffer: bool = True
+    # Current Ascend SFA preprocess and attention kernels require each main
+    # cache component (NoPE / RoPE, or packed rows) to stay contiguous across
+    # blocks within its layer slice.
+    uses_contiguous_cache_components: ClassVar[bool] = True
+
+    @staticmethod
+    def wrap_kv_cache_views(components: list[torch.Tensor]) -> tuple[torch.Tensor, ...]:
+        return tuple(components)
+
+    @staticmethod
+    def get_runtime_shapes(
+        spec: AscendMLAAttentionSpec,
+        num_blocks: int,
+        layout: Any,
+        kernel_block_size: int | None = None,
+    ) -> KVCacheRuntimeShapes:
+        """Describe the main SFA cache as [kernel_blocks, heads, tokens, bytes]."""
+        tokens = kernel_block_size or spec.num_states
+        blocks = num_blocks * (spec.num_states // tokens)
+        if spec.uses_packed_sfa_main_cache:
+            widths: tuple[int, ...] = (spec.head_size,)
+        else:
+            if spec.qk_rope_head_dim is None:
+                raise ValueError("Unpacked SFA runtime views require qk_rope_head_dim on AscendMLAAttentionSpec.")
+            rope_dim = spec.qk_rope_head_dim
+            nope_dim = spec.kv_lora_rank if spec.kv_lora_rank is not None else spec.head_size - rope_dim
+            if nope_dim < 0 or nope_dim + rope_dim != spec.head_size:
+                raise ValueError(
+                    f"Invalid split SFA cache widths: nope={nope_dim}, rope={rope_dim}, head_size={spec.head_size}."
+                )
+            widths = (nope_dim, rope_dim)
+        elem_size = get_dtype_size(spec.dtype)
+        return tuple((blocks, spec.num_kv_heads, tokens, width * elem_size) for width in widths)
 
     @staticmethod
     def get_name() -> str:
@@ -911,7 +945,6 @@ class AscendSFAImpl(MLAAttentionImpl):
     supports_pcp: ClassVar[bool] = True
     o_proj_full_pools: ClassVar[dict[Any, torch.Tensor]] = {}
     o_proj_weight_switch_pool_key = "sfa_pcp_o_proj"
-    force_native_preprocess: bool = False
     has_kv_reuse_cache: bool = False
     kv_reuse_prolog_weight_uk: torch.Tensor | None = None
     position_rope: tuple[torch.Tensor, torch.Tensor] | None = None
@@ -989,7 +1022,6 @@ class AscendSFAImpl(MLAAttentionImpl):
         self.layer_name = kwargs.get("layer_name")
         hf_config = self.vllm_config.model_config.hf_config
         hf_text_config = getattr(self.vllm_config.model_config, "hf_text_config", None)
-        self.force_native_preprocess = is_glm_loop_sfa(hf_text_config)
         self.is_kimi_k31 = hf_config.model_type == "kimi_k31" or getattr(type(hf_config), "is_kimi_k31", False)
         self._decode_o_proj_out = (
             self.is_kimi_k31
@@ -1171,6 +1203,8 @@ class AscendSFAImpl(MLAAttentionImpl):
             dispose_layer(self.kv_b_proj)
         self.preprocess_type = self._resolve_preprocess_type(act_dtype)
 
+        if self.has_kv_reuse_cache and self.preprocess_type == PreprocessType.PROLOG_V3:
+            self.kv_reuse_prolog_weight_uk = self.W_UK_T
         if self.preprocess_type == PreprocessType.NATIVE:
             if self.has_kv_reuse_cache:
                 self._prepare_kv_reuse_prolog()
@@ -1252,10 +1286,10 @@ class AscendSFAImpl(MLAAttentionImpl):
 
     def _fused_preprocess_type(self) -> PreprocessType | None:
         """Return the enabled fused preprocess type, or None if it cannot run."""
-        if self.force_native_preprocess:
-            return None
         quant_method = self._get_layer_quant_method(self.fused_qkv_a_proj)
         qt = type(quant_method) if quant_method is not None else None
+        if getattr(quant_method, "use_mxfp8", False):
+            qt = type(quant_method.mxfp8_method)
 
         # PROLOG_V3 takes precedence over MLAPO and is the default fused
         # preprocessing for quantized SFA layers in every deployment (plain
@@ -1289,6 +1323,9 @@ class AscendSFAImpl(MLAAttentionImpl):
             self._nope_native_indexer_query = (
                 self.qk_rope_head_dim == 0 and self.has_indexer and not hasattr(self.indexer.wq_b, "weight_scale")
             )
+            if getattr(self._get_layer_quant_method(self.fused_qkv_a_proj), "use_mxfp8", False):
+                self._prepare_kv_reuse_prolog()
+                return self.kv_reuse_prolog_weight_uk is not None
             self._process_weights_for_fused_prolog_v3()
         else:
             self._process_weights_for_fused_mlapo(act_dtype)
@@ -2114,9 +2151,7 @@ class AscendSFAImpl(MLAAttentionImpl):
             # Present packed NoPE cache with the logical page size used by its metadata.
             cache = kv_cache[0]
             kv_cache = (cache.view(-1, attn_metadata.block_size, *cache.shape[2:]), *kv_cache[1:])
-        use_tilelang = getattr(attn_metadata, "use_tilelang_qsfa", False) is True
-        catlass_query_offsets = getattr(attn_metadata, "catlass_qsfa_query_offsets", None)
-        if block_table is None and (use_tilelang or catlass_query_offsets is not None):
+        if block_table is None and qsfa_enabled(attn_metadata):
             output = try_qsfa(
                 ql_nope,
                 q_pe,
@@ -2125,9 +2160,7 @@ class AscendSFAImpl(MLAAttentionImpl):
                 attn_metadata.block_table,
                 actual_seq_lengths_key,
                 self.scale,
-                use_tilelang=use_tilelang,
-                query_start_loc=attn_metadata.query_start_loc,
-                catlass_query_offsets=catlass_query_offsets,
+                attn_metadata,
             )
             if output is not None:
                 return output
@@ -2647,6 +2680,8 @@ class AscendSFAImpl(MLAAttentionImpl):
         ):
             self._finalize_o_proj(attn_output, dst)
 
+        # Save after O projection for every layer, including shared-index
+        # layers. AscendStore records the compute-stream event in save_kv_layer.
         maybe_save_kv_layer_to_connector(layer_name, list(kv_cache))
 
         return output

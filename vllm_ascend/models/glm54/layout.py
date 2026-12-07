@@ -44,6 +44,20 @@ class Glm54Layout:
         return cls(config.loop_start_layer, config.loop_end_layer - config.loop_start_layer, 2, physical)
 
 
+def indexer_checkpoint_prefix(prefix, config):
+    if getattr(config, "model_type", None) != "glm_loop_text":
+        return prefix
+    layout = Glm54Layout.from_config(config)
+
+    def remap(match):
+        slot = int(match[2])
+        if not layout.coda_start <= slot < layout.effective_layers:
+            return match[0]
+        return f"{match[1]}{layout.physical_layer(slot)}"
+
+    return re.sub(r"(layers\.)([0-9]+)(?=\.)", remap, prefix, count=1)
+
+
 def map_quantization_layers(quant, layout, *, expand):
     quant = deepcopy(quant)
     for key in ("ignored_layers", "modules_to_not_convert"):
@@ -58,9 +72,13 @@ def map_quantization_layers(quant, layout, *, expand):
             prefix, index, suffix = match.groups()
             index = int(index)
             if expand:
-                slots = [slot for slot in range(layout.effective_layers) if layout.physical_layer(slot) == index]
+                if index < layout.physical_layers:
+                    slots = [slot for slot in range(layout.effective_layers) if layout.physical_layer(slot) == index]
+                else:
+                    # Keep exclusions for the draft after the expanded target.
+                    slots = [index + layout.coda_shift]
             else:
-                slots = [layout.physical_layer(index)] if index < layout.effective_layers else [index]
+                slots = [layout.physical_layer(index)]
             names.extend(f"{prefix}{slot}{suffix or ''}" for slot in slots)
         quant[key] = list(dict.fromkeys(names))
     return quant
