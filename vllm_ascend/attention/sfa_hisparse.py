@@ -19,8 +19,15 @@ from vllm.v1.hisparse.runtime import HiSparsePrefillStagingPlan
 from vllm.v1.hisparse.runtime import build_hisparse_prefill_staging_plan as build_core_prefill_plan
 from vllm.v1.worker.workspace import current_workspace_manager
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.context_parallel.common_cp import get_cp_max_num_reqs
-from vllm_ascend.attention.glm54_sparse_decode import qsfa_enabled, try_qsfa
+from vllm_ascend.attention.glm54_sparse_decode import (
+    is_unpadded_pcp_decode,
+    qsfa_enabled,
+    supports_glm54_sparse_decode,
+    try_hisparse_qsfa_gather,
+    try_qsfa,
+)
 from vllm_ascend.attention.sfa_v1 import (
     AscendSFAImpl,
     AscendSFAMetadata,
@@ -134,9 +141,12 @@ class AscendHiSparseMetadata(AscendSFAMetadata):
     prefill: AscendHiSparsePrefillMetadata | None = None
     prefill_valid_token_mask: torch.Tensor | None = None
     hisparse_for_capture: bool = False
+    qsfa_gather_zero_counts: torch.Tensor | None = None
 
 
 class AscendHiSparseMetadataBuilder(AscendSFAMetadataBuilder):
+    _use_catlass_qsfa_gather = False
+
     def build_for_cudagraph_capture(self, common_attn_metadata, **kwargs):
         metadata = cast(AscendHiSparseMetadata, super().build_for_cudagraph_capture(common_attn_metadata, **kwargs))
         metadata.hisparse_for_capture = True
@@ -144,6 +154,10 @@ class AscendHiSparseMetadataBuilder(AscendSFAMetadataBuilder):
 
     def __init__(self, kv_cache_spec, layer_names, vllm_config, device, **kwargs):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device, metadata_cls=AscendHiSparseMetadata, **kwargs)
+        self._use_catlass_qsfa_gather = (
+            get_ascend_config().ascend_fusion_config.fusion_ops_catlass_qsfa is True
+            and supports_glm54_sparse_decode(vllm_config, allow_pcp=True, allow_tp8=True)
+        )
         _TRITON_SCATTER_MIN_REPRESENTATIVES.register_warmup(vllm_config)
         self._request_row_buffers: dict[int | None, torch.Tensor] = {}
         if self.use_pcp:
@@ -165,6 +179,15 @@ class AscendHiSparseMetadataBuilder(AscendSFAMetadataBuilder):
     ):
         metadata = cast(AscendHiSparseMetadata, super()._build(common_attn_metadata, draft_index, pcp_context))
         metadata.num_reqs = common_attn_metadata.num_reqs
+        if (
+            self._use_catlass_qsfa_gather
+            and not common_attn_metadata.offload_dummy
+            and is_unpadded_pcp_decode(common_attn_metadata)
+        ):
+            # next_task = task + block_num can read into the zero tail on the last wave.
+            metadata.qsfa_gather_zero_counts = torch.zeros(
+                2 * metadata.num_decode_tokens, dtype=torch.int32, device=self.device
+            )
         if draft_index not in self._request_row_buffers:
             self._request_row_buffers[draft_index] = torch.empty(
                 self._row_capacity, device=self.device, dtype=torch.int32
@@ -801,8 +824,20 @@ class AscendHiSparseImpl(AscendSFAImpl):
                 lengths = query_lengths[num_decode : num_decode + 1], key_length
             decoded = None
             mapped = cache.runtime.cache_ops.attention_capacity > 0
+            zero_counts = getattr(metadata, "qsfa_gather_zero_counts", None)
+            if mapped and not metadata.num_prefills and zero_counts is not None and not metadata.hisparse_for_capture:
+                decoded = try_hisparse_qsfa_gather(
+                    ql_nope[:num_decode],
+                    q_pe[:num_decode] if q_pe is not None else None,
+                    decode_cache,
+                    physical,
+                    cache.runtime,
+                    zero_counts,
+                    self.scale,
+                )
             if (
-                lengths is not None
+                decoded is None
+                and lengths is not None
                 and mapped
                 and not metadata.num_prefills
                 and decode_cache.dtype == torch.float8_e4m3fn

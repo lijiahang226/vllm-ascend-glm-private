@@ -288,8 +288,8 @@ def validate_glm54_config(vllm_config):
             raise ValueError("GLM-5.4 supports only local HiSparse KV transfer")
         if cache_dtype not in ("int8", "fp8"):
             raise ValueError("GLM-5.4 HiSparse requires packed C8 KV")
-        if parallel.prefill_context_parallel_size != 1 or parallel.decode_context_parallel_size != 1:
-            raise ValueError("GLM-5.4 HiSparse requires PCP=1 and DCP=1")
+        if parallel.decode_context_parallel_size != 1:
+            raise ValueError("GLM-5.4 HiSparse requires DCP=1")
     elif transfer is not None:
         _validate_glm54_transfer(vllm_config, transfer)
         if getattr(
