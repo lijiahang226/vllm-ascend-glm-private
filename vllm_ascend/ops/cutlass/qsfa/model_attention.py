@@ -17,6 +17,12 @@ _lib.define(
 )
 
 
+_lib.define(
+    "model_attention_with_lse(Tensor q, Tensor kv, Tensor indices, Tensor table, Tensor kv_lengths, "
+    "float scale, Tensor query_starts, int[] host_offsets, int sparse_mode) -> (Tensor, Tensor)"
+)
+
+
 def _check(q, kv, indices, table, kv_lengths, query_starts, host_offsets):
     if q.ndim != 3 or q.shape[1:] != (_NUM_HEADS, _Q_DIM) or q.dtype != torch.bfloat16:
         raise ValueError("QSFA expects BF16 queries [T, 64, 576]")
@@ -85,6 +91,44 @@ def _npu(q, kv, indices, table, kv_lengths, scale, query_starts=None, host_offse
         sinks=sinks,
     )
     return result
+
+
+@torch.library.register_fake("qsfa::model_attention_with_lse")
+def _output_with_lse(q, kv, indices, table, kv_lengths, scale, query_starts, host_offsets, sparse_mode):
+    _check(q, kv, indices, table, kv_lengths, query_starts, host_offsets)
+    return q.new_empty((q.shape[0], _NUM_HEADS, _V_DIM)), q.new_empty((q.shape[0], _NUM_HEADS, 1), dtype=torch.float32)
+
+
+@torch.library.impl(_lib, "model_attention_with_lse", "PrivateUse1")
+def _npu_with_lse(q, kv, indices, table, kv_lengths, scale, query_starts, host_offsets, sparse_mode):
+    from .updated.qsfa_group_wide import run
+
+    _check(q, kv, indices, table, kv_lengths, query_starts, host_offsets)
+    output, lse = run(
+        q,
+        2,
+        ori_kv=kv,
+        ori_sparse_indices=indices,
+        ori_block_table=table,
+        cu_seqlens_q=query_starts,
+        seqused_ori_kv=kv_lengths,
+        softmax_scale=scale,
+        ori_mask_mode=sparse_mode,
+        layout_q="TND",
+        layout_kv="PA_BSND",
+        query_offsets_cpu=host_offsets,
+        return_softmax_lse=True,
+    )
+    # A rank can own a nonempty cache but no selected index for a given query.
+    empty = (indices.reshape(q.shape[0], _TOPK) < 0).all(dim=-1).view(-1, 1, 1)
+    lse = lse.transpose(0, 1).transpose(1, 2).masked_fill(empty, -torch.inf)
+    return output.masked_fill(empty, 0), lse
+
+
+def model_attention_with_lse(q, kv, indices, table, kv_lengths, scale, query_starts, host_offsets, sparse_mode):
+    return torch.ops.qsfa.model_attention_with_lse.default(
+        q, kv, indices, table, kv_lengths, scale, query_starts, host_offsets, sparse_mode
+    )
 
 
 def model_attention(q, kv, indices, table, kv_lengths, scale, query_starts=None, host_offsets=None):

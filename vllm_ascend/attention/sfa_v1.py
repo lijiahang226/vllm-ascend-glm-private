@@ -41,6 +41,7 @@ from vllm_ascend.attention.glm54_sparse_decode import (
     CATLASS_QSFA_TABLE_WIDTH,
     QSFA_MAX_BATCH,
     QSFA_QUERY_TOKENS,
+    get_catlass_dcp_query_offsets,
     get_catlass_qsfa_query_offsets,
     is_d_single_token_suffix,
     is_live_d_attention,
@@ -50,6 +51,7 @@ from vllm_ascend.attention.glm54_sparse_decode import (
     qsfa_fits_page_table,
     require_catlass_d_attention,
     require_catlass_p_attention,
+    supports_glm54_catlass_dcp,
     supports_glm54_sparse_decode,
     try_qsfa,
 )
@@ -696,19 +698,18 @@ class AscendSFAMetadataBuilder(MLACommonMetadataBuilder[AscendSFAMetadata]):
             and getattr(kv_cache_spec, "uses_packed_sfa_main_cache", False)
             and kv_cache_spec.dtype == torch.float8_e4m3fn
         )
-        # PCP exchanges KV before attention, leaving each rank a complete
-        # paged cache and request-local decode queries. DCP stays excluded.
+        self._use_catlass_dcp = supports_glm54_catlass_dcp(vllm_config)
         self._use_catlass_qsfa = (
             enable_catlass_qsfa
             and supports_qsfa
-            and supports_glm54_sparse_decode(vllm_config, allow_pcp=True, allow_tp8=True)
+            and (self._use_catlass_dcp or supports_glm54_sparse_decode(vllm_config, allow_pcp=True, allow_tp8=True))
         )
         self._use_tilelang_qsfa = enable_tilelang_qsfa and supports_qsfa and supports_glm54_sparse_decode(vllm_config)
         self._use_catlass_csa = (
             fusion.fusion_ops_catlass_qsmla_csa
             and getattr(kv_cache_spec, "uses_packed_sfa_main_cache", False)
             and kv_cache_spec.dtype == torch.float8_e4m3fn
-            and supports_glm54_sparse_decode(vllm_config, allow_pcp=True, allow_tp8=True)
+            and (self._use_catlass_dcp or supports_glm54_sparse_decode(vllm_config, allow_pcp=True, allow_tp8=True))
         )
         self._require_catlass_d_attention = require_catlass_d_attention(
             vllm_config, layer_names, is_draft=getattr(kv_cache_spec, "is_draft", False)
@@ -915,6 +916,16 @@ class AscendSFAMetadataBuilder(MLACommonMetadataBuilder[AscendSFAMetadata]):
                         common_attn_metadata, block_table.shape[1], pcp=self.use_pcp
                     )
 
+        if self._use_catlass_dcp:
+            catlass_qsfa_query_offsets = None
+            catlass_csa_batch = None
+            if not self.use_pcp or (pcp_prefill and not pcp_context.global_batch.is_dummy):
+                dcp_offsets = get_catlass_dcp_query_offsets(common_attn_metadata)
+                if self._use_catlass_qsfa:
+                    catlass_qsfa_query_offsets = dcp_offsets
+                if self._use_catlass_csa and dcp_offsets is not None:
+                    catlass_csa_batch = CatlassCsaBatch(dcp_offsets, None)
+
         metadata = self.metadata_cls(  # type: ignore
             num_input_tokens=num_input_tokens,
             num_actual_tokens=num_actual_tokens,
@@ -985,7 +996,7 @@ class AscendSFAMetadataBuilder(MLACommonMetadataBuilder[AscendSFAMetadata]):
         # Require the full configured page table to fit, not just dummy lengths.
         if metadata.block_table.shape[1] > CATLASS_QSFA_TABLE_WIDTH:
             metadata.catlass_qsfa_query_offsets = None
-        if getattr(self, "_use_catlass_csa", False) and kwargs.get("draft_index") is None:
+        if self._use_catlass_csa and not self._use_catlass_dcp and kwargs.get("draft_index") is None:
             metadata.catlass_csa_batch = get_catlass_csa_decode_batch(
                 common_attn_metadata, metadata.block_table.shape[1], pcp=self.use_pcp
             )

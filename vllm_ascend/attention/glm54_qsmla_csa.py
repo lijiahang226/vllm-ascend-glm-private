@@ -131,7 +131,10 @@ def try_catlass_csa(
     window: int,
     scale: float,
     quant_block_size: int | None,
-) -> torch.Tensor | None:
+    *,
+    dcp: bool = False,
+    sharded_main: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None:
     batch = main_metadata.catlass_csa_batch
     window_batch = window_metadata.catlass_csa_batch
     # Both model passes operate at the same logical position in each request.
@@ -141,7 +144,16 @@ def try_catlass_csa(
     rows = q_latent.shape[0]
     heads = q_latent.shape[1]
     device = q_latent.device
-    graph_decode = batch.kv_lengths is None
+    graph_decode = batch.kv_lengths is None and (
+        not dcp
+        or (
+            sharded_main
+            and all(
+                end - start == batch.query_offsets[1]
+                for start, end in zip(batch.query_offsets, batch.query_offsets[1:])
+            )
+        )
+    )
     if (
         batch.query_offsets[-1] != rows
         or window != PAGE_SIZE
@@ -177,10 +189,10 @@ def try_catlass_csa(
         main_metadata.block_table.contiguous(),
     )
     indices = first_indices.contiguous().view(rows, TOPK)
+    ori_lengths, cmp_lengths = window_metadata.seq_lens, main_metadata.seq_lens
     if graph_decode:
         from vllm_ascend.ops.cutlass.qsmla_csa_model_graph import attention
 
-        ori_lengths, cmp_lengths = window_metadata.seq_lens, main_metadata.seq_lens
         num_requests = len(batch.query_offsets) - 1
         if any(
             lengths.shape != (num_requests,) or lengths.device != device or lengths.dtype != torch.int32
@@ -190,7 +202,7 @@ def try_catlass_csa(
             for table in (banks[1], banks[3])
         ):
             return None
-        output, _ = attention(
+        output, lse = attention(
             pack_catlass_query(q_latent, q_rope),
             banks[0],
             banks[2],
@@ -200,21 +212,32 @@ def try_catlass_csa(
             ori_lengths.contiguous(),
             cmp_lengths.contiguous(),
             scale=scale,
+            lse=sharded_main,
+            cmp_causal=not sharded_main,
         )
     else:
         from vllm_ascend.ops.cutlass.qsmla_csa_updated.glm_attention import attention
 
-        lengths = torch.tensor(batch.kv_lengths, dtype=torch.int32, device=device)
-        output, _ = attention(
+        if not dcp:
+            ori_lengths = cmp_lengths = torch.tensor(batch.kv_lengths, dtype=torch.int32, device=device)
+        output, lse = attention(
             pack_catlass_query(q_latent, q_rope),
             banks[0],
             banks[2],
             banks[1],
             banks[3],
             indices,
-            lengths,
-            lengths,
+            ori_lengths.contiguous(),
+            cmp_lengths.contiguous(),
             batch.query_offsets,
             scale=scale,
+            want_lse=sharded_main,
+            cmp_causal=not dcp,
+            query_positions=window_metadata.positions[:rows].to(torch.int32).contiguous()
+            if dcp and not sharded_main
+            else None,
         )
-    return output if heads == CATLASS_QSFA_HEADS else output[:, :heads].contiguous()
+    output = output if heads == CATLASS_QSFA_HEADS else output[:, :heads].contiguous()
+    if sharded_main:
+        return output, lse.transpose(0, 1).transpose(1, 2)[:, :heads].contiguous()
+    return output

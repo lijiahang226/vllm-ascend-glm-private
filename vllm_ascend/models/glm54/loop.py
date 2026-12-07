@@ -497,6 +497,52 @@ class LoopKVCache(AscendMLAAttention):
         )
         return merge_bank_attention(first_output, first_lse, window_output, sfa_softmax_lse(softmax_max, softmax_sum))
 
+    def _attend_catlass_dcp(
+        self, impl, q_latent, q_rope, main_cache, metadata, window_metadata, indices, quant_block_size
+    ):
+        context = metadata.dcp_context
+        assert context is not None
+        main_metadata = copy(metadata)
+        local_metadata = copy(window_metadata)
+        local_metadata.catlass_csa_batch = main_metadata.catlass_csa_batch
+        sharded_main = context.kv_gather_block_ids is None
+        logger.info_once("CATLASS QSMLA CSA preparing DCP attention (sharded_main=%s)", sharded_main)
+        if sharded_main:
+            indices = impl._remap_sparse_indices(indices)
+            q_latent, q_rope = impl._finish_dcp_gather(impl._start_dcp_query_gather(q_latent, q_rope), keep_view=True)
+            main_metadata.block_table = context.block_table
+            main_metadata.seq_lens = context.seq_lens
+            if impl.dcp_rank != 0:
+                # The sliding-window cache is replicated. Include it once in
+                # the DCP softmax, together with the eight distinct main shards.
+                local_metadata.seq_lens = torch.zeros_like(window_metadata.seq_lens)
+        else:
+            main_cache = impl._finish_dcp_kv_gather(main_cache, metadata)
+            main_metadata.block_table = context.kv_gather_block_table
+        logger.info_once("CATLASS QSMLA CSA launching DCP attention (sharded_main=%s)", sharded_main)
+        result = try_catlass_csa(
+            q_latent,
+            q_rope,
+            main_cache,
+            self.kv_cache,
+            indices,
+            main_metadata,
+            local_metadata,
+            self.window,
+            impl.scale,
+            quant_block_size,
+            dcp=True,
+            sharded_main=sharded_main,
+        )
+        if result is None:
+            raise RuntimeError(f"CATLASS QSMLA CSA cannot run DCP attention for {self.layer_name}")
+        if sharded_main:
+            partial, lse = result
+            logger.info_once("CATLASS QSMLA CSA executed with local DCP KV and LSE reduction")
+            return impl._merge_dcp_outputs(partial, lse).to(partial.dtype)
+        logger.info_once("CATLASS QSMLA CSA executed with gathered DCP KV")
+        return result
+
     def _attend_native(self, impl, q_latent, q_rope, main_cache, metadata, window_metadata, quant_block_size):
         sinks = self._get_window_sinks(q_latent, q_rope, quant_block_size)
         if sinks is None:
@@ -711,8 +757,13 @@ class LoopKVCache(AscendMLAAttention):
                 )
                 if int8_hisparse:
                     self.saved_physical_indices = None
-        elif isinstance(impl, AscendSFADCPImpl) and not require_catlass:
-            latent_output = self._attend_dcp(impl, q_latent, q_rope, main_cache, metadata, local_metadata)
+        elif isinstance(impl, AscendSFADCPImpl):
+            if metadata.catlass_csa_batch is not None:
+                latent_output = self._attend_catlass_dcp(
+                    impl, q_latent, q_rope, main_cache, metadata, local_metadata, first_indices, quant_block_size
+                )
+            elif not require_catlass:
+                latent_output = self._attend_dcp(impl, q_latent, q_rope, main_cache, metadata, local_metadata)
         elif (
             not require_catlass
             and impl.enable_sparse_sfa_c8

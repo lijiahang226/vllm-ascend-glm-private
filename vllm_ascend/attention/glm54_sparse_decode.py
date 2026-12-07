@@ -27,6 +27,7 @@ TOPK = 2048
 CATLASS_QLI_MAX_TOPK = 8192
 CATLASS_QLI_HEADS = 32
 CATLASS_QLI_HEAD_DIM = 128
+_CATLASS_QLI_SCORE_WORKSPACE_BYTES = 256 * 1024 * 1024
 CATLASS_QLI_EXTERNAL_MAX_BATCH = 100
 CATLASS_QLI_EXTERNAL_DECODE_QUERY_LEN = 6
 CATLASS_QLI_EXTERNAL_QUERY_LENGTHS = (CATLASS_QLI_EXTERNAL_DECODE_QUERY_LEN, 2048)
@@ -57,6 +58,27 @@ def supports_glm54_sparse_decode(
         and parallel.decode_context_parallel_size == 1
         and is_950()
     )
+
+
+def supports_glm54_catlass_dcp(vllm_config: "VllmConfig") -> bool:
+    parallel = vllm_config.parallel_config
+    return (
+        getattr(vllm_config.model_config.hf_text_config, "model_type", None) == "glm_loop_text"
+        and (parallel.tensor_parallel_size, parallel.prefill_context_parallel_size) in ((1, 8), (8, 1))
+        and parallel.decode_context_parallel_size == 8
+        and parallel.cp_kv_cache_interleave_size == PAGE_SIZE
+        and vllm_config.cache_config.cache_dtype == "fp8"
+        and is_950()
+    )
+
+
+def get_catlass_dcp_query_offsets(metadata: "AscendCommonAttentionMetadata") -> tuple[int, ...] | None:
+    if not metadata.causal or not metadata.num_reqs or not metadata.num_actual_tokens:
+        return None
+    offsets = tuple(metadata.query_start_loc_cpu[: metadata.num_reqs + 1].tolist())
+    if len(offsets) != metadata.num_reqs + 1 or offsets[0] != 0 or offsets[-1] != metadata.num_actual_tokens:
+        return None
+    return offsets
 
 
 def require_catlass_d_attention(vllm_config: "VllmConfig", layer_names: list[str], *, is_draft: bool) -> bool:
@@ -352,7 +374,10 @@ def try_qsfa(
     lengths: torch.Tensor,
     scale: float,
     metadata,
-) -> torch.Tensor | None:
+    *,
+    return_lse: bool = False,
+    sparse_mode: int = 3,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None:
     physical = table is None
     catlass_query_offsets = getattr(metadata, "catlass_qsfa_query_offsets", None)
     use_tilelang = (
@@ -401,7 +426,9 @@ def try_qsfa(
         and query_start_loc.device == q_latent.device
     )
     if not catlass and (
-        not use_tilelang
+        return_lse
+        or sparse_mode != 3
+        or not use_tilelang
         or heads != CATLASS_QSFA_HEADS
         or not _is_eager_npu(q_latent)
         or rows != batch * QSFA_QUERY_TOKENS
@@ -424,8 +451,21 @@ def try_qsfa(
         # Resolver slots are causal already. Keep every slot and TopK column visible to all six queries.
         lengths = indices.new_full((batch,), max(table.shape[1] * PAGE_SIZE, TOPK) + QSFA_QUERY_TOKENS - 1)
     if catlass:
-        from vllm_ascend.ops.cutlass.qsfa.model_attention import model_attention
+        from vllm_ascend.ops.cutlass.qsfa.model_attention import model_attention, model_attention_with_lse
 
+        if return_lse or sparse_mode != 3:
+            output, lse = model_attention_with_lse(
+                pack_catlass_query(q_latent, q_rope),
+                cache,
+                indices.contiguous(),
+                table.contiguous(),
+                lengths.contiguous(),
+                scale,
+                query_start_loc.contiguous(),
+                catlass_query_offsets,
+                sparse_mode,
+            )
+            return output[:, :heads].contiguous(), lse[:, :heads].contiguous()
         output = model_attention(
             pack_catlass_query(q_latent, q_rope),
             cache,
@@ -461,6 +501,7 @@ def try_catlass_qli(
     topk: int,
     *,
     host_lengths: tuple[tuple[int, ...], tuple[int, ...]] | None = None,
+    prefill_layout: tuple[tuple[int, ...], int] | None = None,
     external_graph_decode: bool = False,
     allow_device_fallback: bool = True,
     fp32_qk: bool = False,
@@ -552,21 +593,55 @@ def try_catlass_qli(
         quant_lightning_indexer_v2_single,
     )
 
-    indices, _ = quant_lightning_indexer_v2_single(
-        query.contiguous(),
-        key,
-        weights.to(torch.float32).contiguous(),
-        query_scale.contiguous(),
-        key_scale,
-        cu_seqlens_q=query_start_loc.to(torch.int32).contiguous(),
-        seqused_k=lengths.to(torch.int32).contiguous(),
-        block_table=table.contiguous(),
-        quant_mode=3,
-        topk=topk,
-        mask_mode=3,
-        fp32_qk=fp32_qk,
-    )
-    return indices.contiguous()
+    query = query.contiguous()
+    query_scale = query_scale.contiguous()
+    weights = weights.to(torch.float32).contiguous()
+    query_start_loc = query_start_loc.to(torch.int32).contiguous()
+    lengths = lengths.to(torch.int32).contiguous()
+
+    def select(query, query_scale, weights, table, starts, key_lengths):
+        indices, _ = quant_lightning_indexer_v2_single(
+            query,
+            key,
+            weights,
+            query_scale,
+            key_scale,
+            cu_seqlens_q=starts,
+            seqused_k=key_lengths,
+            block_table=table,
+            quant_mode=3,
+            topk=topk,
+            mask_mode=3,
+            fp32_qk=fp32_qk,
+        )
+        return indices.contiguous()
+
+    if prefill_layout is not None:
+        offsets, key_length_bound = prefill_layout
+        pages = (key_length_bound + PAGE_SIZE - 1) // PAGE_SIZE
+        table = table[:, :pages].contiguous()
+        # The UInt16 score workspace rounds the KV capacity to a 256-token tile.
+        keys_per_row = (table.shape[1] + 1) // 2 * (2 * PAGE_SIZE)
+        rows_per_launch = max(1, _CATLASS_QLI_SCORE_WORKSPACE_BYTES // (2 * keys_per_row))
+        if rows > rows_per_launch:
+            chunks = []
+            for req, (start, stop) in enumerate(zip(offsets, offsets[1:])):
+                for lo in range(start, stop, rows_per_launch):
+                    hi = min(lo + rows_per_launch, stop)
+                    # Keep the same right-aligned causal boundary for each query.
+                    chunk_lengths = lengths[req : req + 1] - (stop - hi)
+                    chunks.append(
+                        select(
+                            query[lo:hi],
+                            query_scale[lo:hi],
+                            weights[lo:hi],
+                            table[req : req + 1],
+                            query_start_loc.new_tensor((0, hi - lo)),
+                            chunk_lengths,
+                        )
+                    )
+            return torch.cat(chunks, dim=0)
+    return select(query, query_scale, weights, table.contiguous(), query_start_loc, lengths)
 
 
 def try_qli(
