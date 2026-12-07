@@ -200,6 +200,31 @@ def test_mooncake_v2_pd_fp8_kv_requires_matching_mxfp8_layout(producer, pcp, inv
             validate_glm54_config(value)
 
 
+@pytest.mark.parametrize("producer", [True, False])
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("child_role", ["kv_producer", "kv_consumer", "kv_both"])
+def test_mxfp8_pd_multi_uses_child_role_and_order(producer, reverse, child_role):
+    value = config()
+    value.parallel_config.prefill_context_parallel_size = 8 if producer else 1
+    value.cache_config.cache_dtype = "fp8"
+    value.cache_config.block_size = 128
+    value.attention_config = SimpleNamespace(indexer_kv_dtype="mxfp8")
+    children = [
+        {
+            "kv_connector": "MooncakeConnectorV2",
+            "kv_role": child_role,
+            "kv_connector_extra_config": {"use_layerwise": True},
+        },
+        {"kv_connector": "AscendStoreConnector", "kv_role": "kv_both"},
+    ]
+    value.kv_transfer_config = KVTransferConfig(
+        kv_connector="MultiConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={"connectors": children[::-1] if reverse else children},
+    )
+    assert glm54_config.supports_glm54_fp8_pd(value) == (child_role == ("kv_producer" if producer else "kv_consumer"))
+
+
 @pytest.mark.parametrize(("tp_size", "dp_size"), [(1, 1), (8, 1), (4, 2), (8, 2)])
 @pytest.mark.parametrize("enable_eplb", [False, True])
 def test_supported_config(tp_size, dp_size, enable_eplb):
