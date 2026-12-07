@@ -4032,13 +4032,12 @@ def run_full_miss_fused(
     batch = rows if decode_batch else 1
     q_span = 1 if decode_batch else rows
     physical_pages = (int(host_rows) + 127) // 128
-    # The flat Hot extent is a dynamic ABI argument. Keep it in the launch
-    # binding key so different layer views can share the compiled executor.
     executor_key = (
         "full_miss",
         str(device),
         rows,
         int(host_rows),
+        tuple(hot.shape),
         bool(decode_batch),
         q_rows,
         constants,
