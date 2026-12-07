@@ -1217,11 +1217,9 @@ _MODE2_QUERY_DIM = HEAD_DIM + ROPE_DIM
 _MODE2_RECORD_BYTES = HEAD_DIM + 2 * ROPE_DIM + 4 * 4
 _MODE2_TOPK = 2048
 _MODE2_PAGE_SIZE = 128
-# The generic paged path supports a 1M-token logical context.  A resolver-
-# derived Host plan may additionally address the reserved Host page zero, so
-# the fused post-resolver wrapper accepts one extra physical page.
+# The physical Host pool can hold KV from multiple requests.
 _MODE2_MAX_PAGES_PER_SEQ = 8192
-_MODE2_MAX_HOST_PAGES = _MODE2_MAX_PAGES_PER_SEQ + 1
+_MODE2_MAX_HOST_PAGES = 2 * _MODE2_MAX_PAGES_PER_SEQ
 _MODE2_LOCAL_TABLE_PAGES = 1024
 _MODE2_GATHER_ROWS = 16
 _MODE2_FP8_GROUP = 128
@@ -1530,6 +1528,10 @@ def _mode2_stage_tile(
     slot,
     cache_mode,
     physical_indices: tla.Constexpr[bool] = False,
+    refill_hot=None,
+    refill_dst=None,
+    refill_count=None,
+    refill_first=0,
 ):
     with tla.vector():
         index_layout = _vector_layout(KV_BLOCK, 1)
@@ -1548,7 +1550,20 @@ def _mode2_stage_tile(
         first_packed = sync.m_dq_out0
         second_packed = sync.m_o16
         first_record.lock(pipe=tla.arch.MTE2)
-        _mode2_read_records(raw_first, kv.ptr, resolved + start, tla.Int32(_MODE2_GATHER_ROWS), cache_mode, False)
+        if tla.const_expr(refill_hot is not None):
+            destinations = refill_dst.ptr + first
+            _mode2_read_mixed(
+                raw_first,
+                kv.ptr,
+                refill_hot.ptr,
+                resolved + start,
+                destinations + start,
+                tla.Int32(_MODE2_GATHER_ROWS),
+                refill_count - refill_first - start,
+                cache_mode,
+            )
+        else:
+            _mode2_read_records(raw_first, kv.ptr, resolved + start, tla.Int32(_MODE2_GATHER_ROWS), cache_mode, False)
         first_record.unlock(pipe=tla.arch.MTE2)
         chunks = KV_BLOCK // (2 * _MODE2_GATHER_ROWS)
         for chunk in static_range(chunks):
@@ -1562,14 +1577,22 @@ def _mode2_stage_tile(
                 next_lock = second_record if first else first_record
                 next_raw = raw_second if first else raw_first
                 next_lock.lock(pipe=tla.arch.MTE2)
-                _mode2_read_records(
-                    next_raw,
-                    kv.ptr,
-                    resolved + row + _MODE2_GATHER_ROWS,
-                    tla.Int32(_MODE2_GATHER_ROWS),
-                    cache_mode,
-                    False,
-                )
+                next_row = row + _MODE2_GATHER_ROWS
+                if tla.const_expr(refill_hot is not None):
+                    _mode2_read_mixed(
+                        next_raw,
+                        kv.ptr,
+                        refill_hot.ptr,
+                        resolved + next_row,
+                        destinations + next_row,
+                        tla.Int32(_MODE2_GATHER_ROWS),
+                        refill_count - refill_first - next_row,
+                        cache_mode,
+                    )
+                else:
+                    _mode2_read_records(
+                        next_raw, kv.ptr, resolved + next_row, tla.Int32(_MODE2_GATHER_ROWS), cache_mode, False
+                    )
                 next_lock.unlock(pipe=tla.arch.MTE2)
             record_lock.lock(pipe=tla.arch.VECTOR)
             packed_lock.lock(pipe=tla.arch.VECTOR)
@@ -3283,6 +3306,9 @@ def _mode2_query_range(
                 0,
                 cache_mode,
                 physical_indices,
+                refill_hot,
+                refill_dst,
+                miss,
             )
             for tile in tla.range(tiles):
                 slot = tile % 2
@@ -3307,6 +3333,10 @@ def _mode2_query_range(
                         next_slot,
                         cache_mode,
                         physical_indices,
+                        refill_hot,
+                        refill_dst,
+                        miss,
+                        pos,
                     )
                 _mode2_softmax(
                     sync,
@@ -3549,6 +3579,9 @@ def sparse_flash_mla_quant_mode2_kernel(
             None,
             False,
             physical_indices,
+            refill_hot if do_refill and gated_refill else None,
+            refill_dst if do_refill and gated_refill else None,
+            refill_counts=topk if gated_refill else None,
             q_rows=q_rows,
         )
 
@@ -3945,7 +3978,7 @@ def run_full_miss_fused(
     early_guard = False
     split_startup = False
     masked_cast = False
-    pair_descriptors = tune_b1 and not hot_only
+    pair_descriptors = tune_b1 and not hot_only and not gated_refill
     stream_queries = waves >= 2
     column_sums = stream_queries and waves <= 2
     bypass_kv_cache = tune_b1 or (stream_queries and waves >= 3)
@@ -4006,6 +4039,7 @@ def run_full_miss_fused(
         str(device),
         int(host_device_address),
         int(host_rows),
+        rows,
         float(scale),
         bool(decode_batch),
         constants,

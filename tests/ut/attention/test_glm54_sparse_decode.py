@@ -345,7 +345,7 @@ def test_catlass_qsfa_model_attention_fake_dispatch():
 
 
 @pytest.mark.parametrize("for_graph", [False, True])
-def test_hisparse_qsfa_gather_reuses_resolved_slots_without_refill(monkeypatch, for_graph):
+def test_hisparse_qsfa_gather_fuses_the_deferred_refill(monkeypatch, for_graph):
     from vllm_ascend.attention.glm54_sparse_decode import try_hisparse_qsfa_gather
 
     module_name = "vllm_ascend.ops.cutlass.qsfa_gather_kernel"
@@ -358,35 +358,68 @@ def test_hisparse_qsfa_gather_reuses_resolved_slots_without_refill(monkeypatch, 
     slab = torch.empty((2, 2, 128, 656), dtype=torch.float8_e4m3fn)
     hot = slab[:, 1]
     physical = torch.full((2, 2048), -1, dtype=torch.int32)
-    physical[:, 0] = 256  # Two queries read the same row after Core's one refill.
+    physical[:, 0] = 256  # Two queries read one cold row.
+    host = torch.empty((512, 656), dtype=torch.float8_e4m3fn)
+    source = torch.full_like(physical, -1)
+    destination = torch.full_like(physical, -1)
+    source[0, 0] = 71
+    destination[0, 0] = 128
+    plan = host, hot, source, destination, torch.tensor([1, 0], dtype=torch.int32)
+    host_mapping = Mock()
+    host_mapping.address_of.return_value = 12345
+    ops = Mock(host_mapping=host_mapping)
+    native_attention = Mock()
     query = torch.empty((2, 8, 512), dtype=torch.bfloat16)
     rope = torch.empty((2, 8, 64), dtype=torch.bfloat16)
 
-    attention = Mock()
     assert (
         try_hisparse_qsfa_gather(
-            query, rope, hot, physical, 0.0625, attention=attention, lengths=None, for_graph=for_graph
+            query, rope, hot, physical, plan, ops, native_attention, None, 0.0625, for_graph=for_graph
         )
         is result
     )
-    attention.assert_not_called()
 
+    ops.hisparse_gather_compact.assert_not_called()
+    native_attention.assert_not_called()
     args, kwargs = module.run_full_miss_fused.call_args
-    assert args[1:3] == (0, 0)
+    assert args[1:3] == (12345, 512)
+    host_mapping.address_of.assert_called_once_with(host)
     assert kwargs["fast_launch"] is not for_graph
-    assert kwargs["hot_only"] is True
     assert args[3].shape == (3, 128, 1, 656)
     assert args[3].is_contiguous() and args[3].data_ptr() == hot.data_ptr()
-    assert args[4] is physical and args[5] is physical
-    assert "miss_counts" not in kwargs
+    assert args[4][:, 0].tolist() == [71, 71]
+    assert args[5][:, 0].tolist() == [256, -1]
+    assert kwargs["miss_counts"].tolist() == [1, 1]
 
 
-def test_hisparse_gather_pass_replaces_attention():
+def test_hisparse_gather_pass_replaces_refill_and_attention():
     from torch.fx import symbolic_trace
 
-    sparse = glm54_sparse_decode
-    unfused = symbolic_trace(sparse._hisparse_attention_graph)
-    assert [n.target for n in unfused.graph.nodes if n.op == "call_function"] == [sparse._native_hisparse_qsfa]
+    from vllm_ascend.attention import glm54_sparse_decode as sparse
+
+    unfused = symbolic_trace(sparse._hisparse_refill_then_qsfa)
+    targets = [node.target for node in unfused.graph.nodes if node.op == "call_function"]
+    assert targets == [sparse._refill_hisparse_cache, sparse._native_hisparse_qsfa]
+
     compiled = sparse.compile_hisparse_gather_qsfa()
-    assert [n.target for n in compiled.graph.nodes if n.op == "call_function"] == [sparse._gather_hisparse_qsfa]
+    targets = [node.target for node in compiled.graph.nodes if node.op == "call_function"]
+    assert targets == [sparse._run_hisparse_gather_qsfa]
     assert sparse.compile_hisparse_gather_qsfa() is compiled
+
+
+def test_fused_refill_reads_shared_miss_from_host_but_writes_once():
+    from vllm_ascend.attention.glm54_sparse_decode import build_hisparse_fused_refill_plan
+
+    # Page stride 8 and block size 4 turn virtual row 5 into device row 9.
+    physical = torch.tensor([[2, 9, 9, -1], [9, 3, 18, -1], [-1, -1, -1, -1]], dtype=torch.int32)
+    source = torch.tensor([[71, 72, 999, 999], [999, 999, 999, 999], [0, 0, 0, 0]], dtype=torch.int32)
+    destination = torch.tensor([[5, 10, 3, 3], [3, 3, 3, 3], [0, 0, 0, 0]], dtype=torch.int32)
+    copy_counts = torch.tensor([2, 0, 0], dtype=torch.int32)
+
+    load_rows, hot_rows, miss_counts = build_hisparse_fused_refill_plan(
+        physical, source, destination, copy_counts, block_size=4, stride_rows=8, capacity=12
+    )
+
+    assert miss_counts.tolist() == [2, 2, 0]
+    assert load_rows.tolist() == [[71, 71, 0, -1], [71, 72, 0, -1], [-1, -1, -1, -1]]
+    assert hot_rows.tolist() == [[9, -1, 2, -1], [-1, 18, 3, -1], [-1, -1, -1, -1]]

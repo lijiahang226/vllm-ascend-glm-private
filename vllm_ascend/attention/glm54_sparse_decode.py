@@ -16,7 +16,7 @@ from vllm.logger import logger
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.utils import apply_prefill_as_decode_mask, has_requests_to_run_as_prefill
 from vllm_ascend.device.device_config import is_950
-from vllm_ascend.hisparse.c8 import C8_ROW_BYTES, c8_storage_view
+from vllm_ascend.hisparse.c8 import C8_ROW_BYTES, c8_storage_view, map_c8_physical_indices
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -272,12 +272,51 @@ def qsfa_enabled(metadata):
     )
 
 
+def build_hisparse_fused_refill_plan(
+    physical, copy_source, copy_destination, copy_counts, *, block_size, stride_rows, capacity
+):
+    """Build the per-query leading-miss plan from Core's unique copy entries."""
+    rows, width = physical.shape
+    columns = torch.arange(width, dtype=torch.int32, device=physical.device)
+    device_rows = map_c8_physical_indices(copy_destination, block_size, stride_rows, capacity)
+    valid_copies = (columns < copy_counts[:, None]) & (device_rows >= 0)
+    keys, plan_order = device_rows.masked_fill(~valid_copies, torch.iinfo(torch.int32).max).flatten().sort()
+    physical_flat = physical.flatten()
+    matches = torch.searchsorted(keys, physical_flat).clamp_max(keys.numel() - 1)
+    cold = (physical_flat >= 0) & (keys[matches] == physical_flat)
+    host_rows = copy_source.flatten()[plan_order[matches]]
+
+    # All queries can read a shared miss from Host. Only its first reference writes Hot.
+    num_slots = physical_flat.numel()
+    position = torch.arange(num_slots, dtype=torch.int64, device=physical.device)
+    group_start = matches * num_slots
+    miss_order = torch.where(cold, group_start + position, num_slots * num_slots).sort().values
+    owners = torch.searchsorted(miss_order, group_start).clamp_max(num_slots - 1)
+    writes = cold & (group_start + position == miss_order[owners])
+    load_rows = torch.where(cold, host_rows, torch.where(physical_flat >= 0, 0, -1))
+    hot_rows = physical_flat.masked_fill(cold & ~writes, -1)
+
+    cold = cold.view(rows, width)
+    order = (columns + (~cold).to(columns.dtype) * width).argsort(dim=-1)
+    return (
+        load_rows.view(rows, width).gather(1, order).to(torch.int32),
+        hot_rows.view(rows, width).gather(1, order),
+        cold.sum(dim=-1, dtype=torch.int32),
+    )
+
+
 class _GatherQSFAOptions(NamedTuple):
     attention: Callable
     lengths: tuple[torch.Tensor, torch.Tensor] | None
     scale: float
     for_graph: bool
-    gather: Callable
+    run_fused: Callable
+
+
+@wrap
+def _refill_hisparse_cache(cache, plan, ops):
+    ops.hisparse_gather_compact(*plan)
+    return cache
 
 
 @wrap
@@ -285,44 +324,55 @@ def _native_hisparse_qsfa(query, rope, cache, physical, options):
     return options.attention(query, rope, cache, physical, indices_are_mapped=True, lengths=options.lengths)
 
 
+def _hisparse_refill_then_qsfa(query, rope, cache, physical, plan, ops, options):
+    cache = _refill_hisparse_cache(cache, plan, ops)
+    return _native_hisparse_qsfa(query, rope, cache, physical, options)
+
+
 @wrap
-def _gather_hisparse_qsfa(query, rope, cache, physical, options):
+def _run_hisparse_gather_qsfa(query, rope, cache, physical, plan, ops, options):
     rows, _, _, _ = c8_storage_view(cache)
     hot = rows.view(torch.uint8).view(-1, PAGE_SIZE, 1, C8_ROW_BYTES)
-    # Core's copy-stream event makes every mapped row readable before attention.
-    return options.gather(
+    host_cache, destination_cache, copy_source, copy_destination, copy_counts = plan
+    _, block, stride_rows, capacity = c8_storage_view(destination_cache)
+    source, destination, miss_counts = build_hisparse_fused_refill_plan(
+        physical,
+        copy_source,
+        copy_destination,
+        copy_counts,
+        block_size=block,
+        stride_rows=stride_rows,
+        capacity=capacity,
+    )
+    return options.run_fused(
         torch.cat((query, rope), dim=-1),
-        0,
-        0,
+        ops.host_mapping.address_of(host_cache),
+        host_cache.shape[0],
         hot,
-        physical,
-        physical,
+        source,
+        destination,
+        miss_counts=miss_counts,
         softmax_scale=options.scale,
         sparse_mode=0,
         decode_batch=True,
         fast_launch=not options.for_graph,
-        hot_only=True,
     )
 
 
-def _hisparse_attention_graph(query, rope, cache, physical, options):
-    return _native_hisparse_qsfa(query, rope, cache, physical, options)
-
-
-def _gather_qsfa_replacement(query, rope, cache, physical, options):
-    return _gather_hisparse_qsfa(query, rope, cache, physical, options)
+def _gather_qsfa_replacement(query, rope, cache, physical, plan, ops, options):
+    return _run_hisparse_gather_qsfa(query, rope, cache, physical, plan, ops, options)
 
 
 @lru_cache(maxsize=1)
 def compile_hisparse_gather_qsfa():
-    # The model-level FX graph does not expose the attention call inside SFA.
-    graph = symbolic_trace(_hisparse_attention_graph)
-    matches = replace_pattern(graph, _hisparse_attention_graph, _gather_qsfa_replacement)
+    # VLLM's model-level FX graph does not expose the two operations inside SFA.
+    graph = symbolic_trace(_hisparse_refill_then_qsfa)
+    matches = replace_pattern(graph, _hisparse_refill_then_qsfa, _gather_qsfa_replacement)
     assert len(matches) == 1
     return graph
 
 
-def try_hisparse_qsfa_gather(query, rope, cache, physical, scale, *, attention, lengths, for_graph=False):
+def try_hisparse_qsfa_gather(query, rope, cache, physical, plan, ops, attention, lengths, scale, *, for_graph=False):
     if (
         rope is None
         or query.dtype != torch.bfloat16
@@ -347,7 +397,7 @@ def try_hisparse_qsfa_gather(query, rope, cache, physical, scale, *, attention, 
         return None
 
     options = _GatherQSFAOptions(attention, lengths, scale, for_graph, run_full_miss_fused)
-    return compile_hisparse_gather_qsfa()(query, rope, cache, physical, options)
+    return compile_hisparse_gather_qsfa()(query, rope, cache, physical, plan, ops, options)
 
 
 def _compact_qsfa_pages(slots, offsets, width):
