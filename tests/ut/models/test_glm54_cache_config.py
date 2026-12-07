@@ -8,7 +8,7 @@ import torch
 from vllm.config import KVTransferConfig
 from vllm.config.attention import HiSparseConfig
 from vllm.v1.core.block_pool import BlockPool
-from vllm.v1.core.kv_cache_planning import _pool_bytes_per_block_from_builder
+from vllm.v1.core.kv_cache_planning import DefaultKVCacheConfigBuilder, _pool_bytes_per_block_from_builder
 from vllm.v1.core.single_type_kv_cache_manager import (
     FullAttentionManager,
     SlidingWindowManager,
@@ -301,17 +301,18 @@ def test_c8_hisparse_slab_preserves_whole_indexer_pages(monkeypatch, model_type,
     builder = AscendKVCacheConfigBuilder()
     expanded = use_expanded_hisparse_indexer(config)
     assert expanded == expand
-    groups = builder.get_kv_cache_groups(
-        config, builder_inputs(align_hisparse_indexer_specs(specs, packed_row_bytes=656, expand_indexer_pages=expanded))
-    )
+    inputs = builder_inputs(align_hisparse_indexer_specs(specs, packed_row_bytes=656, expand_indexer_pages=expanded))
+    expected_manager_size = specs["model.layers.0.indexer"].block_size
+    if expand:
+        core_groups = DefaultKVCacheConfigBuilder().get_kv_cache_groups(config, inputs.copy())
+        (core_indexer,) = [group for group in core_groups if group.role is KVCacheGroupRole.HISPARSE_INDEXER]
+        expected_manager_size = get_group_layout(core_indexer).block_size
 
+    groups = builder.get_kv_cache_groups(config, inputs)
     (indexer,) = [group for group in groups if group.role is KVCacheGroupRole.HISPARSE_INDEXER]
     manager_size = get_group_layout(indexer).block_size
+    assert manager_size == expected_manager_size
     window_names = {name for name in specs if name.endswith(".loop")}
-    if expand and window_names and not vllm_version_is("0.34.0"):
-        assert manager_size > 128
-    else:
-        assert manager_size == 128
     assert all(spec.block_size == manager_size for spec in get_group_layer_layouts(indexer).values())
     windows = [group for group in groups if window_names.intersection(group.layer_names)]
     assert sorted(name for group in windows for name in group.layer_names) == sorted(window_names)
