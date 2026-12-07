@@ -7,9 +7,11 @@ import pytest
 import torch
 from torch import nn
 from vllm.distributed.eplb.eplb_state import EplbLayerState
+from vllm.forward_context import ForwardContext, override_forward_context
 from vllm.model_executor.models.deepseek_v2 import DeepseekV2DecoderLayer, DeepseekV2MoE
 
-from vllm_ascend.models.glm54.model import Glm54ForCausalLM
+from vllm_ascend.ascend_forward_context import current_loop_pass
+from vllm_ascend.models.glm54.model import Glm54ForCausalLM, Glm54Model
 from vllm_ascend.models.glm54.multimodal import Glm54ForConditionalGeneration
 
 
@@ -89,3 +91,41 @@ def test_expert_metadata_updates_each_physical_moe_once(multimodal):
         assert moe.n_physical_experts == 8
         assert moe.n_redundant_experts == 4
         moe.experts.update_expert_map.assert_called_once()
+
+
+def test_forward_tags_each_loop_replay():
+    model = Glm54Model.__new__(Glm54Model)
+    nn.Module.__init__(model)
+    hidden_size = 4
+    # prelude 0..1, one physical loop layer replayed twice (1..2, 2..3), coda 3..5.
+    model.loop_layout = SimpleNamespace(start=1, first_loop_end=2, loop_layers=1, coda_start=3)
+    model.end_layer = 5
+    model.attention_impls = ()
+    model.embed_input_ids = lambda input_ids: torch.zeros(input_ids.shape[0], hidden_size)
+    model.norm = lambda hidden_states, residual=None: hidden_states
+    model._finish_region = lambda hidden_states, residual, num_tokens: hidden_states
+    model.damp_gates = [
+        lambda inputs, candidate: candidate,
+        lambda inputs, candidate: candidate,
+    ]
+    calls = []
+
+    def run_layers(positions, hidden_states, residual, start, end):
+        calls.append((start, end, current_loop_pass()))
+        return hidden_states, None
+
+    model._run_layers = run_layers
+
+    with override_forward_context(
+        ForwardContext(no_compile_layers={}, attn_metadata={}, slot_mapping={}, additional_kwargs={})
+    ):
+        model.forward(torch.arange(2), torch.arange(2))
+
+    assert calls == [
+        (0, 1, None),  # prelude
+        (1, 2, 0),  # first replay
+        (2, 3, 1),  # second replay
+        (3, 5, None),  # coda
+    ]
+    # The tag must not leak past the model forward.
+    assert current_loop_pass() is None
