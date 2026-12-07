@@ -207,6 +207,7 @@ def test_already_committed_address_is_leased_without_allocating(snapshot_end):
 def test_temporary_saves_finish_before_removal(monkeypatch):
     worker = LayerwiseKVPoolWorker.__new__(LayerwiseKVPoolWorker)
     worker._snapshot_keys = {}
+    worker._block_key_snapshots = {}
     worker._step_load_keys = {"published"}
     worker.kv_recv_thread = Mock()
     worker._drain_attention_transfers = Mock()
@@ -227,7 +228,7 @@ def test_temporary_saves_finish_before_removal(monkeypatch):
     worker.m_store.batch_write_finish.side_effect = finish
     worker.m_store.store.remove_batch.return_value = [0]
 
-    worker.get_finished(set(), SimpleNamespace())
+    worker.get_finished(set(), SimpleNamespace(preempted_req_ids=set()))
 
     assert worker.m_store.mock_calls == [
         call.batch_write_finish(["temporary"], [0]),
@@ -320,22 +321,23 @@ def test_prefetch_is_submitted_at_52_and_copies_both_inputs_after_release(monkey
     recv.layer_load_finished_events = {54: Event()}
     recv.final_layer_id, recv.h2d_stagger_us = 105, 0
     recv.max_transfer_blocks, recv.max_transfer_bytes = 8, 2048
-    recv._batch_copy_with_limits = Mock(return_value=0)
+    recv._batch_copy = Mock(return_value=0)
     # Report a pending event immediately so the test does not need a background thread.
     recv._wait_for_event = lambda event, *_: event.is_set()
     assert not recv._copy_gva_layers(load)
-    recv._batch_copy_with_limits.assert_not_called()
+    recv._batch_copy.assert_not_called()
 
     recv.layer_save_finished_events[52].set()
     assert recv._copy_gva_layers(load)
     recv.sync_save_events[52].synchronize.assert_called_once()
-    ordinary, current = recv._batch_copy_with_limits.call_args_list
+    ordinary, current = recv._batch_copy.call_args_list
     assert ordinary.args[0].tolist() == [4000] and ordinary.args[1].tolist() == [140]
-    assert not ordinary.kwargs
+    assert ordinary.args[3] == current.args[3] == 1
+    assert ordinary.kwargs == {"copy_flag": 0}
     assert current.args[0].tolist() == [2000] and current.args[1].tolist() == [120]
     assert current.kwargs == {"copy_flag": MEMCACHE_LAYERWISE_G2L}
-    recv._batch_copy_with_limits.reset_mock()
+    recv._batch_copy.reset_mock()
     recv.save_disabled.set()
     assert not recv._copy_gva_layers(load)
-    assert recv._batch_copy_with_limits.call_count == 1
-    assert not recv._batch_copy_with_limits.call_args.kwargs
+    assert recv._batch_copy.call_count == 1
+    assert recv._batch_copy.call_args.kwargs == {"copy_flag": 0}
