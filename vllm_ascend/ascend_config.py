@@ -569,6 +569,7 @@ class AscendConfig:
             "enable_pcp_o_proj_weight_sharding": true,
             "enable_pcp_embedding_lmhead_weight_sharding": true,
             "mix_placement": false,
+            "dummy_run_skip_attention": false,
             "pa_shape_list": [],
             "mega_moe_max_tokens": 0,
             "ascend_log_path": "~/ascend/log/vllm_ascend",
@@ -703,6 +704,14 @@ class AscendConfig:
     enable_pcp_o_proj_weight_sharding: bool = True
     enable_pcp_embedding_lmhead_weight_sharding: bool = True
     mix_placement: bool = False
+    # Skip attention metadata/compute inside DP-idle dummy forwards so idle
+    # ranks reach the world-wide MoE collectives with less host-side latency
+    # skew. Dummy activations are discarded; the collective token shape is
+    # preserved by the dummy-run MC2 mask chain. Experimental and opt-in: the
+    # upstream skip_attn dummy path must tolerate each model's attention
+    # backend, so validate accuracy and stability on target hardware per
+    # model before relying on it.
+    dummy_run_skip_attention: bool = False
     # When non-zero, force the MC2 combine stage's comm quant_mode to this
     # value (e.g. 4 = MXFP float8_e4m3 communication quantization) regardless of the
     # model's quant_type, 0 means disabled (use the model's own quant).
@@ -945,11 +954,29 @@ class AscendConfig:
             self.enable_fused_mc2 = 0
             logger.warning_once("Disabling fused MC2 because per-layer SwiGLU limits require regular MoE.")
         if self.enable_fused_mc2 == 1 and self.multistream_overlap_shared_expert:
-            self.multistream_overlap_shared_expert = False
-            logger.warning_once(
-                "enable_fused_mc2 and multistream_overlap_shared_expert "
-                "cannot be enabled at the same time. Setting multistream_overlap_shared_expert to False."
-            )
+            # #12237: while the shared expert is TP-sharded, its AIV-mode TP
+            # communication lives on the overlap stream while other ranks sit
+            # inside the fused MC2/MegaMoe collective. The two cross-rank
+            # collectives then interleave in different orders across ranks and
+            # deadlock. Without shared-expert TP communication (shared-expert
+            # DP replication, or TP=1) the overlap stream carries no
+            # cross-rank collective, so auto-disable only that deadlock-prone
+            # layout and keep the explicitly requested overlap otherwise.
+            shared_expert_has_tp_comm = not self.enable_shared_expert_dp and vc.parallel_config.tensor_parallel_size > 1
+            if shared_expert_has_tp_comm:
+                self.multistream_overlap_shared_expert = False
+                logger.warning_once(
+                    "enable_fused_mc2 and multistream_overlap_shared_expert cannot be enabled "
+                    "at the same time while the shared expert is TP-sharded: its AIV-mode TP "
+                    "communication on the overlap stream deadlocks against the fused MC2/MegaMoe "
+                    "collective (see #12237). Setting multistream_overlap_shared_expert to False. "
+                    "Set enable_shared_expert_dp=true or use TP=1 to keep the overlap."
+                )
+            else:
+                logger.warning_once(
+                    "multistream_overlap_shared_expert is experimental with fused MC2/MegaMoe; "
+                    "validate accuracy and performance on target hardware."
+                )
         if self.enable_fused_mc2 == 1 and self._megamoe_supported and not self._is_megamoe_supported_by_config(vc):
             self.enable_fused_mc2 = 0
             logger.warning_once(

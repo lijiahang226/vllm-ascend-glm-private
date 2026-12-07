@@ -20,8 +20,10 @@ from dataclasses import dataclass, fields
 
 import numpy as np
 import torch
+from vllm.logger import logger
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 
+from vllm_ascend.ascend_forward_context import get_in_dummy_run
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.ops.rotary_embedding import update_cos_sin
 
@@ -100,6 +102,12 @@ class AscendInputBatch(InputBatch):
             # PIECEWISE pads model inputs without adding scheduled queries.
             num_tokens = input_buffers.dummy_num_tokens
             assert num_tokens <= num_tokens_after_padding
+        if is_padding and get_in_dummy_run():
+            # DP-idle dummy batches must route their tokens through the MoE
+            # collectives exactly like the memory-profile run: upstream marks
+            # them as padding, and the MC2/MegaMoe mask chain then drops the
+            # whole DP group from dispatch & combine, hanging the collective.
+            is_padding = False
         input_batch = InputBatch.make_dummy(
             num_reqs,
             num_tokens,
@@ -115,6 +123,19 @@ class AscendInputBatch(InputBatch):
             input_batch.input_ids = input_buffers.input_ids[:num_tokens_after_padding]
             input_batch.positions = input_buffers.positions[:num_tokens_after_padding]
             input_batch.is_padding = input_buffers.is_padding[:num_tokens_after_padding]
+        if get_in_dummy_run():
+            # The padding-trim AND is captured into the FULL decode graph and
+            # reads this buffer at replay, so the un-marking must be written
+            # here directly: some vLLM forks accept the is_padding kwarg above
+            # but do not honor it when filling the buffer, which leaves every
+            # dummy row marked as padding, zeroes the MC2 mask and starves the
+            # MegaMoe collective (aicore timeout on the first mixed wave).
+            input_buffers.is_padding[:num_tokens_after_padding].fill_(False)
+            logger.info_once(
+                "DP-idle dummy batch unmarked is_padding rows for MC2 (num_tokens=%d, num_tokens_after_padding=%d)",
+                num_tokens,
+                num_tokens_after_padding,
+            )
         base_tokens = num_tokens // num_reqs
         num_extra = num_tokens % num_reqs
         input_buffers.seq_lens_np[: num_reqs - num_extra] = base_tokens

@@ -84,6 +84,32 @@ def get_mrv2_in_profile_run() -> bool:
     return _MRV2_IN_PROFILE_RUN.get()
 
 
+_IN_DUMMY_RUN: ContextVar[bool] = ContextVar("_IN_DUMMY_RUN", default=False)
+
+
+@contextmanager
+def override_in_dummy_run(enabled: bool):
+    """Mark the enclosed forward as a DP-idle dummy batch.
+
+    Idle DP ranks run ``NPUWorker.execute_dummy_batch`` so every rank keeps
+    participating in the world-wide MoE collectives. Upstream marks those
+    dummy tokens as graph padding, and the MC2/MegaMoe mask chain then drops
+    them from the dispatch/combine collectives; a DP group contributing no
+    tokens starves the collective kernel (observed as a MegaMoe aicore
+    timeout). While this flag is set, the dummy tokens are routed through the
+    MoE exactly like the memory-profile run.
+    """
+    token = _IN_DUMMY_RUN.set(enabled)
+    try:
+        yield
+    finally:
+        _IN_DUMMY_RUN.reset(token)
+
+
+def get_in_dummy_run() -> bool:
+    return _IN_DUMMY_RUN.get()
+
+
 def use_cann_megamoe(vllm_config: VllmConfig) -> bool:
     # TODO: drop the EP-size guard when MegaMoe supports larger EP sizes.
     return (
