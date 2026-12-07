@@ -289,8 +289,9 @@ def test_prefetch_is_submitted_at_52_and_copies_both_inputs_after_release(monkey
         data = SharedBlockData(np.array([block]), np.array([gva]), [], [], write_lease_deadline=deadline)
         worker.layer_load_tasks[54].append(LayerTransferTask(owner, [], data, group, 0))
     gate = Event()
-    monkeypatch.setattr(
-        "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_worker.get_attention_load_gate",
+    monkeypatch.setitem(
+        LayerwiseKVPoolWorker._submit_ready_layer_loads.__globals__,
+        "get_attention_load_gate",
         lambda: gate,
     )
     worker._submit_ready_layer_loads()
