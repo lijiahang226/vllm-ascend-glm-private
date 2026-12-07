@@ -159,7 +159,7 @@ class AscendHiSparseMetadataBuilder(AscendSFAMetadataBuilder):
         self._use_catlass_qsfa_gather = (
             get_ascend_config().ascend_fusion_config.fusion_ops_catlass_qsfa is True
             and vllm_config.cache_config.cache_dtype == "fp8"
-            and vllm_config.attention_config.indexer_kv_dtype == "fp8"
+            and vllm_config.attention_config.indexer_kv_dtype in ("fp8", "mxfp8")
             and supports_glm54_sparse_decode(vllm_config, allow_pcp=True, allow_tp8=True)
         )
         if self._use_catlass_qsfa_gather:
