@@ -299,14 +299,17 @@ def test_c8_hisparse_slab_preserves_whole_indexer_pages(monkeypatch, model_type,
     monkeypatch.setattr("vllm.v1.hisparse.layout.use_shared_hisparse_host_pool", lambda _: False)
     builder = AscendKVCacheConfigBuilder()
     expanded = use_expanded_hisparse_indexer(config)
-    assert expanded == (expand and not vllm_version_is("0.34.0"))
+    assert expanded == expand
     groups = builder.get_kv_cache_groups(
         config, builder_inputs(align_hisparse_indexer_specs(specs, packed_row_bytes=656, expand_indexer_pages=expanded))
     )
 
     (indexer,) = [group for group in groups if group.role is KVCacheGroupRole.HISPARSE_INDEXER]
     manager_size = get_group_layout(indexer).block_size
-    assert manager_size > 128 if expanded else manager_size == 128
+    if expand and not vllm_version_is("0.34.0"):
+        assert manager_size > 128
+    else:
+        assert manager_size == 128
     assert all(spec.block_size == manager_size for spec in get_group_layer_layouts(indexer).values())
     window_names = {name for name in specs if name.endswith(".loop")}
     windows = [group for group in groups if window_names.intersection(group.layer_names)]
@@ -317,7 +320,7 @@ def test_c8_hisparse_slab_preserves_whole_indexer_pages(monkeypatch, model_type,
     spec = specs["model.layers.0.indexer"]
     assert stride % spec.head_size == 0
     assert stride % 656 == 0
-    if expanded:
+    if manager_size > spec.block_size:
         assert stride % spec.page_size_bytes == 0
     placement = builder.get_kv_cache_config_from_groups(config, groups, num_blocks=32)
     assert placement.num_blocks == 32

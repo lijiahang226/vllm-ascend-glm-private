@@ -89,9 +89,6 @@ def prepare_hisparse_cache_views(
 def use_expanded_hisparse_indexer(vllm_config: Any) -> bool:
     from vllm_ascend.models.glm54.cache_config import is_glm54_model
 
-    # The release planner binds Indexer and Host Source to the same page size.
-    if vllm_version_is("0.34.0"):
-        return False
     transfer = getattr(vllm_config, "kv_transfer_config", None)
     if not is_glm54_model(vllm_config) or not getattr(transfer, "is_kv_consumer", False):
         return False
