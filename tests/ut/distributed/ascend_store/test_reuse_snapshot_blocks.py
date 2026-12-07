@@ -231,8 +231,8 @@ def test_window_continuation_uses_native_full_keys_and_private_unhashed_pages(ow
 
 def test_dcp_continuation_keeps_only_unscaled_window_pages():
     import torch
-    from vllm.v1.kv_cache_interface import KVCacheGroupSpec, SlidingWindowSpec
 
+    from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec, SlidingWindowSpec
     from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.coordinator import AscendStoreCoordinator
 
     w = worker()
