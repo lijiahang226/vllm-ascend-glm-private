@@ -421,8 +421,15 @@ def test_dump_uses_armed_rows_for_estimate_and_delayed_copy(tmp_path, monkeypatc
     assert skipped["reason"] == "empty_block_ids"
 
 
+@pytest.fixture
+def sufficient_dump_space(monkeypatch):
+    from vllm_ascend.observability.runtime_guard.action import actions
+
+    monkeypatch.setattr(actions, "free_bytes_at", lambda _: 2 * actions.DUMP_FREE_HEADROOM_BYTES)
+
+
 @pytest.mark.parametrize("cross_wave", [False, True])
-def test_delayed_dump_records_when_each_block_table_was_read(tmp_path, monkeypatch, cross_wave):
+def test_delayed_dump_records_when_each_block_table_was_read(tmp_path, monkeypatch, cross_wave, sufficient_dump_space):
     from vllm_ascend.observability.runtime_guard.action.actions import DumpKvAction
     from vllm_ascend.observability.runtime_guard.dump import request_manager_blocks
     from vllm_ascend.observability.runtime_guard.processor import RuntimeGuardProcessor
@@ -488,7 +495,7 @@ def test_delayed_dump_records_when_each_block_table_was_read(tmp_path, monkeypat
         assert shard["dump_copy_wave"] == (35 if cross_wave else 34)
 
 
-def test_repeat_dump_keeps_request_tokens_and_kv_together_after_batch_reorders(tmp_path):
+def test_repeat_dump_keeps_request_tokens_and_kv_together_after_batch_reorders(tmp_path, sufficient_dump_space):
     from vllm_ascend.observability.runtime_guard.action.actions import DumpKvAction
     from vllm_ascend.observability.runtime_guard.processor import RuntimeGuardProcessor
 
