@@ -344,7 +344,8 @@ def test_catlass_qsfa_model_attention_fake_dispatch():
     assert node.meta["val"].dtype == torch.bfloat16
 
 
-def test_hisparse_qsfa_gather_reuses_resolved_slots_without_refill(monkeypatch):
+@pytest.mark.parametrize("for_graph", [False, True])
+def test_hisparse_qsfa_gather_reuses_resolved_slots_without_refill(monkeypatch, for_graph):
     from vllm_ascend.attention.glm54_sparse_decode import try_hisparse_qsfa_gather
 
     module_name = "vllm_ascend.ops.cutlass.qsfa_gather_kernel"
@@ -352,7 +353,8 @@ def test_hisparse_qsfa_gather_reuses_resolved_slots_without_refill(monkeypatch):
     result = torch.empty((2, 8, 512), dtype=torch.bfloat16)
     module.run_full_miss_fused = Mock(return_value=result)
     monkeypatch.setitem(sys.modules, module_name, module)
-    monkeypatch.setattr(glm54_sparse_decode, "_is_eager_npu", lambda query: True)
+    monkeypatch.setattr(glm54_sparse_decode, "_is_eager_npu", lambda query: not for_graph)
+    monkeypatch.setattr(glm54_sparse_decode, "_is_npu", lambda query: True)
     slab = torch.empty((2, 2, 128, 656), dtype=torch.float8_e4m3fn)
     hot = slab[:, 1]
     physical = torch.full((2, 2048), -1, dtype=torch.int32)
@@ -360,15 +362,17 @@ def test_hisparse_qsfa_gather_reuses_resolved_slots_without_refill(monkeypatch):
     counts = torch.zeros(4, dtype=torch.int32)
     address_of = Mock(return_value=1234)
     runtime = SimpleNamespace(
-        host_cache=torch.empty((1024, 656), dtype=torch.uint8),
+        host_cache=torch.empty((8194 * 128 if for_graph else 1024, 656), dtype=torch.uint8, device="meta"),
         cache_ops=SimpleNamespace(host_mapping=SimpleNamespace(address_of=address_of)),
     )
     query = torch.empty((2, 8, 512), dtype=torch.bfloat16)
     rope = torch.empty((2, 8, 64), dtype=torch.bfloat16)
 
-    assert try_hisparse_qsfa_gather(query, rope, hot, physical, runtime, counts, 0.0625) is result
+    assert try_hisparse_qsfa_gather(query, rope, hot, physical, runtime, counts, 0.0625, for_graph=for_graph) is result
 
     args, kwargs = module.run_full_miss_fused.call_args
+    assert args[2] == (8193 * 128 if for_graph else 1024)
+    assert kwargs["fast_launch"] is not for_graph
     assert args[3].shape == (3, 128, 1, 656)
     assert args[3].is_contiguous() and args[3].data_ptr() == hot.data_ptr()
     assert args[4] is physical and args[5] is physical

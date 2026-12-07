@@ -269,7 +269,7 @@ def qsfa_enabled(metadata):
     )
 
 
-def try_hisparse_qsfa_gather(query, rope, cache, physical, runtime, miss_counts, scale):
+def try_hisparse_qsfa_gather(query, rope, cache, physical, runtime, miss_counts, scale, *, for_graph=False):
     if (
         miss_counts is None
         or miss_counts.numel() != 2 * query.shape[0]
@@ -280,7 +280,7 @@ def try_hisparse_qsfa_gather(query, rope, cache, physical, runtime, miss_counts,
         or not 0 < query.shape[1] <= CATLASS_QSFA_HEADS
         or query.shape[2] != 512
         or cache.dtype != torch.float8_e4m3fn
-        or not _is_eager_npu(query)
+        or (not _is_npu(query) if for_graph else not _is_eager_npu(query))
         or physical.shape != (query.shape[0], TOPK)
         or not physical.is_contiguous()
     ):
@@ -289,12 +289,11 @@ def try_hisparse_qsfa_gather(query, rope, cache, physical, runtime, miss_counts,
     rows, block, _, _ = c8_storage_view(cache)
     host_cache = runtime.host_cache
     mapping = runtime.cache_ops.host_mapping
-    if (
-        block != PAGE_SIZE
-        or rows.shape[0] % PAGE_SIZE
-        or mapping is None
-        or not 0 < host_cache.shape[0] <= 8193 * PAGE_SIZE
-    ):
+    host_rows = host_cache.shape[0]
+    if for_graph:
+        # Capture uses immutable zero counts, so the Host bank is never read.
+        host_rows = min(host_rows, 8193 * PAGE_SIZE)
+    if block != PAGE_SIZE or rows.shape[0] % PAGE_SIZE or mapping is None or not 0 < host_rows <= 8193 * PAGE_SIZE:
         return None
 
     try:
@@ -308,7 +307,7 @@ def try_hisparse_qsfa_gather(query, rope, cache, physical, runtime, miss_counts,
     return run_full_miss_fused(
         torch.cat((query, rope), dim=-1),
         mapping.address_of(host_cache),
-        host_cache.shape[0],
+        host_rows,
         hot,
         physical,
         physical,
@@ -316,6 +315,7 @@ def try_hisparse_qsfa_gather(query, rope, cache, physical, runtime, miss_counts,
         softmax_scale=scale,
         sparse_mode=0,
         decode_batch=True,
+        fast_launch=not for_graph,
     )
 
 
