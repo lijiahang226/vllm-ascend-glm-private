@@ -87,10 +87,8 @@ def prepare_hisparse_cache_views(
 
 
 def use_expanded_hisparse_indexer(vllm_config: Any) -> bool:
-    from vllm_ascend.models.glm54.cache_config import is_glm54_model
-
     transfer = getattr(vllm_config, "kv_transfer_config", None)
-    if not is_glm54_model(vllm_config) or not getattr(transfer, "is_kv_consumer", False):
+    if not getattr(transfer, "is_kv_consumer", False):
         return False
     extra = transfer.kv_connector_extra_config or {}
     for child in extra.get("connectors", ()):

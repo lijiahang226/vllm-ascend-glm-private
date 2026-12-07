@@ -221,6 +221,7 @@ def test_hisparse_groups_keep_loop_windows_on_device(monkeypatch, use_ascend_sto
     [
         ("glm_loop_text", torch.float8_e4m3fn, torch.float32, False),
         ("glm_moe_dsa", torch.float8_e4m3fn, torch.float32, False),
+        ("glm_moe_dsa", torch.float8_e4m3fn, torch.float32, True),
         ("glm_loop_text", torch.float8_e4m3fn, torch.float32, True),
         ("glm_loop_text", torch.int8, torch.float16, True),
     ],
@@ -253,7 +254,7 @@ def test_c8_hisparse_slab_preserves_whole_indexer_pages(monkeypatch, model_type,
             is_index_group_leader=layer in indexers,
             block_stride_alignment=656,
         )
-        if 26 <= layer < 54:
+        if model_type == "glm_loop_text" and 26 <= layer < 54:
             specs[name + ".loop"] = Glm54WindowCacheSpec(
                 block_size=128,
                 num_kv_heads=1,
@@ -306,12 +307,12 @@ def test_c8_hisparse_slab_preserves_whole_indexer_pages(monkeypatch, model_type,
 
     (indexer,) = [group for group in groups if group.role is KVCacheGroupRole.HISPARSE_INDEXER]
     manager_size = get_group_layout(indexer).block_size
-    if expand and not vllm_version_is("0.34.0"):
+    window_names = {name for name in specs if name.endswith(".loop")}
+    if expand and window_names and not vllm_version_is("0.34.0"):
         assert manager_size > 128
     else:
         assert manager_size == 128
     assert all(spec.block_size == manager_size for spec in get_group_layer_layouts(indexer).values())
-    window_names = {name for name in specs if name.endswith(".loop")}
     windows = [group for group in groups if window_names.intersection(group.layer_names)]
     assert sorted(name for group in windows for name in group.layer_names) == sorted(window_names)
     assert all(get_group_layout(group).block_size == 128 for group in windows)
