@@ -170,6 +170,36 @@ def test_mooncake_v2_pd_fp8_kv_requires_matching_mxfp8_layout(producer, pcp, inv
             validate_glm54_config(value)
 
 
+@pytest.mark.parametrize("producer", [True, False])
+@pytest.mark.parametrize("invalid_field", [None, "decode_dcp", "decode_tp", "interleave"])
+def test_mooncake_v2_pd_fp8_kv_supports_shared_dcp8(producer, invalid_field):
+    value = config()
+    parallel = value.parallel_config
+    parallel.prefill_context_parallel_size = 8 if producer else 1
+    parallel.tensor_parallel_size = 1 if producer else 8
+    parallel.decode_context_parallel_size = 8
+    parallel.cp_kv_cache_interleave_size = 64 if invalid_field == "interleave" else 128
+    value.cache_config.cache_dtype = "fp8"
+    value.cache_config.block_size = 128
+    value.attention_config = SimpleNamespace(indexer_kv_dtype="mxfp8")
+    value.kv_transfer_config = SimpleNamespace(
+        kv_connector="MooncakeConnectorV2",
+        kv_connector_extra_config={
+            "use_layerwise": True,
+            "prefill": {"tp_size": 1, "pcp_size": 8, "dcp_size": 8},
+            "decode": {
+                "tp_size": 4 if invalid_field == "decode_tp" else 8,
+                "pcp_size": 1,
+                "dcp_size": 4 if invalid_field == "decode_dcp" else 8,
+            },
+        },
+        is_kv_producer=producer,
+        is_kv_consumer=not producer,
+    )
+
+    assert glm54_config.supports_glm54_fp8_pd(value) == (invalid_field is None)
+
+
 @pytest.mark.parametrize(("tp_size", "dp_size"), [(1, 1), (8, 1), (4, 2), (8, 2)])
 @pytest.mark.parametrize("enable_eplb", [False, True])
 def test_supported_config(tp_size, dp_size, enable_eplb):

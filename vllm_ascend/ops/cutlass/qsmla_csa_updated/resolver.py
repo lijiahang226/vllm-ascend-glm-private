@@ -155,6 +155,7 @@ def resolve_model(
     ol: tla.Tensor,
     cl: tla.Tensor,
     cmp: tla.Tensor,
+    query_positions: tla.Tensor,
     rows: tla.Int32,
     batch: tla.Int32,
     first: tla.Int32,
@@ -173,6 +174,8 @@ def resolve_model(
     adaptive: tla.Constexpr[bool] = False,
     with_scales: tla.Constexpr[bool] = False,
     detect_dense: tla.Constexpr[bool] = False,
+    cmp_causal: tla.Constexpr[bool] = True,
+    explicit_positions: tla.Constexpr[bool] = False,
 ):
     if tla.const_expr(window_pages):
         original_table_ub = tla.allocate(16, tla.Int32, tla.AddressSpace.ub, 256)
@@ -195,6 +198,8 @@ def resolve_model(
     with tla.vector():
         ov = base._vector_tensor(ol.ptr, batch, 1)
         cv = base._vector_tensor(cl.ptr, batch, 1)
+        if tla.const_expr(explicit_positions):
+            positions = base._vector_tensor(query_positions.ptr, rows, 1)
         for row in tla.range(tla.arch.block_idx(), rows, tla.arch.block_num()):
             logical = first + row
             sequence = logical // packed_span
@@ -202,8 +207,15 @@ def resolve_model(
             # Bound addresses even if the caller accidentally supplies an invalid length.
             olen = ov[sequence]
             compressed_length = cv[sequence]
-            oend = (olen if olen <= ow * 128 else ow * 128) + rel
-            cend = (compressed_length if compressed_length <= cw * 128 else cw * 128) + rel
+            if tla.const_expr(explicit_positions):
+                oend = positions[row] + 1
+                olen = olen if olen <= ow * 128 else ow * 128
+                oend = oend if oend <= olen else olen
+            else:
+                oend = (olen if olen <= ow * 128 else ow * 128) + rel
+            cend = compressed_length if compressed_length <= cw * 128 else cw * 128
+            if tla.const_expr(cmp_causal):
+                cend = cend + rel
             oend = oend if oend > 0 else 0
             cend = cend if cend > 0 else 0
             if tla.const_expr(mapped):
