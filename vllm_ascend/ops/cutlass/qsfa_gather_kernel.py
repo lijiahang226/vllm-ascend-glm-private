@@ -1,6 +1,6 @@
 # ruff: noqa: F841
 # SPDX-License-Identifier: Apache-2.0
-# Adapted from maomaodedipan/flashinfer-ascend@f5a9d4ad227af2dc0408de393d145a24dd7121fe
+# Adapted from maomaodedipan/flashinfer-ascend@9f0a845932525885c253c3a79e989ce2a8268899
 # See LICENSE.sfa-gather and qsfa_gather.md for provenance and the upstream ABI.
 """Paged FP8 (quant_mode=2) sparse attention fused with the HiSparse Hot refill.
 
@@ -1217,9 +1217,9 @@ _MODE2_QUERY_DIM = HEAD_DIM + ROPE_DIM
 _MODE2_RECORD_BYTES = HEAD_DIM + 2 * ROPE_DIM + 4 * 4
 _MODE2_TOPK = 2048
 _MODE2_PAGE_SIZE = 128
-# The physical Host pool can hold KV from multiple requests.
-_MODE2_MAX_PAGES_PER_SEQ = 8192
-_MODE2_MAX_HOST_PAGES = 2 * _MODE2_MAX_PAGES_PER_SEQ
+# The paged path supports 2M logical tokens. A Host plan may also address the reserved page zero.
+_MODE2_MAX_PAGES_PER_SEQ = 16384
+_MODE2_MAX_HOST_PAGES = _MODE2_MAX_PAGES_PER_SEQ + 1
 _MODE2_LOCAL_TABLE_PAGES = 1024
 _MODE2_GATHER_ROWS = 16
 _MODE2_FP8_GROUP = 128
@@ -1512,6 +1512,19 @@ def _mode2_guard_empty_rows(sums, maxima, q_rows: tla.Constexpr[int] = 64):
 
 
 @tla.jit
+def _mode2_stage_read(
+    kv, resolved, row, raw, cache_mode, refill_hot, refill_base, contiguous_refill: tla.Constexpr[bool], refill_count
+):
+    """装载 ``_MODE2_GATHER_ROWS`` 条记录：有 refill 时按 ``split`` 混合读，否则单池直读。"""
+    rows = tla.Int32(_MODE2_GATHER_ROWS)
+    if tla.const_expr(refill_hot is not None):
+        split = _clamp_row_count(refill_count - row, _MODE2_GATHER_ROWS)
+        _mode2_read_mixed(raw, kv.ptr, refill_hot.ptr, resolved + row, refill_base + row, rows, split, cache_mode)
+    else:
+        _mode2_read_records(raw, kv.ptr, resolved + row, rows, cache_mode, False)
+
+
+@tla.jit
 def _mode2_stage_tile(
     sync,
     bufs,
@@ -1529,10 +1542,17 @@ def _mode2_stage_tile(
     cache_mode,
     physical_indices: tla.Constexpr[bool] = False,
     refill_hot=None,
-    refill_dst=None,
+    refill_base=None,
+    contiguous_refill: tla.Constexpr[bool] = False,
     refill_count=None,
-    refill_first=0,
 ):
+    """在线 softmax 重算分支的单 tile 装载。
+
+    融合入口里 ``kv`` 绑的是注册的 Host 池，命中行必须从 Hot 读；因此这一路也要像
+    ``_mode2_fixed_tiles`` 一样按 ``split`` 做混合读，否则命中行会从 Host 的错误位置取值。
+    ``physical_indices`` 也必须透传：重算分支的 id 已经过解析器的物理行号，不能再按
+    逻辑 id + 页表解释。
+    """
     with tla.vector():
         index_layout = _vector_layout(KV_BLOCK, 1)
         tla.copy(tla.make_tensor(ids, index_layout), tla.make_tensor(indices.ptr + first, index_layout))
@@ -1550,20 +1570,9 @@ def _mode2_stage_tile(
         first_packed = sync.m_dq_out0
         second_packed = sync.m_o16
         first_record.lock(pipe=tla.arch.MTE2)
-        if tla.const_expr(refill_hot is not None):
-            destinations = refill_dst.ptr + first
-            _mode2_read_mixed(
-                raw_first,
-                kv.ptr,
-                refill_hot.ptr,
-                resolved + start,
-                destinations + start,
-                tla.Int32(_MODE2_GATHER_ROWS),
-                refill_count - refill_first - start,
-                cache_mode,
-            )
-        else:
-            _mode2_read_records(raw_first, kv.ptr, resolved + start, tla.Int32(_MODE2_GATHER_ROWS), cache_mode, False)
+        _mode2_stage_read(
+            kv, resolved, start, raw_first, cache_mode, refill_hot, refill_base, contiguous_refill, refill_count
+        )
         first_record.unlock(pipe=tla.arch.MTE2)
         chunks = KV_BLOCK // (2 * _MODE2_GATHER_ROWS)
         for chunk in static_range(chunks):
@@ -1577,22 +1586,17 @@ def _mode2_stage_tile(
                 next_lock = second_record if first else first_record
                 next_raw = raw_second if first else raw_first
                 next_lock.lock(pipe=tla.arch.MTE2)
-                next_row = row + _MODE2_GATHER_ROWS
-                if tla.const_expr(refill_hot is not None):
-                    _mode2_read_mixed(
-                        next_raw,
-                        kv.ptr,
-                        refill_hot.ptr,
-                        resolved + next_row,
-                        destinations + next_row,
-                        tla.Int32(_MODE2_GATHER_ROWS),
-                        refill_count - refill_first - next_row,
-                        cache_mode,
-                    )
-                else:
-                    _mode2_read_records(
-                        next_raw, kv.ptr, resolved + next_row, tla.Int32(_MODE2_GATHER_ROWS), cache_mode, False
-                    )
+                _mode2_stage_read(
+                    kv,
+                    resolved,
+                    row + _MODE2_GATHER_ROWS,
+                    next_raw,
+                    cache_mode,
+                    refill_hot,
+                    refill_base,
+                    contiguous_refill,
+                    refill_count,
+                )
                 next_lock.unlock(pipe=tla.arch.MTE2)
             record_lock.lock(pipe=tla.arch.VECTOR)
             packed_lock.lock(pipe=tla.arch.VECTOR)
@@ -1719,6 +1723,7 @@ def _mode2_fixed_softmax(
         columns = _matrix_tensor(columns, rows, VL, VL, 1, tag)
     with tla.vec.func(mode="simd"):
         f32 = tla.create_mask(pattern=tla.mask.ALL, dtype=tla.Float32)
+        bf = tla.create_mask(pattern=tla.mask.ALL, dtype=tla.BFloat16)
         one, _ = tla.update_mask(1, dtype=tla.Int32)
         active_rows, _ = tla.update_mask(rows, dtype=tla.Float32)
         anchor = tla.full(_MODE2_SOFTMAX_ANCHOR, dtype=tla.Float32)
@@ -1753,7 +1758,13 @@ def _mode2_fixed_softmax(
             p1 = tla.exp(tla.sub(s1, anchor, mask=f32), mask=mask1)
             a = p0.to(tla.BFloat16, narrow, mask=f32)
             b = p1.to(tla.BFloat16, narrow, mask=f32)
-            total = p0 + p1
+            # 分母必须用**存进 P 的那批 bf16 值**求和：原实现用未舍入的 fp32 exp 求和，
+            # 于是 Σ round_bf16(eᵢ)/Σeᵢ ≠ 1（常数数据实测逐 (row,head) 偏到 0.49%），
+            # 输出被整体缩放。改成同批值后 Σp ≡ 1（至多一次最终除法舍入）。
+            total = tla.add(
+                a.to(tla.Float32, _mode2_bf16_cast(tla.params.RegSlot.ZERO), mask=bf),
+                b.to(tla.Float32, _mode2_bf16_cast(tla.params.RegSlot.ZERO), mask=bf),
+            )
             if tla.const_expr(columns is not None and not first):
                 total = total + _matrix_tile(columns, row, 0, 1, VL).load()
             if tla.const_expr(write_sum):
@@ -1963,32 +1974,44 @@ def _mode2_gather(dst, src, resolved, rows, pair_descriptors, cache_policy):
     full_word = tla.Int64(0xFFFFFFFF)
     for row in tla.range(0, rows, 2):
         a = ids[row]
-        b = ids[row + 1]
         output = dst + row * _MODE2_UB_RECORD_BYTES
-        if tla.const_expr(pair_descriptors):
-            offset_a = a.to(tla.Int64) * tla.Int64(16)
-            if b < tla.Int32(_MODE2_PAIR_MAX_DELTA - _MODE2_PAIR_TAG):
-                stride = (b - tla.Int32(-_MODE2_PAIR_TAG)) * 16
-                _mode2_copy_records(output, src + offset_a, 2, stride, cache_policy)
+        # 段长可能是奇数（``split = miss - abs_left``）。此时最后一条不能走「两条一组」：
+        # 那会读到 ``ids[row + 1]``——它已属于下一段（Host 前缀溢进 Hot 后缀，或 Hot
+        # 后缀越过本 bank 末尾溢进相邻 bank 的 lane 0），并且一次两条的 MTE2 会写到
+        # ``dst + (row + 1) * 672``，同样越界。改为单条搬运。
+        if row + 1 < rows:
+            b = ids[row + 1]
+            if tla.const_expr(pair_descriptors):
+                offset_a = a.to(tla.Int64) * tla.Int64(16)
+                if b < tla.Int32(_MODE2_PAIR_MAX_DELTA - _MODE2_PAIR_TAG):
+                    stride = (b - tla.Int32(-_MODE2_PAIR_TAG)) * 16
+                    _mode2_copy_records(output, src + offset_a, 2, stride, cache_policy)
+                else:
+                    offset_b = b.to(tla.Int64) * tla.Int64(16)
+                    _mode2_copy_singles(output, src, a, b, offset_a, offset_b, cache_policy)
             else:
-                offset_b = b.to(tla.Int64) * tla.Int64(16)
-                _mode2_copy_singles(output, src, a, b, offset_a, offset_b, cache_policy)
+                offset_a = (a.to(tla.Int64) & full_word) * tla.Int64(_MODE2_RECORD_BYTES)
+                offset_b = (b.to(tla.Int64) & full_word) * tla.Int64(_MODE2_RECORD_BYTES)
+                low = offset_a if offset_a < offset_b else offset_b
+                high = offset_b if offset_a < offset_b else offset_a
+                delta = high - low
+                # A paired MTE2 read always fills the lower destination lane from
+                # ``src + low``.  That only reproduces the plan when column ``row``
+                # is the lower address; a descending pair would swap the two
+                # records.  Host plans over a 1M pool do hand out descending
+                # neighbours about half the time, so require ascending order here
+                # and fall back to two single reads otherwise.
+                if not _MODE2_NO_PAIR and a != invalid and b != invalid and offset_a < offset_b and delta < max_delta:
+                    _mode2_copy_records(output, src + offset_a, 2, delta, cache_policy)
+                else:
+                    _mode2_copy_singles(output, src, a, b, offset_a, offset_b, cache_policy)
         else:
-            offset_a = (a.to(tla.Int64) & full_word) * tla.Int64(_MODE2_RECORD_BYTES)
-            offset_b = (b.to(tla.Int64) & full_word) * tla.Int64(_MODE2_RECORD_BYTES)
-            low = offset_a if offset_a < offset_b else offset_b
-            high = offset_b if offset_a < offset_b else offset_a
-            delta = high - low
-            # A paired MTE2 read always fills the lower destination lane from
-            # ``src + low``.  That only reproduces the plan when column ``row``
-            # is the lower address; a descending pair would swap the two
-            # records.  Host plans over a 1M pool do hand out descending
-            # neighbours about half the time, so require ascending order here
-            # and fall back to two single reads otherwise.
-            if not _MODE2_NO_PAIR and a != invalid and b != invalid and offset_a < offset_b and delta < max_delta:
-                _mode2_copy_records(output, src + offset_a, 2, delta, cache_policy)
+            if tla.const_expr(pair_descriptors):
+                offset_a = a.to(tla.Int64) * tla.Int64(16)
             else:
-                _mode2_copy_singles(output, src, a, b, offset_a, offset_b, cache_policy)
+                offset_a = (a.to(tla.Int64) & full_word) * tla.Int64(_MODE2_RECORD_BYTES)
+            if a != invalid:
+                _mode2_copy_records(output, src + offset_a, 1, _MODE2_RECORD_BYTES, cache_policy)
 
 
 @tla.jit
@@ -3290,6 +3313,10 @@ def _mode2_query_range(
             )
         else:
             vec_init_from_sinks(sync, bufs, sinks, task, m, rows, dt, has_sinks=int(has_sinks))
+            # 重算分支同样需要 refill 上下文：物理行号 + Hot 池 + 本行 miss 数。
+            stage_base = None
+            if tla.const_expr(refill_hot is not None):
+                stage_base = refill_dst.ptr + task * _MODE2_TOPK
             _mode2_stage_tile(
                 sync,
                 bufs,
@@ -3307,8 +3334,9 @@ def _mode2_query_range(
                 cache_mode,
                 physical_indices,
                 refill_hot,
-                refill_dst,
-                miss,
+                stage_base,
+                contiguous_refill,
+                _clamp_row_count(miss, _MODE2_TOPK),
             )
             for tile in tla.range(tiles):
                 slot = tile % 2
@@ -3334,9 +3362,11 @@ def _mode2_query_range(
                         cache_mode,
                         physical_indices,
                         refill_hot,
-                        refill_dst,
-                        miss,
-                        pos,
+                        refill_dst.ptr + task * _MODE2_TOPK + pos if tla.const_expr(refill_hot is not None) else None,
+                        # 传入「行内剩余 miss」，使 split 的基准与本 tile 的行内绝对偏移一致：
+                        # 固定路径用的是 abs_left = refill_first + start，这里等价于 miss − pos − row。
+                        contiguous_refill,
+                        _clamp_row_count(miss - pos, _MODE2_TOPK),
                     )
                 _mode2_softmax(
                     sync,
@@ -3579,9 +3609,10 @@ def sparse_flash_mla_quant_mode2_kernel(
             None,
             False,
             physical_indices,
-            refill_hot if do_refill and gated_refill else None,
-            refill_dst if do_refill and gated_refill else None,
-            refill_counts=topk if gated_refill else None,
+            refill_hot if do_refill else None,
+            refill_dst if do_refill else None,
+            contiguous_refill,
+            topk if gated_refill else None,
             q_rows=q_rows,
         )
 
@@ -3900,6 +3931,7 @@ def run_full_miss_fused(
     direct_c_launch=True,
     block_num=None,
     hot_only=False,
+    enable_streaming=True,
 ):
     """Consume a resolver compact miss plan, attend from Host, and refill Hot.
 
@@ -3978,9 +4010,20 @@ def run_full_miss_fused(
     early_guard = False
     split_startup = False
     masked_cast = False
-    pair_descriptors = tune_b1 and not hot_only and not gated_refill
-    stream_queries = waves >= 2
-    column_sums = stream_queries and waves <= 2
+    # 传入 miss_counts 时必须禁用成对描述符：一对描述符对应**相邻两列**，而混合读按
+    # ``split = miss - abs_left`` 逐列切分池，一对完全可能「第 0 项读 Host、第 1 项读 Hot」。
+    # 成对 MTE2 拷贝只有一个基地址 + 一个步长，表达不了两个池；若描述符仍是成对编码
+    # （奇数 lane = ``delta | -2^31``），``_mode2_gather`` 会把该负 tag 掩码成巨大字节偏移
+    # 去读 Host，直接 aicore 越界。融合路径永远带 refill，故此处恒为 False。
+    pair_descriptors = False
+    # enable_streaming=False 是给定位用的逃生门：关掉后与 01cf4856 的编译产物等价。
+    stream_queries = bool(enable_streaming) and waves >= 2
+    # column_sums 把 PV 留在 L0C、行和暂存 ub_o、归一化推迟到行末：归一化的累加顺序
+    # 与非流式路径不同，会让个别元素落在不同的 bf16 舍入点上（实测 decode B=32/48，
+    # waves==2，1–5 个元素差 1–2 ULP；waves>=3 时它本来就是 off，新旧逐位相同）。
+    # 它对本轮收益零贡献（-21.8%/-23.0% 那两例 waves=4/10 都没用它），因此关掉，
+    # 换取「开启 stream_queries 后输出与关闭时逐位一致」。
+    column_sums = False
     bypass_kv_cache = tune_b1 or (stream_queries and waves >= 3)
     # Submitting through the prepacked launcher is a *transport* choice, not an
     # algorithmic one: it replays a cached ABI payload through
@@ -4035,11 +4078,15 @@ def run_full_miss_fused(
         constants,
     )
     executor = _EXECUTOR_CACHE.get(executor_key)
+    # ``rows`` 与 ``blocks`` 必须进键：缓存里存的是 launcher + args + 按 rows 分配的 ``out``，
+    # 而 caching allocator 会把同一地址还给不同尺寸的下一次分配（6 行释放后 12 行很可能拿到
+    # 相同的 q/hot 指针），其余分量全同就会命中上一次的 6 行启动参数与输出缓冲。
     run_key = (
         str(device),
         int(host_device_address),
         int(host_rows),
-        rows,
+        int(rows),
+        int(blocks),
         float(scale),
         bool(decode_batch),
         constants,
