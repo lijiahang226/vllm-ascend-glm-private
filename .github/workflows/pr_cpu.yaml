@@ -156,8 +156,4 @@ jobs:
 
       - name: Run CPU unit tests
         working-directory: vllm-ascend
-        run: |
-          TMPDIR="$(mktemp -d "$RUNNER_TEMP/cpu-ut.XXXXXX")"
-          export TMPDIR
-          df -h /tmp "$TMPDIR"
-          .github/workflows/scripts/run_selected_tests.sh cpu 0 without-device tests/ut
+        run: .github/workflows/scripts/run_selected_tests.sh cpu 0 without-device tests/ut
