@@ -22,6 +22,7 @@ from vllm.v1.worker.workspace import current_workspace_manager
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.context_parallel.common_cp import get_cp_max_num_reqs
 from vllm_ascend.attention.glm54_sparse_decode import (
+    compile_hisparse_gather_qsfa,
     is_unpadded_pcp_decode,
     qsfa_enabled,
     supports_glm54_sparse_decode,
@@ -157,8 +158,12 @@ class AscendHiSparseMetadataBuilder(AscendSFAMetadataBuilder):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device, metadata_cls=AscendHiSparseMetadata, **kwargs)
         self._use_catlass_qsfa_gather = (
             get_ascend_config().ascend_fusion_config.fusion_ops_catlass_qsfa is True
+            and vllm_config.cache_config.cache_dtype == "fp8"
+            and vllm_config.attention_config.indexer_kv_dtype == "fp8"
             and supports_glm54_sparse_decode(vllm_config, allow_pcp=True, allow_tp8=True)
         )
+        if self._use_catlass_qsfa_gather:
+            compile_hisparse_gather_qsfa()
         _TRITON_SCATTER_MIN_REPRESENTATIVES.register_warmup(vllm_config)
         self._request_row_buffers: dict[int | None, torch.Tensor] = {}
         if self.use_pcp:
@@ -803,13 +808,28 @@ class AscendHiSparseImpl(AscendSFAImpl):
             # Keep mixed prefill/decode batches on the NPU residency resolver.
             # The generic index-group resident shortcut uses the CUDA sparse
             # index converter when a batch also contains prefill tokens.
-            physical = cache.swap_in(
-                metadata.req_id_per_token[:num_decode],
+            ops = cache.runtime.cache_ops
+            mapped = ops.attention_capacity > 0
+            fused_refill = mapped and not metadata.num_prefills and getattr(metadata, "use_qsfa_gather", False)
+            swap_args = dict(
                 block_table=cache.source_block_table,
                 logical_topk_indices=logical[:num_decode],
                 block_size=metadata.block_size,
                 num_valid_rows=metadata.query_start_loc[-1:],
             )
+            request_ids = metadata.req_id_per_token[:num_decode]
+            refill_plans = ()
+            if fused_refill:
+                # The fusion needs this layer's query. Do not stage follower copies here.
+                prefetch = cache.prefetch_decode_group
+                cache.prefetch_decode_group = False
+                try:
+                    with ops.defer_compact_refill() as refill_plans:
+                        physical = cache.swap_in(request_ids, **swap_args)
+                finally:
+                    cache.prefetch_decode_group = prefetch
+            else:
+                physical = cache.swap_in(request_ids, **swap_args)
             decode_cache = self.index_group.physical_kv_cache(self.index_group_index)
             if self.on_hisparse_decode_selected is not None:
                 self.on_hisparse_decode_selected(physical, cache.runtime.cache_ops.attention_capacity > 0)
@@ -820,17 +840,23 @@ class AscendHiSparseImpl(AscendSFAImpl):
                 query_lengths, key_length = cache.runtime.cache_ops.attention_lengths
                 lengths = query_lengths[num_decode : num_decode + 1], key_length
             decoded = None
-            mapped = cache.runtime.cache_ops.attention_capacity > 0
-            if mapped and not metadata.num_prefills and getattr(metadata, "use_qsfa_gather", False):
+            if refill_plans:
+                (refill_plan,) = refill_plans
                 decoded = try_hisparse_qsfa_gather(
                     ql_nope[:num_decode],
                     q_pe[:num_decode] if q_pe is not None else None,
                     decode_cache,
                     physical,
+                    refill_plan,
+                    ops,
+                    self._attention_physical,
+                    lengths,
                     self.scale,
                     for_graph=metadata.hisparse_for_capture,
                 )
-                if decoded is not None and metadata.hisparse_for_capture:
+                if decoded is None:
+                    ops.hisparse_gather_compact(*refill_plan)
+                elif metadata.hisparse_for_capture:
                     rows = torch.arange(num_decode, device=decoded.device)
                     decoded = decoded.masked_fill((rows >= metadata.query_start_loc[-1])[:, None, None], 0)
             if (

@@ -937,9 +937,21 @@ def test_capture_metadata_prevents_warmup_host_mirrors(monkeypatch):
     assert submitted == [True]
 
 
-@pytest.mark.parametrize("catlass_qsfa", [False, True])
-def test_metadata_builder_registers_representative_warmup(monkeypatch, catlass_qsfa):
+@pytest.mark.parametrize(
+    ("catlass_qsfa", "cache_dtype", "indexer_dtype", "use_gather"),
+    [
+        (False, "fp8", "fp8", False),
+        (True, "fp8", "fp8", True),
+        (True, "int8", "fp8", False),
+        (True, "fp8", "int8", False),
+    ],
+)
+def test_metadata_builder_registers_representative_warmup(
+    monkeypatch, catlass_qsfa, cache_dtype, indexer_dtype, use_gather
+):
     config = make_mock_vllm_config()
+    config.cache_config = NS(cache_dtype=cache_dtype)
+    config.attention_config = NS(indexer_kv_dtype=indexer_dtype)
     config.compilation_config.max_cudagraph_capture_size = 0
     registry = make_registry(config)
     # Isolate parent setup while exercising HiSparse's real constructor and registration.
@@ -952,7 +964,7 @@ def test_metadata_builder_registers_representative_warmup(monkeypatch, catlass_q
     monkeypatch.setattr(sfa_hisparse, "supports_glm54_sparse_decode", lambda *args, **kwargs: True)
     with registry.activate():
         builder = AscendHiSparseMetadataBuilder(NS(block_size=128), ["layer"], config, torch.device("cpu"))
-    assert builder._use_catlass_qsfa_gather is catlass_qsfa
+    assert builder._use_catlass_qsfa_gather is use_gather
     launcher = sfa_hisparse._TRITON_SCATTER_MIN_REPRESENTATIVES
     assert registry._registrations[launcher] == [((config,), {})]
 

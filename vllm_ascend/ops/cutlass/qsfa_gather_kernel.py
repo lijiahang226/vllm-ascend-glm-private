@@ -1530,6 +1530,10 @@ def _mode2_stage_tile(
     slot,
     cache_mode,
     physical_indices: tla.Constexpr[bool] = False,
+    refill_hot=None,
+    refill_dst=None,
+    refill_count=None,
+    refill_first=0,
 ):
     with tla.vector():
         index_layout = _vector_layout(KV_BLOCK, 1)
@@ -1548,7 +1552,20 @@ def _mode2_stage_tile(
         first_packed = sync.m_dq_out0
         second_packed = sync.m_o16
         first_record.lock(pipe=tla.arch.MTE2)
-        _mode2_read_records(raw_first, kv.ptr, resolved + start, tla.Int32(_MODE2_GATHER_ROWS), cache_mode, False)
+        if tla.const_expr(refill_hot is not None):
+            destinations = refill_dst.ptr + first
+            _mode2_read_mixed(
+                raw_first,
+                kv.ptr,
+                refill_hot.ptr,
+                resolved + start,
+                destinations + start,
+                tla.Int32(_MODE2_GATHER_ROWS),
+                refill_count - refill_first - start,
+                cache_mode,
+            )
+        else:
+            _mode2_read_records(raw_first, kv.ptr, resolved + start, tla.Int32(_MODE2_GATHER_ROWS), cache_mode, False)
         first_record.unlock(pipe=tla.arch.MTE2)
         chunks = KV_BLOCK // (2 * _MODE2_GATHER_ROWS)
         for chunk in static_range(chunks):
@@ -1562,14 +1579,22 @@ def _mode2_stage_tile(
                 next_lock = second_record if first else first_record
                 next_raw = raw_second if first else raw_first
                 next_lock.lock(pipe=tla.arch.MTE2)
-                _mode2_read_records(
-                    next_raw,
-                    kv.ptr,
-                    resolved + row + _MODE2_GATHER_ROWS,
-                    tla.Int32(_MODE2_GATHER_ROWS),
-                    cache_mode,
-                    False,
-                )
+                next_row = row + _MODE2_GATHER_ROWS
+                if tla.const_expr(refill_hot is not None):
+                    _mode2_read_mixed(
+                        next_raw,
+                        kv.ptr,
+                        refill_hot.ptr,
+                        resolved + next_row,
+                        destinations + next_row,
+                        tla.Int32(_MODE2_GATHER_ROWS),
+                        refill_count - refill_first - next_row,
+                        cache_mode,
+                    )
+                else:
+                    _mode2_read_records(
+                        next_raw, kv.ptr, resolved + next_row, tla.Int32(_MODE2_GATHER_ROWS), cache_mode, False
+                    )
                 next_lock.unlock(pipe=tla.arch.MTE2)
             record_lock.lock(pipe=tla.arch.VECTOR)
             packed_lock.lock(pipe=tla.arch.VECTOR)
@@ -3283,6 +3308,9 @@ def _mode2_query_range(
                 0,
                 cache_mode,
                 physical_indices,
+                refill_hot,
+                refill_dst,
+                miss,
             )
             for tile in tla.range(tiles):
                 slot = tile % 2
@@ -3307,6 +3335,10 @@ def _mode2_query_range(
                         next_slot,
                         cache_mode,
                         physical_indices,
+                        refill_hot,
+                        refill_dst,
+                        miss,
+                        pos,
                     )
                 _mode2_softmax(
                     sync,
@@ -3549,6 +3581,9 @@ def sparse_flash_mla_quant_mode2_kernel(
             None,
             False,
             physical_indices,
+            refill_hot if do_refill and gated_refill else None,
+            refill_dst if do_refill and gated_refill else None,
+            refill_counts=topk if gated_refill else None,
             q_rows=q_rows,
         )
 
@@ -3866,7 +3901,6 @@ def run_full_miss_fused(
     fast_launch=True,
     direct_c_launch=True,
     block_num=None,
-    hot_only=False,
 ):
     """Consume a resolver compact miss plan, attend from Host, and refill Hot.
 
@@ -3879,8 +3913,8 @@ def run_full_miss_fused(
     only plan columns ``< miss_counts[r]`` are copied into Hot; the columns at
     or past it are Hot-resident hits whose bytes must survive untouched.  The
     attention span is always the full TOPK, so a partial plan changes refill
-    traffic only.  Omitting it keeps full-refill behaviour unless ``hot_only``
-    is set, in which case Core's resolved rows address Hot directly.
+    traffic only. A negative Hot destination suppresses writeback for a
+    duplicate Host read. Omitting counts keeps full-refill behaviour.
     """
     _check_tensor("q", q, torch.bfloat16, 3)
     heads = int(q.shape[1])
@@ -3897,8 +3931,6 @@ def run_full_miss_fused(
         if tuple(value.shape) != (rows, _MODE2_TOPK):
             raise ValueError(f"{name} must be [T,2048]")
     gated_refill = miss_counts is not None
-    if hot_only and (gated_refill or sparse_mode != 0):
-        raise ValueError("hot_only requires a non-causal plan without refill")
     if gated_refill:
         _check_tensor("miss_counts", miss_counts, torch.int32, 1)
         if miss_counts.numel() != rows:
@@ -3913,9 +3945,10 @@ def run_full_miss_fused(
     ):
         raise ValueError("q/hot/index tensors must be contiguous on one NPU")
     device = q.device
-    table, cu_q, used = _full_miss_metadata(
-        device, rows, _MODE2_PAGE_SIZE if hot_only else int(host_rows), decode_batch
-    )
+    physical_pages = (int(host_rows) + _MODE2_PAGE_SIZE - 1) // _MODE2_PAGE_SIZE
+    # Noncausal physical plans never consult a logical page table.
+    metadata_rows = _MODE2_PAGE_SIZE if int(sparse_mode) == 0 else int(host_rows)
+    table, cu_q, used = _full_miss_metadata(device, rows, metadata_rows, decode_batch)
     if rows == 0:
         return torch.empty((0, q_rows, HEAD_DIM), dtype=torch.bfloat16, device=device)
     scale = HEAD_DIM**-0.5 if softmax_scale is None else float(softmax_scale)
@@ -3945,7 +3978,7 @@ def run_full_miss_fused(
     early_guard = False
     split_startup = False
     masked_cast = False
-    pair_descriptors = tune_b1 and not hot_only
+    pair_descriptors = tune_b1 and not gated_refill
     stream_queries = waves >= 2
     column_sums = stream_queries and waves <= 2
     bypass_kv_cache = tune_b1 or (stream_queries and waves >= 3)
@@ -3980,7 +4013,7 @@ def run_full_miss_fused(
         False,
         pair_descriptors,
         descriptor_mask,
-        not hot_only,
+        True,  # refill Host misses into Hot
         True,  # resolver plans contain physical rows
         bool(contiguous_refill),
         gated_refill,
@@ -3988,8 +4021,6 @@ def run_full_miss_fused(
     )
     batch = rows if decode_batch else 1
     q_span = 1 if decode_batch else rows
-    # Core already refilled these plans, so their physical IDs address Hot.
-    physical_pages = hot.shape[0] if hot_only else (int(host_rows) + 127) // 128
     # The flat Hot extent is a dynamic ABI argument. Keep it in the launch
     # binding key so different layer views can share the compiled executor.
     executor_key = (
@@ -4006,6 +4037,7 @@ def run_full_miss_fused(
         str(device),
         int(host_device_address),
         int(host_rows),
+        rows,
         float(scale),
         bool(decode_batch),
         constants,
@@ -4052,8 +4084,7 @@ def run_full_miss_fused(
         from_dlpack(tensor, layout_tag=tla.arch.RowMajor, origin_shape=(tensor.numel(),)).mark_layout_dynamic()
         for tensor in torch_inputs
     )
-    # Both the fixed-exponent and online-softmax paths read this KV binding.
-    kv_t = bound[7] if hot_only else _bind_registered_host(host_device_address, int(host_rows))
+    kv_t = _bind_registered_host(host_device_address, int(host_rows))
     args = (bound[0], kv_t, *bound[1:]) + (
         tla.Float32(scale),
         tla.Int32(rows),
