@@ -3930,7 +3930,6 @@ def run_full_miss_fused(
     fast_launch=True,
     direct_c_launch=True,
     block_num=None,
-    hot_only=False,
     enable_streaming=True,
 ):
     """Consume a resolver compact miss plan, attend from Host, and refill Hot.
@@ -3944,8 +3943,7 @@ def run_full_miss_fused(
     only plan columns ``< miss_counts[r]`` are copied into Hot; the columns at
     or past it are Hot-resident hits whose bytes must survive untouched.  The
     attention span is always the full TOPK, so a partial plan changes refill
-    traffic only.  Omitting it keeps full-refill behaviour unless ``hot_only``
-    is set, in which case Core's resolved rows address Hot directly.
+    traffic only. Omitting it keeps full-refill behaviour.
     """
     _check_tensor("q", q, torch.bfloat16, 3)
     heads = int(q.shape[1])
@@ -3962,8 +3960,6 @@ def run_full_miss_fused(
         if tuple(value.shape) != (rows, _MODE2_TOPK):
             raise ValueError(f"{name} must be [T,2048]")
     gated_refill = miss_counts is not None
-    if hot_only and (gated_refill or sparse_mode != 0):
-        raise ValueError("hot_only requires a non-causal plan without refill")
     if gated_refill:
         _check_tensor("miss_counts", miss_counts, torch.int32, 1)
         if miss_counts.numel() != rows:
@@ -3978,9 +3974,7 @@ def run_full_miss_fused(
     ):
         raise ValueError("q/hot/index tensors must be contiguous on one NPU")
     device = q.device
-    table, cu_q, used = _full_miss_metadata(
-        device, rows, _MODE2_PAGE_SIZE if hot_only else int(host_rows), decode_batch
-    )
+    table, cu_q, used = _full_miss_metadata(device, rows, int(host_rows), decode_batch)
     if rows == 0:
         return torch.empty((0, q_rows, HEAD_DIM), dtype=torch.bfloat16, device=device)
     scale = HEAD_DIM**-0.5 if softmax_scale is None else float(softmax_scale)
@@ -4056,7 +4050,7 @@ def run_full_miss_fused(
         False,
         pair_descriptors,
         descriptor_mask,
-        not hot_only,
+        True,  # refill Host misses into Hot
         True,  # resolver plans contain physical rows
         bool(contiguous_refill),
         gated_refill,
@@ -4064,8 +4058,7 @@ def run_full_miss_fused(
     )
     batch = rows if decode_batch else 1
     q_span = 1 if decode_batch else rows
-    # Core already refilled these plans, so their physical IDs address Hot.
-    physical_pages = hot.shape[0] if hot_only else (int(host_rows) + 127) // 128
+    physical_pages = (int(host_rows) + 127) // 128
     # The flat Hot extent is a dynamic ABI argument. Keep it in the launch
     # binding key so different layer views can share the compiled executor.
     executor_key = (
@@ -4134,7 +4127,7 @@ def run_full_miss_fused(
         for tensor in torch_inputs
     )
     # Both the fixed-exponent and online-softmax paths read this KV binding.
-    kv_t = bound[7] if hot_only else _bind_registered_host(host_device_address, int(host_rows))
+    kv_t = _bind_registered_host(host_device_address, int(host_rows))
     args = (bound[0], kv_t, *bound[1:]) + (
         tla.Float32(scale),
         tla.Int32(rows),
