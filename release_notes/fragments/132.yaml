@@ -1,0 +1,9 @@
+pr: 132
+entries:
+  - category: feature
+    text: >-
+      Added GLM-5.4 Pass2 QSMLA for INT8 KV cache on Ascend A2 and A3.
+      Install the wheel built with custom kernels and serve with `--kv-cache-dtype int8`
+      to enable dispatch for compatible prefill and decode requests.
+    model: glm-5.4
+    hardware: [A2, A3]

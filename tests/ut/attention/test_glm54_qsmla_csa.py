@@ -58,7 +58,7 @@ def test_catlass_csa_capture_selects_uniform_queries_without_exact_cpu_lengths(o
     )
     if global_prefill is not None:
         common.pcp_context = SimpleNamespace(
-            global_batch=SimpleNamespace(is_dummy=False, is_prefilling_np=np.array([False, global_prefill]))
+            global_batch=SimpleNamespace(is_prefilling_np=np.array([False, global_prefill]))
         )
     meta = SimpleNamespace(block_table=torch.empty(2, 8192), catlass_csa_batch=None)
     builder = SimpleNamespace(
@@ -134,8 +134,8 @@ def test_catlass_qli_pcp_prefill_routes_only_live_rows(offsets):
     builder = SimpleNamespace(
         _require_catlass_d_attention=False,
         _require_catlass_p_attention=True,
-        _use_catlass_qli_pcp_prefill=True,
         _use_catlass_dcp=False,
+        _use_catlass_qli_pcp_prefill=True,
         _metadata_buffer_key=Mock(return_value=0),
         _build=Mock(return_value=metadata),
         speculative_config=None,
@@ -155,17 +155,16 @@ def test_catlass_csa_uses_separate_banks_and_logical_indices(monkeypatch):
     main_table = torch.tensor([[2, 0]], dtype=torch.int32)
     window_table = torch.tensor([[0, 1]], dtype=torch.int32)
     indices = torch.arange(4096, dtype=torch.int32).view(2, 1, 2048)
-    seq_lens = torch.tensor([138], dtype=torch.int32)
     main = SimpleNamespace(
         block_size=128,
         block_table=main_table,
-        seq_lens=seq_lens,
+        seq_lens=torch.tensor([138], dtype=torch.int32),
         catlass_csa_batch=csa.CatlassCsaBatch((0, 2), (138,)),
     )
     window = SimpleNamespace(
         block_size=128,
         block_table=window_table,
-        seq_lens=seq_lens,
+        seq_lens=main.seq_lens,
         catlass_csa_batch=main.catlass_csa_batch,
     )
     run = Mock(return_value=(q, None))
@@ -179,16 +178,11 @@ def test_catlass_csa_uses_separate_banks_and_logical_indices(monkeypatch):
     torch.testing.assert_close(combined, torch.cat((q, rope), dim=-1))
     assert ori is window_cache[0] and ori_table is window_table
     assert cmp is main_cache[0] and cmp_table is main_table
-    torch.testing.assert_close(ori_lengths, seq_lens)
+    torch.testing.assert_close(ori_lengths, torch.tensor([138], dtype=torch.int32))
     assert cmp_lengths is ori_lengths
     torch.testing.assert_close(topk, indices.view(2, 2048))
     assert offsets == (0, 2)
-    assert run.call_args.kwargs == {
-        "scale": 0.0625,
-        "want_lse": False,
-        "cmp_causal": True,
-        "query_positions": None,
-    }
+    assert run.call_args.kwargs == {"scale": 0.0625, "want_lse": False, "cmp_causal": True, "query_positions": None}
 
     window.catlass_csa_batch = csa.CatlassCsaBatch((0, 2), (129,))
     assert csa.try_catlass_csa(q, rope, main_cache, window_cache, indices, main, window, 128, 0.0625, 128) is None
