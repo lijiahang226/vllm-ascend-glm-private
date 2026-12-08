@@ -14,7 +14,7 @@ from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.utils import apply_prefill_as_decode_mask, has_requests_to_run_as_prefill
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES, c8_storage_view
-from vllm_ascend.ops.cutlass.quant_lightning_indexer_v2 import GRAPH_DECODE_MAX_PAGES
+from vllm_ascend.ops.cutlass.quant_lightning_indexer_v2 import GRAPH_DECODE_MAX_CONTEXT_TOKENS
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -543,7 +543,7 @@ def try_catlass_qli(
             quant_lightning_indexer_v2_external,
         )
 
-        if table.shape[1] > GRAPH_DECODE_MAX_PAGES:
+        if table.shape[1] * PAGE_SIZE > GRAPH_DECODE_MAX_CONTEXT_TOKENS:
             return None
         indices, _ = quant_lightning_indexer_v2_external(
             query.contiguous(),

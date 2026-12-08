@@ -12,7 +12,7 @@ import torch
 import torch_npu  # noqa: F401
 
 from vllm_ascend.ops.cutlass.compiler import compile_with_cache_lock
-from vllm_ascend.ops.cutlass.quant_lightning_indexer_v2 import GRAPH_DECODE_MAX_PAGES
+from vllm_ascend.ops.cutlass.quant_lightning_indexer_v2 import GRAPH_DECODE_MAX_CONTEXT_TOKENS
 
 from .kernels.topk_radix import MAX_SHARE, N_BINS
 
@@ -128,7 +128,7 @@ def run_graph_decode(q, k, sq, sk, weights, block_table, key_lengths):
     physical_pages = k.shape[0]
     if (
         not 1 <= batch <= GRAPH_DECODE_MAX_BATCH
-        or not 1 <= pages <= GRAPH_DECODE_MAX_PAGES
+        or not 0 < max_k <= GRAPH_DECODE_MAX_CONTEXT_TOKENS
         or q.shape != (rows * HEADS, DIM)
         or k.shape != (physical_pages, PAGE, DIM)
         or not physical_pages

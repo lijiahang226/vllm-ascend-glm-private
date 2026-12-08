@@ -350,7 +350,8 @@ def test_catlass_qli_strided_cache_dispatch(monkeypatch, external_graph, table_p
     result = glm54_sparse_decode.try_catlass_qli(
         query, query_scale, weights, key, scale, table, None, lengths, 2048, external_graph_decode=external_graph
     )
-    if not external_graph or table_pages > glm54_sparse_decode.GRAPH_DECODE_MAX_PAGES:
+    max_pages = glm54_sparse_decode.GRAPH_DECODE_MAX_CONTEXT_TOKENS // glm54_sparse_decode.PAGE_SIZE
+    if not external_graph or table_pages > max_pages:
         assert result is None
         kernel.quant_lightning_indexer_v2_external.assert_not_called()
     else:
