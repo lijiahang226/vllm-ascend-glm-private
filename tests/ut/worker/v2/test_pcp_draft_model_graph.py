@@ -69,6 +69,7 @@ def test_dispatch_preserves_prefill_and_profiling_fallback(eligible, need_eager)
 def test_replay_runs_upstream_restore_and_sampling_with_current_indices(separate_feedback):
     manager = make_manager()
     spec = object.__new__(AscendMTPSpeculator)
+    spec.draft_vllm_config = object()
     manager.speculator = spec
     spec.prefill_cudagraph_manager = manager
     spec.input_batch = SimpleNamespace(num_reqs=2)
