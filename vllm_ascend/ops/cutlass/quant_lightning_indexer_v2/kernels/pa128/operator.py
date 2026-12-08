@@ -145,11 +145,11 @@ def _bind_pipeline(inp, s1, key_lengths, visible, output):
 
     if s1 != 6:
         score = "score_prefill"
-        topk = "topk_prefill_900k"
+        topk = "topk_prefill_long_context"
     else:
         score = "score_decode_prefetch" if prefetch else "score_decode"
         score += "_ragged" if plan else "_balanced" if uneven else ""
-        topk = "topk_decode_900k" if long_context and batch >= 5 else "topk_radix"
+        topk = "topk_decode_long_context" if long_context and batch >= 5 else "topk_radix"
 
     score_launch = _bind(_kernel(score, "qli_scores"), _views(inp, lengths), shape, AIC, device)
     aiv = 48 if rows < 48 else 64
@@ -163,7 +163,7 @@ def _bind_pipeline(inp, s1, key_lengths, visible, output):
     if topk == "topk_radix":
         filter_min_keys = 65536 if max_k == 131072 and 3 <= batch <= 10 else 262144
         topk_extra = (filter_min_keys, True, rows >= 64)
-    elif topk == "topk_prefill_900k":
+    elif topk == "topk_prefill_long_context":
         topk_extra = (True, rows >= 4096)
     else:
         topk_extra = (True, rows >= 64)
