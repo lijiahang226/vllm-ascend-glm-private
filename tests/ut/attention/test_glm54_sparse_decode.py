@@ -114,7 +114,9 @@ def test_catlass_accepts_135k_but_preserves_tilelang_capacity():
 @pytest.mark.parametrize("width", [1055, CATLASS_QSFA_TABLE_WIDTH + 1])
 def test_catlass_graph_capture_checks_full_table_capacity(width):
     metadata = SimpleNamespace(block_table=torch.empty(2, width), catlass_qsfa_query_offsets=(0, 6, 12))
-    builder = SimpleNamespace(build=Mock(return_value=metadata), _require_catlass_d_attention=False)
+    builder = SimpleNamespace(
+        build=Mock(return_value=metadata), _use_catlass_csa=False, _require_catlass_d_attention=False
+    )
     result = AscendSFAMetadataBuilder.build_for_cudagraph_capture(builder, _metadata(6, 1))
     assert result.catlass_qsfa_query_offsets == ((0, 6, 12) if width <= CATLASS_QSFA_TABLE_WIDTH else None)
 

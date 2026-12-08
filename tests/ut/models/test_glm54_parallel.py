@@ -65,6 +65,7 @@ def test_stacked_loop_uses_window_slots_and_gathers_main_history(monkeypatch, nu
     main = SimpleNamespace(
         num_actual_tokens=num_actual,
         num_input_tokens=2,
+        catlass_csa_batch=None,
         uses_pcp_sharded_layout=True,
         num_prefills=int(prefill and num_actual > 0),
         pcp_has_global_prefill=prefill,

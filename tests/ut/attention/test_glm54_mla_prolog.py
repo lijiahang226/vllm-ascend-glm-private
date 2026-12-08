@@ -18,7 +18,7 @@ def route(monkeypatch):
     monkeypatch.setattr(prolog, "_is_eager_npu", eager)
     monkeypatch.setattr(prolog, "_load_kernel", loader)
     monkeypatch.setattr(prolog, "is_950", lambda: True)
-    monkeypatch.setattr(prolog.torch_npu, "get_npu_format", lambda _: prolog.ACL_FORMAT_FRACTAL_NZ)
+    monkeypatch.setattr(prolog.torch_npu, "get_npu_format", lambda _: prolog.ACL_FORMAT_FRACTAL_NZ, raising=False)
     return SimpleNamespace(eager=eager, loader=loader, kernel=kernel, outputs=outputs)
 
 

@@ -1014,7 +1014,7 @@ def _lane64(tensor, chunk):
 
 
 def _fp8_piece(base, chunk):
-    """A 64-byte piece that owns its own (1, 64) view. Subtiles of a wide FP8 tile store NaNs."""
+    """A 64-byte piece with its own (1, 64) view. Pieces of a wide FP8 tile store NaNs."""
     return tla.make_tensor(
         base + chunk * 64,
         tla.make_layout(tla.make_shape(1, 64), tla.make_stride(64, 1)),
