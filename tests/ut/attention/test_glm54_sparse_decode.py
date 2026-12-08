@@ -329,6 +329,40 @@ def test_catlass_qli_device_dispatch_preserves_qk_precision(monkeypatch, page_si
     assert kwargs["fp32_qk"] is fp32_qk
 
 
+@pytest.mark.parametrize("external_graph,table_pages", [(True, 2), (False, 2), (True, 8192), (True, 8193)])
+def test_catlass_qli_strided_cache_dispatch(monkeypatch, external_graph, table_pages):
+    monkeypatch.setattr(glm54_sparse_decode, "_is_npu", lambda _: True)
+    prefix = "vllm_ascend.ops.cutlass.quant_lightning_indexer_v2"
+    kernel_name = f"{prefix}.quant_lightning_indexer_v2_single"
+    operator_name = f"{prefix}.kernels.external.operator"
+    kernel = ModuleType(kernel_name)
+    operator = ModuleType(operator_name)
+    operator.GRAPH_DECODE_MAX_PAGES = 8192
+    indices = torch.empty((6, 1, 2048), dtype=torch.int32)
+    kernel.quant_lightning_indexer_v2_external = Mock(return_value=(indices, None))
+    monkeypatch.setitem(sys.modules, kernel_name, kernel)
+    monkeypatch.setitem(sys.modules, operator_name, operator)
+
+    raw = torch.empty((2, 16896), dtype=torch.uint8)
+    key = raw[:, :16384].view(torch.float8_e4m3fn).unflatten(1, (128, 1, 128))
+    scale = raw[:, 16384:].view(torch.float8_e8m0fnu).unflatten(1, (128, 1, 2, 2))
+    query = torch.empty((6, 32, 128), dtype=torch.float8_e4m3fn)
+    query_scale = torch.empty((6, 32, 2, 2), dtype=torch.float8_e8m0fnu)
+    weights = torch.empty((6, 32), dtype=torch.float32)
+    table = torch.zeros((1, table_pages), dtype=torch.int32)
+    lengths = torch.tensor([253], dtype=torch.int32)
+    result = glm54_sparse_decode.try_catlass_qli(
+        query, query_scale, weights, key, scale, table, None, lengths, 2048, external_graph_decode=external_graph
+    )
+    if not external_graph or table_pages > operator.GRAPH_DECODE_MAX_PAGES:
+        assert result is None
+        kernel.quant_lightning_indexer_v2_external.assert_not_called()
+    else:
+        assert result is indices
+        args, _ = kernel.quant_lightning_indexer_v2_external.call_args
+        assert args[1] is key and args[4] is scale
+
+
 def test_catlass_qsfa_model_attention_fake_dispatch():
     from torch.fx.experimental.proxy_tensor import make_fx
 

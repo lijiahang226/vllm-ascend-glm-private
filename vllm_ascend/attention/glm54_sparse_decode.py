@@ -507,6 +507,7 @@ def try_catlass_qli(
     fp32_qk: bool = False,
 ) -> torch.Tensor | None:
     rows = query.shape[0]
+    contiguous_cache = key.is_contiguous() and key_scale.is_contiguous()
     if (
         not _is_npu(query)
         or query.shape != (rows, CATLASS_QLI_HEADS, CATLASS_QLI_HEAD_DIM)
@@ -516,10 +517,18 @@ def try_catlass_qli(
         or weights.shape != (rows, CATLASS_QLI_HEADS)
         or key.shape[1:] != (PAGE_SIZE, 1, CATLASS_QLI_HEAD_DIM)
         or key.dtype != torch.float8_e4m3fn
-        or not key.is_contiguous()
         or key_scale.shape != (*key.shape[:3], 2, 2)
         or key_scale.dtype != torch.float8_e8m0fnu
-        or not key_scale.is_contiguous()
+        or (
+            not contiguous_cache
+            and (
+                not external_graph_decode
+                or key.stride()[1:] != (128, 128, 1)
+                or key_scale.stride()[1:] != (4, 4, 2, 1)
+                or key.stride(0) < PAGE_SIZE * 128
+                or key_scale.stride(0) < PAGE_SIZE * 4
+            )
+        )
         or table.ndim != 2
         or table.shape[1] == 0
         or table.dtype != torch.int32
@@ -529,10 +538,15 @@ def try_catlass_qli(
 
     batch = table.shape[0]
     if external_graph_decode:
+        from vllm_ascend.ops.cutlass.quant_lightning_indexer_v2.kernels.external.operator import (
+            GRAPH_DECODE_MAX_PAGES,
+        )
         from vllm_ascend.ops.cutlass.quant_lightning_indexer_v2.quant_lightning_indexer_v2_single import (
             quant_lightning_indexer_v2_external,
         )
 
+        if table.shape[1] > GRAPH_DECODE_MAX_PAGES:
+            return None
         indices, _ = quant_lightning_indexer_v2_external(
             query.contiguous(),
             key,

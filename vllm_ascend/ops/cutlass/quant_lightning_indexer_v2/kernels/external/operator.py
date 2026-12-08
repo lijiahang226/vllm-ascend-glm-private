@@ -26,7 +26,7 @@ OPTION = "--npu-arch 3510"
 
 GRAPH_DECODE_QUERY_LEN = 6
 GRAPH_DECODE_MAX_BATCH = 100
-GRAPH_DECODE_MAX_PAGES = (max(CONTEXTS) + PAGE - 1) // PAGE
+GRAPH_DECODE_MAX_PAGES = 1048576 // PAGE
 
 
 @dataclass(frozen=True)
@@ -78,7 +78,7 @@ def _view(tensor):
     return tla.from_dlpack(tensor, layout_tag=tla.arch.RowMajor)
 
 
-def _views(inp, lengths):
+def _views(inp, lengths, *, paged_keys=False):
     rows = inp["w"].size(0)
     physical_keys = inp["k"].size(0)
     dtype = {64: tla.Float4E2M1, 128: tla.Float8E4M3FN}[inp["q"].size(1)]
@@ -88,9 +88,13 @@ def _views(inp, lengths):
 
     return (
         packed("q", tla.arch.RowMajor, (rows * HEADS, DIM), dtype),
-        packed("k", tla.arch.ColumnMajor, (DIM, physical_keys), dtype),
+        packed("k", tla.arch.RowMajor, inp["k"].shape, dtype)
+        if paged_keys
+        else packed("k", tla.arch.ColumnMajor, (DIM, physical_keys), dtype),
         packed("sq", tla.arch.RowMajorMxScaleA, (rows * HEADS, 4), tla.Float8E8M0),
-        packed("sk", tla.arch.ColMajorMxScaleB, (4, physical_keys), tla.Float8E8M0),
+        packed("sk", tla.arch.RowMajor, inp["sk"].shape, tla.Float8E8M0)
+        if paged_keys
+        else packed("sk", tla.arch.ColMajorMxScaleB, (4, physical_keys), tla.Float8E8M0),
         _view(inp["w"]).mark_layout_dynamic(),
         _view(inp["table"]).mark_layout_dynamic(),
         _view(lengths),
@@ -107,34 +111,50 @@ def _bind(kernel, views, config, blocks, extra=()):
     return launch
 
 
+def _key_storage(tensor, width):
+    if tensor.is_contiguous():
+        return tensor.view(-1, width)
+    # Keep the page gaps in the device address range without packing or copying.
+    length = (tensor.size(0) - 1) * tensor.stride(0) + PAGE * width
+    return tensor.as_strided((length,), (1,))
+
+
 def run_graph_decode(q, k, sq, sk, weights, block_table, key_lengths):
     """Run the external kernels for a uniform six-query decode graph."""
     batch, pages = block_table.shape
     rows = batch * GRAPH_DECODE_QUERY_LEN
     max_k = pages * PAGE
     device = q.device
-    physical_keys = k.shape[0]
+    physical_pages = k.shape[0]
     if (
         not 1 <= batch <= GRAPH_DECODE_MAX_BATCH
         or not 1 <= pages <= GRAPH_DECODE_MAX_PAGES
         or q.shape != (rows * HEADS, DIM)
-        or k.shape != (physical_keys, DIM)
-        or not physical_keys
-        or physical_keys % PAGE
+        or k.shape != (physical_pages, PAGE, DIM)
+        or not physical_pages
+        or k.stride()[1:] != (DIM, 1)
+        or k.stride(0) < PAGE * DIM
         or sq.shape != (rows * HEADS, 4)
-        or sk.shape != (physical_keys, 4)
+        or sk.shape != (physical_pages, PAGE, 4)
+        or sk.stride()[1:] != (4, 1)
+        or sk.stride(0) < PAGE * 4
         or any(t.dtype != torch.uint8 for t in (q, k, sq, sk))
         or weights.shape != (rows, HEADS)
         or weights.dtype != torch.float32
         or block_table.dtype != torch.int32
         or key_lengths.shape != (batch,)
         or key_lengths.dtype != torch.int32
-        or any(t.device != device or not t.is_contiguous() for t in (q, k, sq, sk, weights, block_table, key_lengths))
+        or k.device != device
+        or sk.device != device
+        or any(t.device != device or not t.is_contiguous() for t in (q, sq, weights, block_table, key_lengths))
     ):
         raise ValueError("invalid uniform six-query inputs for external QLI graph decode")
 
+    paged_keys = not (k.is_contiguous() and sk.is_contiguous())
+    key_stride, scale_stride = (k.stride(0), sk.stride(0)) if paged_keys else (0, 0)
+    k, sk = _key_storage(k, DIM), _key_storage(sk, 4)
     stream = torch.npu.current_stream(device)
-    cache_key = (stream, batch, pages, physical_keys)
+    cache_key = (stream, batch, pages, physical_pages, key_stride, scale_stride)
     kernels = _EXTERNAL_CACHE.get(cache_key)
     warming = kernels is None
     if kernels is None and torch.npu.is_current_stream_capturing():
@@ -159,7 +179,9 @@ def run_graph_decode(q, k, sq, sk, weights, block_table, key_lengths):
     else:
         causal_offsets, block_offsets = kernels.causal_offsets, kernels.block_offsets
     visible = (key_lengths[:, None] - causal_offsets).clamp_min_(0).view(rows)
-    score_views = _views(dict(q=q, k=k, sq=sq, sk=sk, w=weights, table=block_table, scores=scores), key_lengths)
+    score_views = _views(
+        dict(q=q, k=k, sq=sq, sk=sk, w=weights, table=block_table, scores=scores), key_lengths, paged_keys=paged_keys
+    )
     topk_views = (
         _view(scores).mark_layout_dynamic(),
         *(_view(t) for t in (visible, block_offsets, partial, candidates, indices, values)),
@@ -174,6 +196,8 @@ def run_graph_decode(q, k, sq, sk, weights, block_table, key_lengths):
             DIM,
             GRAPH_DECODE_QUERY_LEN,
             batch,
+            key_stride,
+            scale_stride,
             options=OPTION,
         )
         topk = compile_with_cache_lock(
@@ -271,6 +295,8 @@ def bind_chunk(inp, chunk, visible, output, scores, context, *, mixed):
         elif context == 131072 and 3 <= batch <= 10:
             topk_extra = (65536,)
 
+    if score == "score_decode":
+        shape = (*shape, 0, 0)
     score_launch = _bind(_kernel(score, "qli_scores"), _views(payload, lengths), shape, AIC)
     aiv = 48 if rows < 48 else 64
     candidate_shape = (rows, MAX_SHARE * (3 * TOPK + 8)) if aiv >= 2 * rows else (1, 8)
