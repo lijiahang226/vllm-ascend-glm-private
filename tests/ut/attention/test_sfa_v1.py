@@ -1738,7 +1738,7 @@ class TestAscendSFAImpl(TestBase):
         method.use_mxfp8 = True
         method.mxfp8_method = AscendW8A8MXFP8DynamicLinearMethod.__new__(AscendW8A8MXFP8DynamicLinearMethod)
         self.impl.q_proj.quant_method = SimpleNamespace(quant_method=None)
-        with patch.object(self.impl, "_try_enable_type", AscendSFAImpl._try_enable_type.__get__(self.impl)):
+        with patch.object(self.impl, "_try_enable_prolog_v3", AscendSFAImpl._try_enable_prolog_v3.__get__(self.impl)):
             self.assertEqual(self.impl._resolve_preprocess_type(torch.bfloat16), PreprocessType.NATIVE)
 
     def test_resolve_path_non_pd_unquantized_stays_native(self):
