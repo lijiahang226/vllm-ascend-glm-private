@@ -5,9 +5,10 @@ from functools import lru_cache
 
 import torch
 import torch_npu
+from vllm.config.compilation import CUDAGraphMode
+from vllm.forward_context import get_forward_context
 from vllm.logger import logger
 
-from vllm_ascend.attention.glm54_sparse_decode import _is_eager_npu
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ
 
@@ -17,20 +18,42 @@ _PACKED_BYTES = 656
 _MX_GROUP = 32
 
 
+def _is_npu(tensor):
+    return tensor.device.type == "npu"
+
+
+def _is_eager_npu(tensor):
+    return (
+        _is_npu(tensor)
+        and get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.NONE
+        and not torch.npu.is_current_stream_capturing()
+    )
+
+
 @lru_cache(maxsize=1)
 def _load_kernel():
     try:
-        from vllm_ascend.ops.cutlass.mla_prolog import run
+        from vllm_ascend.ops.cutlass.mla_prolog import PreparedMlaPrologWeights, run
     except (ImportError, AttributeError):
         return None
-    return run
+    return run, PreparedMlaPrologWeights
 
 
-def try_glm54_mla_prolog(config, token_x, sin, cos, cache_index, cache, common, scales):
-    """Return Query and QueryNorm for eligible eager calls, otherwise use CANN."""
+def try_glm54_mla_prolog(config, token_x, sin, cos, cache_index, cache, common, scales, *, enabled=False, owner=None):
+    """Return Query and QueryNorm for supported GLM MLA calls.
+
+    The explicit fusion option also enables GLM-5.3, larger PCP prefill
+    batches and graph capture after eager initialization of fixed weights.
+    """
+    model_type = getattr(config.model_config.hf_text_config, "model_type", None)
+    if getattr(owner, "rl_weight_update_enabled", False):
+        # Captured graphs retain the converted scales; online updates need CANN.
+        return None
+    prepared = getattr(owner, "_catlass_mla_prolog_prepared", None)
+    graph_ready = enabled and prepared is not None and _is_npu(token_x)
     if (
-        not _is_eager_npu(token_x)
-        or getattr(config.model_config.hf_text_config, "model_type", None) != "glm_loop_text"
+        not (_is_eager_npu(token_x) or graph_ready)
+        or not (model_type == "glm_loop_text" or enabled and model_type == "glm_moe_dsa")
         or not is_950()
         or token_x.ndim != 2
         or token_x.dtype != torch.float8_e4m3fn
@@ -53,7 +76,7 @@ def try_glm54_mla_prolog(config, token_x, sin, cos, cache_index, cache, common, 
         and heads in (12, 96)
         or ((hidden, rank, head_dim) == (6144, 2048, 192) and heads in (8, 64))
     )
-    if kv_dim != _KV_DIM or not 1 <= rows <= 512 or not valid_geometry:
+    if kv_dim != _KV_DIM or not 1 <= rows <= (2048 if enabled else 512) or not valid_geometry:
         return None
     if (
         sin is None
@@ -102,9 +125,25 @@ def try_glm54_mla_prolog(config, token_x, sin, cos, cache_index, cache, common, 
         )
     ):
         return None
-    run = _load_kernel()
-    if run is None:
+    backend = _load_kernel()
+    if backend is None:
         return None
+    run, prepare = backend
+    if owner is not None and prepared is None:
+        prepared = prepare(
+            weights[0],
+            weights[2],
+            weight_uk,
+            weights[1],
+            gamma_q,
+            gamma_kv,
+            weight_scales[0],
+            weight_scales[2],
+            weight_scales[1],
+            common["rmsnorm_epsilon_cq"],
+            common["rmsnorm_epsilon_ckv"],
+        )
+        owner._catlass_mla_prolog_prepared = prepared
     q_nope, q_rope, q_norm, q_scale = run(
         token_x,
         weights[0],
@@ -123,6 +162,7 @@ def try_glm54_mla_prolog(config, token_x, sin, cos, cache_index, cache, common, 
         weight_scales[1],
         common["rmsnorm_epsilon_cq"],
         common["rmsnorm_epsilon_ckv"],
+        prepared=prepared,
     )
-    logger.info_once("CATLASS MLA Prolog executed for GLM-5.4 (tokens=%d, heads=%d)", rows, heads)
+    logger.info_once("CATLASS MLA Prolog executed for GLM (tokens=%d, heads=%d)", rows, heads)
     return q_nope, q_rope, q_norm, q_scale

@@ -14,12 +14,13 @@ def route(monkeypatch):
     eager = Mock(return_value=True)
     outputs = tuple(object() for _ in range(4))
     kernel = Mock(return_value=outputs)
-    loader = Mock(return_value=kernel)
+    prepare = Mock(return_value=object())
+    loader = Mock(return_value=(kernel, prepare))
     monkeypatch.setattr(prolog, "_is_eager_npu", eager)
     monkeypatch.setattr(prolog, "_load_kernel", loader)
     monkeypatch.setattr(prolog, "is_950", lambda: True)
     monkeypatch.setattr(prolog.torch_npu, "get_npu_format", lambda _: prolog.ACL_FORMAT_FRACTAL_NZ)
-    return SimpleNamespace(eager=eager, loader=loader, kernel=kernel, outputs=outputs)
+    return SimpleNamespace(eager=eager, loader=loader, kernel=kernel, outputs=outputs, prepare=prepare)
 
 
 def _inputs(rows, heads):
@@ -90,3 +91,47 @@ def test_unsupported_inputs_fall_back(route, reason):
 
     assert prolog.try_glm54_mla_prolog(**inputs) is None
     route.kernel.assert_not_called()
+
+
+@pytest.mark.parametrize("rows", [6, 512, 2048])
+def test_glm53_explicit_catlass_route(route, rows):
+    inputs = _inputs(rows, 64)
+    inputs["config"].model_config.hf_text_config.model_type = "glm_moe_dsa"
+    assert prolog.try_glm54_mla_prolog(**inputs) is None
+    assert prolog.try_glm54_mla_prolog(**inputs, enabled=True) == route.outputs
+
+
+def test_large_prefill_requires_explicit_opt_in(route):
+    inputs = _inputs(2048, 64)
+    assert prolog.try_glm54_mla_prolog(**inputs) is None
+    assert prolog.try_glm54_mla_prolog(**inputs, enabled=True) == route.outputs
+    assert prolog.try_glm54_mla_prolog(**_inputs(2049, 64), enabled=True) is None
+
+
+def test_fixed_weights_are_prepared_once_per_owner(route):
+    inputs = _inputs(6, 64)
+    owner = SimpleNamespace()
+    for _ in range(2):
+        assert prolog.try_glm54_mla_prolog(**inputs, enabled=True, owner=owner) == route.outputs
+    route.prepare.assert_called_once()
+    assert route.kernel.call_args.kwargs["prepared"] is route.prepare.return_value
+
+
+def test_online_weight_updates_do_not_reuse_fixed_scales(route):
+    owner = SimpleNamespace(rl_weight_update_enabled=True)
+    assert prolog.try_glm54_mla_prolog(**_inputs(6, 64), enabled=True, owner=owner) is None
+    route.kernel.assert_not_called()
+
+
+def test_graph_requires_eager_prepared_weights(route, monkeypatch):
+    inputs = _inputs(6, 64)
+    owner = SimpleNamespace()
+    route.eager.return_value = False
+    monkeypatch.setattr(prolog, "_is_npu", lambda _: True)
+    assert prolog.try_glm54_mla_prolog(**inputs, enabled=True, owner=owner) is None
+    route.eager.return_value = True
+    assert prolog.try_glm54_mla_prolog(**inputs, enabled=True, owner=owner) == route.outputs
+    route.eager.return_value = False
+    assert prolog.try_glm54_mla_prolog(**inputs, enabled=True, owner=owner) == route.outputs
+    assert prolog.try_glm54_mla_prolog(**inputs, enabled=False, owner=owner) is None
+    route.prepare.assert_called_once()

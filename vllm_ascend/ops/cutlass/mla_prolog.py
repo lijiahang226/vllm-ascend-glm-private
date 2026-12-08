@@ -1014,7 +1014,7 @@ def _lane64(tensor, chunk):
 
 
 def _fp8_piece(base, chunk):
-    """A 64-byte piece that owns its own (1, 64) view. Subtiles of a wide FP8 tile store NaNs."""
+    """A 64-byte piece with its own (1, 64) view; slicing a wide FP8 tile stores NaNs."""
     return tla.make_tensor(
         base + chunk * 64,
         tla.make_layout(tla.make_shape(1, 64), tla.make_stride(64, 1)),
@@ -2138,6 +2138,69 @@ def _scalars(device, stream, eps_cq, eps_ckv, low_rank):
     return torch.tensor([eps_cq, eps_ckv, 1.0, 1.0, 1.0 / low_rank, 1.0 / _KV], dtype=torch.float32, device=device)
 
 
+class PreparedMlaPrologWeights:
+    """Layer-owned immutable bindings, rebuilt after each weight load.
+
+    Keep converted scales alive and order their initialization before use on
+    another stream. Workspaces and outputs remain private to each invocation.
+    """
+
+    def __init__(
+        self,
+        weight_dq,
+        weight_uq_qr,
+        weight_uk,
+        weight_dkv_kr,
+        gamma_cq,
+        gamma_ckv,
+        scale_w_dq,
+        scale_w_uq_qr,
+        scale_w_dkv_kr,
+        eps_cq,
+        eps_ckv,
+    ):
+        hidden, low_rank = weight_dq.shape
+        heads, head_dim, kv_dim = weight_uk.shape
+        self.sources = (
+            weight_dq,
+            weight_uq_qr,
+            weight_uk,
+            weight_dkv_kr,
+            gamma_cq,
+            gamma_ckv,
+            scale_w_dq,
+            scale_w_uq_qr,
+            scale_w_dkv_kr,
+        )
+        self.scales = tuple(_prepare_scale_b(s) for s in (scale_w_dq, scale_w_dkv_kr, scale_w_uq_qr))
+        self.scalars = _scalars(weight_dq.device, torch.npu.current_stream(weight_dq.device), eps_cq, eps_ckv, low_rank)
+        self.weights = (
+            _weight_binding(weight_dq, hidden, low_rank),
+            _weight_binding(weight_dkv_kr, hidden, _KV + _KR),
+            _weight_binding(weight_uq_qr, low_rank, heads * (head_dim + _KR)),
+            _static(weight_uk.reshape(heads * head_dim, kv_dim)),
+        )
+        self.scale_bindings = tuple(_bind_scale_inplace(s) for s in self.scales)
+        self.gamma_bindings = (_static(gamma_cq), _static(gamma_ckv))
+        self.scalar_binding = _static(self.scalars)
+        self.ready = torch.npu.Event()
+        self.ready.record(torch.npu.current_stream(weight_dq.device))
+        self.streams = {torch.npu.current_stream(weight_dq.device)}
+        self.lock = Lock()
+
+    def wait_ready(self, device):
+        stream = torch.npu.current_stream(device)
+        with self.lock:
+            if stream not in self.streams:
+                # A completed initialization needs no graph-external wait.
+                # Graph capture is entered only after eager warmup completes.
+                if not self.ready.query():
+                    if torch.npu.is_current_stream_capturing():
+                        raise RuntimeError("Complete MLA weight initialization before graph capture")
+                    self.ready.wait(stream)
+                self.streams.add(stream)
+
+
 def run(
     token_x,
     weight_dq,
@@ -2156,6 +2219,8 @@ def run(
     scale_w_dkv_kr,
     eps_cq,
     eps_ckv,
+    *,
+    prepared=None,
 ):
     """Write packed KV in place and return split Query and MXFP8 QueryNorm."""
     device = token_x.device
@@ -2191,26 +2256,32 @@ def run(
     norm_scale = torch.empty((tokens, low_rank // 32), dtype=torch.float8_e8m0fnu, device=device)
     query = torch.empty((tokens, heads, kv_dim), dtype=torch.bfloat16, device=device)
     query_rope = torch.empty((tokens, heads, _KR), dtype=torch.bfloat16, device=device)
-    weight_flat = weight_uk.reshape(heads * head_dim, kv_dim)
-    scalars = _scalars(device, torch.npu.current_stream(device), eps_cq, eps_ckv, low_rank)
+    if prepared is None:
+        prepared = PreparedMlaPrologWeights(
+            weight_dq,
+            weight_uq_qr,
+            weight_uk,
+            weight_dkv_kr,
+            gamma_cq,
+            gamma_ckv,
+            scale_w_dq,
+            scale_w_uq_qr,
+            scale_w_dkv_kr,
+            eps_cq,
+            eps_ckv,
+        )
+    prepared.wait_ready(device)
     index32 = cache_index.to(torch.int32).contiguous()
     cache_bytes = kv_cache.view(torch.uint8).view(-1, _CACHE)
     bound = (
         _static_fp8(token_x),
-        _weight_binding(weight_dq, hidden, low_rank),
-        _weight_binding(weight_dkv_kr, hidden, _KV + _KR),
-        _weight_binding(weight_uq_qr, low_rank, heads * (head_dim + _KR)),
-        _static(weight_flat),
-        *(
-            _bind_scale_inplace(bits)
-            for bits in (
-                _prepare_scale_a(scale_x),
-                _prepare_scale_b(scale_w_dq),
-                _prepare_scale_b(scale_w_dkv_kr),
-                _prepare_scale_b(scale_w_uq_qr),
-            )
-        ),
-        *map(_static, (gamma_cq, gamma_ckv, rope_sin, rope_cos, index32, scalars, mm1, mm2, mm3)),
+        *prepared.weights,
+        _bind_scale_inplace(_prepare_scale_a(scale_x)),
+        *prepared.scale_bindings,
+        *prepared.gamma_bindings,
+        *map(_static, (rope_sin, rope_cos, index32)),
+        prepared.scalar_binding,
+        *map(_static, (mm1, mm2, mm3)),
         _static(query.view(tokens, -1)),
         _static(query_rope.view(tokens, -1)),
         _static_fp8(query_norm),
