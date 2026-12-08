@@ -1,4 +1,43 @@
-# TileLang sparse decode operators
+# TileLang operator layout
+
+TileLang operator implementations live under `vllm_ascend/ops/tilelang/`, with
+their operator documents in `docs/`.
+
+This inventory covers every non-`__init__.py` Python module under this package,
+including launch wrappers, utilities, and TileLang kernel definitions.
+
+Warmup uses the shared upstream JIT registry. The generic
+`ascend_jit_warmup.py` stays at the package root.
+
+## Adding or moving an operator
+
+Paths below are relative to `vllm_ascend/ops/tilelang/`.
+
+| Operator ownership | Implementation | Operator document |
+| --- | --- | --- |
+| Model-layer, attention, runner, or utility operator | `<operator>.py` or `<functional-dir>/<operator>.py` | `docs/<operator>.md` |
+
+Use functional subdirectories when grouping related operators. Use the
+[operator documentation template](docs/tilelang_description_specification.md)
+for the operator document. When adding or moving a module, update this
+inventory, production imports, warmup registrations, tests and mock targets,
+and documentation examples and links together.
+
+## Shared infrastructure
+
+| Module | Purpose |
+| --- | --- |
+| [ascend_jit_warmup.py](ascend_jit_warmup.py) | Ascend `VllmTileLangJitKernel` adapter with NPU device ownership and ACL Graph capture checks. |
+
+## Operators
+
+| Module | Production callers | Documentation |
+| --- | --- | --- |
+| [QSFA](qsfa/) | GLM-5.4 sparse attention | [QSFA usage](#quantized-sparse-flash-attention-qsfa) |
+| [QLI](qli/) | GLM-5.4 sparse indexer | [QLI usage](#quantized-lightning-indexer-qli) |
+| [Two-bank MLA](two_bank_mla.py) | GLM-5.4 Loop attention | [Configuration](../../../docs/source/user_guide/configuration/additional_config.md) |
+
+## GLM-5.4 sparse decode operators
 
 These optional Python entry points target a single Ascend 950DT with the Ascend build of TileLang 0.1.15 and CANN 9.3.
 Construct one instance per execution stream on the current NPU. Both operators reuse their output buffers.
