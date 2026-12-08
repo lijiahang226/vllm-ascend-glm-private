@@ -209,8 +209,6 @@ def _validate_glm54_transfer(vllm_config, transfer):
     cache_dtype = vllm_config.cache_config.cache_dtype
     if cache_dtype not in ("auto", "bfloat16", "fp8", "int8"):
         raise ValueError("GLM-5.4 PD supports BF16, FP8 and INT8 KV cache")
-    if cache_dtype == "int8" and connector == "MooncakeConnectorV2" and extra.get("use_layerwise", False):
-        raise ValueError("GLM-5.4 PD INT8 KV cache requires Mooncake pull mode")
     if bool(getattr(transfer, "is_kv_producer", False)) == bool(getattr(transfer, "is_kv_consumer", False)):
         raise ValueError("GLM-5.4 PD requires exactly one KV transfer role")
 

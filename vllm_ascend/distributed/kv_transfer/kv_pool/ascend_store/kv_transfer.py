@@ -192,7 +192,9 @@ class KVTransferThread(threading.Thread):
         with self.done_task_lock:
             self.finished_requests.add(req_id)
 
-    def _batch_copy(self, gvas: np.ndarray, addrs: np.ndarray, sizes: np.ndarray, direction: int) -> int:
+    def _batch_copy(
+        self, gvas: np.ndarray, addrs: np.ndarray, sizes: np.ndarray, direction: int, *, copy_flag: int = 0
+    ) -> int:
         if len(gvas) == 0:
             return 0
 
@@ -203,7 +205,9 @@ class KVTransferThread(threading.Thread):
             logger.debug("[KVPOOL] batch_copy %s gvas=%d total_bytes=%d", dir_name, len(gvas), sizes.sum())
             logger.debug("[KVPOOL] batch_copy %s gvas=%s sizes=%s", dir_name, gva_list, size_list)
         assert self.m_store.store is not None
-        res = self.m_store.store.batch_copy(gva_list, addrs.tolist(), size_list, direction)
+        res = self.m_store.store.batch_copy(
+            gva_list, addrs.tolist(), size_list, direction, **({"flag": copy_flag} if copy_flag else {})
+        )
         if res != 0:
             logger.error("[KVPOOL] batch_copy %s FAILED res=%d", dir_name, res)
         return res
