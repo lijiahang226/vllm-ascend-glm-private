@@ -280,6 +280,25 @@ def test_sfa_indexer_native_dcp_decode_boundary(mock_cos_sin, mock_get_ascend_co
     assert metadata.num_decode_tokens == metadata.num_actual_tokens == 2
 
 
+def test_qli_graph_capture_uses_logical_1m_indexer_table_width(monkeypatch):
+    builder = _make_builder(num_speculative_tokens=5, max_model_len=1048576)
+    builder._use_catlass_qli_external_graph = True
+    table = torch.zeros((1, 8196), dtype=torch.int32)
+    metadata = SimpleNamespace(block_table=table, catlass_qli_external_graph=False)
+    monkeypatch.setattr(indexer_module.AttentionMetadataBuilder, "build_for_cudagraph_capture", lambda *args: metadata)
+    common = SimpleNamespace(
+        num_reqs=1,
+        causal=True,
+        num_input_tokens=6,
+        num_actual_tokens=6,
+        query_start_loc_cpu=torch.tensor([0, 6], dtype=torch.int32),
+    )
+    captured = builder.build_for_cudagraph_capture(common)
+    assert captured.catlass_qli_external_graph
+    assert captured.block_table.shape == (1, 8192)
+    assert captured.block_table.data_ptr() == table.data_ptr()
+
+
 @pytest.mark.parametrize("pcp_size,dcp_size,expected_decode_tokens", [(2, 1, 1), (2, 2, 1), (1, 8, 1)])
 @patch("vllm_ascend.attention.indexer.get_ascend_config")
 @patch("vllm_ascend.attention.indexer.get_cos_and_sin_mla")

@@ -376,8 +376,6 @@ def _prepare_external_backend(
     keys = tuple(int(x) for x in key_lengths)
     if len(queries) != len(keys) or not queries:
         raise ValueError("external backend requires equal nonempty query/key lengths")
-    if max(keys) <= 16384:
-        raise ValueError("external backend does not support S2=16K")
     rows = sum(queries)
     if rows > int(q.shape[0]):
         raise ValueError("external query lengths exceed Q capacity")
@@ -499,9 +497,9 @@ def quant_lightning_indexer_v2_external(
             raise ValueError("external QLI graph decode requires six query tokens per request")
         indices, values = run_graph_decode(
             q.view(torch.uint8).reshape(rows * 32, 128),
-            k.view(torch.uint8).reshape(-1, 128),
+            k.view(torch.uint8).squeeze(2),
             descale_q.view(torch.uint8).reshape(rows * 32, 4),
-            descale_k.view(torch.uint8).reshape(-1, 4),
+            descale_k.view(torch.uint8).flatten(2),
             w,
             block_table,
             key_lengths,

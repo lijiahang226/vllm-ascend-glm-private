@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import sys
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock
 
 import numpy as np
@@ -13,6 +13,24 @@ from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.glm54_sparse_decode import is_unpadded_pcp_decode
 from vllm_ascend.attention.indexer import AscendSFAIndexerMetadataBuilder
 from vllm_ascend.attention.sfa_v1 import AscendSFAMetadataBuilder
+
+
+@pytest.mark.parametrize(
+    ("loaded_version", "supported"),
+    [("2.2.1", False), ("2.3.0rc1", False), ("2.3.0", True), ("2.3.1.dev20261201", True), ("2.10.0", True)],
+)
+def test_catlass_csa_minimum_dsl_version(monkeypatch, loaded_version, supported):
+    catlass = ModuleType("catlass")
+    catlass.__version__ = loaded_version
+    catlass.tla = ModuleType("catlass.tla")
+    monkeypatch.setitem(sys.modules, "catlass", catlass)
+    monkeypatch.setitem(sys.modules, "catlass.tla", catlass.tla)
+    check_version = csa._has_catlass_csa.__wrapped__
+    if supported:
+        assert check_version()
+    else:
+        with pytest.raises(RuntimeError, match=r"requires DSL >= 2\.3\.0"):
+            check_version()
 
 
 @pytest.mark.parametrize(

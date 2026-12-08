@@ -13,6 +13,7 @@ import torch_npu  # noqa: F401
 
 from vllm_ascend.ops.cutlass.compiler import compile_with_cache_lock
 
+from ..pa128 import host_variant
 from .kernels.topk_radix import MAX_SHARE, N_BINS
 
 HEADS = 32
@@ -20,17 +21,22 @@ DIM = 128
 PAGE = 128
 TOPK = 2048
 AIC = 32
-CONTEXTS = (131072, 262144, 900000)
+CONTEXTS = (131072, 262144, 1_048_576)
 OPTION = "--npu-arch 3510"
 
 
 GRAPH_DECODE_QUERY_LEN = 6
 GRAPH_DECODE_MAX_BATCH = 100
 GRAPH_DECODE_MAX_PAGES = (max(CONTEXTS) + PAGE - 1) // PAGE
+# The 950DT six-query graph favors the fused path up to 52 KV pages,
+# including the cost of launching the inactive stages during replay.
+GRAPH_DECODE_SHORT_KV_MAX = 52 * PAGE
+_FUSED_QUERY_TILE = 2
 
 
 @dataclass(frozen=True)
 class GraphDecodeKernels:
+    fused: Callable
     score: Callable
     topk: Callable
     causal_offsets: torch.Tensor
@@ -78,7 +84,7 @@ def _view(tensor):
     return tla.from_dlpack(tensor, layout_tag=tla.arch.RowMajor)
 
 
-def _views(inp, lengths):
+def _views(inp, lengths, *, paged_keys=False):
     rows = inp["w"].size(0)
     physical_keys = inp["k"].size(0)
     dtype = {64: tla.Float4E2M1, 128: tla.Float8E4M3FN}[inp["q"].size(1)]
@@ -88,9 +94,13 @@ def _views(inp, lengths):
 
     return (
         packed("q", tla.arch.RowMajor, (rows * HEADS, DIM), dtype),
-        packed("k", tla.arch.ColumnMajor, (DIM, physical_keys), dtype),
+        packed("k", tla.arch.RowMajor, inp["k"].shape, dtype)
+        if paged_keys
+        else packed("k", tla.arch.ColumnMajor, (DIM, physical_keys), dtype),
         packed("sq", tla.arch.RowMajorMxScaleA, (rows * HEADS, 4), tla.Float8E8M0),
-        packed("sk", tla.arch.ColMajorMxScaleB, (4, physical_keys), tla.Float8E8M0),
+        packed("sk", tla.arch.RowMajor, inp["sk"].shape, tla.Float8E8M0)
+        if paged_keys
+        else packed("sk", tla.arch.ColMajorMxScaleB, (4, physical_keys), tla.Float8E8M0),
         _view(inp["w"]).mark_layout_dynamic(),
         _view(inp["table"]).mark_layout_dynamic(),
         _view(lengths),
@@ -107,34 +117,50 @@ def _bind(kernel, views, config, blocks, extra=()):
     return launch
 
 
+def _key_storage(tensor, width):
+    if tensor.is_contiguous():
+        return tensor.view(-1, width)
+    # Keep the page gaps in the device address range without packing or copying.
+    length = (tensor.size(0) - 1) * tensor.stride(0) + PAGE * width
+    return tensor.as_strided((length,), (1,))
+
+
 def run_graph_decode(q, k, sq, sk, weights, block_table, key_lengths):
     """Run the external kernels for a uniform six-query decode graph."""
     batch, pages = block_table.shape
     rows = batch * GRAPH_DECODE_QUERY_LEN
     max_k = pages * PAGE
     device = q.device
-    physical_keys = k.shape[0]
+    physical_pages = k.shape[0]
     if (
         not 1 <= batch <= GRAPH_DECODE_MAX_BATCH
         or not 1 <= pages <= GRAPH_DECODE_MAX_PAGES
         or q.shape != (rows * HEADS, DIM)
-        or k.shape != (physical_keys, DIM)
-        or not physical_keys
-        or physical_keys % PAGE
+        or k.shape != (physical_pages, PAGE, DIM)
+        or not physical_pages
+        or k.stride()[1:] != (DIM, 1)
+        or k.stride(0) < PAGE * DIM
         or sq.shape != (rows * HEADS, 4)
-        or sk.shape != (physical_keys, 4)
+        or sk.shape != (physical_pages, PAGE, 4)
+        or sk.stride()[1:] != (4, 1)
+        or sk.stride(0) < PAGE * 4
         or any(t.dtype != torch.uint8 for t in (q, k, sq, sk))
         or weights.shape != (rows, HEADS)
         or weights.dtype != torch.float32
         or block_table.dtype != torch.int32
         or key_lengths.shape != (batch,)
         or key_lengths.dtype != torch.int32
-        or any(t.device != device or not t.is_contiguous() for t in (q, k, sq, sk, weights, block_table, key_lengths))
+        or k.device != device
+        or sk.device != device
+        or any(t.device != device or not t.is_contiguous() for t in (q, sq, weights, block_table, key_lengths))
     ):
         raise ValueError("invalid uniform six-query inputs for external QLI graph decode")
 
+    paged_keys = not (k.is_contiguous() and sk.is_contiguous())
+    key_stride, scale_stride = (k.stride(0), sk.stride(0)) if paged_keys else (0, 0)
+    k, sk = _key_storage(k, DIM), _key_storage(sk, 4)
     stream = torch.npu.current_stream(device)
-    cache_key = (stream, batch, pages, physical_keys)
+    cache_key = (stream, batch, pages, physical_pages, key_stride, scale_stride)
     kernels = _EXTERNAL_CACHE.get(cache_key)
     warming = kernels is None
     if kernels is None and torch.npu.is_current_stream_capturing():
@@ -159,14 +185,36 @@ def run_graph_decode(q, k, sq, sk, weights, block_table, key_lengths):
     else:
         causal_offsets, block_offsets = kernels.causal_offsets, kernels.block_offsets
     visible = (key_lengths[:, None] - causal_offsets).clamp_min_(0).view(rows)
-    score_views = _views(dict(q=q, k=k, sq=sq, sk=sk, w=weights, table=block_table, scores=scores), key_lengths)
+    score_views = _views(
+        dict(q=q, k=k, sq=sq, sk=sk, w=weights, table=block_table, scores=scores), key_lengths, paged_keys=paged_keys
+    )
     topk_views = (
         _view(scores).mark_layout_dynamic(),
         *(_view(t) for t in (visible, block_offsets, partial, candidates, indices, values)),
     )
+    fused_views = (*score_views, *topk_views[-2:])
     if kernels is None:
+        from ..pa128.score_decode import qli_scores
+        from ..pa128.topk_radix import FILTER_MIN_KEYS, qli_topk
+
+        fused = compile_with_cache_lock(
+            _kernel("score_decode_b1", "qli_scores"),
+            *fused_views,
+            PAGE,
+            GRAPH_DECODE_QUERY_LEN,
+            HEADS,
+            DIM,
+            _FUSED_QUERY_TILE,
+            batch,
+            max_k,
+            TOPK,
+            GRAPH_DECODE_SHORT_KV_MAX,
+            key_stride,
+            scale_stride,
+            options=OPTION,
+        )
         score = compile_with_cache_lock(
-            _kernel("score_decode", "qli_scores"),
+            qli_scores,
             *score_views,
             PAGE,
             GRAPH_DECODE_QUERY_LEN,
@@ -174,19 +222,28 @@ def run_graph_decode(q, k, sq, sk, weights, block_table, key_lengths):
             DIM,
             GRAPH_DECODE_QUERY_LEN,
             batch,
+            GRAPH_DECODE_SHORT_KV_MAX,
+            key_stride,
+            scale_stride,
             options=OPTION,
         )
         topk = compile_with_cache_lock(
-            _kernel("topk_radix", "qli_topk"),
+            qli_topk,
             *topk_views,
             rows,
             max_k,
             TOPK,
+            FILTER_MIN_KEYS,
+            True,
+            False,
+            GRAPH_DECODE_QUERY_LEN,
+            GRAPH_DECODE_SHORT_KV_MAX,
             options=OPTION,
         )
         score_blocks = int(torch.npu.get_device_properties(device).cube_core_num)
-        kernels = GraphDecodeKernels(score, topk, causal_offsets, block_offsets, score_blocks)
+        kernels = GraphDecodeKernels(fused, score, topk, causal_offsets, block_offsets, score_blocks)
 
+    kernels.fused(*fused_views, block_num=min(kernels.score_blocks, rows // _FUSED_QUERY_TILE))
     kernels.score(*score_views, block_num=kernels.score_blocks)
     kernels.topk(*topk_views, block_num=aiv)
     if warming:
@@ -242,7 +299,8 @@ def bind_chunk(inp, chunk, visible, output, scores, context, *, mixed):
     uneven = AIC % batch != 0 if batch < AIC else batch % AIC != 0
     tile = 6 if s1 == 6 else 8
     shape = (PAGE, s1, HEADS, DIM, tile, batch)
-    prefetch = context == 900000 and batch >= 2 and s1 == 6
+    long_context = context != 131072
+    prefetch = long_context and batch >= 2 and s1 == 6
     plan = s1 == 6 and len(set(chunk.key_lengths)) > 1
     partial = torch.empty((AIC, 2 * MAX_SHARE * N_BINS), dtype=torch.int32, device=device)
     lengths = (
@@ -261,16 +319,18 @@ def bind_chunk(inp, chunk, visible, output, scores, context, *, mixed):
     topk_extra = ()
     if s1 == 2048:
         score = "score_prefill_128k_mixed" if context == 131072 else "score_prefill"
-        topk = {131072: "topk_radix", 900000: "topk_prefill_900k"}[context]
+        topk = "topk_prefill_long_context" if long_context else "topk_radix"
     else:
         score = "score_decode_prefetch" if prefetch else "score_decode"
         score += "_ragged" if plan else "_balanced" if uneven else ""
         topk = "topk_radix"
-        if context == 900000 and batch >= 5:
-            topk = "topk_decode_900k"
+        if long_context and batch >= 5:
+            topk = "topk_decode_long_context"
         elif context == 131072 and 3 <= batch <= 10:
             topk_extra = (65536,)
 
+    if score == "score_decode":
+        shape = (*shape, 0, 0)
     score_launch = _bind(_kernel(score, "qli_scores"), _views(payload, lengths), shape, AIC)
     aiv = 48 if rows < 48 else 64
     candidate_shape = (rows, MAX_SHARE * (3 * TOPK + 8)) if aiv >= 2 * rows else (1, 8)
@@ -292,16 +352,21 @@ def prepare(q, k, sq, sk, weights, block_table, *, query_lengths, key_lengths):
     BF16 scores in two reusable [total_query_tokens, 2048] output tensors.
     """
     queries, keys = tuple(query_lengths), tuple(key_lengths)
+    width = q.size(1) if q.ndim == 2 else 0
+    if width == DIM and host_variant(queries, keys) is not None:
+        from ..pa128.operator import prepare as prepare_pa128
+
+        return prepare_pa128(q, k, sq, sk, weights, block_table, query_lengths=queries, key_lengths=keys)
+
     batch = len(queries)
     context = max(keys, default=0)
     if len(keys) != batch or not 1 <= batch <= 100 or context not in CONTEXTS:
-        raise ValueError("expected B=1..100 and maximum S2=131072, 262144 or 900000")
+        raise ValueError(f"expected B=1..100 and maximum S2 in {CONTEXTS}")
     if any(n not in (6, 2048) for n in queries) or queries.count(2048) > 1:
         raise ValueError("expected 6-token decode and at most one 2,048-token prefill")
     if any(k_len < q_len for q_len, k_len in zip(queries, keys)):
         raise ValueError("each KV length must cover its query length")
     cu = tuple(accumulate(queries, initial=0))
-    width = q.size(1) if q.ndim == 2 else 0
     pages = (context + PAGE - 1) // PAGE
     rows = cu[-1]
     physical_keys = k.size(0) if k.ndim == 2 else 0
@@ -344,6 +409,5 @@ def prepare(q, k, sq, sk, weights, block_table, *, query_lengths, key_lengths):
     )
     visible = visible_lengths(queries, keys).to(q.device)
     inp = dict(q=q, k=k, sq=sq, sk=sk, w=weights, table=block_table)
-    kernel_context = 900000 if context == 262144 else context
-    stages = [bind_chunk(inp, c, visible, outputs, scores, kernel_context, mixed=mixed) for c in chunks]
+    stages = [bind_chunk(inp, c, visible, outputs, scores, context, mixed=mixed) for c in chunks]
     return Prepared(stages, *outputs)

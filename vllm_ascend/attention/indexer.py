@@ -52,8 +52,8 @@ from vllm_ascend.attention.context_parallel.sfa_dcp_utils import (
 from vllm_ascend.attention.context_parallel.sharded_indexer import use_local_topk_output
 from vllm_ascend.attention.glm54_sparse_decode import (
     CATLASS_QLI_EXTERNAL_DECODE_QUERY_LEN,
-    CATLASS_QLI_EXTERNAL_KEY_LENGTHS,
     CATLASS_QLI_EXTERNAL_MAX_BATCH,
+    CATLASS_QLI_MAX_CONTEXT_TOKENS,
     PAGE_SIZE,
     TOPK,
     get_catlass_dcp_query_offsets,
@@ -1555,6 +1555,7 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
             and speculative_config is not None
             and not getattr(speculative_config, "enable_adaptive_verification", False)
         )
+        self._catlass_qli_graph_pages = round_up(vllm_config.model_config.max_model_len, PAGE_SIZE) // PAGE_SIZE
 
         self._is_pcp_decode_sharded = vllm_config.parallel_config.pcp_shard_decode_requests
         self._group_metadata_buffers: dict[
@@ -1985,7 +1986,7 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
         batch = common_attn_metadata.num_reqs
         starts = common_attn_metadata.query_start_loc_cpu[: batch + 1]
         span = CATLASS_QLI_EXTERNAL_DECODE_QUERY_LEN
-        pages = metadata.block_table.shape[1]
+        pages = min(metadata.block_table.shape[1], self._catlass_qli_graph_pages)
         if (
             self._use_catlass_qli_external_graph
             and common_attn_metadata.causal is True
@@ -1994,9 +1995,11 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
             and common_attn_metadata.num_actual_tokens == batch * span
             and starts.numel() == batch + 1
             and bool((starts.diff() == span).all())
-            and 0 < pages <= round_up(max(CATLASS_QLI_EXTERNAL_KEY_LENGTHS), PAGE_SIZE) // PAGE_SIZE
+            and 0 < pages * PAGE_SIZE <= CATLASS_QLI_MAX_CONTEXT_TOKENS
         ):
             metadata.catlass_qli_external_graph = True
+            # The Core manager can append columns beyond the model's logical limit.
+            metadata.block_table = metadata.block_table[:, :pages]
         metadata.catlass_qli_required = self._require_catlass_d_attention or self._use_catlass_dcp
         return metadata
 

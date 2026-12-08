@@ -122,6 +122,9 @@ def qli_scores(
     batch_count: tla.Constexpr[int],
     max_k: tla.Constexpr[int],
     fused_topk: tla.Constexpr[int],
+    short_kv_max: tla.Constexpr[int] = 0,
+    key_page_stride: tla.Constexpr[int] = 0,
+    scale_page_stride: tla.Constexpr[int] = 0,
 ) -> None:
     dtype_a = q.ptr.dtype
     dtype_b = k.ptr.dtype
@@ -131,6 +134,18 @@ def qli_scores(
     _pages = block_table.origin_shape[1]
     max_blocks = max_k
     sk_cols = (head_dim // MX_SCALE_GROUP_NUM + 1) // 2 * 2
+    if tla.const_expr(key_page_stride != 0):
+        k_page_layout = tla.make_layout(
+            tla.make_shape(head_dim, page_size),
+            tla.make_stride(1, head_dim),
+            layoutTag=tla.arch.ColumnMajor,
+        )
+        sk_page_layout = tla.make_layout(
+            tla.make_shape((2, sk_cols // 2), (1, page_size)),
+            tla.make_stride((1, 2), (1, sk_cols)),
+            origin_shape=tla.make_shape(sk_cols, page_size),
+            layoutTag=tla.arch.ColMajorMxScaleB,
+        )
 
     # --- On-chip buffers ---------------------------------------------------
     l1_q = tla.allocate(tile_m * head_dim, dtype_a, tla.AddressSpace.l1, 512)
@@ -222,6 +237,10 @@ def qli_scores(
     # from its own row after its score stores finish.
     page_groups = 1
     task_count = tiles_q * page_groups
+    if tla.const_expr(short_kv_max > 0 and batch_count == 1):
+        task_count = tla.Int32(task_count)
+        if key_lengths[0] > short_kv_max:
+            task_count = 0
 
     with tla.cube():
         _init_fix()
@@ -231,6 +250,9 @@ def qli_scores(
             local_tile = cube_qt % tiles_per_batch
             page_group = cube_task % page_groups
             visible = key_lengths[batch] + (local_tile + 1) * tile_rows - rows
+            if tla.const_expr(short_kv_max > 0 and batch_count > 1):
+                if key_lengths[batch] > short_kv_max:
+                    visible = 0
             if visible < 0:
                 visible = 0
             if visible > max_blocks:
@@ -273,16 +295,13 @@ def qli_scores(
                     l0_k = l0_ks[slot]
                     mutex_l0k = mutex_l0ks[slot]
                     physical_page = block_table[batch, cube_page]
-                    gm_k = tla.tile_view(
-                        k,
-                        tla.make_shape(head_dim, page_size),
-                        tla.make_coord(0, physical_page),
-                    )
-                    gm_sk = tla.tile_view(
-                        sk,
-                        tla.make_shape(sk_cols, page_size),
-                        tla.make_coord(0, physical_page),
-                    )
+                    if tla.const_expr(key_page_stride != 0):
+                        page = physical_page.to(tla.Int64)
+                        gm_k = tla.make_tensor(k.ptr + page * tla.Int64(key_page_stride), k_page_layout)
+                        gm_sk = tla.make_tensor(sk.ptr + page * tla.Int64(scale_page_stride), sk_page_layout)
+                    else:
+                        gm_k = tla.tile_view(k, tla.make_shape(head_dim, page_size), tla.make_coord(0, physical_page))
+                        gm_sk = tla.tile_view(sk, tla.make_shape(sk_cols, page_size), tla.make_coord(0, physical_page))
                     l1_k_t = tla.make_tensor_like(l1_k, gm_k, tla.arch.nZ)
                     l1_sk_t = tla.make_tensor_like(l1_sk, gm_sk, tla.arch.nNMxScale)
                     mutex_l1k.lock(pipe=tla.pipes.MTE2)
@@ -342,6 +361,11 @@ def qli_scores(
             local_tile = vector_qt % tiles_per_batch
             page_group = vector_task % page_groups
             visible = key_lengths[batch] + (local_tile + 1) * tile_rows - rows
+            select_row = True
+            if tla.const_expr(short_kv_max > 0 and batch_count > 1):
+                select_row = key_lengths[batch] <= short_kv_max
+                if not select_row:
+                    visible = 0
             if visible < 0:
                 visible = 0
             if visible > max_blocks:
@@ -451,5 +475,6 @@ def qli_scores(
             visible_row = visible - (tile_rows - 1 - sub)
             if visible_row < 0:
                 visible_row = 0
-            _select_row(scores, out_idx, out_val, aiv_row_start, visible_row, max_k, fused_topk)
+            if select_row:
+                _select_row(scores, out_idx, out_val, aiv_row_start, visible_row, max_k, fused_topk)
         tla.pipe_barrier(tla.pipes.ALL)
