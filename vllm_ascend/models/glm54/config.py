@@ -234,11 +234,15 @@ def validate_glm54_config(vllm_config):
     if not model.enforce_eager and vllm_config.compilation_config.cudagraph_mode not in (
         CUDAGraphMode.FULL_DECODE_ONLY,
         CUDAGraphMode.PIECEWISE,
+        CUDAGraphMode.FULL_AND_PIECEWISE,
     ):
-        raise ValueError("GLM-5.4 supports eager, FULL_DECODE_ONLY and PIECEWISE execution")
-    if not model.enforce_eager and vllm_config.compilation_config.cudagraph_mode == CUDAGraphMode.PIECEWISE:
+        raise ValueError("GLM-5.4 supports eager, FULL_DECODE_ONLY, PIECEWISE and FULL_AND_PIECEWISE execution")
+    if not model.enforce_eager and vllm_config.compilation_config.cudagraph_mode in (
+        CUDAGraphMode.PIECEWISE,
+        CUDAGraphMode.FULL_AND_PIECEWISE,
+    ):
         logger.warning_once(
-            "GLM-5.4 PIECEWISE prefill graphs are experimental: the loop layout, "
+            "GLM-5.4 piecewise prefill graphs are experimental: the loop layout, "
             "HiSparse indexer and PCP segments must be validated on target hardware."
         )
     quant = vllm_config.quant_config
