@@ -6,6 +6,7 @@ from importlib.metadata import PackageNotFoundError, version
 from typing import TYPE_CHECKING
 
 import torch
+from packaging.version import InvalidVersion, Version
 
 from vllm_ascend.attention.glm54_sparse_decode import (
     CATLASS_QSFA_HEADS,
@@ -104,9 +105,12 @@ def _has_catlass_csa() -> bool:
             loaded_version = version("ascend-catlass-dsl")
     except (ImportError, PackageNotFoundError):
         loaded_version = None
-    if loaded_version not in {"2.2.1", "2.3.1", "2.3.1.dev20261201"}:
-        raise RuntimeError(f"Updated GLM-5.4 CATLASS QSMLA cannot use loaded DSL {loaded_version!r}")
-    return True
+    try:
+        if loaded_version and Version(loaded_version) >= Version("2.3.0"):
+            return True
+    except InvalidVersion:
+        pass
+    raise RuntimeError(f"GLM-5.4 CATLASS QSMLA requires DSL >= 2.3.0; loaded {loaded_version!r}")
 
 
 def _supported_cache(cache: tuple[torch.Tensor, ...], device: torch.device) -> bool:
