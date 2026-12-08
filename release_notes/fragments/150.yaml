@@ -1,0 +1,8 @@
+pr: 150
+entries:
+  - category: feature
+    text: >-
+      Package the December 7 signed INT8 QSMLA operator with custom kernels
+      for GLM-5.4 on Ascend A2 and A3.
+    model: glm-5.4
+    hardware: [A2, A3]
