@@ -26,6 +26,7 @@ OPTION = "--npu-arch 3510"
 
 GRAPH_DECODE_QUERY_LEN = 6
 GRAPH_DECODE_MAX_BATCH = 100
+GRAPH_DECODE_MAX_PAGES = (max(CONTEXTS) + PAGE - 1) // PAGE
 
 
 @dataclass(frozen=True)
@@ -127,7 +128,7 @@ def run_graph_decode(q, k, sq, sk, weights, block_table, key_lengths):
     physical_pages = k.shape[0]
     if (
         not 1 <= batch <= GRAPH_DECODE_MAX_BATCH
-        or not 0 < max_k <= max(CONTEXTS)
+        or not 1 <= pages <= GRAPH_DECODE_MAX_PAGES
         or q.shape != (rows * HEADS, DIM)
         or k.shape != (physical_pages, PAGE, DIM)
         or not physical_pages
