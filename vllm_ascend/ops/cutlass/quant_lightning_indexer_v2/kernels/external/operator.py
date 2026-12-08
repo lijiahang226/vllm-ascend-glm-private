@@ -364,8 +364,6 @@ def prepare(q, k, sq, sk, weights, block_table, *, query_lengths, key_lengths):
         raise ValueError(f"expected B=1..100 and maximum S2 in {CONTEXTS}")
     if any(n not in (6, 2048) for n in queries) or queries.count(2048) > 1:
         raise ValueError("expected 6-token decode and at most one 2,048-token prefill")
-    if context == max(CONTEXTS) and any(n != GRAPH_DECODE_QUERY_LEN for n in queries):
-        raise ValueError("1M external QLI supports only uniform six-query decode")
     if any(k_len < q_len for q_len, k_len in zip(queries, keys)):
         raise ValueError("each KV length must cover its query length")
     cu = tuple(accumulate(queries, initial=0))

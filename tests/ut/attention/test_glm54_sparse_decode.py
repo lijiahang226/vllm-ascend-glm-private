@@ -199,6 +199,27 @@ def test_qli_requires_matching_exact_kv_lengths(length):
     assert get_fixed_qli_length(_metadata(6, length)) is None
 
 
+@pytest.mark.parametrize(
+    "queries,keys,eligible",
+    [
+        ((2048,), (1_048_576,), True),
+        ((6, 2048), (8192, 1_048_576), True),
+        ((6, 2048), (8192, 1_048_577), False),
+    ],
+)
+def test_catlass_qli_1m_prefill_host_lengths(queries, keys, eligible):
+    metadata = SimpleNamespace(
+        num_reqs=len(queries),
+        causal=True,
+        num_input_tokens=sum(queries),
+        num_actual_tokens=sum(queries),
+        seq_lens_cpu_is_exact=True,
+        seq_lens_cpu=torch.tensor(keys),
+        query_start_loc_cpu=torch.tensor((0, *queries)).cumsum(0),
+    )
+    assert glm54_sparse_decode.get_catlass_qli_host_lengths(metadata) == ((queries, keys) if eligible else None)
+
+
 def test_hisparse_physical_slots_do_not_dispatch_catlass(monkeypatch):
     from vllm_ascend.attention.sfa_hisparse import AscendHiSparseImpl
 

@@ -31,8 +31,8 @@ _CATLASS_QLI_SCORE_WORKSPACE_BYTES = 256 * 1024 * 1024
 CATLASS_QLI_EXTERNAL_MAX_BATCH = 100
 CATLASS_QLI_EXTERNAL_DECODE_QUERY_LEN = 6
 CATLASS_QLI_EXTERNAL_QUERY_LENGTHS = (CATLASS_QLI_EXTERNAL_DECODE_QUERY_LEN, 2048)
-CATLASS_QLI_EXTERNAL_KEY_LENGTHS = (131072, 262144)
 CATLASS_QLI_MAX_CONTEXT_TOKENS = 1_048_576
+CATLASS_QLI_EXTERNAL_KEY_LENGTHS = (131072, 262144, CATLASS_QLI_MAX_CONTEXT_TOKENS)
 QSFA_QUERY_TOKENS = 6
 QSFA_MAX_BATCH = 50
 QSFA_TABLE_WIDTH = 1024
@@ -260,7 +260,7 @@ def get_catlass_qli_host_lengths(
         return queries, keys
     if (
         len(keys) != batch
-        or (max(keys) not in CATLASS_QLI_EXTERNAL_KEY_LENGTHS and not _is_long_catlass_qli_decode(queries, keys))
+        or max(keys) not in CATLASS_QLI_EXTERNAL_KEY_LENGTHS
         or any(query not in CATLASS_QLI_EXTERNAL_QUERY_LENGTHS for query in queries)
         or queries.count(2048) > 1
         or any(key < query for query, key in zip(queries, keys))
