@@ -345,6 +345,7 @@ def test_run_model_scopes_draft_routing_before_upstream_forward():
     speculator = AscendTargetDependentARSpeculator.__new__(AscendTargetDependentARSpeculator)
     speculator.vllm_config = object()
     speculator.draft_vllm_config = object()
+    speculator.prefill_cudagraph_manager = None
     result = (torch.empty(0), torch.empty(0))
 
     def run_upstream(*args):
@@ -353,6 +354,25 @@ def test_run_model_scopes_draft_routing_before_upstream_forward():
 
     with patch.object(TargetDependentARSpeculator, "_run_model", side_effect=run_upstream):
         assert speculator._run_model(8, None, None, None) is result
+    assert get_mrv2_draft_routing_config() is None
+
+
+def test_run_model_scopes_draft_routing_during_pcp_graph_replay():
+    speculator = AscendTargetDependentARSpeculator.__new__(AscendTargetDependentARSpeculator)
+    speculator.draft_vllm_config = object()
+    speculator.pcp_manager = MagicMock()
+    speculator.input_buffers = object()
+    manager = speculator.prefill_cudagraph_manager = MagicMock()
+    result = (torch.empty(0), torch.empty(0))
+
+    def replay(desc):
+        assert desc is manager.model_replay_desc
+        speculator.pcp_manager.get_draft_input_buffers.assert_called_once_with(speculator.input_buffers, 8)
+        assert get_mrv2_draft_routing_config() is speculator.draft_vllm_config
+        return result
+
+    manager.run_model_fullgraph.side_effect = replay
+    assert speculator._run_model(8, None, None, None) is result
     assert get_mrv2_draft_routing_config() is None
 
 
