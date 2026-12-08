@@ -160,7 +160,7 @@ def test_mooncake_v2_pd_fp8_kv_requires_matching_mxfp8_layout(producer, pcp, inv
         # Native FP8 indexing already supports this PD configuration without MXFP8.
         assert not glm54_config.supports_glm54_fp8_pd(value)
         assert validate_glm54_config(value) == LoopConfig(2, 4, 128)
-    elif invalid_field is None:
+    elif invalid_field in (None, "layerwise"):
         assert validate_glm54_config(value) == LoopConfig(2, 4, 128)
     elif invalid_field == "role":
         with pytest.raises(ValueError, match="exactly one KV transfer role"):
@@ -198,6 +198,36 @@ def test_mooncake_v2_pd_fp8_kv_supports_shared_dcp8(producer, invalid_field):
     )
 
     assert glm54_config.supports_glm54_fp8_pd(value) == (invalid_field is None)
+
+
+@pytest.mark.parametrize("producer", [True, False])
+@pytest.mark.parametrize(
+    ("connector", "layerwise"),
+    [("MooncakeConnectorV2", True), ("MooncakeConnectorV2", False), ("MooncakePullConnector", False)],
+)
+def test_mxfp8_indexer_accepts_mooncake_in_multi_connector(producer, connector, layerwise):
+    value = config()
+    value.parallel_config.prefill_context_parallel_size = 8 if producer else 1
+    value.cache_config.cache_dtype = "fp8"
+    value.cache_config.block_size = 128
+    value.attention_config = SimpleNamespace(indexer_kv_dtype="mxfp8", hisparse_config=None if producer else object())
+    role = "kv_producer" if producer else "kv_consumer"
+    other = "AscendStoreConnector" if producer else "HiSparseConnector"
+    value.kv_transfer_config = KVTransferConfig(
+        kv_connector="MultiConnector",
+        kv_role=role,
+        kv_connector_extra_config={
+            "connectors": [
+                {"kv_connector": other, "kv_role": role},
+                {
+                    "kv_connector": connector,
+                    "kv_role": role,
+                    "kv_connector_extra_config": {"use_layerwise": layerwise},
+                },
+            ]
+        },
+    )
+    assert glm54_config.supports_glm54_fp8_pd(value)
 
 
 @pytest.mark.parametrize(("tp_size", "dp_size"), [(1, 1), (8, 1), (4, 2), (8, 2)])
