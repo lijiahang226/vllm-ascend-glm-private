@@ -12,7 +12,6 @@ import torch
 import torch_npu  # noqa: F401
 
 from vllm_ascend.ops.cutlass.compiler import compile_with_cache_lock
-from vllm_ascend.ops.cutlass.quant_lightning_indexer_v2 import GRAPH_DECODE_MAX_CONTEXT_TOKENS
 
 from .kernels.topk_radix import MAX_SHARE, N_BINS
 
@@ -21,7 +20,7 @@ DIM = 128
 PAGE = 128
 TOPK = 2048
 AIC = 32
-CONTEXTS = (131072, 262144, 900000)
+CONTEXTS = (131072, 262144, 1_048_576)
 OPTION = "--npu-arch 3510"
 
 
@@ -128,7 +127,7 @@ def run_graph_decode(q, k, sq, sk, weights, block_table, key_lengths):
     physical_pages = k.shape[0]
     if (
         not 1 <= batch <= GRAPH_DECODE_MAX_BATCH
-        or not 0 < max_k <= GRAPH_DECODE_MAX_CONTEXT_TOKENS
+        or not 0 < max_k <= max(CONTEXTS)
         or q.shape != (rows * HEADS, DIM)
         or k.shape != (physical_pages, PAGE, DIM)
         or not physical_pages
@@ -266,7 +265,8 @@ def bind_chunk(inp, chunk, visible, output, scores, context, *, mixed):
     uneven = AIC % batch != 0 if batch < AIC else batch % AIC != 0
     tile = 6 if s1 == 6 else 8
     shape = (PAGE, s1, HEADS, DIM, tile, batch)
-    prefetch = context == 900000 and batch >= 2 and s1 == 6
+    long_context = context != 131072
+    prefetch = long_context and batch >= 2 and s1 == 6
     plan = s1 == 6 and len(set(chunk.key_lengths)) > 1
     partial = torch.empty((AIC, 2 * MAX_SHARE * N_BINS), dtype=torch.int32, device=device)
     lengths = (
@@ -285,12 +285,12 @@ def bind_chunk(inp, chunk, visible, output, scores, context, *, mixed):
     topk_extra = ()
     if s1 == 2048:
         score = "score_prefill_128k_mixed" if context == 131072 else "score_prefill"
-        topk = {131072: "topk_radix", 900000: "topk_prefill_900k"}[context]
+        topk = "topk_prefill_900k" if long_context else "topk_radix"
     else:
         score = "score_decode_prefetch" if prefetch else "score_decode"
         score += "_ragged" if plan else "_balanced" if uneven else ""
         topk = "topk_radix"
-        if context == 900000 and batch >= 5:
+        if long_context and batch >= 5:
             topk = "topk_decode_900k"
         elif context == 131072 and 3 <= batch <= 10:
             topk_extra = (65536,)
@@ -321,9 +321,11 @@ def prepare(q, k, sq, sk, weights, block_table, *, query_lengths, key_lengths):
     batch = len(queries)
     context = max(keys, default=0)
     if len(keys) != batch or not 1 <= batch <= 100 or context not in CONTEXTS:
-        raise ValueError("expected B=1..100 and maximum S2=131072, 262144 or 900000")
+        raise ValueError(f"expected B=1..100 and maximum S2 in {CONTEXTS}")
     if any(n not in (6, 2048) for n in queries) or queries.count(2048) > 1:
         raise ValueError("expected 6-token decode and at most one 2,048-token prefill")
+    if context == max(CONTEXTS) and any(n != GRAPH_DECODE_QUERY_LEN for n in queries):
+        raise ValueError("1M external QLI supports only uniform six-query decode")
     if any(k_len < q_len for q_len, k_len in zip(queries, keys)):
         raise ValueError("each KV length must cover its query length")
     cu = tuple(accumulate(queries, initial=0))
@@ -370,6 +372,5 @@ def prepare(q, k, sq, sk, weights, block_table, *, query_lengths, key_lengths):
     )
     visible = visible_lengths(queries, keys).to(q.device)
     inp = dict(q=q, k=k, sq=sq, sk=sk, w=weights, table=block_table)
-    kernel_context = 900000 if context == 262144 else context
-    stages = [bind_chunk(inp, c, visible, outputs, scores, kernel_context, mixed=mixed) for c in chunks]
+    stages = [bind_chunk(inp, c, visible, outputs, scores, context, mixed=mixed) for c in chunks]
     return Prepared(stages, *outputs)

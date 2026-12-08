@@ -329,9 +329,21 @@ def test_catlass_qli_device_dispatch_preserves_qk_precision(monkeypatch, page_si
     assert kwargs["fp32_qk"] is fp32_qk
 
 
-@pytest.mark.parametrize("external_graph,table_pages", [(True, 2), (False, 2), (True, 8192), (True, 8193)])
-def test_catlass_qli_strided_cache_dispatch(monkeypatch, external_graph, table_pages):
+@pytest.mark.parametrize(
+    "external_graph,table_pages,context,eligible",
+    [
+        (True, 2, 253, True),
+        (False, 2, 253, False),
+        (True, 8192, 253, True),
+        (True, 8193, 253, False),
+        (False, 8192, 900000, False),
+        (False, 8196, 1048576, True),
+        (False, 8196, 1048577, False),
+    ],
+)
+def test_catlass_qli_strided_cache_dispatch(monkeypatch, external_graph, table_pages, context, eligible):
     monkeypatch.setattr(glm54_sparse_decode, "_is_npu", lambda _: True)
+    monkeypatch.setattr(glm54_sparse_decode, "_is_eager_npu", lambda _: not external_graph)
     prefix = "vllm_ascend.ops.cutlass.quant_lightning_indexer_v2"
     kernel_name = f"{prefix}.quant_lightning_indexer_v2_single"
     kernel = ModuleType(kernel_name)
@@ -346,18 +358,38 @@ def test_catlass_qli_strided_cache_dispatch(monkeypatch, external_graph, table_p
     query_scale = torch.empty((6, 32, 2, 2), dtype=torch.float8_e8m0fnu)
     weights = torch.empty((6, 32), dtype=torch.float32)
     table = torch.zeros((1, table_pages), dtype=torch.int32)
-    lengths = torch.tensor([253], dtype=torch.int32)
-    result = glm54_sparse_decode.try_catlass_qli(
-        query, query_scale, weights, key, scale, table, None, lengths, 2048, external_graph_decode=external_graph
+    lengths = torch.tensor([context], dtype=torch.int32)
+    metadata = SimpleNamespace(
+        num_reqs=1,
+        causal=True,
+        num_input_tokens=6,
+        num_actual_tokens=6,
+        seq_lens_cpu_is_exact=True,
+        seq_lens_cpu=lengths,
+        query_start_loc_cpu=torch.tensor([0, 6], dtype=torch.int32),
     )
-    max_pages = glm54_sparse_decode.GRAPH_DECODE_MAX_CONTEXT_TOKENS // glm54_sparse_decode.PAGE_SIZE
-    if not external_graph or table_pages > max_pages:
+    host_lengths = glm54_sparse_decode.get_catlass_qli_host_lengths(metadata)
+    result = glm54_sparse_decode.try_catlass_qli(
+        query,
+        query_scale,
+        weights,
+        key,
+        scale,
+        table,
+        None,
+        lengths,
+        2048,
+        host_lengths=host_lengths,
+        external_graph_decode=external_graph,
+    )
+    if not eligible:
         assert result is None
         kernel.quant_lightning_indexer_v2_external.assert_not_called()
     else:
         assert result is indices
         args, _ = kernel.quant_lightning_indexer_v2_external.call_args
         assert args[1] is key and args[4] is scale
+        assert args[5].shape[1] == min(table_pages, 8192)
 
 
 def test_catlass_qsfa_model_attention_fake_dispatch():

@@ -53,6 +53,7 @@ from vllm_ascend.attention.context_parallel.sharded_indexer import use_local_top
 from vllm_ascend.attention.glm54_sparse_decode import (
     CATLASS_QLI_EXTERNAL_DECODE_QUERY_LEN,
     CATLASS_QLI_EXTERNAL_MAX_BATCH,
+    CATLASS_QLI_MAX_CONTEXT_TOKENS,
     PAGE_SIZE,
     TOPK,
     get_catlass_dcp_query_offsets,
@@ -84,7 +85,6 @@ from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.models.glm54.layout import indexer_checkpoint_prefix
-from vllm_ascend.ops.cutlass.quant_lightning_indexer_v2 import GRAPH_DECODE_MAX_CONTEXT_TOKENS
 from vllm_ascend.ops.rotary_embedding import get_cos_and_sin_mla
 from vllm_ascend.ops.triton.rope import rope_forward_triton_siso
 from vllm_ascend.ops.triton.sfa_indexer_store import store_indexer_key_scale
@@ -1995,7 +1995,7 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
             and common_attn_metadata.num_actual_tokens == batch * span
             and starts.numel() == batch + 1
             and bool((starts.diff() == span).all())
-            and 0 < pages * PAGE_SIZE <= GRAPH_DECODE_MAX_CONTEXT_TOKENS
+            and 0 < pages * PAGE_SIZE <= CATLASS_QLI_MAX_CONTEXT_TOKENS
         ):
             metadata.catlass_qli_external_graph = True
             # The Core manager can append columns beyond the model's logical limit.

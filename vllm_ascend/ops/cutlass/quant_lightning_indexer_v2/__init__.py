@@ -1,3 +1,1 @@
 """CATLASS DSL MXFP8 LightningIndexer V2 kernels."""
-
-GRAPH_DECODE_MAX_CONTEXT_TOKENS = 1_048_576
