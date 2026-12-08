@@ -2,7 +2,7 @@
 
 This module imports the gather + quant-mode-2 sparse attention operator from
 `maomaodedipan/flashinfer-ascend` commit
-`f5a9d4ad227af2dc0408de393d145a24dd7121fe`, directory
+`d4c369e48b6a509c71031300c41d32f005201a0c`, directory
 `flashinfer/catlass_dsl/attention/mixed_quant_sparse_flash_sfa_gather`.
 The Apache-2.0 license is retained in `LICENSE.sfa-gather`.
 
@@ -33,7 +33,7 @@ output = run_full_miss_fused(
 | --- | --- |
 | `query` | Contiguous NPU BF16 `[T, H, 576]`; the wrapper accepts `1 <= H <= 64` and pads the head tile. |
 | `host_device_address` | Device-visible integer address of a live registered Host allocation, not an ordinary CPU tensor pointer. |
-| `host_rows` | Number of 656-byte records; positive and within the upstream 8,193-page limit. |
+| `host_rows` | Number of 656-byte records, within the upstream 16,385-page limit. |
 | `hot` | Contiguous NPU uint8 `[pages, 128, 1, 656]`; modified in place at live miss destinations. |
 | `host_physical_rows` | Contiguous NPU int32 `[T, 2048]`, containing plain physical Host rows. |
 | `hot_physical_rows` | Contiguous NPU int32 `[T, 2048]`, containing plain flattened Hot row IDs. |
@@ -56,8 +56,8 @@ references; this module performs no union expansion or resolver adaptation.
 
 ## Compilation and graph helpers
 
-Use the existing Ascend950/A5 CATLASS environment (architecture 3510; the
-existing ops README specifies `ascend-catlass-dsl==2.2.1`). Both compilation sites
+Use CATLASS DSL 2.3.1 on Ascend950/A5 (architecture 3510).
+Both compilation sites
 reuse `compile_with_cache_lock` from the existing `compiler.py`.
 Compilation happens on the first invocation of a new specialization. There is
 no model-startup registration, configuration flag or automatic serving call.
