@@ -809,7 +809,12 @@ class AscendHiSparseImpl(AscendSFAImpl):
             # index converter when a batch also contains prefill tokens.
             ops = cache.runtime.cache_ops
             mapped = ops.attention_capacity > 0
-            fused_refill = mapped and not metadata.num_prefills and getattr(metadata, "use_qsfa_gather", False)
+            fused_refill = (
+                mapped
+                and not metadata.num_prefills
+                and getattr(metadata, "use_qsfa_gather", False)
+                and ops.supports_fused_refill
+            )
             swap_args = dict(
                 block_table=cache.source_block_table,
                 logical_topk_indices=logical[:num_decode],

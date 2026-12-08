@@ -313,8 +313,13 @@ def test_hisparse_fp8_loop_uses_resolved_history_and_its_own_window(
     torch.testing.assert_close(output, torch.full_like(output, 3 if actual_tokens else 0))
 
 
-@pytest.mark.parametrize(("use_gather", "fused_result"), [(False, False), (True, False), (True, True)])
-def test_hisparse_loop1_retains_exact_decode_view_and_indices(monkeypatch, use_gather, fused_result):
+@pytest.mark.parametrize(
+    ("use_gather", "supports_refill_indices", "fused_result"),
+    [(False, True, False), (True, False, False), (True, True, False), (True, True, True)],
+)
+def test_hisparse_loop1_retains_exact_decode_view_and_indices(
+    monkeypatch, use_gather, supports_refill_indices, fused_result
+):
     from vllm_ascend.hisparse.cache_ops import HiSparseNPUOps
 
     impl = AscendHiSparseImpl.__new__(AscendHiSparseImpl)
@@ -326,13 +331,16 @@ def test_hisparse_loop1_retains_exact_decode_view_and_indices(monkeypatch, use_g
     impl.index_group.physical_kv_cache.return_value = cache
     plan_ids = torch.tensor([0, -1], dtype=torch.int32)
     first_refs = torch.tensor([1, 0], dtype=torch.uint8)
-    workspace = SimpleNamespace(first_refs=plan_ids, refill_first_refs=first_refs)
+    workspace = SimpleNamespace(
+        first_refs=plan_ids, refill_first_refs=first_refs, supports_refill_indices=supports_refill_indices
+    )
+    expect_fusion = use_gather and supports_refill_indices
     ops = HiSparseNPUOps(Mock(), workspace, attention_capacity=int(use_gather))
     ops._gather = Mock()
     plan = (Mock(), Mock(), Mock(), Mock(), Mock())
 
     def swap_in(*args, **kwargs):
-        assert impl.hisparse_cache.prefetch_decode_group is not use_gather
+        assert impl.hisparse_cache.prefetch_decode_group is not expect_fusion
         ops.hisparse_gather_compact(*plan)
         return physical
 
@@ -378,7 +386,7 @@ def test_hisparse_loop1_retains_exact_decode_view_and_indices(monkeypatch, use_g
     monkeypatch.setattr(sfa_hisparse, "try_hisparse_qsfa_gather", gather)
     output = impl._execute_sparse_flash_attention_process(query, None, None, physical, metadata, None, None)
     torch.testing.assert_close(output, gathered if fused_result else query)
-    assert gather.call_count == int(use_gather)
+    assert gather.call_count == int(expect_fusion)
     assert impl._attention_physical.call_count == int(not fused_result)
     assert ops._gather.call_count == int(not fused_result)
     assert impl.hisparse_cache.prefetch_decode_group

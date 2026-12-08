@@ -58,6 +58,11 @@ class ResolverWorkspace:
         if not 0 < self.max_topk <= hot_size:
             raise ValueError("HiSparse resolver TopK capacity must be positive and fit the Hot cache")
         self.native = _load_resolver()
+        resolver = getattr(self.native, "hisparse_resolve_residency", None)
+        schema = getattr(getattr(resolver, "default", None), "_schema", None)
+        self.supports_refill_indices = schema is not None and any(
+            arg.name == "emit_refill_indices" for arg in schema.arguments
+        )
         self.native.hisparse_resolver_validate_scratch(hot_size, max_union_rows)
         # Resolver scratch becomes the copy-entry IDs when fused refill is deferred.
         self.first_refs = torch.empty(max_rows * self.max_topk, dtype=torch.int32, device=device)
@@ -254,6 +259,10 @@ class HiSparseNPUOps:
             raise ValueError("All three compact HiSparse swap outputs are required together")
         self._resolve(workspace, locals())
 
+    @property
+    def supports_fused_refill(self) -> bool:
+        return self.workspace is not None and self.workspace.supports_refill_indices
+
     def _resolve(self, workspace: ResolverWorkspace, arguments) -> None:
         """Dispatch live tensors to the native request-union resolver.
 
@@ -292,7 +301,7 @@ class HiSparseNPUOps:
             arguments["attention_block_stride"] if self.attention_block_stride is None else self.attention_block_stride,
             arguments["max_union_rows"],
             self.attention_capacity,
-            emit_refill_indices=emit_refill_indices,
+            **({"emit_refill_indices": True} if emit_refill_indices else {}),
         )
 
     def fused_refill_indices(self, physical: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -307,7 +316,7 @@ class HiSparseNPUOps:
     @contextmanager
     def defer_compact_refill(self):
         """Let the current layer consume the plan after Core's copy-stream wait."""
-        assert self._deferred_compact_refills is None
+        assert self._deferred_compact_refills is None and self.supports_fused_refill
         workspace = self.workspace
         assert workspace is not None
         if workspace.refill_first_refs is None:
