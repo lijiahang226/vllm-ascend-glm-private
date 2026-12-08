@@ -28,10 +28,15 @@ OPTION = "--npu-arch 3510"
 GRAPH_DECODE_QUERY_LEN = 6
 GRAPH_DECODE_MAX_BATCH = 100
 GRAPH_DECODE_MAX_PAGES = (max(CONTEXTS) + PAGE - 1) // PAGE
+# The 950DT six-query graph favors the fused path up to 52 KV pages,
+# including the cost of launching the inactive stages during replay.
+GRAPH_DECODE_SHORT_KV_MAX = 52 * PAGE
+_FUSED_QUERY_TILE = 2
 
 
 @dataclass(frozen=True)
 class GraphDecodeKernels:
+    fused: Callable | None
     score: Callable
     topk: Callable
     causal_offsets: torch.Tensor
@@ -187,12 +192,39 @@ def run_graph_decode(q, k, sq, sk, weights, block_table, key_lengths):
         _view(scores).mark_layout_dynamic(),
         *(_view(t) for t in (visible, block_offsets, partial, candidates, indices, values)),
     )
+    fused_views = (*score_views, *topk_views[-2:])
     if kernels is None:
-        from ..pa128.score_decode import qli_scores
-        from ..pa128.topk_radix import qli_topk
+        fused = None
+        if paged_keys:
+            # PA128 fused scoring assumes dense K and scale storage.
+            score_kernel = _kernel("score_decode", "qli_scores")
+            topk_kernel = _kernel("topk_radix", "qli_topk")
+            score_args = (key_stride, scale_stride)
+            topk_args = ()
+        else:
+            from ..pa128.score_decode import qli_scores
+            from ..pa128.topk_radix import FILTER_MIN_KEYS, qli_topk
 
+            score_kernel = qli_scores
+            topk_kernel = qli_topk
+            score_args = (GRAPH_DECODE_SHORT_KV_MAX,)
+            topk_args = (FILTER_MIN_KEYS, True, False, GRAPH_DECODE_QUERY_LEN, GRAPH_DECODE_SHORT_KV_MAX)
+            fused = compile_with_cache_lock(
+                _kernel("score_decode_b1", "qli_scores"),
+                *fused_views,
+                PAGE,
+                GRAPH_DECODE_QUERY_LEN,
+                HEADS,
+                DIM,
+                _FUSED_QUERY_TILE,
+                batch,
+                max_k,
+                TOPK,
+                GRAPH_DECODE_SHORT_KV_MAX,
+                options=OPTION,
+            )
         score = compile_with_cache_lock(
-            qli_scores,
+            score_kernel,
             *score_views,
             PAGE,
             GRAPH_DECODE_QUERY_LEN,
@@ -200,21 +232,15 @@ def run_graph_decode(q, k, sq, sk, weights, block_table, key_lengths):
             DIM,
             GRAPH_DECODE_QUERY_LEN,
             batch,
-            key_stride,
-            scale_stride,
+            *score_args,
             options=OPTION,
         )
-        topk = compile_with_cache_lock(
-            qli_topk,
-            *topk_views,
-            rows,
-            max_k,
-            TOPK,
-            options=OPTION,
-        )
+        topk = compile_with_cache_lock(topk_kernel, *topk_views, rows, max_k, TOPK, *topk_args, options=OPTION)
         score_blocks = int(torch.npu.get_device_properties(device).cube_core_num)
-        kernels = GraphDecodeKernels(score, topk, causal_offsets, block_offsets, score_blocks)
+        kernels = GraphDecodeKernels(fused, score, topk, causal_offsets, block_offsets, score_blocks)
 
+    if kernels.fused is not None:
+        kernels.fused(*fused_views, block_num=min(kernels.score_blocks, rows // _FUSED_QUERY_TILE))
     kernels.score(*score_views, block_num=kernels.score_blocks)
     kernels.topk(*topk_views, block_num=aiv)
     if warming:
