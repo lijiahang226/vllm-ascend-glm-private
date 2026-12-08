@@ -99,9 +99,12 @@ from vllm_ascend.utils import (
 from vllm_ascend.worker.device_metadata import DeviceMetadataStage, DeviceMetadataTask, wait_for_device_metadata
 
 if not vllm_version_is("0.34.0"):
-    from vllm.model_executor.layers.quantization.dequant_linear import DequantLinearMethod
     from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
     from vllm.v1.kv_cache_interface import KVCacheLayerConfig
+
+_HAS_DEQUANT_LINEAR = find_spec("vllm.model_executor.layers.quantization.dequant_linear") is not None
+if _HAS_DEQUANT_LINEAR:
+    from vllm.model_executor.layers.quantization.dequant_linear import DequantLinearMethod
 
     class AscendIndexerDequantLinearMethod(DequantLinearMethod):
         def process_weights_after_loading(self, layer: nn.Module) -> None:
@@ -493,7 +496,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         self.q_lora_rank: int = vllm_indexer.q_lora_rank  # 1536
         self.wq_b = vllm_indexer.wq_b
         self.wk_weights_proj = vllm_indexer.wk_weights_proj
-        if not vllm_version_is("0.34.0"):
+        if _HAS_DEQUANT_LINEAR:
             wk = getattr(vllm_indexer, "wk", None)
             method = getattr(wk, "quant_method", None)
             if type(method) is DequantLinearMethod and getattr(wk, "weight_scale", None) is not None:
