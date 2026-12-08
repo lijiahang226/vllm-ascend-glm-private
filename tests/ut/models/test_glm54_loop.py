@@ -523,7 +523,9 @@ def test_later_slot_dcp_uses_owner_topk_and_live_window_positions(monkeypatch):
     config = SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context={}))
     cache = loop_module.LoopKVCache(source, "model.layers.4.attn", 3, config)
     cache.kv_cache = (torch.empty(2),)
-    main = SimpleNamespace(num_actual_tokens=2, cum_query_lens=torch.tensor([2]), seq_lens=torch.tensor([130]))
+    main = SimpleNamespace(
+        num_actual_tokens=2, cum_query_lens=torch.tensor([2]), seq_lens=torch.tensor([130]), catlass_csa_batch=None
+    )
     window = SimpleNamespace(
         num_input_tokens=2,
         cos=torch.ones(2, 1, 1, 4),
@@ -532,6 +534,7 @@ def test_later_slot_dcp_uses_owner_topk_and_live_window_positions(monkeypatch):
         positions=torch.tensor([0, 129, 777]),
         cum_query_lens=torch.tensor([2]),
         seq_lens=torch.tensor([130]),
+        catlass_csa_batch=None,
     )
     context = SimpleNamespace(attn_metadata={source.layer_name: main, cache.layer_name: window})
     monkeypatch.setattr(loop_module, "get_forward_context", lambda: context)
@@ -550,6 +553,142 @@ def test_later_slot_dcp_uses_owner_topk_and_live_window_positions(monkeypatch):
     assert window_args[3] is cache.kv_cache and window_args[5] is window
     assert window_kwargs == {"sparse_mode": 0, "return_lse": True}
     torch.testing.assert_close(window_args[4], torch.tensor([[[0, -1, -1]], [[129, 128, 127]]], dtype=torch.int32))
+
+
+@pytest.mark.parametrize("path", ["qsmla", "catlass", "two-bank"])
+def test_later_slot_dispatches_qsmla_for_pcp_prefill(monkeypatch, path):
+    query = torch.ones(5, 1, 512, dtype=torch.bfloat16)
+    rope = torch.zeros(5, 1, 64, dtype=torch.bfloat16)
+    slots = torch.arange(5)
+    impl = SimpleNamespace(
+        pcp_enabled=True,
+        is_pcp_decode_sharded=False,
+        enable_sparse_sfa_c8=True,
+        uses_packed_sfa_main_cache=True,
+        sfa_qsfa_tile_size=128,
+        scale=0.125,
+        topk_indices_buffer=torch.zeros(5, 1, dtype=torch.int32),
+        _get_sfa_kv_slot_mapping=Mock(return_value=slots),
+        preprocess_kv_reuse=Mock(return_value=(query, rope)),
+        _start_o_proj_weight_gather=Mock(),
+        _v_up_proj=lambda value: value.flatten(1),
+        _finalize_o_proj=lambda value, output: output.copy_(value),
+    )
+    main_cache = (torch.empty(1, dtype=torch.int8),)
+    metadata = SimpleNamespace(
+        num_actual_tokens=4,
+        num_input_tokens=5,
+        num_prefills=2,
+        uses_pcp_sharded_layout=True,
+        pcp_has_global_prefill=True,
+        cos=rope,
+        sin=rope,
+        block_table=torch.tensor([[0, 1, 2], [0, 1, 2]], dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 2, 4], dtype=torch.int32),
+        seq_lens=torch.tensor([128, 258], dtype=torch.int32),
+        positions=torch.tensor([126, 127, 256, 257, -1]),
+        catlass_csa_batch=object() if path == "catlass" else None,
+    )
+    window = SimpleNamespace(block_table=metadata.block_table.clone())
+    qsmla = Mock(return_value=query[:4] if path == "qsmla" else None)
+    cache = SimpleNamespace(
+        _source_ref=lambda: SimpleNamespace(impl=impl),
+        _use_fused_attention=lambda *args: False,
+        _try_attend_qsmla=qsmla,
+        layer_name="window",
+        window=128,
+        kv_cache=(torch.empty(1, dtype=torch.int8),),
+        hisparse_block_stride=1,
+    )
+    context = SimpleNamespace(attn_metadata={cache.layer_name: window})
+    monkeypatch.setattr(loop_module, "get_forward_context", lambda: context)
+    catlass = Mock(return_value=query[:4])
+    fallback = Mock(return_value=query[:4])
+    monkeypatch.setattr(loop_module, "try_catlass_csa", catlass)
+    monkeypatch.setattr(loop_module, "_run_two_bank_attention", fallback)
+
+    output = torch.empty(5, 512, dtype=torch.bfloat16)
+    assert loop_module.LoopKVCache._attend(cache, query, main_cache, metadata, output) is output
+
+    qsmla.assert_called_once()
+    args = qsmla.call_args.args
+    assert args[0] is impl and args[3] is main_cache and args[5] is metadata and args[6] is window
+    assert all(arg.shape[0] == metadata.num_actual_tokens for arg in (args[1], args[2], args[4]))
+    impl._get_sfa_kv_slot_mapping.assert_called_once_with(window)
+    assert catlass.call_count == (1 if path == "catlass" else 0)
+    if path == "two-bank":
+        fallback.assert_called_once()
+        _, (window_table, positions) = fallback.call_args.args[0][0]
+        assert window_table is window.block_table
+        torch.testing.assert_close(positions, metadata.positions[:4])
+    else:
+        fallback.assert_not_called()
+    torch.testing.assert_close(output[:4], query[:4].flatten(1))
+    assert not output[4].count_nonzero()
+
+
+@pytest.mark.parametrize("pcp_prefill,dcp_mode", [(False, None), (True, None), (True, "gathered"), (True, "sharded")])
+def test_a3_qsmla_uses_separate_kv_ends_for_pcp_spans(monkeypatch, pcp_prefill, dcp_mode):
+    query = SimpleNamespace(device=SimpleNamespace(type="npu"))
+    main_cache = (torch.empty(1, dtype=torch.int8),)
+    window_cache = (torch.empty(1, dtype=torch.int8),)
+    cache = SimpleNamespace(kv_cache=window_cache, window=128)
+    impl = SimpleNamespace() if dcp_mode is None else AscendSFADCPImpl.__new__(AscendSFADCPImpl)
+    impl.scale = 0.125
+    impl.sfa_qsfa_tile_size = 128
+    impl.dcp_size = 2 if dcp_mode else 1
+    metadata = SimpleNamespace(
+        uses_pcp_sharded_layout=pcp_prefill,
+        pcp_has_global_prefill=pcp_prefill,
+        block_table=torch.tensor([[4, 2, 8], [4, 2, 8]], dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 2, 5], dtype=torch.int32),
+        seq_lens=torch.tensor([129, 259], dtype=torch.int32),
+    )
+    window = SimpleNamespace(
+        block_table=torch.tensor([[1, 7, 5], [1, 7, 5]], dtype=torch.int32),
+        seq_lens=metadata.seq_lens.clone(),
+    )
+    main_table = metadata.block_table
+    main_bank = main_cache[0]
+    if dcp_mode is not None:
+        gathered = dcp_mode == "gathered"
+        main_table = torch.tensor([[0, 1, 2], [0, 1, 2]], dtype=torch.int32)
+        main_bank = torch.empty(1, dtype=torch.int8)
+        impl._finish_dcp_kv_gather = Mock(return_value=(main_bank,))
+        metadata.dcp_context = SimpleNamespace(
+            kv_gather_block_ids=object() if gathered else None,
+            kv_gather_block_table=main_table,
+            block_table=metadata.block_table,
+            seq_lens=metadata.seq_lens,
+        )
+
+    fused_output = object()
+    fused = Mock(return_value=(fused_output, None))
+    monkeypatch.setattr(loop_module, "get_ascend_device_type", lambda: loop_module.AscendDeviceType.A3)
+    can_run = Mock(return_value=True)
+    monkeypatch.setattr(loop_module, "can_run_a3_qsmla_csa", can_run)
+    monkeypatch.setattr(loop_module, "a3_qsmla_available", lambda: True)
+    monkeypatch.setattr(loop_module, "run_a3_qsmla_csa", fused)
+
+    output = loop_module.LoopKVCache._try_attend_qsmla(cache, impl, query, None, main_cache, None, metadata, window)
+
+    if dcp_mode == "sharded":
+        assert output is None
+        can_run.assert_not_called()
+        fused.assert_not_called()
+        impl._finish_dcp_kv_gather.assert_not_called()
+    else:
+        assert output is fused_output
+        can_run.assert_called_once()
+        fused.assert_called_once()
+        args, kwargs = fused.call_args
+        assert args[2] is main_bank and args[3] is window_cache[0]
+        assert args[5] is main_table and args[6] is window.block_table
+        assert args[7] is metadata.query_start_loc
+        assert args[8] is metadata.seq_lens and args[9] is window.seq_lens
+        assert kwargs == {"main_causal": True, "return_lse": False}
+        if dcp_mode == "gathered":
+            impl._finish_dcp_kv_gather.assert_called_once_with(main_cache, metadata)
 
 
 @pytest.mark.parametrize("use_prolog", [True, False], ids=["prolog", "native"])

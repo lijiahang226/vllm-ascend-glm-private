@@ -1141,7 +1141,7 @@ class AscendConfig:
                 raise ValueError(
                     "MXFP8 QLI requires GLM-5.4 on Ascend 950 with 32 indexer heads and head dim 128. "
                     "Use TP1/DCP1 or CATLASS QLI with DCP8, interleave 128, FP8 KV and "
-                    "TP1/PCP8 or TP8/PCP1. PD requires FP8 KV with V2 Mooncake layerwise push."
+                    "TP1/PCP8 or TP8/PCP1. PD requires FP8 KV and block size 128."
                 )
         quant_config = getattr(vc, "quant_config", None)
         (

@@ -1,0 +1,17 @@
+diff --git a/attention/mixed_quant_sparse_flash_mla/op_api/aclnn_mixed_quant_sparse_flash_mla.cpp b/attention/mixed_quant_sparse_flash_mla/op_api/aclnn_mixed_quant_sparse_flash_mla.cpp
+--- a/attention/mixed_quant_sparse_flash_mla/op_api/aclnn_mixed_quant_sparse_flash_mla.cpp
++++ b/attention/mixed_quant_sparse_flash_mla/op_api/aclnn_mixed_quant_sparse_flash_mla.cpp
+@@ -28,6 +28,12 @@
+ #ifdef __cplusplus
+ extern "C" {
+ #endif
+-
++
++// Identify the signed INT8 PA_BSND V8 provider used by the GLM-5.4 binding.
++__attribute__((visibility("default"))) bool aclnnMixedQuantSparseFlashMlaGlm54Int8V8Abi()
++{
++    return true;
++}
++
+ // 新版本opbase存在TensorV2的新接口，用弱符号判断当前opbase是新版本还是旧版本，旧版本不支持传入非连续tensor
+ bool NnopbaseSupportTensorV2() __attribute__((weak));

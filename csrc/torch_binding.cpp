@@ -40,6 +40,7 @@
 #include "gmm/gmm_swiglu_oai_mx_quant/gmm_swiglu_oai_mx_quant_torch_adpt.h"
 #include "attention/sparse_flash_attention_vllm/sparse_flash_attention_vllm_torch_adpt.h"
 #include "attention/sparse_flash_mla_vllm/sparse_flash_mla_vllm_torch_adpt.h"
+#include "attention/mixed_quant_sparse_flash_mla_a3/torch_adpt.h"
 #include "attention/kv_compress_epilog_v2/kv_compress_epilog_v2_torch_adpt.h"
 #include "attention/quant_lightning_indexer_v2/quant_lightning_indexer_v2_torch_adpt.h"
 #include "attention/kv_quant_sparse_flash_attention_vllm/kv_quant_sparse_flash_attention_vllm_torch_adpt.h"
@@ -3282,6 +3283,16 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
     );
     ops.impl("npu_sparse_flash_mla", torch::kPrivateUse1,
              &vllm_ascend::npu_sparse_flash_mla);
+
+    ops.def("npu_mixed_quant_sparse_flash_mla_a3(Tensor query, Tensor window_cache, Tensor main_cache, "
+            "Tensor indices, Tensor window_table, Tensor main_table, Tensor query_offsets, "
+            "Tensor window_lengths, Tensor main_lengths, float scale, bool return_lse=False, "
+            "bool main_causal=True) -> (Tensor, Tensor)");
+    ops.impl("npu_mixed_quant_sparse_flash_mla_a3", torch::kPrivateUse1,
+             &vllm_ascend::npu_mixed_quant_sparse_flash_mla_a3);
+    ops.def("is_mixed_quant_sparse_flash_mla_a3_available() -> bool");
+    ops.impl("is_mixed_quant_sparse_flash_mla_a3_available", c10::DispatchKey::CompositeExplicitAutograd,
+             &vllm_ascend::is_mixed_quant_sparse_flash_mla_a3_available);
 
     ops.def(
         "npu_kv_quant_sparse_flash_attention_vllm(Tensor query, Tensor key, Tensor value,"

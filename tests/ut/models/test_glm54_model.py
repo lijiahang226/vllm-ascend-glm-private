@@ -100,6 +100,7 @@ def test_unsupported_execution_is_rejected(field):
         ("MooncakePullConnector", False, "int8", 1),
         ("MooncakeConnectorV2", False, "int8", 1),
         ("MooncakeConnectorV2", False, "int8", 8),
+        ("MooncakeConnectorV2", True, "int8", 1),
         ("MooncakeConnectorV2", True, "int8", 16),
     ],
 )
@@ -113,6 +114,35 @@ def test_mooncake_pd_connectors_are_accepted(connector, use_layerwise, cache_dty
     )
     value.parallel_config.prefill_context_parallel_size = pcp_size
     value.cache_config.cache_dtype = cache_dtype
+    assert validate_glm54_config(value) == LoopConfig(2, 4, 128)
+
+
+@pytest.mark.parametrize("producer", [True, False])
+def test_glm54_int8_layerwise_pd_with_store(producer):
+    value = config()
+    role = "kv_producer" if producer else "kv_consumer"
+    value.kv_transfer_config = KVTransferConfig(
+        kv_connector="MultiConnector",
+        kv_role=role,
+        kv_connector_extra_config={
+            "connectors": [
+                {
+                    "kv_connector": "MooncakeConnectorV2",
+                    "kv_role": role,
+                    "kv_connector_extra_config": {"use_layerwise": True},
+                },
+                {
+                    "kv_connector": "AscendStoreConnector",
+                    "kv_role": role,
+                    "kv_connector_extra_config": {"backend": "memcache", "use_layerwise": producer},
+                },
+            ]
+        },
+    )
+    value.parallel_config.tensor_parallel_size = 1 if producer else 8
+    value.parallel_config.prefill_context_parallel_size = 16 if producer else 1
+    value.parallel_config.decode_context_parallel_size = 1 if producer else 8
+    value.cache_config.cache_dtype = "int8"
     assert validate_glm54_config(value) == LoopConfig(2, 4, 128)
 
 
@@ -160,7 +190,7 @@ def test_mooncake_v2_pd_fp8_kv_requires_matching_mxfp8_layout(producer, pcp, inv
         # Native FP8 indexing already supports this PD configuration without MXFP8.
         assert not glm54_config.supports_glm54_fp8_pd(value)
         assert validate_glm54_config(value) == LoopConfig(2, 4, 128)
-    elif invalid_field is None:
+    elif invalid_field in (None, "layerwise"):
         assert validate_glm54_config(value) == LoopConfig(2, 4, 128)
     elif invalid_field == "role":
         with pytest.raises(ValueError, match="exactly one KV transfer role"):
@@ -168,6 +198,31 @@ def test_mooncake_v2_pd_fp8_kv_requires_matching_mxfp8_layout(producer, pcp, inv
     else:
         with pytest.raises(ValueError, match="FP8 KV with an MXFP8 indexer requires"):
             validate_glm54_config(value)
+
+
+@pytest.mark.parametrize("producer", [True, False])
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("child_role", ["kv_producer", "kv_consumer", "kv_both"])
+def test_mxfp8_pd_multi_uses_child_role_and_order(producer, reverse, child_role):
+    value = config()
+    value.parallel_config.prefill_context_parallel_size = 8 if producer else 1
+    value.cache_config.cache_dtype = "fp8"
+    value.cache_config.block_size = 128
+    value.attention_config = SimpleNamespace(indexer_kv_dtype="mxfp8")
+    children = [
+        {
+            "kv_connector": "MooncakeConnectorV2",
+            "kv_role": child_role,
+            "kv_connector_extra_config": {"use_layerwise": True},
+        },
+        {"kv_connector": "AscendStoreConnector", "kv_role": "kv_both"},
+    ]
+    value.kv_transfer_config = KVTransferConfig(
+        kv_connector="MultiConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={"connectors": children[::-1] if reverse else children},
+    )
+    assert glm54_config.supports_glm54_fp8_pd(value) == (child_role == ("kv_producer" if producer else "kv_consumer"))
 
 
 @pytest.mark.parametrize("producer", [True, False])
@@ -198,6 +253,36 @@ def test_mooncake_v2_pd_fp8_kv_supports_shared_dcp8(producer, invalid_field):
     )
 
     assert glm54_config.supports_glm54_fp8_pd(value) == (invalid_field is None)
+
+
+@pytest.mark.parametrize("producer", [True, False])
+@pytest.mark.parametrize(
+    ("connector", "layerwise"),
+    [("MooncakeConnectorV2", True), ("MooncakeConnectorV2", False), ("MooncakePullConnector", False)],
+)
+def test_mxfp8_indexer_accepts_mooncake_in_multi_connector(producer, connector, layerwise):
+    value = config()
+    value.parallel_config.prefill_context_parallel_size = 8 if producer else 1
+    value.cache_config.cache_dtype = "fp8"
+    value.cache_config.block_size = 128
+    value.attention_config = SimpleNamespace(indexer_kv_dtype="mxfp8", hisparse_config=None if producer else object())
+    role = "kv_producer" if producer else "kv_consumer"
+    other = "AscendStoreConnector" if producer else "HiSparseConnector"
+    value.kv_transfer_config = KVTransferConfig(
+        kv_connector="MultiConnector",
+        kv_role=role,
+        kv_connector_extra_config={
+            "connectors": [
+                {"kv_connector": other, "kv_role": role},
+                {
+                    "kv_connector": connector,
+                    "kv_role": role,
+                    "kv_connector_extra_config": {"use_layerwise": layerwise},
+                },
+            ]
+        },
+    )
+    assert glm54_config.supports_glm54_fp8_pd(value)
 
 
 @pytest.mark.parametrize(("tp_size", "dp_size"), [(1, 1), (8, 1), (4, 2), (8, 2)])
