@@ -1,0 +1,10 @@
+pr: 151
+entries:
+  - category: feature
+    text: >-
+      Added opt-in CATLASS MLA preprocessing for GLM-5.3 and GLM-5.4 on Ascend 950
+      with MXFP8 attention projections and packed FP8 KV caches. Set
+      ascend_fusion_config.fusion_ops_catlass_mla_prolog to true to enable batches
+      of up to 2,048 local tokens and full decode graphs after eager weight
+      preparation. The default preserves the existing GLM-5.4 eager route;
+      unsupported layouts and online weight updates retain CANN preprocessing.
