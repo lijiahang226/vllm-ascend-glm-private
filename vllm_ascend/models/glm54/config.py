@@ -223,7 +223,7 @@ def supports_glm54_fp8_pd(vllm_config):
         children = transfer.kv_connector_extra_config.get("connectors", ())
         index = glm54_pd_child_index(children)
         if index is not None:
-            transfer = KVTransferConfig(**{"engine_id": transfer.engine_id, **children[index]})
+            transfer = KVTransferConfig(**children[index])
 
     producer = transfer.is_kv_producer
     consumer = transfer.is_kv_consumer
