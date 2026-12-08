@@ -4,24 +4,38 @@
 
 namespace vllm_ascend {
 
-inline bool is_mixed_quant_sparse_flash_mla_a3_available()
+inline bool qsmla_symbols_share_provider(const char *marker, const char *workspace, const char *execute)
 {
-    static const bool available = [] {
-        const auto abi = GetOpApiFuncAddr("aclnnMixedQuantSparseFlashMlaGlm54Int8V8Abi");
-        Dl_info provider{};
-        if (abi == nullptr || dladdr(abi, &provider) == 0) {
+    const auto abi = GetOpApiFuncAddr(marker);
+    Dl_info provider{};
+    if (abi == nullptr || dladdr(abi, &provider) == 0) {
+        return false;
+    }
+    for (const char *name : {workspace, execute}) {
+        const auto entry = GetOpApiFuncAddr(name);
+        Dl_info info{};
+        if (entry == nullptr || dladdr(entry, &info) == 0 || info.dli_fbase != provider.dli_fbase) {
             return false;
         }
-        for (const char *name : {"aclnnMixedQuantSparseFlashMla", "aclnnMixedQuantSparseFlashMlaGetWorkspaceSize"}) {
-            const auto entry = GetOpApiFuncAddr(name);
-            Dl_info info{};
-            if (entry == nullptr || dladdr(entry, &info) == 0 || info.dli_fbase != provider.dli_fbase) {
-                return false;
-            }
-        }
-        return true;
-    }();
+    }
+    return true;
+}
+
+inline bool packaged_glm_qsmla_available()
+{
+    static const bool available = qsmla_symbols_share_provider("aclnnMixedQuantSparseFlashMlaGlmInt8V8Abi",
+        "aclnnMixedQuantSparseFlashMlaGlmGetWorkspaceSize", "aclnnMixedQuantSparseFlashMlaGlm");
     return available;
+}
+
+inline bool is_mixed_quant_sparse_flash_mla_a3_available()
+{
+    if (packaged_glm_qsmla_available()) {
+        return true;
+    }
+    static const bool standalone = qsmla_symbols_share_provider("aclnnMixedQuantSparseFlashMlaGlm54Int8V8Abi",
+        "aclnnMixedQuantSparseFlashMlaGetWorkspaceSize", "aclnnMixedQuantSparseFlashMla");
+    return standalone;
 }
 
 inline std::tuple<at::Tensor, at::Tensor> npu_mixed_quant_sparse_flash_mla_a3(
@@ -64,11 +78,17 @@ inline std::tuple<at::Tensor, at::Tensor> npu_mixed_quant_sparse_flash_mla_a3(
     const auto lse_options = query.options().dtype(at::kFloat);
     auto lse = return_lse ? at::empty({kv_heads, query.size(0), heads}, lse_options) : at::empty({0}, lse_options);
 
-    EXEC_NPU_CMD(aclnnMixedQuantSparseFlashMla, query, window_cache, main_cache, absent, indices,
-                 window_table, main_table, query_offsets, absent, absent, absent, window_lengths,
-                 main_lengths, absent, absent, absent, absent, quant_mode, rope_dim, scale, cmp_ratio,
-                 window_mask, main_mask, window_left, zero, layout_q, layout_kv, topk_index_mode,
-                 return_lse, output, lse);
+    auto launch = [](auto &&...args) {
+        if (packaged_glm_qsmla_available()) {
+            EXEC_NPU_CMD(aclnnMixedQuantSparseFlashMlaGlm, args...);
+        } else {
+            EXEC_NPU_CMD(aclnnMixedQuantSparseFlashMla, args...);
+        }
+    };
+    launch(query, window_cache, main_cache, absent, indices, window_table, main_table, query_offsets,
+           absent, absent, absent, window_lengths, main_lengths, absent, absent, absent, absent,
+           quant_mode, rope_dim, scale, cmp_ratio, window_mask, main_mask, window_left, zero,
+           layout_q, layout_kv, topk_index_mode, return_lse, output, lse);
     return {output, lse};
 }
 

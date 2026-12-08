@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import ctypes
 import itertools
+from importlib.resources import files
 
 import pytest
 import torch
@@ -9,6 +11,18 @@ import torch_npu  # noqa: F401
 from vllm_ascend.device.device_config import AscendDeviceType, get_ascend_device_type
 from vllm_ascend.models.glm54.qsmla import a3_qsmla_available, run_a3_qsmla_csa
 from vllm_ascend.utils import bootstrap_custom_op_env
+
+
+def test_glm54_qsmla_wheel_symbols():
+    if get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3):
+        pytest.skip("requires arch22")
+    vendor = files("vllm_ascend").joinpath("_cann_ops_custom", "vendors", "custom_transformer")
+    library = ctypes.CDLL(str(vendor.joinpath("op_api", "lib", "libcust_opapi.so")))
+    marker = library.aclnnMixedQuantSparseFlashMlaGlmInt8V8Abi
+    marker.restype = ctypes.c_bool
+    assert marker()
+    assert library.aclnnMixedQuantSparseFlashMlaGlmGetWorkspaceSize
+    assert library.aclnnMixedQuantSparseFlashMlaGlm
 
 
 def _make_bank(lengths, rng):
@@ -55,8 +69,7 @@ def test_glm54_a3_qsmla_matches_joint_softmax(
     if not hasattr(torch.ops._C_ascend, "npu_mixed_quant_sparse_flash_mla_a3"):
         bootstrap_custom_op_env()
         import vllm_ascend.vllm_ascend_C  # noqa: F401
-    if not a3_qsmla_available():
-        pytest.skip("requires the GLM-5.4 MixedQuantSparseFlashMla V8 OPP")
+    assert a3_qsmla_available(), "GLM-5.4 signed INT8 QSMLA provider missing from the A2/A3 test environment"
 
     rng = torch.Generator().manual_seed(71)
     offsets = torch.tensor(list(itertools.accumulate(query_lens, initial=0)), dtype=torch.int32)
