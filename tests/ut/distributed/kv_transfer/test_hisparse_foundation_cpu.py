@@ -1154,6 +1154,7 @@ def test_bf16_hisparse_indexer_passes_through_page_scatter_indices(monkeypatch):
     writer.k_cache = NS(kv_cache=(cache,))
     writer.enable_sparse_li_c8 = False
     writer.enable_sparse_li_c4 = False
+    writer.enable_sparse_li_mxfp8 = False
     calls = []
 
     def write_cache_tensor(cache_arg, updates, slots_arg, indices_arg):
@@ -1168,20 +1169,26 @@ def test_bf16_hisparse_indexer_passes_through_page_scatter_indices(monkeypatch):
 
 
 @pytest.mark.parametrize("padding", [0, 256])
-@pytest.mark.parametrize("dtype,scale_dtype", [(torch.int8, torch.float16), (torch.float8_e4m3fn, torch.float32)])
+@pytest.mark.parametrize(
+    "dtype,scale_dtype",
+    [(torch.int8, torch.float16), (torch.float8_e4m3fn, torch.float32), (torch.float8_e4m3fn, torch.float8_e8m0fnu)],
+)
 def test_c8_indexer_views_and_writes_preserve_neighboring_slab_bytes(
     monkeypatch, indexer_spec, padding, dtype, scale_dtype
 ):
-    scale_size = scale_dtype.itemsize
+    mxfp8 = scale_dtype == torch.float8_e8m0fnu
+    scale_dim = 4 if mxfp8 else 1
+    scale_size = scale_dim * scale_dtype.itemsize
     scale_bits = torch.int16 if scale_size == 2 else torch.int32
     spec = replace(
         indexer_spec,
         block_size=128,
         head_size=128,
         dtype=dtype,
-        scale_dim=1,
+        scale_dim=scale_dim,
         scale_dtype=scale_dtype,
-        cache_sparse_li_c8=True,
+        cache_sparse_li_c8=not mxfp8,
+        cache_sparse_li_mxfp8=mxfp8,
     )
     pages, offset = 3, 256
     key_bytes = 128 * 128
@@ -1201,7 +1208,10 @@ def test_c8_indexer_views_and_writes_preserve_neighboring_slab_bytes(
     slots = torch.tensor([127, 0, 128, 383, -1, 256], dtype=torch.int32)
     values_raw = torch.arange(6 * 128).to(torch.uint8).reshape(6, 128)
     values = values_raw.view(dtype)
-    scales = torch.arange(6, dtype=torch.float32).reshape(6, 1) + 0.5
+    if mxfp8:
+        scales = torch.arange(24, dtype=torch.uint8).view(scale_dtype).reshape(6, 2, 2)
+    else:
+        scales = torch.arange(6, dtype=torch.float32).reshape(6, 1) + 0.5
 
     def store(quant, scales, slots, cache, scale_cache, *, block_size, key_block_stride, scale_block_stride):
         # Emulate only the device-store boundary; production views and addresses
@@ -1218,8 +1228,9 @@ def test_c8_indexer_views_and_writes_preserve_neighboring_slab_bytes(
     writer = AscendHiSparseIndexerBackend.__new__(AscendHiSparseIndexerBackend)
     torch.nn.Module.__init__(writer)
     writer.k_cache = NS(kv_cache=caches["indexer"])
-    writer.enable_sparse_li_c8 = True
+    writer.enable_sparse_li_c8 = not mxfp8
     writer.enable_sparse_li_c4 = False
+    writer.enable_sparse_li_mxfp8 = mxfp8
     expected = raw.clone()
     scale_bytes = scales.to(scale_dtype).view(torch.uint8).reshape(6, scale_size)
     for i, slot in enumerate(slots.tolist()):
@@ -1232,4 +1243,70 @@ def test_c8_indexer_views_and_writes_preserve_neighboring_slab_bytes(
         expected[start : start + scale_size] = scale_bytes[i]
     scatter_indices = torch.stack((slots // spec.block_size, slots % spec.block_size), dim=-1)
     writer.write_cache(values, scales, slots, scatter_indices)
+    torch.testing.assert_close(raw, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    "dtype,scale_dtype",
+    [(torch.int8, torch.float16), (torch.float8_e4m3fn, torch.float32), (torch.float8_e4m3fn, torch.float8_e8m0fnu)],
+)
+def test_c8_expanded_indexer_subpages_share_the_correct_k_and_scale(monkeypatch, indexer_spec, dtype, scale_dtype):
+    from vllm_ascend.attention.indexer import AscendHiSparseIndexerMetadataBuilder, AscendSFAIndexerMetadataBuilder
+
+    manager_size = 256
+    width, kernel_size = 128, 128
+    mxfp8 = scale_dtype == torch.float8_e8m0fnu
+    scale_dim = 4 if mxfp8 else 1
+    scale_row_bytes = scale_dim * scale_dtype.itemsize
+    spec = replace(
+        indexer_spec,
+        block_size=manager_size,
+        head_size=width,
+        dtype=dtype,
+        scale_dim=scale_dim,
+        scale_dtype=scale_dtype,
+        cache_sparse_li_c8=not mxfp8,
+        cache_sparse_li_mxfp8=mxfp8,
+    )
+    row_bytes = width + scale_row_bytes
+    page_bytes = kernel_size * row_bytes
+    stride = 5 * page_bytes
+    raw = torch.full((stride + 3 * page_bytes,), 165, dtype=torch.uint8)
+    cache = raw.view(dtype).as_strided(
+        (2, 1, manager_size, row_bytes), (stride, manager_size * row_bytes, row_bytes, 1)
+    )
+    layer = NS()
+    caches = {"indexer": cache}
+    _bind_indexer_views(caches, {"indexer": spec}, {"indexer": layer})
+    key, scale = caches["indexer"]
+    assert (layer.hisparse_manager_block_size, layer.hisparse_block_stride) == (256, 5)
+    assert key.shape == (7, 128, 1, 128)
+    assert scale.shape == ((7, 128, 1, 2, 2) if mxfp8 else (7, 128, 1, 1))
+    metadata = NS(block_table=torch.tensor([[0, 1, 2, 3]]), slot_mapping=torch.tensor([127, 128, 383, 384, -1]))
+    monkeypatch.setattr(AscendSFAIndexerMetadataBuilder, "_build", lambda *args, **kwargs: metadata)
+    builder = AscendHiSparseIndexerMetadataBuilder.__new__(AscendHiSparseIndexerMetadataBuilder)
+    builder._cache_layers = [layer]
+    builder.kernel_block_size = kernel_size
+    builder._physical_metadata_buffers = {}
+    builder._table_capacity = (1, 4)
+    builder._slot_capacity = 5
+    builder.device = torch.device("cpu")
+    mapped = builder._build(None, 0, False, False)
+    assert mapped.block_table.tolist() == [[0, 1, 5, 6]]
+    assert mapped.slot_mapping.tolist() == [127, 128, 767, 768, -1]
+
+    expected = raw.clone()
+    for slot, value in zip(mapped.slot_mapping.tolist()[:-1], range(7, 11), strict=True):
+        page, row = divmod(slot, kernel_size)
+        key.view(torch.uint8)[page, row, 0].fill_(value)
+        scale_bytes = (
+            torch.arange(value, value + scale_dim, dtype=torch.uint8)
+            if mxfp8
+            else torch.tensor([value], dtype=scale_dtype).view(torch.uint8)
+        )
+        scale[page, row, 0].view(torch.uint8).reshape(-1).copy_(scale_bytes)
+        start = page * page_bytes
+        expected[start + row * width : start + (row + 1) * width] = value
+        scale_start = start + kernel_size * width + row * scale_row_bytes
+        expected[scale_start : scale_start + scale_row_bytes] = scale_bytes
     torch.testing.assert_close(raw, expected, rtol=0, atol=0)

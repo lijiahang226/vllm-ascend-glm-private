@@ -1037,20 +1037,27 @@ class AscendConfig:
         if self.ascend_fusion_config.fusion_ops_catlass_qli and not indexer_mxfp8:
             raise ValueError("CATLASS QLI requires attention_config.indexer_kv_dtype='mxfp8'.")
         if indexer_mxfp8:
-            from vllm_ascend.attention.glm54_sparse_decode import supports_glm54_sparse_decode
+            from vllm_ascend.attention.glm54_sparse_decode import (
+                supports_glm54_catlass_dcp,
+                supports_glm54_sparse_decode,
+            )
             from vllm_ascend.models.glm54.config import supports_glm54_fp8_pd
 
             hf_config = vc.model_config.hf_text_config
+            supported_parallelism = supports_glm54_sparse_decode(vc, allow_pcp=True) or (
+                self.ascend_fusion_config.fusion_ops_catlass_qli and supports_glm54_catlass_dcp(vc)
+            )
             if (
                 not use_sparse
-                or not supports_glm54_sparse_decode(vc, allow_pcp=True)
+                or not supported_parallelism
                 or getattr(hf_config, "index_n_heads", None) != 32
                 or getattr(hf_config, "index_head_dim", None) != 128
                 or (getattr(vc, "kv_transfer_config", None) is not None and not supports_glm54_fp8_pd(vc))
             ):
                 raise ValueError(
-                    "MXFP8 QLI requires GLM-5.4 on Ascend 950 with TP1, DCP1, 32 indexer heads "
-                    "and head dim 128. PD requires FP8 KV with V2 Mooncake layerwise push."
+                    "MXFP8 QLI requires GLM-5.4 on Ascend 950 with 32 indexer heads and head dim 128. "
+                    "Use TP1/DCP1 or CATLASS QLI with DCP8, interleave 128, FP8 KV and "
+                    "TP1/PCP8 or TP8/PCP1. PD requires FP8 KV and block size 128."
                 )
         quant_config = getattr(vc, "quant_config", None)
         (

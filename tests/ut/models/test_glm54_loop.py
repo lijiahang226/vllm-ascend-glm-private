@@ -523,7 +523,9 @@ def test_later_slot_dcp_uses_owner_topk_and_live_window_positions(monkeypatch):
     config = SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context={}))
     cache = loop_module.LoopKVCache(source, "model.layers.4.attn", 3, config)
     cache.kv_cache = (torch.empty(2),)
-    main = SimpleNamespace(num_actual_tokens=2, cum_query_lens=torch.tensor([2]), seq_lens=torch.tensor([130]))
+    main = SimpleNamespace(
+        num_actual_tokens=2, cum_query_lens=torch.tensor([2]), seq_lens=torch.tensor([130]), catlass_csa_batch=None
+    )
     window = SimpleNamespace(
         num_input_tokens=2,
         cos=torch.ones(2, 1, 1, 4),
@@ -532,6 +534,7 @@ def test_later_slot_dcp_uses_owner_topk_and_live_window_positions(monkeypatch):
         positions=torch.tensor([0, 129, 777]),
         cum_query_lens=torch.tensor([2]),
         seq_lens=torch.tensor([130]),
+        catlass_csa_batch=None,
     )
     context = SimpleNamespace(attn_metadata={source.layer_name: main, cache.layer_name: window})
     monkeypatch.setattr(loop_module, "get_forward_context", lambda: context)

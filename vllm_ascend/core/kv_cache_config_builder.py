@@ -347,15 +347,17 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
 
 
 def _adapt_hisparse_groups(vllm_config, groups, specs):
-    # Keep native indexer pages for both planner representations.
-    native = not vllm_version_is("0.34.0")
+    from vllm_ascend.hisparse.binding import use_expanded_hisparse_indexer
+
+    expand_indexer = use_expanded_hisparse_indexer(vllm_config)
+    # The non-Push paths continue to use the native Indexer page size.
     for i, group in enumerate(groups):
-        if group.role is not KVCacheGroupRole.HISPARSE_INDEXER:
+        if expand_indexer or group.role is not KVCacheGroupRole.HISPARSE_INDEXER:
             continue
         layers = {name: specs[name] for name in group.layer_names}
         block_size = next(iter(layers.values())).block_size
         if legacy_group_view(group).kv_cache_spec.block_size > block_size:
-            if native:
+            if not isinstance(group, KVCacheGroupSpec):
                 groups[i] = replace(group, kv_cache_specs=layers, block_size=block_size)
             else:
                 layout = UniformTypeKVCacheSpecs.from_specs(layers)
@@ -381,7 +383,7 @@ def _adapt_hisparse_groups(vllm_config, groups, specs):
         size = max(device_bytes // next(iter(layouts.values())).page_size_bytes, 1)
         for start in range(0, len(group.layer_names), size):
             names = group.layer_names[start : start + size]
-            if native:
+            if not isinstance(group, KVCacheGroupSpec):
                 result.append(replace(group, kv_cache_specs={name: group.kv_cache_specs[name] for name in names}))
             else:
                 result.append(replace(group, layer_names=names))

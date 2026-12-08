@@ -1,0 +1,8 @@
+pr: 142
+entries:
+  - category: performance
+    text: >-
+      On a 28-Cube-core Ascend 950DT, single-request GLM-5.4 sparse-attention indexing
+      with five speculative tokens took 39 µs at 128K KV tokens, down from 251 µs.
+      At 4,099 KV tokens it took 24 µs, up from 15 µs. These timings cover the indexer
+      in isolation.
