@@ -215,20 +215,15 @@ def glm54_layerwise_shared_dcp_size(transfer) -> int:
 
 
 def supports_glm54_fp8_pd(vllm_config):
-    """Limit the paired FP8 KV and MXFP8 indexer layout to V2 layerwise push."""
+    """Check the FP8 KV and MXFP8 Indexer layout for PD."""
     transfer = getattr(vllm_config, "kv_transfer_config", None)
-    if transfer is not None and transfer.kv_connector == "MultiConnector":
+    if transfer is None:
+        return False
+    if transfer.kv_connector == "MultiConnector":
         children = transfer.kv_connector_extra_config.get("connectors", ())
         index = glm54_pd_child_index(children)
-        if index is None:
-            return False
-        transfer = KVTransferConfig(**{"engine_id": transfer.engine_id, **children[index]})
-    if (
-        transfer is None
-        or transfer.kv_connector != "MooncakeConnectorV2"
-        or transfer.kv_connector_extra_config.get("use_layerwise") is not True
-    ):
-        return False
+        if index is not None:
+            transfer = KVTransferConfig(**{"engine_id": transfer.engine_id, **children[index]})
 
     producer = transfer.is_kv_producer
     consumer = transfer.is_kv_consumer
@@ -322,7 +317,7 @@ def validate_glm54_config(vllm_config):
         ) == "mxfp8" and not supports_glm54_fp8_pd(vllm_config):
             raise ValueError(
                 "FP8 KV with an MXFP8 indexer requires "
-                "V2 Mooncake layerwise push, PP1 and block size 128. "
+                "PP1 and block size 128. "
                 "Use TP1/DCP1 or DCP8 with interleave 128 and TP1 producer / TP8 consumer. "
                 "PCP must be 8 on the producer and 1 on the consumer."
             )
