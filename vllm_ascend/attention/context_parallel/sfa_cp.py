@@ -5,6 +5,7 @@ from typing import Any, NamedTuple, TypeVar
 import torch
 from vllm.config import VllmConfig
 from vllm.distributed import get_pcp_group, get_tp_group
+from vllm.logger import logger
 from vllm.v1.attention.backends.utils import get_dcp_local_seq_lens
 from vllm.v1.kv_cache_interface import AttentionSpec
 
@@ -27,6 +28,7 @@ from vllm_ascend.attention.context_parallel.sfa_dcp_utils import (
     get_sfa_pcp_global_metadata,
 )
 from vllm_ascend.attention.context_parallel.sharded_indexer import use_local_topk_output
+from vllm_ascend.attention.glm54_sparse_decode import try_qsfa
 from vllm_ascend.attention.sfa_v1 import (
     AscendSFAImpl,
     AscendSFAMetadata,
@@ -892,6 +894,39 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
         output = self.turboquant.inverse(output)
         return output.to(output_dtype)
 
+    def _catlass_dcp_qsfa(
+        self, q_latent, q_rope, cache, indices, metadata, table, lengths, *, return_lse=False, sparse_mode=3
+    ):
+        offsets = getattr(metadata, "catlass_qsfa_query_offsets", None)
+        if offsets is None:
+            return None
+        rows = offsets[-1]
+        output = try_qsfa(
+            q_latent[:rows],
+            q_rope[:rows] if q_rope is not None else None,
+            cache,
+            indices[:rows],
+            table,
+            lengths,
+            self.scale,
+            metadata,
+            return_lse=return_lse,
+            sparse_mode=sparse_mode,
+        )
+        if output is None:
+            raise RuntimeError(
+                f"CATLASS QSFA cannot run DCP attention: query={tuple(q_latent.shape)}, "
+                f"cache={tuple(cache.shape)}, table={tuple(table.shape)}, mode={sparse_mode}"
+            )
+        padding = q_latent.shape[0] - rows
+        if isinstance(output, tuple):
+            latent, lse = output
+            if padding:
+                latent = torch.nn.functional.pad(latent, (0, 0, 0, 0, 0, padding))
+                lse = torch.nn.functional.pad(lse, (0, 0, 0, 0, 0, padding), value=-torch.inf)
+            return latent, lse
+        return torch.nn.functional.pad(output, (0, 0, 0, 0, 0, padding)) if padding else output
+
     def _execute_sparse_flash_attention_process(
         self,
         ql_nope,
@@ -932,6 +967,19 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
             # The gathered KV cache is complete, so each rank can attend with
             # its local Q heads/tokens directly; no Q all-gather, sparse-index
             # remap, LSE, or output all-to-all merge is required.
+            catlass_output = self._catlass_dcp_qsfa(
+                ql_nope,
+                q_pe,
+                gathered_kv_cache[0],
+                topk_indices,
+                attn_metadata,
+                block_table,
+                actual_seq_lengths_key,
+                return_lse=return_lse,
+            )
+            if catlass_output is not None:
+                logger.info_once("CATLASS QSFA executed with gathered DCP KV")
+                return catlass_output
             attn_output = DeviceOperator.execute_sparse_flash_attention_process(
                 self,
                 ql_nope,
@@ -959,6 +1007,24 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
             gather_context = self._start_dcp_query_gather(ql_nope, q_pe)
         if not self._local_topk:
             topk_indices = self._remap_sparse_indices(topk_indices)
+        if getattr(attn_metadata, "catlass_qsfa_query_offsets", None) is not None:
+            gathered_nope, gathered_rope = self._finish_dcp_gather(gather_context, keep_view=True)
+            partial, lse = self._catlass_dcp_qsfa(
+                gathered_nope,
+                gathered_rope,
+                kv_cache[0],
+                topk_indices,
+                attn_metadata,
+                dcp_context.block_table,
+                dcp_context.seq_lens,
+                return_lse=True,
+                sparse_mode=0,
+            )
+            logger.info_once("CATLASS QSFA executed with local DCP KV and LSE reduction")
+            merged = self._merge_dcp_outputs(partial.float() if return_lse else partial, lse, return_lse=return_lse)
+            if return_lse:
+                return merged[..., :-1], merged[..., -1:]
+            return merged.to(partial.dtype)
         # Keep the gathered query as a strided view of the head-major gather
         # output. The split query fragments handed to npu_sparse_flash_
         # attention have always been strided views (torch.split never copies),

@@ -35,11 +35,10 @@ class GraphDecodeKernels:
     topk: Callable
     causal_offsets: torch.Tensor
     block_offsets: torch.Tensor
+    score_blocks: int
 
 
 _EXTERNAL_CACHE: dict[tuple, GraphDecodeKernels] = {}
-_B1_GRAPH_CACHE: dict[tuple, Callable] = {}
-_B1_QUERY_TILE = 2
 
 
 @dataclass(frozen=True)
@@ -136,34 +135,6 @@ def run_graph_decode(q, k, sq, sk, weights, block_table, key_lengths):
 
     stream = torch.npu.current_stream(device)
     cache_key = (stream, batch, pages, physical_keys)
-    if batch == 1:
-        scores = torch.empty((rows, max_k), dtype=torch.bfloat16, device=device)
-        indices = torch.empty((rows, TOPK), dtype=torch.int32, device=device)
-        values = torch.empty((rows, TOPK), dtype=torch.bfloat16, device=device)
-        views = _views(dict(q=q, k=k, sq=sq, sk=sk, w=weights, table=block_table, scores=scores), key_lengths)
-        kernel = _B1_GRAPH_CACHE.get(cache_key)
-        if kernel is None:
-            if torch.npu.is_current_stream_capturing():
-                raise RuntimeError("B=1 CATLASS QLI must be warmed on the capture stream")
-            kernel = compile_with_cache_lock(
-                _kernel("score_decode_b1", "qli_scores"),
-                *views,
-                _view(indices),
-                _view(values),
-                PAGE,
-                rows,
-                HEADS,
-                DIM,
-                _B1_QUERY_TILE,
-                batch,
-                max_k,
-                TOPK,
-                options=OPTION,
-            )
-            _B1_GRAPH_CACHE[cache_key] = kernel
-        kernel(*views, _view(indices), _view(values), block_num=rows // _B1_QUERY_TILE)
-        return indices, values
-
     kernels = _EXTERNAL_CACHE.get(cache_key)
     warming = kernels is None
     if kernels is None and torch.npu.is_current_stream_capturing():
@@ -213,9 +184,10 @@ def run_graph_decode(q, k, sq, sk, weights, block_table, key_lengths):
             TOPK,
             options=OPTION,
         )
-        kernels = GraphDecodeKernels(score, topk, causal_offsets, block_offsets)
+        score_blocks = int(torch.npu.get_device_properties(device).cube_core_num)
+        kernels = GraphDecodeKernels(score, topk, causal_offsets, block_offsets, score_blocks)
 
-    kernels.score(*score_views, block_num=AIC)
+    kernels.score(*score_views, block_num=kernels.score_blocks)
     kernels.topk(*topk_views, block_num=aiv)
     if warming:
         _EXTERNAL_CACHE[cache_key] = kernels

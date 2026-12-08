@@ -119,7 +119,7 @@ def test_memory_budget_sources_preserve_physical_capacity(monkeypatch, budget_so
     worker.model_config = config.model_config
     worker.cache_config = config.cache_config
     worker.device = torch.device("cpu")
-    worker.init_snapshot = SimpleNamespace(free_memory=2 * available)
+    worker.init_snapshot = SimpleNamespace(free_memory=available + 3)
     worker.requested_memory = available + 3
     worker.get_kv_cache_spec = lambda: _specs(cache)
     worker.get_kv_cache_layer_configs = lambda: make_layer_cache_configs(_specs(cache))
@@ -135,8 +135,9 @@ def test_memory_budget_sources_preserve_physical_capacity(monkeypatch, budget_so
     profile = SimpleNamespace(
         non_torch_increase=1,
         weights_memory=1,
+        total_consumed=3,
         before_profile=SimpleNamespace(torch_peak=0),
-        after_profile=SimpleNamespace(free_memory=available),
+        after_profile=SimpleNamespace(free_memory=available, torch_allocated=1),
     )
 
     def apply_startup_plan(target):

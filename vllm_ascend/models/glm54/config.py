@@ -11,6 +11,7 @@ from vllm.transformers_utils.model_arch_config_convertor import ModelArchConfigC
 
 from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, get_current_hardware_profile
 from vllm_ascend.distributed.kv_transfer.utils.utils import ASCEND_STORE_CONNECTORS
+from vllm_ascend.models.glm54.cache_config import glm54_pd_child_index
 from vllm_ascend.models.glm54.layout import Glm54Layout, expand_glm54_config, map_quantization_layers
 
 GLM54_TARGET_TYPES = ("glm_loop", "glm_loop_text")
@@ -193,26 +194,53 @@ class Glm54ModelConfig(VerifyAndUpdateConfig):
         validate_glm54_config(vllm_config)
 
 
-def supports_glm54_fp8_pd(vllm_config):
-    """Limit the paired FP8 KV and MXFP8 indexer layout to V2 layerwise push."""
-    transfer = getattr(vllm_config, "kv_transfer_config", None)
+def glm54_layerwise_shared_dcp_size(transfer) -> int:
+    """Return the shared sequence-shard count for a matched P and D layout."""
+    if transfer is None or transfer.kv_connector != "MooncakeConnectorV2":
+        return 1
+    extra = transfer.kv_connector_extra_config
+    if extra.get("use_layerwise") is not True:
+        return 1
+    prefill = extra.get("prefill", {})
+    decode = extra.get("decode", {})
+    size = prefill.get("dcp_size", 1)
     if (
-        transfer is None
-        or transfer.kv_connector != "MooncakeConnectorV2"
-        or transfer.kv_connector_extra_config.get("use_layerwise") is not True
+        size > 1
+        and prefill.get("tp_size") == 1
+        and prefill.get("pcp_size") == decode.get("tp_size") == decode.get("dcp_size") == size
+        and decode.get("pcp_size", 1) == 1
     ):
+        return size
+    return 1
+
+
+def supports_glm54_fp8_pd(vllm_config):
+    """Check the FP8 KV and MXFP8 Indexer layout for PD."""
+    transfer = getattr(vllm_config, "kv_transfer_config", None)
+    if transfer is None:
         return False
+    if transfer.kv_connector == "MultiConnector":
+        children = transfer.kv_connector_extra_config.get("connectors", ())
+        index = glm54_pd_child_index(children)
+        if index is not None:
+            transfer = KVTransferConfig(**children[index])
 
     producer = transfer.is_kv_producer
     consumer = transfer.is_kv_consumer
     parallel = vllm_config.parallel_config
     cache = vllm_config.cache_config
+    pcp_size = 8 if producer else 1
+    tp, dcp = parallel.tensor_parallel_size, parallel.decode_context_parallel_size
+    supported_cp = (tp, dcp) == (1, 1) or (
+        (tp, dcp) == (1 if producer else 8, 8)
+        and glm54_layerwise_shared_dcp_size(transfer) == dcp
+        and parallel.cp_kv_cache_interleave_size == 128
+    )
     return (
         producer != consumer
-        and parallel.tensor_parallel_size == 1
+        and supported_cp
         and parallel.pipeline_parallel_size == 1
-        and parallel.decode_context_parallel_size == 1
-        and parallel.prefill_context_parallel_size == (8 if producer else 1)
+        and parallel.prefill_context_parallel_size == pcp_size
         and cache.cache_dtype == "fp8"
         and cache.block_size == 128
         and getattr(vllm_config.attention_config, "indexer_kv_dtype", None) == "mxfp8"
@@ -289,7 +317,9 @@ def validate_glm54_config(vllm_config):
         ) == "mxfp8" and not supports_glm54_fp8_pd(vllm_config):
             raise ValueError(
                 "FP8 KV with an MXFP8 indexer requires "
-                "V2 Mooncake layerwise push, TP1/PP1/DCP1, block size 128, and PCP8 producer / PCP1 consumer."
+                "PP1 and block size 128. "
+                "Use TP1/DCP1 or DCP8 with interleave 128 and TP1 producer / TP8 consumer. "
+                "PCP must be 8 on the producer and 1 on the consumer."
             )
     if getattr(parallel, "enable_dbo", False):
         raise ValueError("GLM-5.4 does not support DBO")
