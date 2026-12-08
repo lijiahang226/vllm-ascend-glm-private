@@ -285,13 +285,13 @@ def bind_chunk(inp, chunk, visible, output, scores, context, *, mixed):
     topk_extra = ()
     if s1 == 2048:
         score = "score_prefill_128k_mixed" if context == 131072 else "score_prefill"
-        topk = "topk_prefill_900k" if long_context else "topk_radix"
+        topk = "topk_prefill_long_context" if long_context else "topk_radix"
     else:
         score = "score_decode_prefetch" if prefetch else "score_decode"
         score += "_ragged" if plan else "_balanced" if uneven else ""
         topk = "topk_radix"
         if long_context and batch >= 5:
-            topk = "topk_decode_900k"
+            topk = "topk_decode_long_context"
         elif context == 131072 and 3 <= batch <= 10:
             topk_extra = (65536,)
 
