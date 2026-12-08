@@ -11,6 +11,7 @@ from vllm.transformers_utils.model_arch_config_convertor import ModelArchConfigC
 
 from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, get_current_hardware_profile
 from vllm_ascend.distributed.kv_transfer.utils.utils import ASCEND_STORE_CONNECTORS
+from vllm_ascend.models.glm54.cache_config import glm54_pd_child_index
 from vllm_ascend.models.glm54.layout import Glm54Layout, expand_glm54_config, map_quantization_layers
 
 GLM54_TARGET_TYPES = ("glm_loop", "glm_loop_text")
@@ -216,6 +217,12 @@ def glm54_layerwise_shared_dcp_size(transfer) -> int:
 def supports_glm54_fp8_pd(vllm_config):
     """Limit the paired FP8 KV and MXFP8 indexer layout to V2 layerwise push."""
     transfer = getattr(vllm_config, "kv_transfer_config", None)
+    if transfer is not None and transfer.kv_connector == "MultiConnector":
+        children = transfer.kv_connector_extra_config.get("connectors", ())
+        index = glm54_pd_child_index(children)
+        if index is None:
+            return False
+        transfer = KVTransferConfig(**{"engine_id": transfer.engine_id, **children[index]})
     if (
         transfer is None
         or transfer.kv_connector != "MooncakeConnectorV2"
