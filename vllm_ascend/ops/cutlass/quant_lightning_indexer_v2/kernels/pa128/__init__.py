@@ -1,6 +1,6 @@
 """Paged MXFP8 score and TopK kernels shared by QLI V2."""
 
-CONTEXT_BUCKETS = (16384, 131072, 262144, 900 * 1024)
+CONTEXT_BUCKETS = (16384, 131072, 262144, 1_048_576)
 
 
 def host_variant(queries: tuple[int, ...], keys: tuple[int, ...]) -> str | None:

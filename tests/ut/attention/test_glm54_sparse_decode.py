@@ -220,6 +220,15 @@ def test_catlass_qli_1m_prefill_host_lengths(queries, keys, eligible):
     assert glm54_sparse_decode.get_catlass_qli_host_lengths(metadata) == ((queries, keys) if eligible else None)
 
 
+def test_pa128_eager_accepts_1m_context():
+    from vllm_ascend.ops.cutlass.quant_lightning_indexer_v2.kernels.pa128 import host_variant
+
+    assert host_variant((2048,), (1_048_576,)) == "prefill"
+    assert host_variant((6,), (1_048_576,)) == "decode"
+    assert host_variant((6, 2048), (8192, 1_048_576)) is None
+    assert host_variant((2048,), (1_048_577,)) is None
+
+
 def test_hisparse_physical_slots_do_not_dispatch_catlass(monkeypatch):
     from vllm_ascend.attention.sfa_hisparse import AscendHiSparseImpl
 
