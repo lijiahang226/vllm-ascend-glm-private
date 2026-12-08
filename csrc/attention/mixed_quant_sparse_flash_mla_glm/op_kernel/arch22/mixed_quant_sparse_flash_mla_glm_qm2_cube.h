@@ -152,15 +152,15 @@ public:
     // Q[mTile,576] @ K[nActual,576]^T -> FP32 score [mTile, nAlign].
     // Keeps the final panel [holdStart .. nActual) (<= 128 rows) resident in
     // l1Hold_[task.holdSlot] for zero-GM-reload reuse in paired Mm2.
-    template <typename ElemT = bfloat16_t>
+    template <typename ElementType = bfloat16_t>
     __aicore__ inline void Mm1(const MmTask &task)
     {
-        EnsureQueryLoaded<ElemT>(reinterpret_cast<__gm__ ElemT *>(task.query));
-        __gm__ ElemT *kvBase = reinterpret_cast<__gm__ ElemT *>(task.kvTile);
+        EnsureQueryLoaded<ElementType>(reinterpret_cast<__gm__ ElementType *>(task.query));
+        __gm__ ElementType *kvBase = reinterpret_cast<__gm__ ElementType *>(task.kvTile);
         const uint64_t rowOff = task.kvRowOffset;
-        __gm__ ElemT *kvNopeL = kvBase + rowOff * HALF_DIM;
-        __gm__ ElemT *kvNopeR = kvBase + static_cast<uint64_t>(kvTileRows_) * HALF_DIM + rowOff * HALF_DIM;
-        __gm__ ElemT *kvRope = kvBase + static_cast<uint64_t>(kvTileRows_) * NOPE_DIM + rowOff * ROPE_DIM;
+        __gm__ ElementType *kvNopeL = kvBase + rowOff * HALF_DIM;
+        __gm__ ElementType *kvNopeR = kvBase + static_cast<uint64_t>(kvTileRows_) * HALF_DIM + rowOff * HALF_DIM;
+        __gm__ ElementType *kvRope = kvBase + static_cast<uint64_t>(kvTileRows_) * NOPE_DIM + rowOff * ROPE_DIM;
 
         const uint32_t kPanels = (task.nActual + V_PANEL_ROWS - 1U) / V_PANEL_ROWS;
         const uint32_t holdStart = (kPanels - 1U) * V_PANEL_ROWS;
@@ -173,15 +173,15 @@ public:
             // Stream first 256 tokens [0..255] via 2-slot l1Kv_ ping-pong (stride=256).
             const uint32_t l0cSlot = l0cIter_ & 1U;
             WaitFlag<HardEvent::FIX_M>(l0FixToMEvent_[l0cSlot]);
-            IssueMm1Panel256<ElemT>(0U, kvNopeL, kvNopeR, kvRope, N_TILE, kvRing_ & 1U);
+            IssueMm1Panel256<ElementType>(0U, kvNopeL, kvNopeR, kvRope, N_TILE, kvRing_ & 1U);
             for (uint32_t p = 0U; p < 5U; ++p) {
                 const uint32_t curSlot = (kvRing_ + p) & 1U;
                 if (p + 1U < 5U) {
-                    IssueMm1Panel256<ElemT>(p + 1U, kvNopeL, kvNopeR, kvRope, N_TILE, (kvRing_ + p + 1U) & 1U);
+                    IssueMm1Panel256<ElementType>(p + 1U, kvNopeL, kvNopeR, kvRope, N_TILE, (kvRing_ + p + 1U) & 1U);
                 }
                 const uint32_t qPanelOff = (p < 4U) ? (p * 128U) : NOPE_DIM;
                 const uint32_t panelK = (p < 4U) ? 128U : ROPE_DIM;
-                ConsumeMm1Panel<ElemT>(curSlot, qPanelOff, panelK, N_TILE, l0cSlot);
+                ConsumeMm1Panel<ElementType>(curSlot, qPanelOff, panelK, N_TILE, l0cSlot);
             }
             kvRing_ += 5U;
 
@@ -194,61 +194,61 @@ public:
         // Wait for l1Hold_[hs] before the pre-hold 128-row stream (if any) so we
         // can prefetch l1Hold_[hs] in parallel with the pre-hold 128-row Mmad!
         WaitFlag<HardEvent::MTE1_MTE2>(holdMte1ToMte2Event_[hs]);
-        LocalTensor<ElemT> l1H0 = l1HoldTensor_.ReinterpretCast<ElemT>()[hs * L1_HOLD_SLOT_ELEMS];
-        LocalTensor<ElemT> l1H1 = l1HoldTensor_.ReinterpretCast<ElemT>()[hs * L1_HOLD_SLOT_ELEMS + L1_KV_ELEMS];
-        LocalTensor<ElemT> l1KvBase = l1KvTensor_.ReinterpretCast<ElemT>();
-        LocalTensor<ElemT> l1Q = l1QTensor_.ReinterpretCast<ElemT>();
-        LocalTensor<ElemT> l0A = l0ATensor_.ReinterpretCast<ElemT>();
-        LocalTensor<ElemT> l0B = l0BTensor_.ReinterpretCast<ElemT>();
+        LocalTensor<ElementType> l1H0 = l1HoldTensor_.ReinterpretCast<ElementType>()[hs * L1_HOLD_SLOT_ELEMS];
+        LocalTensor<ElementType> l1H1 = l1HoldTensor_.ReinterpretCast<ElementType>()[hs * L1_HOLD_SLOT_ELEMS + L1_KV_ELEMS];
+        LocalTensor<ElementType> l1KvBase = l1KvTensor_.ReinterpretCast<ElementType>();
+        LocalTensor<ElementType> l1Q = l1QTensor_.ReinterpretCast<ElementType>();
+        LocalTensor<ElementType> l0A = l0ATensor_.ReinterpretCast<ElementType>();
+        LocalTensor<ElementType> l0B = l0BTensor_.ReinterpretCast<ElementType>();
 
-        __gm__ ElemT *hNopeL = kvNopeL + static_cast<uint64_t>(holdStart) * HALF_DIM;
-        __gm__ ElemT *hNopeR = kvNopeR + static_cast<uint64_t>(holdStart) * HALF_DIM;
-        __gm__ ElemT *hRope = kvRope + static_cast<uint64_t>(holdStart) * ROPE_DIM;
+        __gm__ ElementType *hNopeL = kvNopeL + static_cast<uint64_t>(holdStart) * HALF_DIM;
+        __gm__ ElementType *hNopeR = kvNopeR + static_cast<uint64_t>(holdStart) * HALF_DIM;
+        __gm__ ElementType *hRope = kvRope + static_cast<uint64_t>(holdStart) * ROPE_DIM;
 
         if (rowCur < holdStart) {
             // One intermediate 128-row chunk ([0..128) when nActual in 129..256,
             // or [256..384) when nActual in 385..512) streamed as contiguous 64 KiB bursts.
             const uint32_t s0 = kvRing_ & 1U;
             const uint32_t s1 = (kvRing_ + 1U) & 1U;
-            __gm__ ElemT *mNopeL = kvNopeL + static_cast<uint64_t>(rowCur) * HALF_DIM;
-            __gm__ ElemT *mNopeR = kvNopeR + static_cast<uint64_t>(rowCur) * HALF_DIM;
-            __gm__ ElemT *mRope = kvRope + static_cast<uint64_t>(rowCur) * ROPE_DIM;
+            __gm__ ElementType *mNopeL = kvNopeL + static_cast<uint64_t>(rowCur) * HALF_DIM;
+            __gm__ ElementType *mNopeR = kvNopeR + static_cast<uint64_t>(rowCur) * HALF_DIM;
+            __gm__ ElementType *mRope = kvRope + static_cast<uint64_t>(rowCur) * ROPE_DIM;
 
             WaitFlag<HardEvent::MTE1_MTE2>(kvMte1ToMte2Event_[s0]);
-            CopyNdToNz<ElemT>(l1KvBase[s0 * L1_KV_ELEMS], mNopeL, V_PANEL_ROWS, HALF_DIM, HALF_DIM, V_PANEL_ROWS);
+            CopyNdToNz<ElementType>(l1KvBase[s0 * L1_KV_ELEMS], mNopeL, V_PANEL_ROWS, HALF_DIM, HALF_DIM, V_PANEL_ROWS);
             SetFlag<HardEvent::MTE2_MTE1>(kvMte2ToMte1Event_[s0]);
             WaitFlag<HardEvent::MTE1_MTE2>(kvMte1ToMte2Event_[s1]);
-            CopyNdToNz<ElemT>(l1KvBase[s1 * L1_KV_ELEMS], mNopeR, V_PANEL_ROWS, HALF_DIM, HALF_DIM, V_PANEL_ROWS);
+            CopyNdToNz<ElementType>(l1KvBase[s1 * L1_KV_ELEMS], mNopeR, V_PANEL_ROWS, HALF_DIM, HALF_DIM, V_PANEL_ROWS);
             SetFlag<HardEvent::MTE2_MTE1>(kvMte2ToMte1Event_[s1]);
 
             // Prefetch l1Hold_[hs] panels RIGHT NOW so they overlap the mid-chunk Mmad!
-            CopyNdToNz<ElemT>(l1H0, hNopeL, holdAlign, HALF_DIM, HALF_DIM, holdAlign);
+            CopyNdToNz<ElementType>(l1H0, hNopeL, holdAlign, HALF_DIM, HALF_DIM, holdAlign);
             SetFlag<HardEvent::MTE2_MTE1>(holdMte2ToMte1Event_[0]);
-            CopyNdToNz<ElemT>(l1H1, hNopeR, holdAlign, HALF_DIM, HALF_DIM, holdAlign);
+            CopyNdToNz<ElementType>(l1H1, hNopeR, holdAlign, HALF_DIM, HALF_DIM, holdAlign);
             SetFlag<HardEvent::MTE2_MTE1>(holdMte2ToMte1Event_[1]);
 
             const uint32_t l0cSlot = l0cIter_ & 1U;
             WaitFlag<HardEvent::FIX_M>(l0FixToMEvent_[l0cSlot]);
             WaitFlag<HardEvent::MTE2_MTE1>(kvMte2ToMte1Event_[s0]);
-            ConsumeHoldPanel0<ElemT>(l1KvBase[s0 * L1_KV_ELEMS], l0A, l0B, V_PANEL_ROWS, l0cSlot);
+            ConsumeHoldPanel0<ElementType>(l1KvBase[s0 * L1_KV_ELEMS], l0A, l0B, V_PANEL_ROWS, l0cSlot);
             SetFlag<HardEvent::MTE1_MTE2>(kvMte1ToMte2Event_[s0]);
 
             // Reuse s0 immediately for mid-chunk RoPE.
             WaitFlag<HardEvent::MTE1_MTE2>(kvMte1ToMte2Event_[s0]);
-            CopyNdToNz<ElemT>(l1KvBase[s0 * L1_KV_ELEMS], mRope, V_PANEL_ROWS, ROPE_DIM, ROPE_DIM, V_PANEL_ROWS);
+            CopyNdToNz<ElementType>(l1KvBase[s0 * L1_KV_ELEMS], mRope, V_PANEL_ROWS, ROPE_DIM, ROPE_DIM, V_PANEL_ROWS);
             SetFlag<HardEvent::MTE2_MTE1>(kvMte2ToMte1Event_[s0]);
 
             WaitFlag<HardEvent::MTE2_MTE1>(kvMte2ToMte1Event_[s1]);
-            ConsumeHoldPanel1<ElemT>(l1KvBase[s1 * L1_KV_ELEMS], l1Q, l0A, l0B, V_PANEL_ROWS, l0cSlot);
+            ConsumeHoldPanel1<ElementType>(l1KvBase[s1 * L1_KV_ELEMS], l1Q, l0A, l0B, V_PANEL_ROWS, l0cSlot);
             SetFlag<HardEvent::MTE1_MTE2>(kvMte1ToMte2Event_[s1]);
 
             // Prefetch hold-chunk RoPE into s1 while consuming mid-chunk RoPE from s0.
             WaitFlag<HardEvent::MTE1_MTE2>(kvMte1ToMte2Event_[s1]);
-            CopyNdToNz<ElemT>(l1KvBase[s1 * L1_KV_ELEMS], hRope, holdAlign, ROPE_DIM, ROPE_DIM, holdAlign);
+            CopyNdToNz<ElementType>(l1KvBase[s1 * L1_KV_ELEMS], hRope, holdAlign, ROPE_DIM, ROPE_DIM, holdAlign);
             SetFlag<HardEvent::MTE2_MTE1>(kvMte2ToMte1Event_[s1]);
 
             WaitFlag<HardEvent::MTE2_MTE1>(kvMte2ToMte1Event_[s0]);
-            ConsumeHoldRope<ElemT>(l1KvBase[s0 * L1_KV_ELEMS], l1Q, l0A, l0B, V_PANEL_ROWS, l0cSlot);
+            ConsumeHoldRope<ElementType>(l1KvBase[s0 * L1_KV_ELEMS], l1Q, l0A, l0B, V_PANEL_ROWS, l0cSlot);
             SetFlag<HardEvent::MTE1_MTE2>(kvMte1ToMte2Event_[s0]);
 
             EmitScore(task.score, rowCur, V_PANEL_ROWS, task.nAlign, l0CTensor_[l0cSlot * mTile_ * N_TILE]);
@@ -259,11 +259,11 @@ public:
             const uint32_t l0cHold = l0cIter_ & 1U;
             WaitFlag<HardEvent::FIX_M>(l0FixToMEvent_[l0cHold]);
             WaitFlag<HardEvent::MTE2_MTE1>(holdMte2ToMte1Event_[0]);
-            ConsumeHoldPanel0<ElemT>(l1H0, l0A, l0B, holdAlign, l0cHold);
+            ConsumeHoldPanel0<ElementType>(l1H0, l0A, l0B, holdAlign, l0cHold);
             WaitFlag<HardEvent::MTE2_MTE1>(holdMte2ToMte1Event_[1]);
-            ConsumeHoldPanel1<ElemT>(l1H1, l1Q, l0A, l0B, holdAlign, l0cHold);
+            ConsumeHoldPanel1<ElementType>(l1H1, l1Q, l0A, l0B, holdAlign, l0cHold);
             WaitFlag<HardEvent::MTE2_MTE1>(kvMte2ToMte1Event_[s1]);
-            ConsumeHoldRope<ElemT>(l1KvBase[s1 * L1_KV_ELEMS], l1Q, l0A, l0B, holdAlign, l0cHold);
+            ConsumeHoldRope<ElementType>(l1KvBase[s1 * L1_KV_ELEMS], l1Q, l0A, l0B, holdAlign, l0cHold);
             SetFlag<HardEvent::MTE1_MTE2>(kvMte1ToMte2Event_[s1]);
 
             EmitScore(task.score, holdStart, holdAlign, task.nAlign, l0CTensor_[l0cHold * mTile_ * N_TILE]);
@@ -275,22 +275,22 @@ public:
 
         // Direct hold-chunk only (nActual <= 128 or 257..384).
         const uint32_t rSlot = kvRing_ & 1U;
-        CopyNdToNz<ElemT>(l1H0, hNopeL, holdAlign, HALF_DIM, HALF_DIM, holdAlign);
+        CopyNdToNz<ElementType>(l1H0, hNopeL, holdAlign, HALF_DIM, HALF_DIM, holdAlign);
         SetFlag<HardEvent::MTE2_MTE1>(holdMte2ToMte1Event_[0]);
-        CopyNdToNz<ElemT>(l1H1, hNopeR, holdAlign, HALF_DIM, HALF_DIM, holdAlign);
+        CopyNdToNz<ElementType>(l1H1, hNopeR, holdAlign, HALF_DIM, HALF_DIM, holdAlign);
         SetFlag<HardEvent::MTE2_MTE1>(holdMte2ToMte1Event_[1]);
         WaitFlag<HardEvent::MTE1_MTE2>(kvMte1ToMte2Event_[rSlot]);
-        CopyNdToNz<ElemT>(l1KvBase[rSlot * L1_KV_ELEMS], hRope, holdAlign, ROPE_DIM, ROPE_DIM, holdAlign);
+        CopyNdToNz<ElementType>(l1KvBase[rSlot * L1_KV_ELEMS], hRope, holdAlign, ROPE_DIM, ROPE_DIM, holdAlign);
         SetFlag<HardEvent::MTE2_MTE1>(kvMte2ToMte1Event_[rSlot]);
 
         const uint32_t l0cSlot = l0cIter_ & 1U;
         WaitFlag<HardEvent::FIX_M>(l0FixToMEvent_[l0cSlot]);
         WaitFlag<HardEvent::MTE2_MTE1>(holdMte2ToMte1Event_[0]);
-        ConsumeHoldPanel0<ElemT>(l1H0, l0A, l0B, holdAlign, l0cSlot);
+        ConsumeHoldPanel0<ElementType>(l1H0, l0A, l0B, holdAlign, l0cSlot);
         WaitFlag<HardEvent::MTE2_MTE1>(holdMte2ToMte1Event_[1]);
-        ConsumeHoldPanel1<ElemT>(l1H1, l1Q, l0A, l0B, holdAlign, l0cSlot);
+        ConsumeHoldPanel1<ElementType>(l1H1, l1Q, l0A, l0B, holdAlign, l0cSlot);
         WaitFlag<HardEvent::MTE2_MTE1>(kvMte2ToMte1Event_[rSlot]);
-        ConsumeHoldRope<ElemT>(l1KvBase[rSlot * L1_KV_ELEMS], l1Q, l0A, l0B, holdAlign, l0cSlot);
+        ConsumeHoldRope<ElementType>(l1KvBase[rSlot * L1_KV_ELEMS], l1Q, l0A, l0B, holdAlign, l0cSlot);
         SetFlag<HardEvent::MTE1_MTE2>(kvMte1ToMte2Event_[rSlot]);
         kvRing_ += 1U;
 
@@ -368,24 +368,24 @@ public:
     // P[mTile, nActual] @ V[nActual, 512] -> FP32 partial [2][mTile, 256].
     // Streams panels 0..kPanels-2 via contiguous 64 KiB linear bursts (stride=256)
     // and reads the final panel (kPanels-1) directly from l1Hold_[task.holdSlot]!
-    template <typename ElemT = bfloat16_t>
+    template <typename ElementType = bfloat16_t>
     __aicore__ inline void Mm2(const MmTask &task, __gm__ uint8_t *probGm, __gm__ uint8_t *partialGm)
     {
         const uint32_t kPanels = (task.nActual + V_PANEL_ROWS - 1U) / V_PANEL_ROWS;
         const uint32_t streamPanels = kPanels - 1U;
         const uint32_t hs = task.holdSlot & 1U;
-        __gm__ ElemT *kvBase = reinterpret_cast<__gm__ ElemT *>(task.kvTile);
+        __gm__ ElementType *kvBase = reinterpret_cast<__gm__ ElementType *>(task.kvTile);
         const uint64_t rowOff = task.kvRowOffset;
-        __gm__ ElemT *kvNopeL = kvBase + rowOff * HALF_DIM;
-        __gm__ ElemT *kvNopeR = kvBase + static_cast<uint64_t>(kvTileRows_) * HALF_DIM + rowOff * HALF_DIM;
-        LocalTensor<ElemT> l1P = l1PTensor_.ReinterpretCast<ElemT>();
-        LocalTensor<ElemT> l1KvBase = l1KvTensor_.ReinterpretCast<ElemT>();
-        LocalTensor<ElemT> l1HoldBase = l1HoldTensor_.ReinterpretCast<ElemT>()[hs * L1_HOLD_SLOT_ELEMS];
-        LocalTensor<ElemT> l0A = l0ATensor_.ReinterpretCast<ElemT>();
-        LocalTensor<ElemT> l0B = l0BTensor_.ReinterpretCast<ElemT>();
+        __gm__ ElementType *kvNopeL = kvBase + rowOff * HALF_DIM;
+        __gm__ ElementType *kvNopeR = kvBase + static_cast<uint64_t>(kvTileRows_) * HALF_DIM + rowOff * HALF_DIM;
+        LocalTensor<ElementType> l1P = l1PTensor_.ReinterpretCast<ElementType>();
+        LocalTensor<ElementType> l1KvBase = l1KvTensor_.ReinterpretCast<ElementType>();
+        LocalTensor<ElementType> l1HoldBase = l1HoldTensor_.ReinterpretCast<ElementType>()[hs * L1_HOLD_SLOT_ELEMS];
+        LocalTensor<ElementType> l0A = l0ATensor_.ReinterpretCast<ElementType>();
+        LocalTensor<ElementType> l0B = l0BTensor_.ReinterpretCast<ElementType>();
 
         WaitFlag<HardEvent::MTE1_MTE2>(pMte1ToMte2Event_);
-        CopyNdToNz<ElemT>(l1P, reinterpret_cast<__gm__ ElemT *>(probGm), mTile_, task.nAlign, task.nAlign, mTile_);
+        CopyNdToNz<ElementType>(l1P, reinterpret_cast<__gm__ ElementType *>(probGm), mTile_, task.nAlign, task.nAlign, mTile_);
         SetFlag<HardEvent::MTE2_MTE1>(pMte2ToMte1Event_);
         WaitFlag<HardEvent::MTE2_MTE1>(pMte2ToMte1Event_);
 
@@ -397,7 +397,7 @@ public:
             for (uint32_t vCol = 0U; vCol < 2U; ++vCol) {
                 const uint32_t l0cSlot = l0cIter_ & 1U;
                 WaitFlag<HardEvent::FIX_M>(l0FixToMEvent_[l0cSlot]);
-                ConsumeMm2Panel<ElemT>(l1HoldBase[vCol * L1_KV_ELEMS], l1P, l0A, l0B, 0U, holdRows, holdAlign, true,
+                ConsumeMm2Panel<ElementType>(l1HoldBase[vCol * L1_KV_ELEMS], l1P, l0A, l0B, 0U, holdRows, holdAlign, true,
                                        true, l0cSlot);
                 EmitMm2Partial(partialGm, vCol, l0cSlot);
             }
@@ -407,29 +407,29 @@ public:
         }
 
         // Prime first streamed panel of vCol=0.
-        IssueMm2PanelHalf<ElemT>(0U, kvNopeL, kvRing_ & 1U);
+        IssueMm2PanelHalf<ElementType>(0U, kvNopeL, kvRing_ & 1U);
         for (uint32_t vCol = 0U; vCol < 2U; ++vCol) {
-            __gm__ ElemT *curHalf = (vCol == 0U) ? kvNopeL : kvNopeR;
+            __gm__ ElementType *curHalf = (vCol == 0U) ? kvNopeL : kvNopeR;
             const uint32_t l0cSlot = l0cIter_ & 1U;
             WaitFlag<HardEvent::FIX_M>(l0FixToMEvent_[l0cSlot]);
             for (uint32_t kp = 0U; kp < streamPanels; ++kp) {
                 const uint32_t curSlot = (kvRing_ + kp) & 1U;
                 if (kp + 1U < streamPanels) {
-                    IssueMm2PanelHalf<ElemT>(kp + 1U, curHalf, (kvRing_ + kp + 1U) & 1U);
+                    IssueMm2PanelHalf<ElementType>(kp + 1U, curHalf, (kvRing_ + kp + 1U) & 1U);
                 } else if (vCol == 0U) {
                     // Prefetch vCol=1's kp=0 into the other stream slot right before
                     // crunching vCol=0's last streamed panel + l1Hold_ panel!
-                    IssueMm2PanelHalf<ElemT>(0U, kvNopeR, (kvRing_ + kp + 1U) & 1U);
+                    IssueMm2PanelHalf<ElementType>(0U, kvNopeR, (kvRing_ + kp + 1U) & 1U);
                 }
                 WaitFlag<HardEvent::MTE2_MTE1>(kvMte2ToMte1Event_[curSlot]);
-                ConsumeMm2Panel<ElemT>(l1KvBase[curSlot * L1_KV_ELEMS], l1P, l0A, l0B, kp * V_PANEL_ROWS, V_PANEL_ROWS,
+                ConsumeMm2Panel<ElementType>(l1KvBase[curSlot * L1_KV_ELEMS], l1P, l0A, l0B, kp * V_PANEL_ROWS, V_PANEL_ROWS,
                                        V_PANEL_ROWS, kp == 0U, false, l0cSlot);
                 SetFlag<HardEvent::MTE1_MTE2>(kvMte1ToMte2Event_[curSlot]);
             }
             kvRing_ += streamPanels;
 
             // Final panel (kPanels - 1) hits directly in l1Hold_[hs] (ZERO MTE2!).
-            ConsumeMm2Panel<ElemT>(l1HoldBase[vCol * L1_KV_ELEMS], l1P, l0A, l0B, streamPanels * V_PANEL_ROWS, holdRows,
+            ConsumeMm2Panel<ElementType>(l1HoldBase[vCol * L1_KV_ELEMS], l1P, l0A, l0B, streamPanels * V_PANEL_ROWS, holdRows,
                                    holdAlign, false, true, l0cSlot);
             EmitMm2Partial(partialGm, vCol, l0cSlot);
         }
@@ -468,27 +468,27 @@ private:
         }
     }
 
-    template <typename ElemT = bfloat16_t>
-    __aicore__ inline void EnsureQueryLoaded(__gm__ ElemT *query)
+    template <typename ElementType = bfloat16_t>
+    __aicore__ inline void EnsureQueryLoaded(__gm__ ElementType *query)
     {
         if (!qRowValid_ || reinterpret_cast<__gm__ uint8_t *>(query) != qPtr_) {
             if (qRowValid_) {
                 SetFlag<HardEvent::MTE1_MTE2>(qMte1ToMte2Event_);
             }
-            LoadQuery<ElemT>(query);
+            LoadQuery<ElementType>(query);
             qRowValid_ = true;
             qPtr_ = reinterpret_cast<__gm__ uint8_t *>(query);
         }
     }
 
-    template <typename ElemT = bfloat16_t>
-    __aicore__ inline void ConsumeHoldPanel0(LocalTensor<ElemT> l1P0, LocalTensor<ElemT> l0A, LocalTensor<ElemT> l0B,
+    template <typename ElementType = bfloat16_t>
+    __aicore__ inline void ConsumeHoldPanel0(LocalTensor<ElementType> l1P0, LocalTensor<ElementType> l0A, LocalTensor<ElementType> l0B,
                                              uint32_t nSzAlign, uint32_t l0cSlot)
     {
         for (uint32_t s = 0U; s < 4U; ++s) {
             const uint32_t ab = abIter_ & 1U;
             WaitFlag<HardEvent::M_MTE1>(l0MToMte1Event_[ab]);
-            LoadB<ElemT>(l0B[ab * L0B_ELEMS], l1P0[s * K_L0 * nSzAlign], nSzAlign, K_L0);
+            LoadB<ElementType>(l0B[ab * L0B_ELEMS], l1P0[s * K_L0 * nSzAlign], nSzAlign, K_L0);
             SetFlag<HardEvent::MTE1_M>(l0Mte1ToMEvent_[ab]);
             WaitFlag<HardEvent::MTE1_M>(l0Mte1ToMEvent_[ab]);
 
@@ -506,15 +506,15 @@ private:
         }
     }
 
-    template <typename ElemT = bfloat16_t>
-    __aicore__ inline void ConsumeHoldPanel1(LocalTensor<ElemT> l1P1, LocalTensor<ElemT> l1Q, LocalTensor<ElemT> l0A,
-                                             LocalTensor<ElemT> l0B, uint32_t nSzAlign, uint32_t l0cSlot)
+    template <typename ElementType = bfloat16_t>
+    __aicore__ inline void ConsumeHoldPanel1(LocalTensor<ElementType> l1P1, LocalTensor<ElementType> l1Q, LocalTensor<ElementType> l0A,
+                                             LocalTensor<ElementType> l0B, uint32_t nSzAlign, uint32_t l0cSlot)
     {
         for (uint32_t s = 0U; s < 4U; ++s) {
             const uint32_t ab = abIter_ & 1U;
             WaitFlag<HardEvent::M_MTE1>(l0MToMte1Event_[ab]);
-            LoadA<ElemT>(l0A[(L0A_PING_OFF + ab * K_L0) * mTile_], l1Q[(s * K_L0) * mTile_], mTile_, K_L0);
-            LoadB<ElemT>(l0B[ab * L0B_ELEMS], l1P1[s * K_L0 * nSzAlign], nSzAlign, K_L0);
+            LoadA<ElementType>(l0A[(L0A_PING_OFF + ab * K_L0) * mTile_], l1Q[(s * K_L0) * mTile_], mTile_, K_L0);
+            LoadB<ElementType>(l0B[ab * L0B_ELEMS], l1P1[s * K_L0 * nSzAlign], nSzAlign, K_L0);
             SetFlag<HardEvent::MTE1_M>(l0Mte1ToMEvent_[ab]);
             WaitFlag<HardEvent::MTE1_M>(l0Mte1ToMEvent_[ab]);
 
@@ -533,14 +533,14 @@ private:
         }
     }
 
-    template <typename ElemT = bfloat16_t>
-    __aicore__ inline void ConsumeHoldRope(LocalTensor<ElemT> l1R, LocalTensor<ElemT> l1Q, LocalTensor<ElemT> l0A,
-                                           LocalTensor<ElemT> l0B, uint32_t nSzAlign, uint32_t l0cSlot)
+    template <typename ElementType = bfloat16_t>
+    __aicore__ inline void ConsumeHoldRope(LocalTensor<ElementType> l1R, LocalTensor<ElementType> l1Q, LocalTensor<ElementType> l0A,
+                                           LocalTensor<ElementType> l0B, uint32_t nSzAlign, uint32_t l0cSlot)
     {
         const uint32_t ab = abIter_ & 1U;
         WaitFlag<HardEvent::M_MTE1>(l0MToMte1Event_[ab]);
-        LoadA<ElemT>(l0A[(L0A_PING_OFF + ab * K_L0) * mTile_], l1Q[N_TILE * mTile_], mTile_, ROPE_DIM);
-        LoadB<ElemT>(l0B[ab * L0B_ELEMS], l1R, nSzAlign, ROPE_DIM);
+        LoadA<ElementType>(l0A[(L0A_PING_OFF + ab * K_L0) * mTile_], l1Q[N_TILE * mTile_], mTile_, ROPE_DIM);
+        LoadB<ElementType>(l0B[ab * L0B_ELEMS], l1R, nSzAlign, ROPE_DIM);
         SetFlag<HardEvent::MTE1_M>(l0Mte1ToMEvent_[ab]);
         WaitFlag<HardEvent::MTE1_M>(l0Mte1ToMEvent_[ab]);
 
@@ -558,9 +558,9 @@ private:
         abIter_++;
     }
 
-    template <typename ElemT = bfloat16_t>
-    __aicore__ inline void ConsumeMm2Panel(LocalTensor<ElemT> l1V, LocalTensor<ElemT> l1P, LocalTensor<ElemT> l0A,
-                                           LocalTensor<ElemT> l0B, uint32_t panelGlobalK, uint32_t pRows,
+    template <typename ElementType = bfloat16_t>
+    __aicore__ inline void ConsumeMm2Panel(LocalTensor<ElementType> l1V, LocalTensor<ElementType> l1P, LocalTensor<ElementType> l0A,
+                                           LocalTensor<ElementType> l0B, uint32_t panelGlobalK, uint32_t pRows,
                                            uint32_t pRowsAlign, bool isFirstPanel, bool isLastPanel, uint32_t l0cSlot)
     {
         for (uint32_t sub = 0U; sub < pRows; sub += K_L0) {
@@ -571,8 +571,8 @@ private:
             const bool isLast = (isLastPanel && sub + K_L0 >= pRows);
             const uint32_t ab = abIter_ & 1U;
             WaitFlag<HardEvent::M_MTE1>(l0MToMte1Event_[ab]);
-            LoadA<ElemT>(l0A[(L0A_PING_OFF + ab * K_L0) * mTile_], l1P[globalK * mTile_], mTile_, kSzAlign);
-            LoadBTransposed<ElemT>(l0B[ab * L0B_ELEMS], l1V, kSzAlign, N_TILE, pRowsAlign, sub);
+            LoadA<ElementType>(l0A[(L0A_PING_OFF + ab * K_L0) * mTile_], l1P[globalK * mTile_], mTile_, kSzAlign);
+            LoadBTransposed<ElementType>(l0B[ab * L0B_ELEMS], l1V, kSzAlign, N_TILE, pRowsAlign, sub);
             SetFlag<HardEvent::MTE1_M>(l0Mte1ToMEvent_[ab]);
             WaitFlag<HardEvent::MTE1_M>(l0Mte1ToMEvent_[ab]);
 
@@ -640,29 +640,29 @@ private:
         }
     }
 
-    template <typename ElemT = bfloat16_t>
-    __aicore__ inline void IssueMm1Panel256(uint32_t p, __gm__ ElemT *kvNopeL, __gm__ ElemT *kvNopeR,
-                                            __gm__ ElemT *kvRope, uint32_t nSzAlign, uint32_t kvSlot)
+    template <typename ElementType = bfloat16_t>
+    __aicore__ inline void IssueMm1Panel256(uint32_t p, __gm__ ElementType *kvNopeL, __gm__ ElementType *kvNopeR,
+                                            __gm__ ElementType *kvRope, uint32_t nSzAlign, uint32_t kvSlot)
     {
-        __gm__ ElemT *src = (p < 2U)
+        __gm__ ElementType *src = (p < 2U)
                                  ? (kvNopeL + p * 128U)
                                  : ((p < 4U) ? (kvNopeR + (p - 2U) * 128U) : kvRope);
         const uint32_t srcStride = (p < 4U) ? HALF_DIM : ROPE_DIM;
         const uint32_t panelK = (p < 4U) ? 128U : ROPE_DIM;
         WaitFlag<HardEvent::MTE1_MTE2>(kvMte1ToMte2Event_[kvSlot]);
-        CopyNdToNz<ElemT>(l1KvTensor_.ReinterpretCast<ElemT>()[kvSlot * L1_KV_ELEMS], src, nSzAlign, panelK, srcStride,
+        CopyNdToNz<ElementType>(l1KvTensor_.ReinterpretCast<ElementType>()[kvSlot * L1_KV_ELEMS], src, nSzAlign, panelK, srcStride,
                           nSzAlign);
         SetFlag<HardEvent::MTE2_MTE1>(kvMte2ToMte1Event_[kvSlot]);
     }
 
-    template <typename ElemT = bfloat16_t>
+    template <typename ElementType = bfloat16_t>
     __aicore__ inline void ConsumeMm1Panel(uint32_t kvSlot, uint32_t qPanelOff, uint32_t panelK, uint32_t nSzAlign,
                                            uint32_t l0cSlot)
     {
-        LocalTensor<ElemT> l1Kv = l1KvTensor_.ReinterpretCast<ElemT>()[kvSlot * L1_KV_ELEMS];
-        LocalTensor<ElemT> l1Q = l1QTensor_.ReinterpretCast<ElemT>();
-        LocalTensor<ElemT> l0A = l0ATensor_.ReinterpretCast<ElemT>();
-        LocalTensor<ElemT> l0B = l0BTensor_.ReinterpretCast<ElemT>();
+        LocalTensor<ElementType> l1Kv = l1KvTensor_.ReinterpretCast<ElementType>()[kvSlot * L1_KV_ELEMS];
+        LocalTensor<ElementType> l1Q = l1QTensor_.ReinterpretCast<ElementType>();
+        LocalTensor<ElementType> l0A = l0ATensor_.ReinterpretCast<ElementType>();
+        LocalTensor<ElementType> l0B = l0BTensor_.ReinterpretCast<ElementType>();
         WaitFlag<HardEvent::MTE2_MTE1>(kvMte2ToMte1Event_[kvSlot]);
         for (uint32_t kOff = 0U; kOff < panelK; kOff += K_L0) {
             const uint32_t l0K = (panelK - kOff < K_L0) ? (panelK - kOff) : K_L0;
@@ -671,9 +671,9 @@ private:
             const bool pinnedA = (globalK < 256U);
             WaitFlag<HardEvent::M_MTE1>(l0MToMte1Event_[ab]);
             if (!pinnedA) {
-                LoadA<ElemT>(l0A[(L0A_PING_OFF + ab * K_L0) * mTile_], l1Q[(globalK - 256U) * mTile_], mTile_, l0K);
+                LoadA<ElementType>(l0A[(L0A_PING_OFF + ab * K_L0) * mTile_], l1Q[(globalK - 256U) * mTile_], mTile_, l0K);
             }
-            LoadB<ElemT>(l0B[ab * L0B_ELEMS], l1Kv[kOff * nSzAlign], nSzAlign, l0K);
+            LoadB<ElementType>(l0B[ab * L0B_ELEMS], l1Kv[kOff * nSzAlign], nSzAlign, l0K);
             SetFlag<HardEvent::MTE1_M>(l0Mte1ToMEvent_[ab]);
             WaitFlag<HardEvent::MTE1_M>(l0Mte1ToMEvent_[ab]);
 
@@ -684,7 +684,7 @@ private:
             mm.cmatrixInitVal = (qPanelOff == 0U && kOff == 0U);
             mm.cmatrixSource = false;
             mm.unitFlag = (qPanelOff == NOPE_DIM && kOff + l0K == panelK) ? 0b11 : 0b10;
-            LocalTensor<ElemT> aTensor = pinnedA ? l0A[globalK * mTile_]
+            LocalTensor<ElementType> aTensor = pinnedA ? l0A[globalK * mTile_]
                                                  : l0A[(L0A_PING_OFF + ab * K_L0) * mTile_];
             Mmad(l0CTensor_[l0cSlot * mTile_ * N_TILE], aTensor, l0B[ab * L0B_ELEMS], mm);
             MmadTailGuard(mm);
@@ -694,54 +694,54 @@ private:
         SetFlag<HardEvent::MTE1_MTE2>(kvMte1ToMte2Event_[kvSlot]);
     }
 
-    template <typename ElemT = bfloat16_t>
-    __aicore__ inline void IssueMm2PanelHalf(uint32_t kp, __gm__ ElemT *kvNopeHalf, uint32_t kvSlot)
+    template <typename ElementType = bfloat16_t>
+    __aicore__ inline void IssueMm2PanelHalf(uint32_t kp, __gm__ ElementType *kvNopeHalf, uint32_t kvSlot)
     {
         WaitFlag<HardEvent::MTE1_MTE2>(kvMte1ToMte2Event_[kvSlot]);
         // 100% contiguous 64 KiB linear burst: srcDValue == dValue == 256!
-        __gm__ ElemT *src = kvNopeHalf + static_cast<uint64_t>(kp * V_PANEL_ROWS) * HALF_DIM;
-        CopyNdToNz<ElemT>(l1KvTensor_.ReinterpretCast<ElemT>()[kvSlot * L1_KV_ELEMS], src, V_PANEL_ROWS, HALF_DIM,
+        __gm__ ElementType *src = kvNopeHalf + static_cast<uint64_t>(kp * V_PANEL_ROWS) * HALF_DIM;
+        CopyNdToNz<ElementType>(l1KvTensor_.ReinterpretCast<ElementType>()[kvSlot * L1_KV_ELEMS], src, V_PANEL_ROWS, HALF_DIM,
                           HALF_DIM, V_PANEL_ROWS);
         SetFlag<HardEvent::MTE2_MTE1>(kvMte2ToMte1Event_[kvSlot]);
     }
 
-    template <typename ElemT = bfloat16_t>
-    __aicore__ inline void LoadQuery(__gm__ ElemT *query)
+    template <typename ElementType = bfloat16_t>
+    __aicore__ inline void LoadQuery(__gm__ ElementType *query)
     {
         if (qRowValid_) {
             SetFlag<HardEvent::M_MTE1>(qPinMToMte1Event_);
             WaitFlag<HardEvent::M_MTE1>(qPinMToMte1Event_);
         }
         WaitFlag<HardEvent::MTE1_MTE2>(qMte1ToMte2Event_);
-        LocalTensor<ElemT> l1Q = l1QTensor_.ReinterpretCast<ElemT>();
-        LocalTensor<ElemT> l0A = l0ATensor_.ReinterpretCast<ElemT>();
-        CopyNdToNz<ElemT>(l1Q, query, qRows_, 256U, QK_DIM, mTile_);
+        LocalTensor<ElementType> l1Q = l1QTensor_.ReinterpretCast<ElementType>();
+        LocalTensor<ElementType> l0A = l0ATensor_.ReinterpretCast<ElementType>();
+        CopyNdToNz<ElementType>(l1Q, query, qRows_, 256U, QK_DIM, mTile_);
         if (qRows_ < mTile_) {
             // Native small N1: never read past the TND q buffer, and keep the
             // Cube pad rows exactly zero so they can never leak NaN / denormal
             // patterns into the shared L0C / partial tiles.
-            CopyNdToNz<ElemT>(l1Q[qRows_ * 16U], reinterpret_cast<__gm__ ElemT *>(zeroSentinel_), mTile_ - qRows_,
+            CopyNdToNz<ElementType>(l1Q[qRows_ * 16U], reinterpret_cast<__gm__ ElementType *>(zeroSentinel_), mTile_ - qRows_,
                           256U, QK_DIM, mTile_);
         }
         SetFlag<HardEvent::MTE2_MTE1>(qMte2ToMte1Event_);
         WaitFlag<HardEvent::MTE2_MTE1>(qMte2ToMte1Event_);
         for (uint32_t s = 0U; s < L0A_Q_PIN_SLICES; ++s) {
-            LoadA<ElemT>(l0A[s * mTile_ * K_L0], l1Q[s * K_L0 * mTile_], mTile_, K_L0);
+            LoadA<ElementType>(l0A[s * mTile_ * K_L0], l1Q[s * K_L0 * mTile_], mTile_, K_L0);
         }
         SetFlag<HardEvent::MTE1_M>(qPinMte1ToMEvent_);
         WaitFlag<HardEvent::MTE1_M>(qPinMte1ToMEvent_);
         SetFlag<HardEvent::MTE1_MTE2>(qMte1ToMte2Event_);
         WaitFlag<HardEvent::MTE1_MTE2>(qMte1ToMte2Event_);
 
-        CopyNdToNz<ElemT>(l1Q, query + 256U, qRows_, 256U, QK_DIM, mTile_);
+        CopyNdToNz<ElementType>(l1Q, query + 256U, qRows_, 256U, QK_DIM, mTile_);
         if (qRows_ < mTile_) {
-            CopyNdToNz<ElemT>(l1Q[qRows_ * 16U], reinterpret_cast<__gm__ ElemT *>(zeroSentinel_) + 256U,
+            CopyNdToNz<ElementType>(l1Q[qRows_ * 16U], reinterpret_cast<__gm__ ElementType *>(zeroSentinel_) + 256U,
                           mTile_ - qRows_, 256U, QK_DIM, mTile_);
         }
-        CopyNdToNz<ElemT>(l1Q[256U * mTile_], query + NOPE_DIM, qRows_, ROPE_DIM, QK_DIM, mTile_);
+        CopyNdToNz<ElementType>(l1Q[256U * mTile_], query + NOPE_DIM, qRows_, ROPE_DIM, QK_DIM, mTile_);
         if (qRows_ < mTile_) {
-            CopyNdToNz<ElemT>(l1Q[256U * mTile_ + qRows_ * 16U],
-                          reinterpret_cast<__gm__ ElemT *>(zeroSentinel_) + NOPE_DIM, mTile_ - qRows_, ROPE_DIM,
+            CopyNdToNz<ElementType>(l1Q[256U * mTile_ + qRows_ * 16U],
+                          reinterpret_cast<__gm__ ElementType *>(zeroSentinel_) + NOPE_DIM, mTile_ - qRows_, ROPE_DIM,
                           QK_DIM, mTile_);
         }
         SetFlag<HardEvent::MTE2_MTE1>(qMte2ToMte1Event_);
@@ -755,11 +755,11 @@ private:
         }
     }
 
-    template <typename ElemT = bfloat16_t>
-    __aicore__ inline static void CopyNdToNz(LocalTensor<ElemT> dst, __gm__ ElemT *src, uint32_t rows,
+    template <typename ElementType = bfloat16_t>
+    __aicore__ inline static void CopyNdToNz(LocalTensor<ElementType> dst, __gm__ ElementType *src, uint32_t rows,
                                              uint32_t cols, uint32_t srcStride, uint32_t dstRows)
     {
-        GlobalTensor<ElemT> srcGm;
+        GlobalTensor<ElementType> srcGm;
         srcGm.SetGlobalBuffer(src);
         Nd2NzParams p;
         p.ndNum = 1;
@@ -773,10 +773,10 @@ private:
         DataCopy(dst, srcGm, p);
     }
 
-    template <typename ElemT = bfloat16_t>
-    __aicore__ inline void LoadA(LocalTensor<ElemT> dst, LocalTensor<ElemT> src, uint32_t m, uint32_t k)
+    template <typename ElementType = bfloat16_t>
+    __aicore__ inline void LoadA(LocalTensor<ElementType> dst, LocalTensor<ElementType> src, uint32_t m, uint32_t k)
     {
-        LoadData3DParamsV2<ElemT> p;
+        LoadData3DParamsV2<ElementType> p;
         p.l1H = m / 16U;
         p.l1W = 16;
         p.padList[0] = 0;
@@ -798,27 +798,27 @@ private:
         p.enTranspose = 0;
         p.fMatrixCtrl = 0;
         p.channelSize = k;
-        LoadData<ElemT, LOAD3DV2_CONFIG>(dst, src, p);
+        LoadData<ElementType, LOAD3DV2_CONFIG>(dst, src, p);
     }
 
-    template <typename ElemT = bfloat16_t>
-    __aicore__ inline void LoadB(LocalTensor<ElemT> dst, LocalTensor<ElemT> src, uint32_t n, uint32_t k)
+    template <typename ElementType = bfloat16_t>
+    __aicore__ inline void LoadB(LocalTensor<ElementType> dst, LocalTensor<ElementType> src, uint32_t n, uint32_t k)
     {
         LoadData2DParams p;
         p.startIndex = 0;
-        p.repeatTimes = ((n + 15U) / 16U) * k / (32U / sizeof(ElemT));
+        p.repeatTimes = ((n + 15U) / 16U) * k / (32U / sizeof(ElementType));
         p.srcStride = 1;
         p.dstGap = 0;
         p.ifTranspose = false;
         LoadData(dst, src, p);
     }
 
-    template <typename ElemT = bfloat16_t>
-    __aicore__ inline void LoadBTransposed(LocalTensor<ElemT> dst, LocalTensor<ElemT> src,
+    template <typename ElementType = bfloat16_t>
+    __aicore__ inline void LoadBTransposed(LocalTensor<ElementType> dst, LocalTensor<ElementType> src,
                                            uint32_t kSzAlign, uint32_t nSz,
                                            uint32_t panelRowsAlign, uint32_t mStartPt)
     {
-        LoadData3DParamsV2<ElemT> p;
+        LoadData3DParamsV2<ElementType> p;
         p.l1H = panelRowsAlign / 16U;
         p.l1W = 16;
         p.padList[0] = 0;
@@ -840,7 +840,7 @@ private:
         p.enTranspose = 1;
         p.fMatrixCtrl = 0;
         p.channelSize = nSz;
-        LoadData<ElemT, LOAD3DV2_CONFIG>(dst, src, p);
+        LoadData<ElementType, LOAD3DV2_CONFIG>(dst, src, p);
     }
 
     static constexpr AscendC::IsResetLoad3dConfig LOAD3DV2_CONFIG = {true, true};

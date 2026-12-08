@@ -671,7 +671,7 @@ public:
         LocalTensor<float> gSum = scoreB_[200U];
         LocalTensor<float> invG = scoreB_[208U];
         LocalTensor<float> tmp8 = scoreB_[216U];
-        LocalTensor<float> oCur = scoreB_[1024U];
+        LocalTensor<float> currentOutput = scoreB_[1024U];
         LocalTensor<float> oAcc = scoreA_;
 
         for (uint32_t s = 0U; s < splitK; ++s) {
@@ -756,14 +756,14 @@ public:
             const uint64_t halfOff =
                 static_cast<uint64_t>(vHalf) * mTile_ * HALF_DIM + static_cast<uint64_t>(headStart) * HALF_DIM;
             for (uint32_t s = 0U; s < splitK; ++s) {
-                DataCopy(oCur, baseGm[static_cast<uint64_t>(s) * splitSlotFloats + halfOff], H * HALF_DIM);
+                DataCopy(currentOutput, baseGm[static_cast<uint64_t>(s) * splitSlotFloats + halfOff], H * HALF_DIM);
                 SetFlag<HardEvent::MTE2_V>(mte2ToV_);
                 WaitFlag<HardEvent::MTE2_V>(mte2ToV_);
                 Brcb(bcastUb_, scoreB_[(16U + s) * H], 1U, {1, FP32_BLOCK});
                 PipeBarrier<PIPE_V>();
-                RowMuls(oCur, oCur, bcastUb_, H, HALF_DIM, HALF_DIM);
+                RowMuls(currentOutput, currentOutput, bcastUb_, H, HALF_DIM, HALF_DIM);
                 PipeBarrier<PIPE_V>();
-                Add(oAcc, oAcc, oCur, H * HALF_DIM);
+                Add(oAcc, oAcc, currentOutput, H * HALF_DIM);
                 PipeBarrier<PIPE_V>();
                 SetFlag<HardEvent::V_MTE2>(vToMte2_);
                 WaitFlag<HardEvent::V_MTE2>(vToMte2_);
