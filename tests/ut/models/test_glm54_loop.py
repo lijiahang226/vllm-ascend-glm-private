@@ -324,7 +324,10 @@ def test_hisparse_loop1_retains_exact_decode_view_and_indices(monkeypatch, use_g
     cache, physical = torch.empty(2, 2, 3), torch.tensor([[1, 0]], dtype=torch.int32)
     impl.index_group = Mock()
     impl.index_group.physical_kv_cache.return_value = cache
-    ops = HiSparseNPUOps(Mock(), attention_capacity=int(use_gather))
+    plan_ids = torch.tensor([0, -1], dtype=torch.int32)
+    first_refs = torch.tensor([1, 0], dtype=torch.uint8)
+    workspace = SimpleNamespace(first_refs=plan_ids, refill_first_refs=first_refs)
+    ops = HiSparseNPUOps(Mock(), workspace, attention_capacity=int(use_gather))
     ops._gather = Mock()
     plan = (Mock(), Mock(), Mock(), Mock(), Mock())
 
@@ -354,10 +357,16 @@ def test_hisparse_loop1_retains_exact_decode_view_and_indices(monkeypatch, use_g
     impl.scale = 0.0625
     gathered = query * 2
 
-    def read_resolved(query, rope, kv, slots, refill_plan, cache_ops, attention, lengths, scale, *, for_graph):
+    def read_resolved(
+        query, rope, kv, slots, refill_plan, cache_ops, attention, lengths, scale, *, refill_indices, for_graph
+    ):
         impl.hisparse_cache.swap_in.assert_called_once()
         assert kv is cache and slots is physical
         assert refill_plan == plan and cache_ops is ops
+        actual_ids, actual_first_refs = refill_indices
+        assert actual_ids.shape == actual_first_refs.shape == physical.shape
+        assert actual_ids.data_ptr() == plan_ids.data_ptr()
+        assert actual_first_refs.data_ptr() == first_refs.data_ptr()
         assert attention is impl._attention_physical
         assert not for_graph
         ops._gather.assert_not_called()

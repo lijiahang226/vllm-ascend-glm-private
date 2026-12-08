@@ -938,18 +938,19 @@ def test_capture_metadata_prevents_warmup_host_mirrors(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("catlass_qsfa", "cache_dtype", "indexer_dtype", "use_gather"),
+    ("catlass_qsfa", "cache_dtype", "indexer_dtype", "a5", "use_gather"),
     [
-        (False, "fp8", "fp8", False),
-        (False, "fp8", "mxfp8", False),
-        (True, "fp8", "fp8", True),
-        (True, "fp8", "mxfp8", True),
-        (True, "int8", "fp8", False),
-        (True, "fp8", "int8", True),
+        (False, "fp8", "fp8", True, False),
+        (False, "fp8", "mxfp8", True, False),
+        (True, "fp8", "fp8", True, True),
+        (True, "fp8", "mxfp8", True, True),
+        (True, "int8", "fp8", True, False),
+        (True, "fp8", "int8", True, True),
+        (True, "fp8", "mxfp8", False, False),
     ],
 )
 def test_metadata_builder_registers_representative_warmup(
-    monkeypatch, catlass_qsfa, cache_dtype, indexer_dtype, use_gather
+    monkeypatch, catlass_qsfa, cache_dtype, indexer_dtype, a5, use_gather
 ):
     config = make_mock_vllm_config()
     config.cache_config = NS(cache_dtype=cache_dtype)
@@ -966,6 +967,7 @@ def test_metadata_builder_registers_representative_warmup(
     monkeypatch.setattr(
         sfa_hisparse, "get_ascend_config", lambda: NS(ascend_fusion_config=NS(fusion_ops_catlass_qsfa=catlass_qsfa))
     )
+    monkeypatch.setattr(sfa_hisparse, "is_950", lambda: a5)
     with registry.activate():
         builder = AscendHiSparseMetadataBuilder(NS(block_size=128), ["layer"], config, torch.device("cpu"))
     assert builder._use_catlass_qsfa_gather is use_gather
