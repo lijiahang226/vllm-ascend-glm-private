@@ -1,0 +1,6 @@
+pr: 145
+entries:
+  - category: feature
+    text: GLM-5.4 on Ascend 950 supports batches with different query and KV lengths in the PA128 QLI prefill path.
+  - category: breaking
+    text: GLM-5.4 CATLASS QSMLA requires DSL 2.3.0 or later. Upgrade older CATLASS DSL installations before enabling QSMLA.
