@@ -14,6 +14,7 @@ from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.utils import apply_prefill_as_decode_mask, has_requests_to_run_as_prefill
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES, c8_storage_view
+from vllm_ascend.ops.cutlass.quant_lightning_indexer_v2 import GRAPH_DECODE_MAX_PAGES
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -538,9 +539,6 @@ def try_catlass_qli(
 
     batch = table.shape[0]
     if external_graph_decode:
-        from vllm_ascend.ops.cutlass.quant_lightning_indexer_v2.kernels.external.operator import (
-            GRAPH_DECODE_MAX_PAGES,
-        )
         from vllm_ascend.ops.cutlass.quant_lightning_indexer_v2.quant_lightning_indexer_v2_single import (
             quant_lightning_indexer_v2_external,
         )

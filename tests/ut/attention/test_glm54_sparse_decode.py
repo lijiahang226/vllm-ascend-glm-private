@@ -334,14 +334,10 @@ def test_catlass_qli_strided_cache_dispatch(monkeypatch, external_graph, table_p
     monkeypatch.setattr(glm54_sparse_decode, "_is_npu", lambda _: True)
     prefix = "vllm_ascend.ops.cutlass.quant_lightning_indexer_v2"
     kernel_name = f"{prefix}.quant_lightning_indexer_v2_single"
-    operator_name = f"{prefix}.kernels.external.operator"
     kernel = ModuleType(kernel_name)
-    operator = ModuleType(operator_name)
-    operator.GRAPH_DECODE_MAX_PAGES = 8192
     indices = torch.empty((6, 1, 2048), dtype=torch.int32)
     kernel.quant_lightning_indexer_v2_external = Mock(return_value=(indices, None))
     monkeypatch.setitem(sys.modules, kernel_name, kernel)
-    monkeypatch.setitem(sys.modules, operator_name, operator)
 
     raw = torch.empty((2, 16896), dtype=torch.uint8)
     key = raw[:, :16384].view(torch.float8_e4m3fn).unflatten(1, (128, 1, 128))
@@ -354,7 +350,7 @@ def test_catlass_qli_strided_cache_dispatch(monkeypatch, external_graph, table_p
     result = glm54_sparse_decode.try_catlass_qli(
         query, query_scale, weights, key, scale, table, None, lengths, 2048, external_graph_decode=external_graph
     )
-    if not external_graph or table_pages > operator.GRAPH_DECODE_MAX_PAGES:
+    if not external_graph or table_pages > glm54_sparse_decode.GRAPH_DECODE_MAX_PAGES:
         assert result is None
         kernel.quant_lightning_indexer_v2_external.assert_not_called()
     else:

@@ -12,6 +12,7 @@ import torch
 import torch_npu  # noqa: F401
 
 from vllm_ascend.ops.cutlass.compiler import compile_with_cache_lock
+from vllm_ascend.ops.cutlass.quant_lightning_indexer_v2 import GRAPH_DECODE_MAX_PAGES
 
 from .kernels.topk_radix import MAX_SHARE, N_BINS
 
@@ -26,7 +27,6 @@ OPTION = "--npu-arch 3510"
 
 GRAPH_DECODE_QUERY_LEN = 6
 GRAPH_DECODE_MAX_BATCH = 100
-GRAPH_DECODE_MAX_PAGES = 1048576 // PAGE
 
 
 @dataclass(frozen=True)
