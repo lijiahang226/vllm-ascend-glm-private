@@ -247,6 +247,10 @@ def get_catlass_qli_host_lengths(
         return None
     queries = tuple(end - start for start, end in zip(starts, starts[1:]))
     keys = tuple(metadata.seq_lens_cpu[:batch].tolist())
+    from vllm_ascend.ops.cutlass.quant_lightning_indexer_v2.kernels.pa128 import host_variant
+
+    if host_variant(queries, keys) is not None:
+        return queries, keys
     if (
         len(keys) != batch
         or max(keys) not in CATLASS_QLI_EXTERNAL_KEY_LENGTHS

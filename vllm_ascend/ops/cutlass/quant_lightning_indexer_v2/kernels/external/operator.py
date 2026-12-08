@@ -13,6 +13,7 @@ import torch_npu  # noqa: F401
 
 from vllm_ascend.ops.cutlass.compiler import compile_with_cache_lock
 
+from ..pa128 import host_variant
 from .kernels.topk_radix import MAX_SHARE, N_BINS
 
 HEADS = 32
@@ -165,8 +166,11 @@ def run_graph_decode(q, k, sq, sk, weights, block_table, key_lengths):
         *(_view(t) for t in (visible, block_offsets, partial, candidates, indices, values)),
     )
     if kernels is None:
+        from ..pa128.score_decode import qli_scores
+        from ..pa128.topk_radix import qli_topk
+
         score = compile_with_cache_lock(
-            _kernel("score_decode", "qli_scores"),
+            qli_scores,
             *score_views,
             PAGE,
             GRAPH_DECODE_QUERY_LEN,
@@ -177,7 +181,7 @@ def run_graph_decode(q, k, sq, sk, weights, block_table, key_lengths):
             options=OPTION,
         )
         topk = compile_with_cache_lock(
-            _kernel("topk_radix", "qli_topk"),
+            qli_topk,
             *topk_views,
             rows,
             max_k,
@@ -292,6 +296,12 @@ def prepare(q, k, sq, sk, weights, block_table, *, query_lengths, key_lengths):
     BF16 scores in two reusable [total_query_tokens, 2048] output tensors.
     """
     queries, keys = tuple(query_lengths), tuple(key_lengths)
+    width = q.size(1) if q.ndim == 2 else 0
+    if width == DIM and host_variant(queries, keys) is not None:
+        from ..pa128.operator import prepare as prepare_pa128
+
+        return prepare_pa128(q, k, sq, sk, weights, block_table, query_lengths=queries, key_lengths=keys)
+
     batch = len(queries)
     context = max(keys, default=0)
     if len(keys) != batch or not 1 <= batch <= 100 or context not in CONTEXTS:
@@ -301,7 +311,6 @@ def prepare(q, k, sq, sk, weights, block_table, *, query_lengths, key_lengths):
     if any(k_len < q_len for q_len, k_len in zip(queries, keys)):
         raise ValueError("each KV length must cover its query length")
     cu = tuple(accumulate(queries, initial=0))
-    width = q.size(1) if q.ndim == 2 else 0
     pages = (context + PAGE - 1) // PAGE
     rows = cu[-1]
     physical_keys = k.size(0) if k.ndim == 2 else 0
