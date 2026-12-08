@@ -1,0 +1,11 @@
+pr: 149
+entries:
+  - category: feature
+    text: >-
+      Added an experimental DeepInfer W8A8 MegaMoE backend for GLM-5.4 MXFP8
+      prefill on Ascend 950, executing routed and shared experts together.
+      Enable it with megamoe_backend="deepinfer", enable_fused_mc2=3,
+      enable_shared_expert_dp=true, multistream_overlap_shared_expert=false,
+      TP=1, expert parallelism, and --enforce-eager; CANN remains the default.
+      The A5 build bundles the required extension and device JIT headers;
+      hardware accuracy and performance qualification are still pending.
