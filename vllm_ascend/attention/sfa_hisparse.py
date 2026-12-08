@@ -34,6 +34,7 @@ from vllm_ascend.attention.sfa_v1 import (
     AscendSFAMetadataBuilder,
     needs_pcp_kv_gather,
 )
+from vllm_ascend.device.device_config import is_950
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.hisparse import cache_ops
 from vllm_ascend.hisparse.binding import PA_BLOCK_ALIGNMENT
@@ -158,6 +159,7 @@ class AscendHiSparseMetadataBuilder(AscendSFAMetadataBuilder):
         self._use_catlass_qsfa_gather = (
             get_ascend_config().ascend_fusion_config.fusion_ops_catlass_qsfa is True
             and vllm_config.cache_config.cache_dtype == "fp8"
+            and is_950()
         )
         if self._use_catlass_qsfa_gather:
             compile_hisparse_gather_qsfa()
@@ -849,6 +851,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
                     self._attention_physical,
                     lengths,
                     self.scale,
+                    refill_indices=ops.fused_refill_indices(physical),
                     for_graph=metadata.hisparse_for_capture,
                 )
                 if decoded is None:

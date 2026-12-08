@@ -16,7 +16,7 @@ from vllm.logger import logger
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.utils import apply_prefill_as_decode_mask, has_requests_to_run_as_prefill
 from vllm_ascend.device.device_config import is_950
-from vllm_ascend.hisparse.c8 import C8_ROW_BYTES, c8_storage_view, map_c8_physical_indices
+from vllm_ascend.hisparse.c8 import C8_ROW_BYTES, c8_storage_view
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -294,37 +294,16 @@ def qsfa_enabled(metadata):
     )
 
 
-def build_hisparse_fused_refill_plan(
-    physical, copy_source, copy_destination, copy_counts, *, block_size, stride_rows, capacity
-):
-    """Build the per-query leading-miss plan from Core's unique copy entries."""
-    rows, width = physical.shape
-    columns = torch.arange(width, dtype=torch.int32, device=physical.device)
-    device_rows = map_c8_physical_indices(copy_destination, block_size, stride_rows, capacity)
-    valid_copies = (columns < copy_counts[:, None]) & (device_rows >= 0)
-    keys, plan_order = device_rows.masked_fill(~valid_copies, torch.iinfo(torch.int32).max).flatten().sort()
-    physical_flat = physical.flatten()
-    matches = torch.searchsorted(keys, physical_flat).clamp_max(keys.numel() - 1)
-    cold = (physical_flat >= 0) & (keys[matches] == physical_flat)
-    host_rows = copy_source.flatten()[plan_order[matches]]
-
-    # All queries can read a shared miss from Host. Only its first reference writes Hot.
-    num_slots = physical_flat.numel()
-    position = torch.arange(num_slots, dtype=torch.int64, device=physical.device)
-    group_start = matches * num_slots
-    miss_order = torch.where(cold, group_start + position, num_slots * num_slots).sort().values
-    owners = torch.searchsorted(miss_order, group_start).clamp_max(num_slots - 1)
-    writes = cold & (group_start + position == miss_order[owners])
-    load_rows = torch.where(cold, host_rows, torch.where(physical_flat >= 0, 0, -1))
-    hot_rows = physical_flat.masked_fill(cold & ~writes, -1)
-
-    cold = cold.view(rows, width)
+def build_hisparse_fused_refill_plan(physical, copy_source, plan_ids, first_refs):
+    """Pack each query with its cold entries first, preserving TopK order."""
+    width = physical.shape[1]
+    cold = plan_ids >= 0
+    host_rows = copy_source.flatten().index_select(0, plan_ids.flatten().clamp_min(0)).view_as(plan_ids)
+    load_rows = torch.where(cold, host_rows, torch.where(physical >= 0, 0, -1))
+    hot_rows = physical.masked_fill(cold & (first_refs == 0), -1)
+    columns = torch.arange(width, dtype=torch.float32, device=physical.device)
     order = (columns + (~cold).to(columns.dtype) * width).argsort(dim=-1)
-    return (
-        load_rows.view(rows, width).gather(1, order).to(torch.int32),
-        hot_rows.view(rows, width).gather(1, order),
-        cold.sum(dim=-1, dtype=torch.int32),
-    )
+    return load_rows.gather(1, order), hot_rows.gather(1, order), cold.sum(dim=-1, dtype=torch.int32)
 
 
 class _GatherQSFAOptions(NamedTuple):
@@ -333,6 +312,7 @@ class _GatherQSFAOptions(NamedTuple):
     scale: float
     for_graph: bool
     run_fused: Callable
+    refill_indices: tuple[torch.Tensor, torch.Tensor]
 
 
 @wrap
@@ -355,17 +335,8 @@ def _hisparse_refill_then_qsfa(query, rope, cache, physical, plan, ops, options)
 def _run_hisparse_gather_qsfa(query, rope, cache, physical, plan, ops, options):
     rows, _, _, _ = c8_storage_view(cache)
     hot = rows.view(torch.uint8).view(-1, PAGE_SIZE, 1, C8_ROW_BYTES)
-    host_cache, destination_cache, copy_source, copy_destination, copy_counts = plan
-    _, block, stride_rows, capacity = c8_storage_view(destination_cache)
-    source, destination, miss_counts = build_hisparse_fused_refill_plan(
-        physical,
-        copy_source,
-        copy_destination,
-        copy_counts,
-        block_size=block,
-        stride_rows=stride_rows,
-        capacity=capacity,
-    )
+    host_cache, _, copy_source, _, _ = plan
+    source, destination, miss_counts = build_hisparse_fused_refill_plan(physical, copy_source, *options.refill_indices)
     return options.run_fused(
         torch.cat((query, rope), dim=-1),
         ops.host_mapping.address_of(host_cache),
@@ -394,7 +365,9 @@ def compile_hisparse_gather_qsfa():
     return graph
 
 
-def try_hisparse_qsfa_gather(query, rope, cache, physical, plan, ops, attention, lengths, scale, *, for_graph=False):
+def try_hisparse_qsfa_gather(
+    query, rope, cache, physical, plan, ops, attention, lengths, scale, *, refill_indices, for_graph=False
+):
     if (
         rope is None
         or query.dtype != torch.bfloat16
@@ -418,7 +391,7 @@ def try_hisparse_qsfa_gather(query, rope, cache, physical, plan, ops, attention,
     except ImportError:
         return None
 
-    options = _GatherQSFAOptions(attention, lengths, scale, for_graph, run_full_miss_fused)
+    options = _GatherQSFAOptions(attention, lengths, scale, for_graph, run_full_miss_fused, refill_indices)
     return compile_hisparse_gather_qsfa()(query, rope, cache, physical, plan, ops, options)
 
 

@@ -369,6 +369,10 @@ def test_hisparse_qsfa_gather_fuses_the_deferred_refill(monkeypatch, for_graph):
     plan = host, hot, source, destination, torch.tensor([1, 0], dtype=torch.int32)
     host_mapping = Mock()
     host_mapping.address_of.return_value = 12345
+    plan_ids = torch.full_like(physical, -1)
+    plan_ids[:, 0] = 0
+    first_refs = torch.zeros_like(physical, dtype=torch.uint8)
+    first_refs[0, 0] = 1
     ops = Mock(host_mapping=host_mapping)
     native_attention = Mock()
     query = torch.empty((2, 8, 512), dtype=torch.bfloat16)
@@ -376,7 +380,17 @@ def test_hisparse_qsfa_gather_fuses_the_deferred_refill(monkeypatch, for_graph):
 
     assert (
         try_hisparse_qsfa_gather(
-            query, rope, hot, physical, plan, ops, native_attention, None, 0.0625, for_graph=for_graph
+            query,
+            rope,
+            hot,
+            physical,
+            plan,
+            ops,
+            native_attention,
+            None,
+            0.0625,
+            refill_indices=(plan_ids, first_refs),
+            for_graph=for_graph,
         )
         is result
     )
@@ -412,15 +426,13 @@ def test_hisparse_gather_pass_replaces_refill_and_attention():
 def test_fused_refill_reads_shared_miss_from_host_but_writes_once():
     from vllm_ascend.attention.glm54_sparse_decode import build_hisparse_fused_refill_plan
 
-    # Page stride 8 and block size 4 turn virtual row 5 into device row 9.
+    # Three positions reference copy entry 0; only its first reference writes Hot.
     physical = torch.tensor([[2, 9, 9, -1], [9, 3, 18, -1], [-1, -1, -1, -1]], dtype=torch.int32)
     source = torch.tensor([[71, 72, 999, 999], [999, 999, 999, 999], [0, 0, 0, 0]], dtype=torch.int32)
-    destination = torch.tensor([[5, 10, 3, 3], [3, 3, 3, 3], [0, 0, 0, 0]], dtype=torch.int32)
-    copy_counts = torch.tensor([2, 0, 0], dtype=torch.int32)
+    plan_ids = torch.tensor([[-1, 0, 0, -1], [0, -1, 1, -1], [-1, -1, -1, -1]], dtype=torch.int32)
+    first_refs = torch.tensor([[0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 0]], dtype=torch.uint8)
 
-    load_rows, hot_rows, miss_counts = build_hisparse_fused_refill_plan(
-        physical, source, destination, copy_counts, block_size=4, stride_rows=8, capacity=12
-    )
+    load_rows, hot_rows, miss_counts = build_hisparse_fused_refill_plan(physical, source, plan_ids, first_refs)
 
     assert miss_counts.tolist() == [2, 2, 0]
     assert load_rows.tolist() == [[71, 71, 0, -1], [71, 72, 0, -1], [-1, -1, -1, -1]]

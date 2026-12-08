@@ -165,6 +165,7 @@ def run_resolver(
     attention_block_stride=0,
     attention_output=False,
     resident_null_block=0,
+    refill_outputs=None,
 ):
     device = torch.device("npu", torch.npu.current_device())
     tensors = [t.npu() for t in (logical_cpu, hot_table_cpu, requests_cpu, states_cpu, source_cpu, resident_cpu)]
@@ -174,7 +175,7 @@ def run_resolver(
     rows, topk = logical.shape
     errors = torch.zeros((rows, 8), dtype=torch.int32, device=device)
     output = torch.empty_like(logical)
-    resolved = torch.empty_like(logical)
+    resolved, first_refs = (torch.empty_like(logical), None) if refill_outputs is None else refill_outputs
     counts = torch.empty(rows, dtype=torch.int32, device=device)
     sh = torch.full_like(output, -9)
     sd = torch.full_like(output, -9)
@@ -205,7 +206,7 @@ def run_resolver(
         sh,
         sd,
         sc,
-        None,
+        first_refs,
         stats,
         host_rows,
         block,
@@ -215,6 +216,7 @@ def run_resolver(
         attention_block_stride,
         union_rows,
         attention_capacity,
+        emit_refill_indices=refill_outputs is not None,
     )
     torch.npu.synchronize()
     return (output, counts, sh, sd, sc, dgi, lru, stats), attention
@@ -1126,3 +1128,40 @@ def test_hisparse_resolve_residency_union_overflow_preserves_state(capture, comp
         torch.npu.synchronize()
         if graph is not None:
             graph.reset()
+
+
+@_a5_only
+@pytest.mark.e2e_coverage(
+    arch="",
+    feature="",
+    parallel="",
+    deploy="",
+    hardware="A5",
+    quantization="",
+    graph_mode="eager",
+)
+def test_hisparse_resolver_emits_compact_refill_indices():
+    logical = torch.tensor([[-1, 5, 0, 0], [0, 3, -1, 4], [-1, -1, -1, -1]], dtype=torch.int32)
+    plan_ids = torch.empty_like(logical, device="npu")
+    first_refs = torch.empty_like(plan_ids, dtype=torch.uint8)
+
+    (_, _, source, _, counts, *_), attention = run_resolver(
+        logical,
+        torch.tensor([[1, 2]], dtype=torch.int32),
+        torch.tensor([0, 0, -1], dtype=torch.int32),
+        torch.tensor([0], dtype=torch.int32),
+        torch.tensor([[1, 2]], dtype=torch.int32),
+        torch.tensor([[0, 12]], dtype=torch.int32),
+        torch.full((1, 8), -1, dtype=torch.int32),
+        torch.arange(8, dtype=torch.int16)[None, :],
+        block=4,
+        union_rows=8,
+        attention_capacity=64,
+        refill_outputs=(plan_ids, first_refs),
+    )
+
+    assert counts.tolist() == [2, 0, 0]
+    assert source[0, :2].tolist() == [4, 7]
+    assert attention.tolist() == [[49, 4, 4, -1], [4, 5, 48, -1], [-1, -1, -1, -1]]
+    assert plan_ids.tolist() == [[-1, 0, 0, -1], [0, 1, -1, -1], [-1, -1, -1, -1]]
+    assert first_refs.tolist() == [[0, 1, 0, 0], [0, 1, 0, 0], [0, 0, 0, 0]]

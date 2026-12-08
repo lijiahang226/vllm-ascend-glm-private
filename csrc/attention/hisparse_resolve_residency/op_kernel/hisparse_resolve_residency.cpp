@@ -169,6 +169,7 @@ extern "C" __global__ __aicore__ void hisparse_resolve_residency(
     descriptor[54] = tilingData.hashSize;
     descriptor[55] = tilingData.attentionCapacity;
     descriptor[56] = tilingData.byteMissMask;
+    descriptor[57] = tilingData.emitRefillIndices;
     const int block = AscendC::GetBlockIdx();
     if (tilingData.topk == 2048 && tilingData.hotSlots == 10240 && tilingData.sourceBlockSize == 128 &&
         tilingData.residentBlockSize == 128 && tilingData.hotBlockSize == 128 && tilingData.hashSize == 16384) {
