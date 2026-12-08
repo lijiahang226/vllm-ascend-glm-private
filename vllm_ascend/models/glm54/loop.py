@@ -40,6 +40,7 @@ from vllm_ascend.hisparse.c8 import (
     scaled_window_table,
 )
 from vllm_ascend.models.glm54.cache_config import Glm54WindowCacheSpec
+from vllm_ascend.models.glm54.qsmla import a3_qsmla_available, can_run_a3_qsmla_csa, run_a3_qsmla_csa
 
 
 class DampGate(nn.Module):
@@ -469,13 +470,93 @@ class LoopKVCache(AscendMLAAttention):
     def save_physical_topk(self, indices: torch.Tensor, mapped: bool) -> None:
         self.saved_physical_indices = (indices.clone(), mapped)
 
+    def _try_attend_qsmla(self, impl, q_latent, q_rope, main_cache, indices, metadata, window_metadata):
+        if (
+            q_latent.device.type != "npu"
+            or main_cache[0].dtype != torch.int8
+            or get_ascend_device_type() not in (AscendDeviceType.A2, AscendDeviceType.A3)
+        ):
+            return None
+
+        context = metadata.dcp_context if isinstance(impl, AscendSFADCPImpl) else None
+        gather_kv = context is not None and context.kv_gather_block_ids is not None
+        sharded = context is not None and not gather_kv
+        if sharded and metadata.uses_pcp_sharded_layout and metadata.pcp_has_global_prefill:
+            return None
+        # PCP prefill gives each contiguous query span its own row and causal KV end.
+        main_table = metadata.block_table
+        main_lengths = metadata.seq_lens
+        if gather_kv:
+            main_table = context.kv_gather_block_table
+        elif sharded:
+            main_table = context.block_table
+            main_lengths = context.seq_lens
+        window_lengths = window_metadata.seq_lens
+        if main_table is None or not can_run_a3_qsmla_csa(
+            q_latent,
+            q_rope,
+            main_cache[0],
+            self.kv_cache[0],
+            indices,
+            main_table,
+            window_metadata.block_table,
+            metadata.query_start_loc,
+            main_lengths,
+            window_lengths,
+            window=self.window,
+            quant_block_size=impl.sfa_qsfa_tile_size,
+            head_groups=impl.dcp_size if sharded else 1,
+        ):
+            return None
+        if not a3_qsmla_available():
+            return None
+
+        main_bank = main_cache[0]
+        if gather_kv:
+            main_bank = impl._finish_dcp_kv_gather(main_cache, metadata)[0].contiguous()
+        elif sharded:
+            gather_context = context.gather_context
+            context.gather_context = None
+            if gather_context is None:
+                gather_context = impl._start_dcp_query_gather(q_latent, q_rope)
+            q_latent, q_rope = impl._finish_dcp_gather(gather_context)
+            if not impl._local_topk:
+                indices = impl._remap_sparse_indices(indices)
+            if impl.dcp_rank != 0:
+                # The replicated window contributes only once to the joint softmax.
+                window_lengths = torch.zeros_like(window_lengths)
+
+        output, lse = run_a3_qsmla_csa(
+            q_latent,
+            q_rope,
+            main_bank,
+            self.kv_cache[0],
+            indices,
+            main_table,
+            window_metadata.block_table,
+            metadata.query_start_loc,
+            main_lengths,
+            window_lengths,
+            impl.scale,
+            # DCP indices are already causal. Shard lengths use local coordinates.
+            main_causal=not sharded,
+            return_lse=sharded,
+        )
+        if sharded:
+            output = impl._merge_dcp_outputs(output, lse.permute(1, 2, 0).contiguous()).to(output.dtype)
+        return output
+
     def _attend_dcp(self, impl, q_latent, q_rope, main_cache, metadata, window_metadata):
         num_tokens = q_latent.shape[0]
+        indices = impl._get_indexcache_topk_indices(num_tokens)
+        qsmla_output = self._try_attend_qsmla(impl, q_latent, q_rope, main_cache, indices, metadata, window_metadata)
+        if qsmla_output is not None:
+            return qsmla_output
         first_output, first_lse = impl._execute_sparse_flash_attention_process(
             q_latent,
             q_rope,
             main_cache,
-            impl._get_indexcache_topk_indices(num_tokens),
+            indices,
             metadata,
             metadata.cum_query_lens,
             metadata.seq_lens,
@@ -769,28 +850,32 @@ class LoopKVCache(AscendMLAAttention):
             and impl.enable_sparse_sfa_c8
             and not hisparse
             and main_cache[0].dtype == torch.int8
-            and not gather_kv
+            and (not gather_kv or (metadata.uses_pcp_sharded_layout and metadata.pcp_has_global_prefill))
             and not self._use_fused_attention(metadata, q_latent, q_rope)
             and (q_latent.shape[-1], q_rope.shape[-1]) == (_FUSED_LATENT_DIM, _FUSED_ROPE_DIM)
         ):
-            from vllm_ascend.models.glm54.attention import two_bank_mla_quant
-
-            latent_output = two_bank_mla_quant(
-                q_latent,
-                q_rope,
-                main_cache,
-                self.kv_cache,
-                first_indices,
-                metadata.block_table,
-                metadata.query_start_loc,
-                metadata.seq_lens,
-                self.window,
-                impl.scale,
-                local_block_table=local_metadata.block_table,
-                quant_block_size=quant_block_size,
-                sfa_impl=impl,
+            latent_output = self._try_attend_qsmla(
+                impl, q_latent, q_rope, main_cache, first_indices, metadata, local_metadata
             )
-        elif not hisparse and getattr(metadata, "catlass_csa_batch", None) is not None:
+            if latent_output is None and not gather_kv:
+                from vllm_ascend.models.glm54.attention import two_bank_mla_quant
+
+                latent_output = two_bank_mla_quant(
+                    q_latent,
+                    q_rope,
+                    main_cache,
+                    self.kv_cache,
+                    first_indices,
+                    metadata.block_table,
+                    metadata.query_start_loc,
+                    metadata.seq_lens,
+                    self.window,
+                    impl.scale,
+                    local_block_table=local_metadata.block_table,
+                    quant_block_size=quant_block_size,
+                    sfa_impl=impl,
+                )
+        if latent_output is None and not hisparse and getattr(metadata, "catlass_csa_batch", None) is not None:
             latent_output = try_catlass_csa(
                 q_latent,
                 q_rope,
