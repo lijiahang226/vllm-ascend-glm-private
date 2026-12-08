@@ -14,9 +14,10 @@ entries:
       host-side skew. Experimental — validate accuracy and stability per
       model on target hardware before production use.
   - category: config
-    text: GLM-5.4 now accepts the experimental piecewise-prefill graph modes
-      (`cudagraph_mode=PIECEWISE` and `FULL_AND_PIECEWISE`;
-      FULL_DECODE_ONLY stays the validated default), and
+    text: GLM-5.4 now accepts experimental non-default graph modes
+      (`cudagraph_mode=PIECEWISE`, `FULL_AND_PIECEWISE` and `FULL`;
+      FULL_DECODE_ONLY stays the validated default; each experimental mode
+      logs a startup warning), and
       `multistream_overlap_shared_expert` is only auto-disabled with fused
       MC2 while the shared expert is TP-sharded (`enable_shared_expert_dp=false`
       with TP>1); with `enable_shared_expert_dp=true` or TP=1 the requested
