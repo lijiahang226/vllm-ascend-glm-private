@@ -170,33 +170,6 @@ def test_mooncake_v2_pd_fp8_kv_requires_matching_mxfp8_layout(producer, pcp, inv
             validate_glm54_config(value)
 
 
-@pytest.mark.parametrize("producer", [True, False])
-@pytest.mark.parametrize("layerwise", [True, False])
-def test_mxfp8_indexer_accepts_layerwise_mooncake_in_multi_connector(producer, layerwise):
-    value = config()
-    value.parallel_config.prefill_context_parallel_size = 8 if producer else 1
-    value.cache_config.cache_dtype = "fp8"
-    value.cache_config.block_size = 128
-    value.attention_config = SimpleNamespace(indexer_kv_dtype="mxfp8", hisparse_config=None if producer else object())
-    role = "kv_producer" if producer else "kv_consumer"
-    other = "AscendStoreConnector" if producer else "HiSparseConnector"
-    value.kv_transfer_config = KVTransferConfig(
-        kv_connector="MultiConnector",
-        kv_role=role,
-        kv_connector_extra_config={
-            "connectors": [
-                {"kv_connector": other, "kv_role": role},
-                {
-                    "kv_connector": "MooncakeConnectorV2",
-                    "kv_role": role,
-                    "kv_connector_extra_config": {"use_layerwise": layerwise},
-                },
-            ]
-        },
-    )
-    assert glm54_config.supports_glm54_fp8_pd(value) is layerwise
-
-
 @pytest.mark.parametrize(("tp_size", "dp_size"), [(1, 1), (8, 1), (4, 2), (8, 2)])
 @pytest.mark.parametrize("enable_eplb", [False, True])
 def test_supported_config(tp_size, dp_size, enable_eplb):

@@ -31,23 +31,6 @@ from vllm_ascend.device.device_op import A5DeviceAdaptor
 _KERNEL_BLOCK_SIZE = 128
 
 
-def test_mxfp8_wk_dequant_preserves_reload_scale(monkeypatch):
-    module = pytest.importorskip("vllm.model_executor.layers.quantization.dequant_linear")
-    layer = torch.nn.Module()
-    layer.weight = torch.nn.Parameter(torch.zeros(1, 32, dtype=torch.float8_e4m3fn), requires_grad=False)
-    encoded = torch.tensor([[0, 126, 127, 128, 255]], dtype=torch.uint8)
-    layer.weight_scale = torch.nn.Parameter(encoded.clone(), requires_grad=False)
-    original_storage = layer.weight_scale.data_ptr()
-
-    def dequantize(self, layer):
-        torch.testing.assert_close(layer.weight_scale, encoded.view(torch.float8_e8m0fnu).float(), equal_nan=True)
-
-    monkeypatch.setattr(module.DequantLinearMethod, "process_weights_after_loading", dequantize)
-    indexer_module.AscendIndexerDequantLinearMethod(Mock()).process_weights_after_loading(layer)
-    assert layer.weight_scale.data_ptr() == original_storage
-    torch.testing.assert_close(layer.weight_scale, encoded)
-
-
 def _make_builder(
     pcp_size: int = 1,
     dcp_size: int = 1,

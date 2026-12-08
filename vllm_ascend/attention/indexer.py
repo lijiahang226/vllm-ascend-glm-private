@@ -97,24 +97,8 @@ from vllm_ascend.utils import (
 from vllm_ascend.worker.device_metadata import DeviceMetadataStage, DeviceMetadataTask, wait_for_device_metadata
 
 if not vllm_version_is("0.34.0"):
-    from vllm.model_executor.layers.quantization.dequant_linear import DequantLinearMethod
     from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
     from vllm.v1.kv_cache_interface import KVCacheLayerConfig
-
-    class AscendIndexerDequantLinearMethod(DequantLinearMethod):
-        def process_weights_after_loading(self, layer: nn.Module) -> None:
-            scale = getattr(layer, "weight_scale", None)
-            if layer.weight.dtype != torch.float8_e4m3fn or scale is None or scale.dtype != torch.uint8:
-                return super().process_weights_after_loading(layer)
-            # The NPU cannot cast E8M0 directly. Convert the checkpoint
-            # scale on CPU and keep its original storage for weight reloads.
-            encoded = scale.data
-            scale.data = encoded.cpu().view(torch.float8_e8m0fnu).float().to(encoded.device)
-            try:
-                super().process_weights_after_loading(layer)
-            finally:
-                scale.data = encoded
-
 
 if HAS_TRITON:
     from vllm_ascend.ops.triton.indexer_quant_cache_int8 import (
@@ -490,12 +474,6 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         self.q_lora_rank: int = vllm_indexer.q_lora_rank  # 1536
         self.wq_b = vllm_indexer.wq_b
         self.wk_weights_proj = vllm_indexer.wk_weights_proj
-        if not vllm_version_is("0.34.0"):
-            wk = getattr(vllm_indexer, "wk", None)
-            method = getattr(wk, "quant_method", None)
-            if type(method) is DequantLinearMethod and getattr(wk, "weight_scale", None) is not None:
-                if wk.weight_scale.dtype == torch.uint8:
-                    wk.quant_method = AscendIndexerDequantLinearMethod(method.base)
         self.k_norm = vllm_indexer.k_norm
         self.softmax_scale = vllm_indexer.softmax_scale
         self.k_cache: Any = getattr(vllm_indexer, "k_cache", None)
@@ -1464,10 +1442,10 @@ class AscendHiSparseIndexerBackend(AscendSFAIndexerBackend):
         slot_mapping: torch.Tensor,
         cache_scatter_indices: torch.Tensor | None = None,
     ) -> None:
-        if not (self.enable_sparse_li_c8 or self.enable_sparse_li_mxfp8):
+        if not self.enable_sparse_li_c8:
             return super().write_cache(k_li, k_li_scale, slot_mapping, cache_scatter_indices)
         if k_li_scale is None:
-            raise ValueError("HiSparse quantized Indexer requires scales")
+            raise ValueError("HiSparse Indexer C8 requires FP32 scales")
         from vllm_ascend.hisparse.binding import write_hisparse_indexer_c8
 
         write_hisparse_indexer_c8(
