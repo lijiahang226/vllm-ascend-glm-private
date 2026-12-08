@@ -75,6 +75,7 @@ def test_dcp_scheduler_and_worker_use_each_groups_logical_block_size(monkeypatch
 
 def setup_worker():
     worker = object.__new__(LayerwiseKVPoolWorker)
+    worker.pp_size = 1
     worker.num_layers = 1
     worker.num_kv_cache_groups = 2
     worker.glm54_window_groups = frozenset({1})

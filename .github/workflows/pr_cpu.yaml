@@ -94,7 +94,7 @@ jobs:
 
       - uses: actions/checkout@v7
         with:
-          fetch-depth: 0
+          fetch-depth: 1
           path: vllm-ascend
           persist-credentials: false
 
@@ -119,13 +119,11 @@ jobs:
           fi
           echo "path=vllm-empty" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/checkout@v7
+      - name: Fetch pinned vLLM on cache miss
         if: steps.vllm.outputs.cached != 'true'
-        with:
-          repository: vllm-project/vllm
-          ref: ${{ steps.vllm.outputs.ref }}
-          path: vllm-empty
-          persist-credentials: false
+        env:
+          VLLM_REF: ${{ steps.vllm.outputs.ref }}
+        run: bash vllm-ascend/.github/workflows/scripts/checkout_cpu_vllm.sh "$VLLM_REF" vllm-empty
 
       - name: Install vLLM without device extensions
         working-directory: ${{ steps.vllm.outputs.path }}
@@ -148,6 +146,7 @@ jobs:
           uv pip install nanobind==2.9.2
           nightly=https://repo.huaweicloud.com/ascend/repos/pypi/nightly
           CMAKE_PREFIX_PATH="$(python -m nanobind --cmake_dir)" uv pip install -r requirements-dev.txt \
+            --constraint .github/requirements-cpu-wheels.txt \
             --find-links "$nightly/torch-npu/" \
             --find-links "$nightly/memfabric-hybrid/" \
             --find-links "$nightly/memcache-hybrid/" \
