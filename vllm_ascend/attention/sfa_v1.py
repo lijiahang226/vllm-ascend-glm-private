@@ -32,6 +32,7 @@ from vllm_ascend.attention.context_parallel.common_cp import (
     get_pcp_num_replicated_tokens,
 )
 from vllm_ascend.attention.dsa_attn_kv_plan import write_dsa_cache
+from vllm_ascend.attention.glm54_mla_prolog import try_glm54_mla_prolog
 from vllm_ascend.attention.glm54_qsmla_csa import (
     CatlassCsaBatch,
     get_catlass_csa_batch,
@@ -2070,18 +2071,32 @@ class AscendSFAImpl(MLAAttentionImpl):
                 weight_quant_mode=0,
             )
 
-        ql_nope, q_pe, _, q_c, q_c_scale = self._prolog_v3_op(
-            token_x=token_x,
-            rope_sin=sin,
-            rope_cos=cos,
-            kv_cache=kv_cache_nope,
-            kr_cache=kr_cache,
-            cache_index=cache_index,
-            kv_cache_quant_mode=3 if use_c8 else 0,
-            **common,
-            **branch,
-            **extra_kwargs,
-        )
+        catlass_output = None
+        if (
+            qt is AscendW8A8MXFP8DynamicLinearMethod
+            and use_c8
+            and self.use_rope
+            and self.sfa_qsfa_tile_size == 128
+            and self.sfa_qsfa_k_nope_clip_alpha is None
+        ):
+            catlass_output = try_glm54_mla_prolog(
+                self.vllm_config, token_x, sin, cos, cache_index, kv_cache_nope, common, branch
+            )
+        if catlass_output is None:
+            ql_nope, q_pe, _, q_c, q_c_scale = self._prolog_v3_op(
+                token_x=token_x,
+                rope_sin=sin,
+                rope_cos=cos,
+                kv_cache=kv_cache_nope,
+                kr_cache=kr_cache,
+                cache_index=cache_index,
+                kv_cache_quant_mode=3 if use_c8 else 0,
+                **common,
+                **branch,
+                **extra_kwargs,
+            )
+        else:
+            ql_nope, q_pe, q_c, q_c_scale = catlass_output
         num_h = self.local_num_heads
         ql_nope = ql_nope.view(-1, num_h, self.kv_lora_rank)
         q_pe = q_pe.view(hidden_states.shape[0], num_h, self.qk_rope_head_dim)
