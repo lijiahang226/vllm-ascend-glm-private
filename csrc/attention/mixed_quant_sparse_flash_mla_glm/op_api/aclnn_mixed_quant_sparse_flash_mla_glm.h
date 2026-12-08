@@ -1,0 +1,97 @@
+/**
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
+ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+ * CANN Open Software License Agreement Version 2.0 (the "License").
+ * Please refer to the License for details. You may not use this file except in compliance with the License.
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+ * See LICENSE in the root of the software repository for the full text of the License.
+ */
+
+/*!
+ * \file aclnn_mixed_quant_sparse_flash_mla_glm.h
+ * \brief MixedQuantSparseFlashMlaGlm aclnn level-2 interface
+ */
+
+#ifndef OP_API_INC_LEVEL2_ACLNN_MIXED_QUANT_SPARSE_FLASH_MLA_H_
+#define OP_API_INC_LEVEL2_ACLNN_MIXED_QUANT_SPARSE_FLASH_MLA_H_
+
+#include "aclnn/aclnn_base.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/**
+ * @brief First phase of aclnnMixedQuantSparseFlashMlaGlm: calculate workspace size.
+ * @domain aclnn_ops_train_infer
+ *
+ * @param q                         [IN]  query. BF16 (layout_q=TND).
+ * @param oriKvOptional             [IN]  original KV. UINT8 or FLOAT8_E4M3FN view of PA_BSND
+ *                                       656-byte per-token records [512B FP8 NoPE | 128B BF16 RoPE |
+ *                                       16B 4 x FP32 scale, group=128].
+ * @param cmpKvOptional             [IN]  compressed KV. UINT8 or FLOAT8_E4M3FN view of PA_BSND
+ *                                       656-byte per-token records (same packing as ori_kv).
+ * @param oriSparseIndicesOptional  [IN]  optional original KV sparse indices, INT32.
+ * @param cmpSparseIndicesOptional  [IN]  optional compressed KV sparse indices, INT32.
+ * @param oriBlockTableOptional     [IN]  optional original KV block table, INT32.
+ * @param cmpBlockTableOptional     [IN]  optional compressed KV block table, INT32.
+ * @param cuSeqlensQOptional        [IN]  optional query cumulative sequence lengths, INT32.
+ * @param cuSeqlensOriKvOptional    [IN]  optional original KV cumulative sequence lengths, INT32.
+ * @param cuSeqlensCmpKvOptional    [IN]  optional compressed KV cumulative sequence lengths, INT32.
+ * @param sequsedQOptional          [IN]  optional actual query sequence lengths, INT32.
+ * @param sequsedOriKvOptional      [IN]  optional actual original KV sequence lengths, INT32.
+ * @param sequsedCmpKvOptional      [IN]  optional actual compressed KV sequence lengths, INT32.
+ * @param cmpResidualKvOptional     [IN]  optional compressed KV residual lengths, INT32.
+ * @param oriTopkLengthOptional     [IN]  optional original KV top-k lengths, INT32.
+ * @param cmpTopkLengthOptional     [IN]  optional compressed KV top-k lengths, INT32.
+ * @param sinksOptional             [IN]  optional attention sink weights, FLOAT32.
+ * @param quantMode                 [IN]  ATTR. 1 for arch22 INT8 CSA, using the A5 mode-1 reference packing;
+ *                                       2 for arch22 FP8 planar CSA, 3 for arch22 TQ4, 1/2 for arch35/arch92.
+ * @param ropeHeadDim               [IN]  ATTR. RoPE head dimension.
+ * @param softmaxScale              [IN]  ATTR. Softmax scaling factor.
+ * @param cmpRatio                  [IN]  ATTR. Compressed KV ratio.
+ * @param oriMaskMode               [IN]  ATTR. Original KV mask mode.
+ * @param cmpMaskMode               [IN]  ATTR. Compressed KV mask mode.
+ * @param oriWinLeft                [IN]  ATTR. Original KV left window size.
+ * @param oriWinRight               [IN]  ATTR. Original KV right window size.
+ * @param layoutQOptional           [IN]  ATTR. Query layout.
+ * @param layoutKvOptional          [IN]  ATTR. KV layout.
+ * @param topkValueMode             [IN]  ATTR. Top-k value mode.
+ * @param returnSoftmaxLse          [IN]  ATTR. Whether to output softmax LSE.
+ * @param attnOut                   [OUT] Required attention output, same dtype and shape as q.
+ * @param softmaxLseOptional  [OUT] Optional output. Softmax log-sum-exp, FLOAT32.
+ *                                  Valid when returnSoftmaxLse=True.
+ * @param workspaceSize       [OUT] Workspace size in bytes.
+ * @param executor            [OUT] Op executor handle for second phase.
+ * @return aclnnStatus. ACLNN_SUCCESS on success.
+ */
+aclnnStatus aclnnMixedQuantSparseFlashMlaGlmGetWorkspaceSize(
+    const aclTensor* q, const aclTensor* oriKvOptional, const aclTensor* cmpKvOptional,
+    const aclTensor* oriSparseIndicesOptional, const aclTensor* cmpSparseIndicesOptional,
+    const aclTensor* oriBlockTableOptional, const aclTensor* cmpBlockTableOptional, const aclTensor* cuSeqlensQOptional,
+    const aclTensor* cuSeqlensOriKvOptional, const aclTensor* cuSeqlensCmpKvOptional, const aclTensor* sequsedQOptional,
+    const aclTensor* sequsedOriKvOptional, const aclTensor* sequsedCmpKvOptional,
+    const aclTensor* cmpResidualKvOptional, const aclTensor* oriTopkLengthOptional,
+    const aclTensor* cmpTopkLengthOptional, const aclTensor* sinksOptional,
+    int64_t quantMode, int64_t ropeHeadDim, double softmaxScale, int64_t cmpRatio, int64_t oriMaskMode,
+    int64_t cmpMaskMode, int64_t oriWinLeft, int64_t oriWinRight, const char* layoutQOptional,
+    const char* layoutKvOptional, int64_t topkValueMode, bool returnSoftmaxLse, const aclTensor* attnOut,
+    const aclTensor* softmaxLseOptional, uint64_t* workspaceSize, aclOpExecutor** executor);
+
+/**
+ * @brief Second phase of aclnnMixedQuantSparseFlashMlaGlm: execute computation.
+ * @param workspace       [IN] Workspace device memory pointer from first phase.
+ * @param workspaceSize   [IN] Workspace size in bytes.
+ * @param executor        [IN] Op executor handle from first phase.
+ * @param stream          [IN] ACL stream for execution.
+ * @return aclnnStatus.
+ */
+aclnnStatus aclnnMixedQuantSparseFlashMlaGlm(void* workspace, uint64_t workspaceSize, aclOpExecutor* executor,
+                                          const aclrtStream stream);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif // OP_API_INC_LEVEL2_ACLNN_MIXED_QUANT_SPARSE_FLASH_MLA_H_
