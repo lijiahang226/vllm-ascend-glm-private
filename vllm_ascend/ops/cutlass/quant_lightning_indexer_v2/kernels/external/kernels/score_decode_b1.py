@@ -122,6 +122,7 @@ def qli_scores(
     batch_count: tla.Constexpr[int],
     max_k: tla.Constexpr[int],
     fused_topk: tla.Constexpr[int],
+    short_kv_max: tla.Constexpr[int] = 0,
 ) -> None:
     dtype_a = q.ptr.dtype
     dtype_b = k.ptr.dtype
@@ -222,6 +223,10 @@ def qli_scores(
     # from its own row after its score stores finish.
     page_groups = 1
     task_count = tiles_q * page_groups
+    if tla.const_expr(short_kv_max > 0 and batch_count == 1):
+        task_count = tla.Int32(task_count)
+        if key_lengths[0] > short_kv_max:
+            task_count = 0
 
     with tla.cube():
         _init_fix()
@@ -231,6 +236,9 @@ def qli_scores(
             local_tile = cube_qt % tiles_per_batch
             page_group = cube_task % page_groups
             visible = key_lengths[batch] + (local_tile + 1) * tile_rows - rows
+            if tla.const_expr(short_kv_max > 0 and batch_count > 1):
+                if key_lengths[batch] > short_kv_max:
+                    visible = 0
             if visible < 0:
                 visible = 0
             if visible > max_blocks:
@@ -342,6 +350,11 @@ def qli_scores(
             local_tile = vector_qt % tiles_per_batch
             page_group = vector_task % page_groups
             visible = key_lengths[batch] + (local_tile + 1) * tile_rows - rows
+            select_row = True
+            if tla.const_expr(short_kv_max > 0 and batch_count > 1):
+                select_row = key_lengths[batch] <= short_kv_max
+                if not select_row:
+                    visible = 0
             if visible < 0:
                 visible = 0
             if visible > max_blocks:
@@ -451,5 +464,6 @@ def qli_scores(
             visible_row = visible - (tile_rows - 1 - sub)
             if visible_row < 0:
                 visible_row = 0
-            _select_row(scores, out_idx, out_val, aiv_row_start, visible_row, max_k, fused_topk)
+            if select_row:
+                _select_row(scores, out_idx, out_val, aiv_row_start, visible_row, max_k, fused_topk)
         tla.pipe_barrier(tla.pipes.ALL)

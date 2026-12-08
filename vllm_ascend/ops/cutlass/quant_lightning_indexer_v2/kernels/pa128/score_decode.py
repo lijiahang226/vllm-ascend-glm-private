@@ -34,6 +34,7 @@ def qli_scores(
     head_dim: tla.Constexpr[int],
     tile_rows: tla.Constexpr[int],
     batch_count: tla.Constexpr[int],
+    short_kv_max: tla.Constexpr[int] = 0,
 ) -> None:
     if tla.const_expr(batch_count is None):
         batch_count = block_table.origin_shape[0]
@@ -138,6 +139,9 @@ def qli_scores(
     if page_groups > pages:
         page_groups = pages
     task_count = tiles_q * page_groups
+    if tla.const_expr(short_kv_max > 0 and batch_count == 1):
+        if key_lengths[0] <= short_kv_max:
+            task_count = 0
 
     with tla.cube():
         _init_fix()
@@ -147,6 +151,9 @@ def qli_scores(
             local_tile = cube_qt % tiles_per_batch
             page_group = cube_task % page_groups
             visible = key_lengths[batch] + (local_tile + 1) * tile_rows - rows
+            if tla.const_expr(short_kv_max > 0 and batch_count > 1):
+                if key_lengths[batch] <= short_kv_max:
+                    visible = 0
             if visible < 0:
                 visible = 0
             page_limit = (visible + page_size - 1) // page_size
@@ -256,6 +263,9 @@ def qli_scores(
             local_tile = vector_qt % tiles_per_batch
             page_group = vector_task % page_groups
             visible = key_lengths[batch] + (local_tile + 1) * tile_rows - rows
+            if tla.const_expr(short_kv_max > 0 and batch_count > 1):
+                if key_lengths[batch] <= short_kv_max:
+                    visible = 0
             if visible < 0:
                 visible = 0
             page_limit = (visible + page_size - 1) // page_size
