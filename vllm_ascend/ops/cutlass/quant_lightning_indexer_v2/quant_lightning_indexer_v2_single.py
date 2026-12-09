@@ -11,6 +11,7 @@ from .kernels.ld_merge import choose_parts_per_round
 from .kernels.main import INIT, MERGE, SCORE, TOPK, qli_v2_single_main, single_arena_bytes
 from .kernels.metadata import (
     QUERY_ROWS,
+    QliV2MetadataPlan,
     alloc_qli_v2_metadata_plan,
     run_qli_v2_metadata_plan,
 )
@@ -91,8 +92,13 @@ def quant_lightning_indexer_v2_single(
     workers: int = 32,
     stream=None,
     fp32_qk: bool = False,
+    prepared_plans: dict[tuple, QliV2MetadataPlan] | None = None,
 ):
-    """Schedule selection from the current device tensors on the caller's stream."""
+    """Schedule selection from the current device tensors on the caller's stream.
+
+    Prepared plans belong to one forward and one immutable set of sequence
+    inputs. Score buffers and output tensors are still allocated per call.
+    """
     quant_mode = int(quant_mode)
     if (
         quant_mode != 3
@@ -153,10 +159,18 @@ def quant_lightning_indexer_v2_single(
         has_offset = False
 
     capturing = q.device.type == "npu" and torch.npu.is_current_stream_capturing()
-    # Mutable metadata must belong to the captured call. Eager calls on one
-    # stream can reuse their plan because metadata and all phases are ordered.
+    if capturing:
+        prepared_plans = None
     meta_key = (batch, total_q, capacity, int(workers), int(topk), q.device, stream)
-    meta_plan = None if capturing else _META_CACHE.get(meta_key)
+    total_k = int(k.shape[0]) if layout_k == "TND" else None
+    prepared_key = (meta_key, layout_k, int(mask_mode), int(cmp_ratio), total_k)
+    if prepared_plans is not None:
+        # Keep published plans separate from scratch plans that other calls
+        # can overwrite. The key confines each plan to its producing stream.
+        meta_plan = prepared_plans.get(prepared_key)
+    else:
+        meta_plan = None if capturing else _META_CACHE.get(meta_key)
+    needs_metadata = prepared_plans is None or meta_plan is None
     if meta_plan is None:
         meta_plan = alloc_qli_v2_metadata_plan(
             batch,
@@ -167,7 +181,7 @@ def quant_lightning_indexer_v2_single(
             topk=int(topk),
             device=q.device,
         )
-        if not capturing:
+        if not capturing and prepared_plans is None:
             _META_CACHE[meta_key] = meta_plan
     max_k = max(256, _align256(capacity))
     out_stride = row_stride(int(topk))
@@ -317,22 +331,22 @@ def quant_lightning_indexer_v2_single(
             for phase in phases
         )
         _MAIN_CACHE[main_key] = artifacts
-    # Preparing the main kernel above is host-only. Launch it immediately after
-    # metadata on the same stream instead of preparing its descriptors in the
-    # interval between the two device tasks.
-    run_qli_v2_metadata_plan(
-        meta_plan,
-        cu_seqlens_q=cu_seqlens_q,
-        cu_seqlens_k=cu_seqlens_k,
-        seqused_q=seqused_q,
-        seqused_k=seqused_k,
-        cmp_residual_k=cmp_residual_k,
-        mask_mode=mask_mode,
-        cmp_ratio=cmp_ratio,
-        layout_k=layout_k,
-        total_k=int(k.shape[0]) if layout_k == "TND" else None,
-        stream=stream,
-    )
+    if needs_metadata:
+        run_qli_v2_metadata_plan(
+            meta_plan,
+            cu_seqlens_q=cu_seqlens_q,
+            cu_seqlens_k=cu_seqlens_k,
+            seqused_q=seqused_q,
+            seqused_k=seqused_k,
+            cmp_residual_k=cmp_residual_k,
+            mask_mode=mask_mode,
+            cmp_ratio=cmp_ratio,
+            layout_k=layout_k,
+            total_k=total_k,
+            stream=stream,
+        )
+        if prepared_plans is not None:
+            prepared_plans[prepared_key] = meta_plan
     for artifact in artifacts:
         artifact(*views, block_num=int(workers), stream=stream)
 

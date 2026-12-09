@@ -516,6 +516,7 @@ def try_catlass_qli(
     external_graph_decode: bool = False,
     allow_device_fallback: bool = True,
     fp32_qk: bool = False,
+    prefill_plan_cache: dict | None = None,
 ) -> torch.Tensor | None:
     rows = query.shape[0]
     contiguous_cache = key.is_contiguous() and key_scale.is_contiguous()
@@ -633,10 +634,16 @@ def try_catlass_qli(
     query = query.contiguous()
     query_scale = query_scale.contiguous()
     weights = weights.to(torch.float32).contiguous()
+    sequence_tensors = (query_start_loc, lengths)
     query_start_loc = query_start_loc.to(torch.int32).contiguous()
     lengths = lengths.to(torch.int32).contiguous()
 
-    def select(query, query_scale, weights, table, starts, key_lengths):
+    def select(query, query_scale, weights, table, starts, key_lengths, *, partition=None):
+        prepared_plans = None
+        if prefill_plan_cache is not None:
+            # Key by the original tensors so casts and subranges created by
+            # each layer still refer to the same immutable sequence metadata.
+            prepared_plans = prefill_plan_cache.setdefault((sequence_tensors, partition), {})
         indices, _ = quant_lightning_indexer_v2_single(
             query,
             key,
@@ -650,6 +657,7 @@ def try_catlass_qli(
             topk=topk,
             mask_mode=3,
             fp32_qk=fp32_qk,
+            prepared_plans=prepared_plans,
         )
         return indices.contiguous()
 
@@ -675,6 +683,7 @@ def try_catlass_qli(
                             table[req : req + 1],
                             query_start_loc.new_tensor((0, hi - lo)),
                             chunk_lengths,
+                            partition=(req, lo, hi, stop),
                         )
                     )
             return torch.cat(chunks, dim=0)
