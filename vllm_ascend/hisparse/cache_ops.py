@@ -66,6 +66,7 @@ class ResolverWorkspace:
         self.native.hisparse_resolver_validate_scratch(hot_size, max_union_rows)
         # Invocation scratch for translated Host rows and copy entries.
         self.first_refs = torch.empty(max_rows * self.max_topk, dtype=torch.int32, device=device)
+        self.packed_refill: torch.Tensor | None = None
         self.errors = torch.zeros((max_rows, 8), dtype=torch.int32, device=device)
 
 
@@ -309,8 +310,14 @@ class HiSparseNPUOps:
         assert self._deferred_compact_refills is None and self.supports_fused_refill
         rows, topk = logical.shape
         size = rows * topk
-        packed = torch.empty(3 * size + rows, dtype=torch.int32, device=logical.device)
-        # Allocate per layer on the consumer stream so replay cannot alias a later refill.
+        workspace = self.workspace
+        assert workspace is not None
+        # Core resolves on the group leader. Followers reuse the same plan for
+        # their own KV cache, in the same order as the original shared indices.
+        if workspace.packed_refill is None:
+            capacity = workspace.max_rows * (3 * workspace.max_topk + 1)
+            workspace.packed_refill = torch.empty(capacity, dtype=torch.int32, device=logical.device)
+        packed = workspace.packed_refill[: 3 * size + rows]
         source = packed[size : 2 * size].view(rows, topk)
         target = packed[2 * size : 3 * size].view(rows, topk)
         plans = []

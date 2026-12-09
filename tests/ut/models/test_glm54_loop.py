@@ -329,7 +329,9 @@ def test_hisparse_loop1_retains_exact_decode_view_and_indices(
     cache, physical = torch.empty(2, 2, 3), torch.tensor([[1, 0]], dtype=torch.int32)
     impl.index_group = Mock()
     impl.index_group.physical_kv_cache.return_value = cache
-    workspace = SimpleNamespace(supports_packed_refill=supports_packed_refill)
+    workspace = SimpleNamespace(
+        supports_packed_refill=supports_packed_refill, packed_refill=None, max_rows=1, max_topk=2
+    )
     expect_fusion = use_gather and supports_packed_refill
     ops = HiSparseNPUOps(Mock(), workspace, attention_capacity=int(use_gather))
     ops._gather = Mock()
@@ -394,6 +396,21 @@ def test_hisparse_loop1_retains_exact_decode_view_and_indices(
     impl.hisparse_cache.swap_in.assert_called_once()
     retained_cache, retained_indices = impl._loop_decode_kv
     assert retained_cache is cache and retained_indices is physical
+
+
+def test_hisparse_packed_refill_is_shared_by_group_followers():
+    from vllm_ascend.hisparse.cache_ops import HiSparseNPUOps
+
+    workspace = SimpleNamespace(supports_packed_refill=True, packed_refill=None, max_rows=2, max_topk=4)
+    leader = HiSparseNPUOps(Mock(), workspace, attention_capacity=1)
+    follower = HiSparseNPUOps(Mock(), workspace, attention_capacity=1)
+    logical = torch.empty((1, 4), dtype=torch.int32)
+    with leader.defer_compact_refill(logical) as (_, leader_inputs):
+        leader._packed_refill_workspace[4:].copy_(torch.arange(9, dtype=torch.int32))
+    with follower.defer_compact_refill(logical) as (_, follower_inputs):
+        for produced, consumed in zip(leader_inputs, follower_inputs, strict=True):
+            assert consumed.data_ptr() == produced.data_ptr()
+            torch.testing.assert_close(consumed, produced)
 
 
 @pytest.mark.parametrize(("heads", "slots"), [(8, 2048), (64, 128)])
