@@ -1,0 +1,6 @@
+pr: 154
+entries:
+  - category: performance
+    text: >-
+      GLM-5.4 disaggregated prefill on Ascend 950 reuses query indexing plans
+      across layers when CATLASS QLI is enabled, reducing repeated metadata work.
