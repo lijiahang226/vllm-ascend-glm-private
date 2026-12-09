@@ -14,7 +14,8 @@ import torch_npu  # noqa: F401
 from vllm_ascend.ops.cutlass.compiler import compile_with_cache_lock
 
 from . import host_variant
-from .compat_kernels.topk_radix import MAX_SHARE, N_BINS
+from .operator import _partition_pages, _view, visible_lengths
+from .topk_radix import MAX_SHARE, N_BINS
 
 HEADS = 32
 DIM = 128
@@ -77,11 +78,7 @@ class Prepared:
 
 
 def _kernel(module, entry):
-    return getattr(import_module(f".compat_kernels.{module}", package=__package__), entry)
-
-
-def _view(tensor):
-    return tla.from_dlpack(tensor, layout_tag=tla.arch.RowMajor)
+    return getattr(import_module(f".{module}", package=__package__), entry)
 
 
 def _views(inp, lengths, *, paged_keys=False):
@@ -251,33 +248,6 @@ def run_graph_decode(q, k, sq, sk, weights, block_table, key_lengths):
     return indices, values
 
 
-def _partition_pages(lengths, device):
-    """Distribute the visible PA pages of variable-length decode evenly."""
-    pages_per_request = [(length + PAGE - 1) // PAGE for length in lengths]
-    total = sum(pages_per_request)
-    lanes = [[] for _ in range(AIC)]
-    consumed = lane = 0
-    for request, pages in enumerate(pages_per_request):
-        offset = 0
-        while offset < pages:
-            room = total * (lane + 1) // AIC - consumed
-            if room == 0:
-                lane += 1
-                continue
-            take = min(room, pages - offset)
-            lanes[lane].append((request, offset, offset + take))
-            offset += take
-            consumed += take
-    rounds = max(map(len, lanes))
-    tasks = [lane[i] if i < len(lane) else (0, 0, 0) for i in range(rounds) for lane in lanes]
-    return torch.tensor(tasks, dtype=torch.int32, device=device)
-
-
-def visible_lengths(query_lengths, key_lengths):
-    """Build the causal visible length for each packed query on the host."""
-    return torch.cat([torch.arange(k - q + 1, k + 1, dtype=torch.int32) for q, k in zip(query_lengths, key_lengths)])
-
-
 def bind_chunk(inp, chunk, visible, output, scores, context, *, mixed):
     """Compile the tuned path for one contiguous group of requests."""
     batch = len(chunk.key_lengths)
@@ -329,8 +299,6 @@ def bind_chunk(inp, chunk, visible, output, scores, context, *, mixed):
         elif context == 131072 and 3 <= batch <= 10:
             topk_extra = (65536,)
 
-    if score == "score_decode":
-        shape = (*shape, 0, 0)
     score_launch = _bind(_kernel(score, "qli_scores"), _views(payload, lengths), shape, AIC)
     aiv = 48 if rows < 48 else 64
     candidate_shape = (rows, MAX_SHARE * (3 * TOPK + 8)) if aiv >= 2 * rows else (1, 8)
