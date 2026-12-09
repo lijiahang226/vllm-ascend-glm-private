@@ -303,6 +303,8 @@ class AscendSFAIndexerMetadata:
     tilelang_qli_kv_length: int | None = None
     # Temporary full-history read addresses; persistent cache writes stay sharded.
     kv_gather_block_ids: torch.Tensor | None = None
+    build_native_qli_inputs: Callable[[], QLIMetadata] | None = None
+    catlass_qli_prefill_plans: dict | None = None
 
 
 class AscendSFAIndexerCache(DeepseekV32IndexerCache):
@@ -1315,6 +1317,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
                 external_graph_decode=indexer_metadata.catlass_qli_external_graph and self.topk_tokens == TOPK,
                 allow_device_fallback=indexer_metadata.use_catlass_qli,
                 fp32_qk=indexer_metadata.catlass_qli_fp32_qk,
+                prefill_plan_cache=indexer_metadata.catlass_qli_prefill_plans,
             )
             if indices is not None:
                 if pcp_prefill:
@@ -1430,6 +1433,9 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
                 return_local=self._local_topk,
                 visible_lengths=pack_visible_lengths,
             )
+        if indexer_metadata.build_native_qli_inputs is not None:
+            indexer_metadata.qli_inputs = indexer_metadata.build_native_qli_inputs()
+            indexer_metadata.build_native_qli_inputs = None
         topk_indices = DeviceOperator.indexer_select_post_process(
             q_li,
             q_li_scale,
@@ -1961,6 +1967,9 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
             ):
                 metadata.use_catlass_qli = True
                 metadata.catlass_qli_pcp_prefill = True
+        if metadata.catlass_qli_pcp_prefill and self.vllm_config.model_config.enforce_eager:
+            # The layers in this cache group share the metadata for this forward.
+            metadata.catlass_qli_prefill_plans = {}
         if getattr(self, "_use_tilelang_qli", False):
             metadata.tilelang_qli_kv_length = get_fixed_qli_length(common_attn_metadata)
         return metadata
@@ -2268,17 +2277,24 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
             metadata.use_catlass_qli = catlass_dcp_batch and metadata.num_actual_tokens > 0
             metadata.catlass_qli_required = metadata.use_catlass_qli
             require_catlass_qli = metadata.catlass_qli_required
-        if self._qli_metadata_buffers is not None and num_reqs and not require_catlass_qli:
-            # All layers in this group consume the same lengths and CANN
-            # contract. Refresh before each forward, including graph replay.
-            metadata.qli_inputs = self._qli_metadata_buffers.build(
-                buffer_key,
-                query_start_loc,
-                actual_seq_lengths_key,
-                DeviceOperator.get_indexer_metadata_op(fp32_ranking=True)
-                if self._qli_metadata_buffers.config.fp32_ranking
-                else DeviceOperator.get_indexer_metadata_op(),
-            )
+        qli_buffers = self._qli_metadata_buffers
+        if qli_buffers is not None and num_reqs and not require_catlass_qli:
+
+            def build_native_qli_inputs() -> QLIMetadata:
+                metadata_op = (
+                    DeviceOperator.get_indexer_metadata_op(fp32_ranking=True)
+                    if qli_buffers.config.fp32_ranking
+                    else DeviceOperator.get_indexer_metadata_op()
+                )
+                return qli_buffers.build(buffer_key, query_start_loc, actual_seq_lengths_key, metadata_op)
+
+            if getattr(self, "_use_catlass_qli", False) and self.vllm_config.model_config.enforce_eager:
+                # CATLASS reads the lengths directly. Build the native plan only
+                # after an eager call falls back, and share it across group layers.
+                metadata.build_native_qli_inputs = build_native_qli_inputs
+            else:
+                # Graph replay uses the prebuilt plan at a stable address.
+                metadata.qli_inputs = build_native_qli_inputs()
         if self._device_metadata_enabled and kv_gather_block_ids is None and not require_catlass_qli:
             self._defer_local_qli_metadata(metadata)
         return metadata
