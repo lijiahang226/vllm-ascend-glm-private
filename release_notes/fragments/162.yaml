@@ -1,0 +1,4 @@
+pr: 162
+entries:
+  - category: performance
+    text: The Ascend V2 worker can queue pageable block-table updates asynchronously, allowing GLM-5.4 prefill preparation to overlap work from the preceding chunk.
