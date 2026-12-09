@@ -38,6 +38,7 @@ from vllm_ascend.ascend_config import (
     get_ascend_config,
     init_ascend_config,
     is_draft_config_context,
+    validate_additional_config_bool,
     validate_expert_placement_path,
 )
 from vllm_ascend.device.hardware_profile import (
@@ -112,7 +113,9 @@ QWEN_FA3_TARGETS = frozenset(
         "Qwen3_5MoeForConditionalGeneration",
     }
 )
-_V2_EPLB_CONFIG_FIELDS = frozenset({"load_collection_phase", "mode", "expert_placement_path", "stair_config"})
+_V2_EPLB_CONFIG_FIELDS = frozenset(
+    {"load_collection_phase", "mode", "expert_placement_path", "skip_first_loop_pass", "stair_config"}
+)
 _V2_STAIR_CONFIG_FIELDS = frozenset(StairConfig.__dataclass_fields__)
 
 _DEVICE_VISIBILITY_ENV_VAR = "ASCEND_RT_VISIBLE_DEVICES"
@@ -1398,6 +1401,12 @@ def _validate_eplb_config(vllm_config: VllmConfig) -> None:
     # EPLB load. Keep target validation strict and preserve other checks.
     if load_collection_phase != "all" and not vllm_config.parallel_config.enable_eplb and not is_draft_config_context():
         raise ValueError("additional_config.eplb_config.load_collection_phase requires --enable-eplb.")
+    skip_first_loop_pass = validate_additional_config_bool(
+        eplb_config.get("skip_first_loop_pass", False),
+        "additional_config.eplb_config.skip_first_loop_pass",
+    )
+    if skip_first_loop_pass and not vllm_config.parallel_config.enable_eplb and not is_draft_config_context():
+        raise ValueError("additional_config.eplb_config.skip_first_loop_pass requires --enable-eplb.")
     expert_placement_path = eplb_config.get("expert_placement_path")
     if expert_placement_path is not None:
         eplb_config["expert_placement_path"] = validate_expert_placement_path(
@@ -1879,6 +1888,37 @@ def _setup_worker_and_scheduler(
             )
 
     _downgrade_swa_bounded_replay(vllm_config, ascend_config)
+    _setup_layerwise_offload_scheduler(vllm_config, ascend_config)
+
+
+def _setup_layerwise_offload_scheduler(vllm_config: VllmConfig, ascend_config) -> None:
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_planner import (
+        get_layerwise_offload_config,
+    )
+
+    if get_layerwise_offload_config(getattr(vllm_config, "kv_transfer_config", None)) is None:
+        return
+    scheduler_config = vllm_config.scheduler_config
+    scheduler_cls = scheduler_config.scheduler_cls
+    # Never replace an explicitly selected strategy or the balance patch.
+    # Unsupported strategies are rejected only if the cache plan reuses layers.
+    if scheduler_cls is None and ascend_config.scheduler_config.enable_balance_scheduling:
+        return
+    defaults = {
+        "vllm.v1.core.sched.scheduler.Scheduler": "LayerwiseOffloadScheduler",
+        "vllm.v1.core.sched.async_scheduler.AsyncScheduler": "LayerwiseOffloadAsyncScheduler",
+    }
+    if scheduler_cls is None:
+        scheduler_cls = (
+            "vllm.v1.core.sched.async_scheduler.AsyncScheduler"
+            if scheduler_config.async_scheduling
+            else "vllm.v1.core.sched.scheduler.Scheduler"
+        )
+    if isinstance(scheduler_cls, str) and scheduler_cls in defaults:
+        scheduler_config.scheduler_cls = f"vllm_ascend.core.layerwise_offload_scheduler.{defaults[scheduler_cls]}"
+        return
+    # Keep user-selected strategies. Validate their recovery hook only when
+    # the resolved cache plan actually reuses layers, not merely from a flag.
 
 
 def _swa_bounded_replay_unsupported_mode(ascend_config) -> str | None:
