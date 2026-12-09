@@ -1,11 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 
+from collections.abc import Callable
 from functools import lru_cache
 from os import getenv
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 import torch
 import torch.nn.functional as F
+from torch.fx import symbolic_trace, wrap
+from torch.fx.subgraph_rewriter import replace_pattern
 from vllm.config.compilation import CUDAGraphMode
 from vllm.forward_context import get_forward_context
 from vllm.logger import logger
@@ -301,32 +304,84 @@ def qsfa_enabled(metadata):
     )
 
 
-def try_hisparse_qsfa_gather(query, rope, cache, physical, runtime, miss_counts, scale):
+class _GatherQSFAOptions(NamedTuple):
+    attention: Callable
+    lengths: tuple[torch.Tensor, torch.Tensor] | None
+    scale: float
+    for_graph: bool
+    run_fused: Callable
+    refill_inputs: tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+
+
+@wrap
+def _refill_hisparse_cache(cache, plan, ops):
+    ops.hisparse_gather_compact(*plan)
+    return cache
+
+
+@wrap
+def _native_hisparse_qsfa(query, rope, cache, physical, options):
+    return options.attention(query, rope, cache, physical, indices_are_mapped=True, lengths=options.lengths)
+
+
+def _hisparse_refill_then_qsfa(query, rope, cache, physical, plan, ops, options):
+    cache = _refill_hisparse_cache(cache, plan, ops)
+    return _native_hisparse_qsfa(query, rope, cache, physical, options)
+
+
+@wrap
+def _run_hisparse_gather_qsfa(query, rope, cache, physical, plan, ops, options):
+    rows, _, _, _ = c8_storage_view(cache)
+    hot = rows.view(torch.uint8).view(-1, PAGE_SIZE, 1, C8_ROW_BYTES)
+    host_cache = plan[0]
+    source, destination, miss_counts = options.refill_inputs
+    return options.run_fused(
+        torch.cat((query, rope), dim=-1),
+        ops.host_mapping.address_of(host_cache),
+        host_cache.shape[0],
+        hot,
+        source,
+        destination,
+        miss_counts=miss_counts,
+        softmax_scale=options.scale,
+        sparse_mode=0,
+        decode_batch=True,
+        fast_launch=not options.for_graph,
+    )
+
+
+def _gather_qsfa_replacement(query, rope, cache, physical, plan, ops, options):
+    return _run_hisparse_gather_qsfa(query, rope, cache, physical, plan, ops, options)
+
+
+@lru_cache(maxsize=1)
+def compile_hisparse_gather_qsfa():
+    # VLLM's model-level FX graph does not expose the two operations inside SFA.
+    graph = symbolic_trace(_hisparse_refill_then_qsfa)
+    matches = replace_pattern(graph, _hisparse_refill_then_qsfa, _gather_qsfa_replacement)
+    assert len(matches) == 1
+    return graph
+
+
+def try_hisparse_qsfa_gather(
+    query, rope, cache, physical, plan, ops, attention, lengths, scale, *, refill_inputs, for_graph=False
+):
     if (
-        miss_counts is None
-        or miss_counts.numel() != 2 * query.shape[0]
-        or rope is None
+        rope is None
         or query.dtype != torch.bfloat16
         or rope.dtype != query.dtype
         or rope.shape != (*query.shape[:2], 64)
         or not 0 < query.shape[1] <= CATLASS_QSFA_HEADS
         or query.shape[2] != 512
         or cache.dtype != torch.float8_e4m3fn
-        or not _is_eager_npu(query)
+        or (not _is_npu(query) if for_graph else not _is_eager_npu(query))
         or physical.shape != (query.shape[0], TOPK)
         or not physical.is_contiguous()
     ):
         return None
 
     rows, block, _, _ = c8_storage_view(cache)
-    host_cache = runtime.host_cache
-    mapping = runtime.cache_ops.host_mapping
-    if (
-        block != PAGE_SIZE
-        or rows.shape[0] % PAGE_SIZE
-        or mapping is None
-        or not 0 < host_cache.shape[0] <= 8193 * PAGE_SIZE
-    ):
+    if block != PAGE_SIZE or rows.shape[0] % PAGE_SIZE:
         return None
 
     try:
@@ -334,21 +389,8 @@ def try_hisparse_qsfa_gather(query, rope, cache, physical, runtime, miss_counts,
     except ImportError:
         return None
 
-    hot = rows.view(torch.uint8).view(-1, PAGE_SIZE, 1, C8_ROW_BYTES)
-    # Core's copy-stream event makes every mapped row readable before attention.
-    # With zero misses, the Host IDs are ignored and the per-query Hot IDs are unchanged.
-    return run_full_miss_fused(
-        torch.cat((query, rope), dim=-1),
-        mapping.address_of(host_cache),
-        host_cache.shape[0],
-        hot,
-        physical,
-        physical,
-        miss_counts=miss_counts[: query.shape[0]],
-        softmax_scale=scale,
-        sparse_mode=0,
-        decode_batch=True,
-    )
+    options = _GatherQSFAOptions(attention, lengths, scale, for_graph, run_full_miss_fused, refill_inputs)
+    return compile_hisparse_gather_qsfa()(query, rope, cache, physical, plan, ops, options)
 
 
 def _compact_qsfa_pages(slots, offsets, width):

@@ -313,8 +313,15 @@ def test_hisparse_fp8_loop_uses_resolved_history_and_its_own_window(
     torch.testing.assert_close(output, torch.full_like(output, 3 if actual_tokens else 0))
 
 
-@pytest.mark.parametrize("use_gather", [False, True])
-def test_hisparse_loop1_retains_exact_decode_view_and_indices(monkeypatch, use_gather):
+@pytest.mark.parametrize(
+    ("use_gather", "supports_packed_refill", "fused_result"),
+    [(False, True, False), (True, False, False), (True, True, False), (True, True, True)],
+)
+def test_hisparse_loop1_retains_exact_decode_view_and_indices(
+    monkeypatch, use_gather, supports_packed_refill, fused_result
+):
+    from vllm_ascend.hisparse.cache_ops import HiSparseNPUOps
+
     impl = AscendHiSparseImpl.__new__(AscendHiSparseImpl)
     impl.has_kv_reuse_cache = True
     impl.enable_sparse_sfa_c8 = False
@@ -322,10 +329,28 @@ def test_hisparse_loop1_retains_exact_decode_view_and_indices(monkeypatch, use_g
     cache, physical = torch.empty(2, 2, 3), torch.tensor([[1, 0]], dtype=torch.int32)
     impl.index_group = Mock()
     impl.index_group.physical_kv_cache.return_value = cache
+    workspace = SimpleNamespace(
+        supports_packed_refill=supports_packed_refill, packed_refill=None, max_rows=1, max_topk=2
+    )
+    expect_fusion = use_gather and supports_packed_refill
+    ops = HiSparseNPUOps(Mock(), workspace, attention_capacity=int(use_gather))
+    ops._gather = Mock()
+    plan = (Mock(), Mock(), Mock(), Mock(), Mock())
+
+    def swap_in(*args, **kwargs):
+        assert impl.hisparse_cache.prefetch_decode_group is not expect_fusion
+        if expect_fusion:
+            ops._packed_refill_workspace[2:] = torch.tensor([71, 0, 1, 0, 1], dtype=torch.int32)
+        else:
+            assert ops._packed_refill_workspace is None
+        ops.hisparse_gather_compact(*plan)
+        return physical
+
     impl.hisparse_cache = SimpleNamespace(
         source_block_table=torch.tensor([[0]]),
-        swap_in=Mock(return_value=physical),
-        runtime=SimpleNamespace(cache_ops=SimpleNamespace(attention_capacity=int(use_gather))),
+        prefetch_decode_group=True,
+        swap_in=Mock(side_effect=swap_in),
+        runtime=SimpleNamespace(cache_ops=ops),
     )
     query = torch.ones(1, 1, 2)
     impl._attention_physical = Mock(return_value=query)
@@ -336,29 +361,56 @@ def test_hisparse_loop1_retains_exact_decode_view_and_indices(monkeypatch, use_g
         query_start_loc=torch.tensor([0, 1]),
         block_size=2,
         hisparse_for_capture=False,
-        qsfa_gather_zero_counts=torch.zeros(2, dtype=torch.int32) if use_gather else None,
+        use_qsfa_gather=use_gather,
     )
 
     impl.scale = 0.0625
     gathered = query * 2
 
-    def read_resolved(*args):
+    def read_resolved(
+        query, rope, kv, slots, refill_plan, cache_ops, attention, lengths, scale, *, refill_inputs, for_graph
+    ):
         impl.hisparse_cache.swap_in.assert_called_once()
-        assert args[2] is cache and args[3] is physical
-        return gathered
+        assert kv is cache and slots is physical
+        assert refill_plan == plan and cache_ops is ops
+        source, target, counts = refill_inputs
+        assert source.tolist() == [[71, 0]]
+        assert target.tolist() == [[1, 0]]
+        assert counts.tolist() == [1]
+        assert attention is impl._attention_physical
+        assert not for_graph
+        ops._gather.assert_not_called()
+        return gathered if fused_result else None
 
     from vllm_ascend.attention import sfa_hisparse
 
     gather = Mock(side_effect=read_resolved)
     monkeypatch.setattr(sfa_hisparse, "try_hisparse_qsfa_gather", gather)
     output = impl._execute_sparse_flash_attention_process(query, None, None, physical, metadata, None, None)
-    torch.testing.assert_close(output, gathered if use_gather else query)
-    assert gather.call_count == int(use_gather)
-    assert impl._attention_physical.call_count == int(not use_gather)
+    torch.testing.assert_close(output, gathered if fused_result else query)
+    assert gather.call_count == int(expect_fusion)
+    assert impl._attention_physical.call_count == int(not fused_result)
+    assert ops._gather.call_count == int(not fused_result)
+    assert impl.hisparse_cache.prefetch_decode_group
 
     impl.hisparse_cache.swap_in.assert_called_once()
     retained_cache, retained_indices = impl._loop_decode_kv
     assert retained_cache is cache and retained_indices is physical
+
+
+def test_hisparse_packed_refill_is_shared_by_group_followers():
+    from vllm_ascend.hisparse.cache_ops import HiSparseNPUOps
+
+    workspace = SimpleNamespace(supports_packed_refill=True, packed_refill=None, max_rows=2, max_topk=4)
+    leader = HiSparseNPUOps(Mock(), workspace, attention_capacity=1)
+    follower = HiSparseNPUOps(Mock(), workspace, attention_capacity=1)
+    logical = torch.empty((1, 4), dtype=torch.int32)
+    with leader.defer_compact_refill(logical) as (_, leader_inputs):
+        leader._packed_refill_workspace[4:].copy_(torch.arange(9, dtype=torch.int32))
+    with follower.defer_compact_refill(logical) as (_, follower_inputs):
+        for produced, consumed in zip(leader_inputs, follower_inputs, strict=True):
+            assert consumed.data_ptr() == produced.data_ptr()
+            torch.testing.assert_close(consumed, produced)
 
 
 @pytest.mark.parametrize(("heads", "slots"), [(8, 2048), (64, 128)])

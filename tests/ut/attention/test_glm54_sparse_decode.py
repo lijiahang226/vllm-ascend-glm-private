@@ -453,7 +453,8 @@ def test_catlass_qsfa_model_attention_fake_dispatch():
     assert node.meta["val"].dtype == torch.bfloat16
 
 
-def test_hisparse_qsfa_gather_reuses_resolved_slots_without_refill(monkeypatch):
+@pytest.mark.parametrize("for_graph", [False, True])
+def test_hisparse_qsfa_gather_fuses_the_deferred_refill(monkeypatch, for_graph):
     from vllm_ascend.attention.glm54_sparse_decode import try_hisparse_qsfa_gather
 
     module_name = "vllm_ascend.ops.cutlass.qsfa_gather_kernel"
@@ -461,29 +462,70 @@ def test_hisparse_qsfa_gather_reuses_resolved_slots_without_refill(monkeypatch):
     result = torch.empty((2, 8, 512), dtype=torch.bfloat16)
     module.run_full_miss_fused = Mock(return_value=result)
     monkeypatch.setitem(sys.modules, module_name, module)
-    monkeypatch.setattr(glm54_sparse_decode, "_is_eager_npu", lambda query: True)
+    monkeypatch.setattr(glm54_sparse_decode, "_is_eager_npu", lambda query: not for_graph)
+    monkeypatch.setattr(glm54_sparse_decode, "_is_npu", lambda query: True)
     slab = torch.empty((2, 2, 128, 656), dtype=torch.float8_e4m3fn)
     hot = slab[:, 1]
     physical = torch.full((2, 2048), -1, dtype=torch.int32)
-    physical[:, 0] = 256  # Two queries read the same row after Core's one refill.
-    counts = torch.zeros(4, dtype=torch.int32)
-    address_of = Mock(return_value=1234)
-    runtime = SimpleNamespace(
-        host_cache=torch.empty((1024, 656), dtype=torch.uint8),
-        cache_ops=SimpleNamespace(host_mapping=SimpleNamespace(address_of=address_of)),
-    )
+    physical[:, 0] = 256  # Two queries read one cold row.
+    host = torch.empty((512, 656), dtype=torch.float8_e4m3fn)
+    source = torch.full_like(physical, -1)
+    destination = torch.full_like(physical, -1)
+    source[0, 0] = 71
+    destination[0, 0] = 128
+    plan = host, hot, source, destination, torch.tensor([1, 0], dtype=torch.int32)
+    host_mapping = Mock()
+    host_mapping.address_of.return_value = 12345
+    packed_source = torch.full_like(physical, -1)
+    packed_source[:, 0] = 71
+    packed_target = torch.full_like(physical, -1)
+    packed_target[0, 0] = 256
+    packed_counts = torch.tensor([1, 1], dtype=torch.int32)
+    ops = Mock(host_mapping=host_mapping)
+    native_attention = Mock()
     query = torch.empty((2, 8, 512), dtype=torch.bfloat16)
     rope = torch.empty((2, 8, 64), dtype=torch.bfloat16)
 
-    assert try_hisparse_qsfa_gather(query, rope, hot, physical, runtime, counts, 0.0625) is result
+    assert (
+        try_hisparse_qsfa_gather(
+            query,
+            rope,
+            hot,
+            physical,
+            plan,
+            ops,
+            native_attention,
+            None,
+            0.0625,
+            refill_inputs=(packed_source, packed_target, packed_counts),
+            for_graph=for_graph,
+        )
+        is result
+    )
 
+    ops.hisparse_gather_compact.assert_not_called()
+    native_attention.assert_not_called()
     args, kwargs = module.run_full_miss_fused.call_args
+    assert args[1:3] == (12345, 512)
+    host_mapping.address_of.assert_called_once_with(host)
+    assert kwargs["fast_launch"] is not for_graph
     assert args[3].shape == (3, 128, 1, 656)
     assert args[3].is_contiguous() and args[3].data_ptr() == hot.data_ptr()
-    assert args[4] is physical and args[5] is physical
-    live_counts = kwargs["miss_counts"]
-    assert live_counts.shape == (2,) and live_counts.is_contiguous()
-    assert live_counts.data_ptr() == counts.data_ptr()
-    assert live_counts.untyped_storage().nbytes() == 4 * counts.element_size()
-    assert not counts.any()
-    address_of.assert_called_once_with(runtime.host_cache)
+    assert args[4][:, 0].tolist() == [71, 71]
+    assert args[5][:, 0].tolist() == [256, -1]
+    assert kwargs["miss_counts"].tolist() == [1, 1]
+
+
+def test_hisparse_gather_pass_replaces_refill_and_attention():
+    from torch.fx import symbolic_trace
+
+    from vllm_ascend.attention import glm54_sparse_decode as sparse
+
+    unfused = symbolic_trace(sparse._hisparse_refill_then_qsfa)
+    targets = [node.target for node in unfused.graph.nodes if node.op == "call_function"]
+    assert targets == [sparse._refill_hisparse_cache, sparse._native_hisparse_qsfa]
+
+    compiled = sparse.compile_hisparse_gather_qsfa()
+    targets = [node.target for node in compiled.graph.nodes if node.op == "call_function"]
+    assert targets == [sparse._run_hisparse_gather_qsfa]
+    assert sparse.compile_hisparse_gather_qsfa() is compiled
