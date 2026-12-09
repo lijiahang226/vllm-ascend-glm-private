@@ -1,0 +1,4 @@
+pr: 164
+entries:
+  - category: performance
+    text: GLM-5.4 eager CATLASS CSA on the 2.3.x runtime can avoid repeated DLPack binding on cached launches after launch argument validation.
