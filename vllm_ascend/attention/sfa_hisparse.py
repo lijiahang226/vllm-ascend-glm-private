@@ -828,7 +828,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
                 prefetch = cache.prefetch_decode_group
                 cache.prefetch_decode_group = False
                 try:
-                    with ops.defer_compact_refill() as refill_plans:
+                    with ops.defer_compact_refill(swap_args["logical_topk_indices"]) as (refill_plans, refill_inputs):
                         physical = cache.swap_in(request_ids, **swap_args)
                 finally:
                     cache.prefetch_decode_group = prefetch
@@ -856,7 +856,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
                     self._attention_physical,
                     lengths,
                     self.scale,
-                    refill_indices=ops.fused_refill_indices(physical),
+                    refill_inputs=refill_inputs,
                     for_graph=metadata.hisparse_for_capture,
                 )
                 if decoded is None:

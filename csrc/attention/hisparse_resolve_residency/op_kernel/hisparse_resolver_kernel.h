@@ -115,7 +115,6 @@ __simt_callee__ inline void compact_attention(
     __ubuf__ int* sums = offsets + tiles;
     const bool pack_refill = d[57] && already_mapped;
     auto refill_ids = (__gm__ int32_t*)d[10];
-    auto first_refs = (__gm__ uint8_t*)d[15];
     __ubuf__ int* refill = sums + 64;
     __ubuf__ int* owners = refill + topk;
     // The retired hash/LRU scratch covers the staged values, masks and refill metadata.
@@ -128,7 +127,7 @@ __simt_callee__ inline void compact_attention(
             values[col] = value;
             if (pack_refill) {
                 refill[col] = refill_ids[source_row + col];
-                owners[col] = first_refs[source_row + col];
+                owners[col] = d[56] ? ((__gm__ uint8_t*)d[15])[source_row + col] : ((__gm__ int32_t*)d[15])[source_row + col];
             }
         }
         const uint32_t mask = asc_ballot(int(value >= 0));
@@ -158,7 +157,7 @@ __simt_callee__ inline void compact_attention(
             attention[target_row + destination] = value;
             if (pack_refill) {
                 refill_ids[source_row + destination] = refill[col];
-                first_refs[source_row + destination] = owners[col];
+                store_miss(d, source_row + destination, owners[col]);
             }
         }
     }
@@ -166,10 +165,62 @@ __simt_callee__ inline void compact_attention(
         attention[target_row + col] = -1;
         if (pack_refill) {
             refill_ids[source_row + col] = -1;
-            first_refs[source_row + col] = 0;
+            store_miss(d, source_row + col, 0);
         }
     }
     if (tid == 0 && counts) counts[int64_t(row) * d[52]] = total;
+    asc_syncthreads();
+}
+
+// The first rows*TopK workspace entries are private ownership scratch.
+__simt_callee__ inline void pack_gather_refill(
+    __ubuf__ uint64_t* d, __ubuf__ int* scratch, int row, bool has_misses) {
+    const int tid = threadIdx.x;
+    const int topk = int(d[33]);
+    const int64_t elements = int64_t(d[32]) * topk;
+    const int64_t base = int64_t(row) * topk;
+    auto workspace = (__gm__ int32_t*)d[15];
+    auto source = workspace + elements;
+    auto target = source + elements;
+    auto counts = target + elements;
+    auto entries = (__gm__ int32_t*)d[10];
+    auto swap_host = (__gm__ int32_t*)d[12];
+    auto attention = (__gm__ int32_t*)d[9] + int64_t(row) * d[50];
+    auto masks = (__ubuf__ uint32_t*)scratch;
+    const int tiles = (topk + 31) / 32;
+    auto offsets = scratch + tiles;
+    auto sums = offsets + tiles;
+    int total = 0;
+    if (has_misses) {
+        for (int tile_base = 0; tile_base < topk; tile_base += kThreads) {
+            const int col = tile_base + tid;
+            const uint32_t mask = asc_ballot(int(col < topk && entries[base + col] >= 0));
+            if ((tid & 31) == 0 && col < topk) masks[col >> 5] = mask;
+        }
+        asc_syncthreads();
+        for (int tile_base = 0; tile_base < tiles; tile_base += kThreads) {
+            const int tile = tile_base + tid;
+            const int count = tile < tiles ? __popc(masks[tile]) : 0;
+            const int preceding = prefix(count, sums, tid);
+            const int tile_total = sums[kTotal];
+            if (tile < tiles) offsets[tile] = total + preceding - count;
+            asc_syncthreads();
+            total += tile_total;
+        }
+    }
+    for (int col = tid; col < topk; col += kThreads) {
+        const int entry = has_misses ? entries[base + col] : -1;
+        const int slot = attention[col];
+        int destination = col;
+        if (total) {
+            const uint32_t lower = (uint32_t(1) << (col & 31)) - 1;
+            const int preceding = offsets[col >> 5] + __popc(masks[col >> 5] & lower);
+            destination = entry >= 0 ? preceding : total + col - preceding;
+        }
+        source[base + destination] = entry >= 0 ? swap_host[entry] : (slot >= 0 ? 0 : -1);
+        target[base + destination] = entry >= 0 && !workspace[base + col] ? -1 : slot;
+    }
+    if (tid == 0) counts[row] = total;
     asc_syncthreads();
 }
 
@@ -201,6 +252,7 @@ __simt_vf__ __launch_bounds__(kThreads) inline void resolve_vf(
     const int hash_size = kQualified ? 16384 : int(d[54]);
     const bool compact = d[55] != 0;
     const bool emit_refill_indices = d[57] != 0;
+    const bool emit_packed_refill = d[57] == 2;
     const int valid_rows = num_valid_rows ? minimum(rows, maximum(0, num_valid_rows[0])) : rows;
     if (first >= valid_rows) {
         if (tid < 8 && errors) errors[first * 8 + tid] = 0;
@@ -214,6 +266,10 @@ __simt_vf__ __launch_bounds__(kThreads) inline void resolve_vf(
         if (tid == 0) {
             if (counts) counts[int64_t(first) * d[52]] = 0;
             if (swap_counts) swap_counts[first] = 0;
+        }
+        if (emit_packed_refill) {
+            asc_syncthreads();
+            pack_gather_refill(d, scratch, first, false);
         }
         return;
     }
@@ -282,6 +338,10 @@ __simt_vf__ __launch_bounds__(kThreads) inline void resolve_vf(
                     if (tid == 0) counts[int64_t(first) * d[52]] = scratch[kTotal];
                 }
                 if (tid == 0 && swap_counts) swap_counts[first] = 0;
+                if (emit_packed_refill) {
+                    asc_syncthreads();
+                    pack_gather_refill(d, scratch, first, false);
+                }
                 // Nonleader error rows were untouched by the original path.
                 if (errors && (first == 0 || requests[first - 1] != request) && tid < 8) errors[first * 8 + tid] = 0;
                 return;
@@ -355,6 +415,10 @@ __simt_vf__ __launch_bounds__(kThreads) inline void resolve_vf(
                     value >= 0 ? value / int(d[48]) * int(d[51]) + value % int(d[48]) : -1;
             }
         }
+        if (emit_packed_refill) {
+            asc_syncthreads();
+            for (int row = first; row < end; ++row) pack_gather_refill(d, scratch, row, false);
+        }
         if (tid == 0 && failed && errors) errors[first * 8] = -1;
         return;
     }
@@ -407,6 +471,10 @@ __simt_vf__ __launch_bounds__(kThreads) inline void resolve_vf(
                 if (attention) attention[int64_t(row) * d[50] + i] =
                     value >= 0 ? value / int(d[48]) * int(d[51]) + value % int(d[48]) : -1;
             }
+        }
+        if (emit_packed_refill) {
+            asc_syncthreads();
+            for (int row = first; row < end; ++row) pack_gather_refill(d, scratch, row, false);
         }
         return;
     }
@@ -477,6 +545,10 @@ __simt_vf__ __launch_bounds__(kThreads) inline void resolve_vf(
                 if (emit_refill_indices) resolved[index] = -1;
                 if (attention) attention[int64_t(row) * d[50] + i] = -1;
             }
+        }
+        if (emit_packed_refill) {
+            asc_syncthreads();
+            for (int row = first; row < end; ++row) pack_gather_refill(d, scratch, row, false);
         }
         return;
     }
@@ -598,6 +670,10 @@ __simt_vf__ __launch_bounds__(kThreads) inline void resolve_vf(
         } else if (tid == 0 && counts) {
             for (int row = first; row < end; ++row) counts[int64_t(row) * d[52]] = topk;
         }
+    }
+    if (emit_packed_refill) {
+        asc_syncthreads();
+        for (int row = first; row < end; ++row) pack_gather_refill(d, scratch, row, total_misses > 0);
     }
     if (tid == 0 && stats) {
         asc_atomic_add(stats, int64_t(total_references - total_misses));

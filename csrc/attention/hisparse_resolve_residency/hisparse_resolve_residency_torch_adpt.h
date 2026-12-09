@@ -66,7 +66,7 @@ inline void resolve_residency(
     const std::optional<at::Tensor> &miss_mask, const std::optional<at::Tensor> &stats,
     int64_t host_rows, int64_t hot_block_size, int64_t source_block_size,
     int64_t resident_block_size, int64_t resident_null_block,
-    int64_t attention_block_stride, int64_t union_rows, int64_t attention_capacity, bool emit_refill_indices)
+    int64_t attention_block_stride, int64_t union_rows, int64_t attention_capacity, bool emit_packed_refill)
 {
     const int64_t topk = logical.size(1);
     // EXEC_NPU_CMD binds arguments to non-const lvalue references, so every
@@ -90,9 +90,16 @@ inline void resolve_residency(
     const int64_t attention_stride = attention ? attention->stride(0) : topk;
     const int64_t counts_stride = counts ? counts->stride(0) : 1;
     const int64_t miss_mask_bytes = static_cast<int64_t>(miss_mask.has_value() && miss_mask->element_size() == 1);
-    TORCH_CHECK(!emit_refill_indices || (!is_arch22_soc() && miss_mask_bytes && swap_counts.has_value()),
-        "HiSparse refill indices require A5, a byte miss mask and compact swap outputs");
-    const int64_t emit_refill_indices_attr = emit_refill_indices;
+    if (emit_packed_refill) {
+        const int64_t rows = logical.size(0);
+        TORCH_CHECK(!is_arch22_soc() && attention.has_value() && swap_host.has_value() &&
+            swap_device.has_value() && swap_counts.has_value() && miss_mask.has_value() &&
+            miss_mask_t.scalar_type() == at::kInt && miss_mask_t.device() == logical.device() &&
+            miss_mask_t.is_contiguous() && miss_mask_t.numel() == rows * (3 * topk + 1),
+            "HiSparse packed refill requires A5, mapped attention, compact swap outputs and an int32 workspace");
+    }
+    // Keep the OPP attribute layout stable. Mode 2 writes packed Gather-QSFA inputs.
+    const int64_t refill_output_mode = emit_packed_refill ? 2 : 0;
     EXEC_NPU_CMD(
         aclnnHisparseResolveResidency,
         logical, hot_table,
@@ -104,7 +111,7 @@ inline void resolve_residency(
         logical_stride, source_stride,
         resident_stride, hot_table_stride,
         attention_stride, counts_stride,
-        miss_mask_bytes, emit_refill_indices_attr,
+        miss_mask_bytes, refill_output_mode,
         dgi, lru, output, resolved, errors,
         attention_t, counts_t,
         swap_host_t, swap_device_t,

@@ -60,13 +60,12 @@ class ResolverWorkspace:
         self.native = _load_resolver()
         resolver = getattr(self.native, "hisparse_resolve_residency", None)
         schema = getattr(getattr(resolver, "default", None), "_schema", None)
-        self.supports_refill_indices = schema is not None and any(
-            arg.name == "emit_refill_indices" for arg in schema.arguments
+        self.supports_packed_refill = schema is not None and any(
+            arg.name == "emit_packed_refill" for arg in schema.arguments
         )
         self.native.hisparse_resolver_validate_scratch(hot_size, max_union_rows)
-        # Resolver scratch becomes the copy-entry IDs when fused refill is deferred.
+        # Invocation scratch for translated Host rows and copy entries.
         self.first_refs = torch.empty(max_rows * self.max_topk, dtype=torch.int32, device=device)
-        self.refill_first_refs: torch.Tensor | None = None
         self.errors = torch.zeros((max_rows, 8), dtype=torch.int32, device=device)
 
 
@@ -139,6 +138,7 @@ class HiSparseNPUOps:
         self.attention_block_stride = attention_block_stride
         self.attention_lengths = attention_lengths
         self._deferred_compact_refills = None
+        self._packed_refill_workspace: torch.Tensor | None = None
 
     def hisparse_resolve_residency(
         self,
@@ -261,7 +261,7 @@ class HiSparseNPUOps:
 
     @property
     def supports_fused_refill(self) -> bool:
-        return self.workspace is not None and self.workspace.supports_refill_indices
+        return self.workspace is not None and self.workspace.supports_packed_refill
 
     def _resolve(self, workspace: ResolverWorkspace, arguments) -> None:
         """Dispatch live tensors to the native request-union resolver.
@@ -271,8 +271,7 @@ class HiSparseNPUOps:
         """
         rows, topk = arguments["global_indices"].shape
         resolved = workspace.first_refs[: rows * topk].view(rows, topk)
-        emit_refill_indices = self._deferred_compact_refills is not None and arguments["swap_counts"] is not None
-        first_refs = workspace.refill_first_refs[: rows * topk].view(rows, topk) if emit_refill_indices else None
+        packed = self._packed_refill_workspace if arguments["swap_counts"] is not None else None
         workspace.native.hisparse_resolve_residency(
             arguments["global_indices"],
             arguments["hot_block_table"],
@@ -291,7 +290,7 @@ class HiSparseNPUOps:
             arguments["swap_host_physical_rows"],
             arguments["swap_device_physical_rows"],
             arguments["swap_counts"],
-            first_refs,
+            packed,
             arguments["stats"],
             arguments["host_cache"].shape[0],
             arguments["hot_cache"].shape[1],
@@ -301,32 +300,27 @@ class HiSparseNPUOps:
             arguments["attention_block_stride"] if self.attention_block_stride is None else self.attention_block_stride,
             arguments["max_union_rows"],
             self.attention_capacity,
-            **({"emit_refill_indices": True} if emit_refill_indices else {}),
-        )
-
-    def fused_refill_indices(self, physical: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        workspace = self.workspace
-        assert workspace is not None and workspace.refill_first_refs is not None
-        size = physical.numel()
-        return (
-            workspace.first_refs[:size].view_as(physical),
-            workspace.refill_first_refs[:size].view_as(physical),
+            **({"emit_packed_refill": True} if packed is not None else {}),
         )
 
     @contextmanager
-    def defer_compact_refill(self):
-        """Let the current layer consume the plan after Core's copy-stream wait."""
+    def defer_compact_refill(self, logical: torch.Tensor):
+        """Let the current layer consume packed input after Core's copy-stream wait."""
         assert self._deferred_compact_refills is None and self.supports_fused_refill
-        workspace = self.workspace
-        assert workspace is not None
-        if workspace.refill_first_refs is None:
-            workspace.refill_first_refs = torch.empty_like(workspace.first_refs, dtype=torch.uint8)
+        rows, topk = logical.shape
+        size = rows * topk
+        packed = torch.empty(3 * size + rows, dtype=torch.int32, device=logical.device)
+        # Allocate per layer on the consumer stream so replay cannot alias a later refill.
+        source = packed[size : 2 * size].view(rows, topk)
+        target = packed[2 * size : 3 * size].view(rows, topk)
         plans = []
         self._deferred_compact_refills = plans
+        self._packed_refill_workspace = packed
         try:
-            yield plans
+            yield plans, (source, target, packed[3 * size :])
         finally:
             self._deferred_compact_refills = None
+            self._packed_refill_workspace = None
 
     def hisparse_gather_compact(
         self, host_cache, hot_cache, miss_global_indices, miss_hot_indices, miss_counts

@@ -314,11 +314,11 @@ def test_hisparse_fp8_loop_uses_resolved_history_and_its_own_window(
 
 
 @pytest.mark.parametrize(
-    ("use_gather", "supports_refill_indices", "fused_result"),
+    ("use_gather", "supports_packed_refill", "fused_result"),
     [(False, True, False), (True, False, False), (True, True, False), (True, True, True)],
 )
 def test_hisparse_loop1_retains_exact_decode_view_and_indices(
-    monkeypatch, use_gather, supports_refill_indices, fused_result
+    monkeypatch, use_gather, supports_packed_refill, fused_result
 ):
     from vllm_ascend.hisparse.cache_ops import HiSparseNPUOps
 
@@ -329,18 +329,18 @@ def test_hisparse_loop1_retains_exact_decode_view_and_indices(
     cache, physical = torch.empty(2, 2, 3), torch.tensor([[1, 0]], dtype=torch.int32)
     impl.index_group = Mock()
     impl.index_group.physical_kv_cache.return_value = cache
-    plan_ids = torch.tensor([0, -1], dtype=torch.int32)
-    first_refs = torch.tensor([1, 0], dtype=torch.uint8)
-    workspace = SimpleNamespace(
-        first_refs=plan_ids, refill_first_refs=first_refs, supports_refill_indices=supports_refill_indices
-    )
-    expect_fusion = use_gather and supports_refill_indices
+    workspace = SimpleNamespace(supports_packed_refill=supports_packed_refill)
+    expect_fusion = use_gather and supports_packed_refill
     ops = HiSparseNPUOps(Mock(), workspace, attention_capacity=int(use_gather))
     ops._gather = Mock()
     plan = (Mock(), Mock(), Mock(), Mock(), Mock())
 
     def swap_in(*args, **kwargs):
         assert impl.hisparse_cache.prefetch_decode_group is not expect_fusion
+        if expect_fusion:
+            ops._packed_refill_workspace[2:] = torch.tensor([71, 0, 1, 0, 1], dtype=torch.int32)
+        else:
+            assert ops._packed_refill_workspace is None
         ops.hisparse_gather_compact(*plan)
         return physical
 
@@ -366,15 +366,15 @@ def test_hisparse_loop1_retains_exact_decode_view_and_indices(
     gathered = query * 2
 
     def read_resolved(
-        query, rope, kv, slots, refill_plan, cache_ops, attention, lengths, scale, *, refill_indices, for_graph
+        query, rope, kv, slots, refill_plan, cache_ops, attention, lengths, scale, *, refill_inputs, for_graph
     ):
         impl.hisparse_cache.swap_in.assert_called_once()
         assert kv is cache and slots is physical
         assert refill_plan == plan and cache_ops is ops
-        actual_ids, actual_first_refs = refill_indices
-        assert actual_ids.shape == actual_first_refs.shape == physical.shape
-        assert actual_ids.data_ptr() == plan_ids.data_ptr()
-        assert actual_first_refs.data_ptr() == first_refs.data_ptr()
+        source, target, counts = refill_inputs
+        assert source.tolist() == [[71, 0]]
+        assert target.tolist() == [[1, 0]]
+        assert counts.tolist() == [1]
         assert attention is impl._attention_physical
         assert not for_graph
         ops._gather.assert_not_called()

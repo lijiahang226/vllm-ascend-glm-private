@@ -294,25 +294,13 @@ def qsfa_enabled(metadata):
     )
 
 
-def build_hisparse_fused_refill_plan(physical, copy_source, plan_ids, first_refs):
-    """Pack each query with its cold entries first, preserving TopK order."""
-    width = physical.shape[1]
-    cold = plan_ids >= 0
-    host_rows = copy_source.flatten().index_select(0, plan_ids.flatten().clamp_min(0)).view_as(plan_ids)
-    load_rows = torch.where(cold, host_rows, torch.where(physical >= 0, 0, -1))
-    hot_rows = physical.masked_fill(cold & (first_refs == 0), -1)
-    columns = torch.arange(width, dtype=torch.float32, device=physical.device)
-    order = (columns + (~cold).to(columns.dtype) * width).argsort(dim=-1)
-    return load_rows.gather(1, order).to(torch.int32), hot_rows.gather(1, order), cold.sum(dim=-1, dtype=torch.int32)
-
-
 class _GatherQSFAOptions(NamedTuple):
     attention: Callable
     lengths: tuple[torch.Tensor, torch.Tensor] | None
     scale: float
     for_graph: bool
     run_fused: Callable
-    refill_indices: tuple[torch.Tensor, torch.Tensor]
+    refill_inputs: tuple[torch.Tensor, torch.Tensor, torch.Tensor]
 
 
 @wrap
@@ -335,8 +323,8 @@ def _hisparse_refill_then_qsfa(query, rope, cache, physical, plan, ops, options)
 def _run_hisparse_gather_qsfa(query, rope, cache, physical, plan, ops, options):
     rows, _, _, _ = c8_storage_view(cache)
     hot = rows.view(torch.uint8).view(-1, PAGE_SIZE, 1, C8_ROW_BYTES)
-    host_cache, _, copy_source, _, _ = plan
-    source, destination, miss_counts = build_hisparse_fused_refill_plan(physical, copy_source, *options.refill_indices)
+    host_cache = plan[0]
+    source, destination, miss_counts = options.refill_inputs
     return options.run_fused(
         torch.cat((query, rope), dim=-1),
         ops.host_mapping.address_of(host_cache),
@@ -366,7 +354,7 @@ def compile_hisparse_gather_qsfa():
 
 
 def try_hisparse_qsfa_gather(
-    query, rope, cache, physical, plan, ops, attention, lengths, scale, *, refill_indices, for_graph=False
+    query, rope, cache, physical, plan, ops, attention, lengths, scale, *, refill_inputs, for_graph=False
 ):
     if (
         rope is None
@@ -391,7 +379,7 @@ def try_hisparse_qsfa_gather(
     except ImportError:
         return None
 
-    options = _GatherQSFAOptions(attention, lengths, scale, for_graph, run_full_miss_fused, refill_indices)
+    options = _GatherQSFAOptions(attention, lengths, scale, for_graph, run_full_miss_fused, refill_inputs)
     return compile_hisparse_gather_qsfa()(query, rope, cache, physical, plan, ops, options)
 
 
