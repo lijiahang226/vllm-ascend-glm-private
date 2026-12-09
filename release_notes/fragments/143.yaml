@@ -1,6 +1,13 @@
 pr: 143
 entries:
   - category: bugfix
+    text: HiSparse HMA shared host pools now initialize on A2/910B devices. The
+      pool previously always requested the MTE copy executor, which the
+      memfabric SDK only supports on 910C/950, so PD deployments with HiSparse
+      failed during KV cache initialization with "unsupported shared MTE
+      configuration". On A2 devices the pool now selects the AICPU executor
+      (SHARED scene over A2 RDMA).
+  - category: bugfix
     text: DP deployments using fused MC2/MegaMoe no longer stall for tens of
       milliseconds per MoE layer or hit MegaMoe aicore timeouts when some
       data-parallel ranks run idle: idle ranks' dummy batches now join the
