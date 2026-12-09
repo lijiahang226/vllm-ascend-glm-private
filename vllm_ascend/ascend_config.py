@@ -733,8 +733,9 @@ class AscendConfig:
 
     # ---- A-family (envs fallback): default = envs module value, before-validator injects ----
     enable_fused_mc2: int = 0
-    # Experimental fused W8A8 implementation; CANN remains the default.
-    megamoe_backend: Literal["cann", "deepinfer"] = "cann"
+    # Prefer DeepInfer for A5 shared-expert MegaMoE prefill. Other paths
+    # resolve an omitted selector to CANN in _validate_deepinfer_megamoe.
+    megamoe_backend: Literal["cann", "deepinfer"] = "deepinfer"
     # Derived from enable_fused_mc2=3: MegaMoE runs the shared expert inside
     # the operator instead of the separate shared-expert forward. enable_fused_mc2=2
     # keeps the shared expert separate. Internal flag, not user-settable.
@@ -1176,6 +1177,18 @@ class AscendConfig:
         """Reject unsupported experimental modes before any weights are transformed."""
         if self.megamoe_backend != "deepinfer":
             return
+        transfer = vllm_config.kv_transfer_config
+        decode_only = transfer is not None and transfer.is_kv_consumer and not transfer.is_kv_producer
+        if "megamoe_backend" not in (vllm_config.additional_config or {}):
+            # Changing the MegaMoE default must not opt ordinary MoE, A3 INT8,
+            # or decode-only services into the A5 shared-expert prefill backend.
+            if (
+                not self.megamoe_shared_expert_fusion
+                or not get_current_hardware_profile().supports(HardwareCapability.CANN_MEGAMOE_MXFP)
+                or decode_only
+            ):
+                self.megamoe_backend = "cann"
+                return
         if not self._megamoe_supported or not self.megamoe_shared_expert_fusion:
             raise ValueError("megamoe_backend=deepinfer requires enable_fused_mc2=3 and cann_ops_transformer")
         if not get_current_hardware_profile().supports(HardwareCapability.CANN_MEGAMOE_MXFP):
@@ -1193,8 +1206,7 @@ class AscendConfig:
             raise ValueError("DeepInfer W8A8 currently requires --enforce-eager; ACLGraph is not qualified")
         if getattr(vllm_config.model_config, "enable_sleep_mode", False):
             raise ValueError("DeepInfer W8A8 does not support sleep mode or communicator replacement")
-        transfer = vllm_config.kv_transfer_config
-        if transfer is not None and transfer.is_kv_consumer and not transfer.is_kv_producer:
+        if decode_only:
             raise ValueError("DeepInfer W8A8 supports prefill nodes only; keep the CANN backend on decode nodes")
 
     def _validate_megamoe_shared_expert_fusion(self, vllm_config: VllmConfig) -> None:

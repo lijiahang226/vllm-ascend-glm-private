@@ -1,8 +1,9 @@
 # GLM-5.4 的 DeepInfer W8A8 MegaMoE 接入
 
-本改动为 `glm54` 分支增加可选的 DeepInfer MegaMoE 后端。目标是 Ascend 950
+本改动为 `glm54` 分支增加默认使用的 DeepInfer MegaMoE 后端。目标是 Ascend 950
 上的 GLM-5.4 MXFP8/W8A8 prefill：路由专家和共享专家在同一个 kernel 中执行，
-默认后端仍为 CANN。GLM-5.4 的 attention、KV cache、循环层映射和 MTP 权重映射沿用现有实现。
+启用共享专家融合的 prefill 默认使用 DeepInfer，可显式选择 CANN。
+GLM-5.4 的 attention、KV cache、循环层映射和 MTP 权重映射沿用现有实现。
 
 ## 两个上游 PR 如何组合
 
@@ -70,7 +71,6 @@ MegaMoE 本身不依赖 TileLang；`[deepgemm]` 可选依赖组保留给其他�
 ```json
 {
   "enable_fused_mc2": 3,
-  "megamoe_backend": "deepinfer",
   "enable_shared_expert_dp": true,
   "multistream_overlap_shared_expert": false
 }
@@ -78,7 +78,9 @@ MegaMoE 本身不依赖 TileLang；`[deepgemm]` 可选依赖组保留给其他�
 
 需要 32 Cube 核的 Ascend 950、MXFP8/W8A8 权重和受支持的 MegaMoE EP 规模。
 保持 `cann_ops_transformer` 安装，因为本分支仍复用其已有配置及共享专家准备通路。
-decode-only 节点保持 `megamoe_backend="cann"`。
+`megamoe_backend` 可省略，上述配置默认使用 DeepInfer。
+省略该字段时，未启用共享专家融合、非 MXFP 硬件和 decode-only 节点仍选择 CANN；
+不会自动开启 `enable_fused_mc2=3`。显式设置 `megamoe_backend="deepinfer"` 时仍严格检查全部前提。
 本实验后端拒绝 ACLGraph、EPLB、LoRA、sleep mode 和 communicator replacement。
 如需回退，改回 `"megamoe_backend":"cann"` 并重启加载原始 checkpoint；不能在已转换权重的进程内热切换。
 
