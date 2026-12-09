@@ -491,14 +491,15 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             if thread.is_alive():
                 thread.join()
         try:
-            if self._step_load_keys:
+            plane = getattr(self, "_data_plane", None)
+            if isinstance(plane, GvaDataPlane):
+                plane.finish_read_leases([], set())
+                plane.finish_sessions()
+            elif self._step_load_keys:
                 result = self.m_store.batch_remove_lease(list(self._step_load_keys))
                 if result != 0:
                     logger.error("AscendStore shutdown lease cleanup returned %s", result)
                 self._step_load_keys.clear()
-            plane = getattr(self, "_data_plane", None)
-            if isinstance(plane, GvaDataPlane):
-                plane.finish_sessions()
         finally:
             self.m_store.close()
         self._closed = True
@@ -652,8 +653,9 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         return
 
     def get_finished(self, finished_req_ids: set[str], meta: AscendConnectorMetadata) -> tuple[set[str], set[str]]:
+        terminal = finished_req_ids | meta.preempted_req_ids
         if self._snapshot_keys or self._block_key_snapshots:
-            for req_id in finished_req_ids | meta.preempted_req_ids:
+            for req_id in terminal:
                 self._snapshot_keys.pop(req_id, None)
                 self._block_key_snapshots.pop(req_id, None)
         plane = getattr(self, "_data_plane", None)
@@ -662,13 +664,15 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                 self._drain_attention_transfers(full=True)
             if isinstance(plane, GvaDataPlane):
                 plane.finish_sessions(writes_complete=True)
-            if self._step_load_keys:
+            elif self._step_load_keys:
                 keys, self._step_load_keys = list(self._step_load_keys), set()
                 result = self.m_store.batch_remove_lease(keys)
                 if result != 0:
                     logger.error("AscendStore lease cleanup returned %s; backend TTL will reclaim leases", result)
+        if isinstance(plane, GvaDataPlane):
+            plane.finish_read_leases(meta.requests, terminal)
         if self.use_block_key_layerwise:
-            self._release_layerwise_requests_terminal(finished_req_ids | meta.preempted_req_ids)
+            self._release_layerwise_requests_terminal(terminal)
         return super().get_finished(finished_req_ids, meta)
 
     def _build_lookup_keys(
