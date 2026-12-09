@@ -236,6 +236,8 @@ class TestDeepInferConfig(unittest.TestCase):
         # Execute the real validation method without importing the NPU platform.
         tree = ast.parse((ROOT / "vllm_ascend/ascend_config.py").read_text(encoding="utf-8"))
         cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "AscendConfig")
+        backend_field = next(n for n in cls.body if isinstance(n, ast.AnnAssign) and n.target.id == "megamoe_backend")
+        self.default_backend = ast.literal_eval(backend_field.value)
         method = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "_validate_deepinfer_megamoe")
         self.hardware = SimpleNamespace(supports=lambda cap: True)
         scope = {
@@ -253,16 +255,63 @@ class TestDeepInferConfig(unittest.TestCase):
             multistream_overlap_shared_expert=False,
         )
         self.vllm = SimpleNamespace(
+            additional_config={"megamoe_backend": "deepinfer"},
             parallel_config=SimpleNamespace(enable_expert_parallel=True, tensor_parallel_size=1, enable_eplb=False),
             lora_config=None,
             model_config=SimpleNamespace(enforce_eager=True),
             kv_transfer_config=None,
         )
 
-    def test_supported_config_and_default_backend(self):
+    def test_supported_config_and_explicit_cann_backend(self):
         self.validate(self.config, self.vllm)
         self.config.megamoe_backend = "cann"
         self.validate(self.config, None)
+
+    def use_default_backend(self):
+        self.config.megamoe_backend = self.default_backend
+        self.vllm.additional_config = {}
+
+    def test_omitted_backend_selects_deepinfer_for_shared_expert_prefill(self):
+        self.use_default_backend()
+        self.vllm.kv_transfer_config = SimpleNamespace(is_kv_consumer=False, is_kv_producer=True)
+        self.validate(self.config, self.vllm)
+        self.assertEqual(self.config.megamoe_backend, "deepinfer")
+
+    def test_default_does_not_enable_megamoe_or_unfused_shared_experts(self):
+        for supported in (False, True):
+            with self.subTest(megamoe_supported=supported):
+                self.use_default_backend()
+                self.config._megamoe_supported = supported
+                self.config.megamoe_shared_expert_fusion = False
+                self.validate(self.config, self.vllm)
+                self.assertEqual(self.config.megamoe_backend, "cann")
+
+    def test_default_keeps_decode_only_on_cann(self):
+        self.use_default_backend()
+        self.vllm.kv_transfer_config = SimpleNamespace(is_kv_consumer=True, is_kv_producer=False)
+        self.validate(self.config, self.vllm)
+        self.assertEqual(self.config.megamoe_backend, "cann")
+
+    def test_default_keeps_non_mxfp_hardware_on_cann(self):
+        self.use_default_backend()
+        self.hardware.supports = lambda cap: False
+        self.validate(self.config, self.vllm)
+        self.assertEqual(self.config.megamoe_backend, "cann")
+
+    def test_default_still_rejects_missing_dependency_and_graph_mode(self):
+        for obj, attr, value, error in (
+            (self.config, "_megamoe_supported", False, "cann_ops_transformer"),
+            (self.vllm.model_config, "enforce_eager", False, "enforce-eager"),
+        ):
+            with self.subTest(attr=attr), patch.object(obj, attr, value):
+                self.use_default_backend()
+                with self.assertRaisesRegex(ValueError, error):
+                    self.validate(self.config, self.vllm)
+
+    def test_explicit_deepinfer_still_rejects_non_mxfp_hardware(self):
+        self.hardware.supports = lambda cap: False
+        with self.assertRaisesRegex(ValueError, "Ascend 950"):
+            self.validate(self.config, self.vllm)
 
     def test_tp1_accepts_normalized_shared_expert_dp_flag(self):
         # AscendConfig normalizes SEDP to false for TP=1, whose shared
