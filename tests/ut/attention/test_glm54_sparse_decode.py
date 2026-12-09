@@ -242,7 +242,8 @@ def test_hisparse_physical_slots_do_not_dispatch_catlass(monkeypatch):
     cache = torch.empty(3, 128, 656, dtype=torch.float8_e4m3fn)
     impl.index_group.physical_kv_cache.return_value = cache
     ops = impl.hisparse_cache.runtime.cache_ops
-    ops.attention_capacity = 384
+    ops.attention_indices_are_physical = True
+    ops.logical_attention_capacity = 0
     ops.attention_lengths = torch.arange(4, dtype=torch.int32), torch.tensor([384], dtype=torch.int32)
     logical = torch.zeros(3, 2048, dtype=torch.int32)
     slots = torch.full_like(logical, -1)

@@ -3,6 +3,8 @@
 import torch
 import torch.nn.functional as F
 
+from vllm_ascend.hisparse.c8 import c8_storage_view, map_c8_physical_indices
+
 PAGE_SIZE = 128
 RECORD_BYTES = 656
 LATENT_DIM = 512
@@ -117,3 +119,108 @@ def run_a3_qsmla_csa(
         if return_lse:
             lse = lse[..., :heads].contiguous()
     return output, lse
+
+
+def _compact_main_indices(indices: torch.Tensor, stride_rows: int, logical_pages: int) -> torch.Tensor:
+    """Translate dense physical row addresses back to the slab owner's logical rows."""
+    safe_indices = indices.clamp_min(0).to(torch.int64)
+    pages = safe_indices.div(stride_rows, rounding_mode="floor")
+    rows = safe_indices - pages * stride_rows
+    valid = (indices >= 0) & (pages < logical_pages) & (rows < PAGE_SIZE)
+    return torch.where(valid, pages * PAGE_SIZE + rows, -1).to(torch.int32)
+
+
+def try_a3_qsmla_hisparse_decode(
+    query_latent: torch.Tensor,
+    query_rope: torch.Tensor | None,
+    cache: torch.Tensor,
+    indices: torch.Tensor,
+    query_offsets: torch.Tensor,
+    scale: float,
+    *,
+    indices_are_mapped: bool,
+    workspace: dict,
+    window_cache: torch.Tensor | None = None,
+    window_table: torch.Tensor | None = None,
+    window_lengths: torch.Tensor | None = None,
+) -> torch.Tensor | None:
+    """Run QSMLA on the rows already selected by HiSparse's residency resolver."""
+    if query_latent.device.type != "npu" or query_rope is None or cache.dtype != torch.int8:
+        return None
+    if not a3_qsmla_available():
+        return None
+
+    view, block, stride_rows, capacity = c8_storage_view(cache)
+    span = view.shape[0]
+    physical_pages = (span + PAGE_SIZE - 1) // PAGE_SIZE
+    compact_table = block == PAGE_SIZE and stride_rows > PAGE_SIZE and stride_rows % PAGE_SIZE == 0
+    table_pages = cache.shape[0] if compact_table else physical_pages
+    storage_end = cache.storage_offset() + physical_pages * PAGE_SIZE * RECORD_BYTES
+    if table_pages > MAX_TABLE_WIDTH or storage_end > cache.untyped_storage().nbytes():
+        return None
+
+    # Alias the HMA slab with the dense physical stride the kernel expects.
+    # Whole-page HMA gaps can be skipped in a compact logical page table.
+    main = view.as_strided(
+        (physical_pages, PAGE_SIZE, 1, RECORD_BYTES),
+        (PAGE_SIZE * RECORD_BYTES, RECORD_BYTES, RECORD_BYTES, 1),
+    )
+    batch = query_offsets.numel() - 1
+    device = query_latent.device
+    if batch <= 0:
+        return None
+    page_stride = stride_rows // PAGE_SIZE if compact_table else 1
+    main_length = capacity if compact_table else span
+    key = (device, batch, table_pages, page_stride, main_length)
+    if key not in workspace:
+        page_ids = torch.arange(table_pages, dtype=torch.int32, device=device) * page_stride
+        main_table = page_ids.expand(batch, table_pages).contiguous()
+        main_lengths = torch.full((batch,), main_length, dtype=torch.int32, device=device)
+        workspace[key] = main_table, main_lengths
+    main_table, main_lengths = workspace[key]
+    if window_cache is None:
+        # Loop1 attends only to the sparse bank. The ABI still takes a window
+        # bank, but a zero length prevents any reads from it.
+        window_cache = main[:1]
+        window_table = main_table[:, :1]
+        empty_key = (device, batch)
+        if empty_key not in workspace:
+            workspace[empty_key] = torch.zeros_like(main_lengths)
+        window_lengths = workspace[empty_key]
+    assert window_table is not None and window_lengths is not None
+
+    if not can_run_a3_qsmla_csa(
+        query_latent,
+        query_rope,
+        main,
+        window_cache,
+        indices,
+        main_table,
+        window_table,
+        query_offsets,
+        main_lengths,
+        window_lengths,
+        window=PAGE_SIZE,
+        quant_block_size=PAGE_SIZE,
+    ):
+        return None
+    if compact_table and indices_are_mapped:
+        indices = _compact_main_indices(indices, stride_rows, table_pages)
+    elif not compact_table and not indices_are_mapped:
+        indices = map_c8_physical_indices(indices, block, stride_rows, capacity)
+    output, _ = run_a3_qsmla_csa(
+        query_latent,
+        query_rope,
+        main,
+        window_cache,
+        indices,
+        main_table,
+        window_table,
+        query_offsets,
+        main_lengths,
+        window_lengths,
+        scale,
+        # The resolver has already applied causality in logical coordinates.
+        main_causal=False,
+    )
+    return output

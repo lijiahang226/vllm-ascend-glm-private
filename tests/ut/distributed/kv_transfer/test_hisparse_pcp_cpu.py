@@ -591,7 +591,8 @@ def _make_prefill_case(
     cache.runtime.request_state_indices = torch.tensor([0, 1][: num_decodes + 1], dtype=torch.int32)
     cache.runtime.cache_ops = NS(
         attention_lengths=(torch.tensor([0, 1, 2], dtype=torch.int32), torch.tensor([10], dtype=torch.int32)),
-        attention_capacity=0,
+        attention_indices_are_physical=False,
+        logical_attention_capacity=0,
     )
     impl.hisparse_cache = cache
 
