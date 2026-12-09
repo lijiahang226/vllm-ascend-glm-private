@@ -1,0 +1,4 @@
+pr: 161
+entries:
+  - category: performance
+    text: GLM-5.4 disaggregated prefill with AscendStore reuses valid leases for public KV pages in the active window and batches save-page allocation across cache groups.
