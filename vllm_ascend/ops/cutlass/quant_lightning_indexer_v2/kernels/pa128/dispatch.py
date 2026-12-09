@@ -13,8 +13,9 @@ import torch_npu  # noqa: F401
 
 from vllm_ascend.ops.cutlass.compiler import compile_with_cache_lock
 
-from ..pa128 import host_variant
-from .kernels.topk_radix import MAX_SHARE, N_BINS
+from . import host_variant
+from .operator import _partition_pages, _view, visible_lengths
+from .topk_radix import MAX_SHARE, N_BINS
 
 HEADS = 32
 DIM = 128
@@ -44,7 +45,7 @@ class GraphDecodeKernels:
     score_blocks: int
 
 
-_EXTERNAL_CACHE: dict[tuple, GraphDecodeKernels] = {}
+_GRAPH_CACHE: dict[tuple, GraphDecodeKernels] = {}
 
 
 @dataclass(frozen=True)
@@ -77,11 +78,7 @@ class Prepared:
 
 
 def _kernel(module, entry):
-    return getattr(import_module(f".kernels.{module}", package=__package__), entry)
-
-
-def _view(tensor):
-    return tla.from_dlpack(tensor, layout_tag=tla.arch.RowMajor)
+    return getattr(import_module(f".{module}", package=__package__), entry)
 
 
 def _views(inp, lengths, *, paged_keys=False):
@@ -161,7 +158,7 @@ def run_graph_decode(q, k, sq, sk, weights, block_table, key_lengths):
     k, sk = _key_storage(k, DIM), _key_storage(sk, 4)
     stream = torch.npu.current_stream(device)
     cache_key = (stream, batch, pages, physical_pages, key_stride, scale_stride)
-    kernels = _EXTERNAL_CACHE.get(cache_key)
+    kernels = _GRAPH_CACHE.get(cache_key)
     warming = kernels is None
     if kernels is None and torch.npu.is_current_stream_capturing():
         raise RuntimeError("external QLI graph decode must be warmed on the capture stream")
@@ -194,8 +191,8 @@ def run_graph_decode(q, k, sq, sk, weights, block_table, key_lengths):
     )
     fused_views = (*score_views, *topk_views[-2:])
     if kernels is None:
-        from ..pa128.score_decode import qli_scores
-        from ..pa128.topk_radix import FILTER_MIN_KEYS, qli_topk
+        from .score_decode import qli_scores
+        from .topk_radix import FILTER_MIN_KEYS, qli_topk
 
         fused = compile_with_cache_lock(
             _kernel("score_decode_b1", "qli_scores"),
@@ -247,35 +244,8 @@ def run_graph_decode(q, k, sq, sk, weights, block_table, key_lengths):
     kernels.score(*score_views, block_num=kernels.score_blocks)
     kernels.topk(*topk_views, block_num=aiv)
     if warming:
-        _EXTERNAL_CACHE[cache_key] = kernels
+        _GRAPH_CACHE[cache_key] = kernels
     return indices, values
-
-
-def _partition_pages(lengths, device):
-    """Distribute the visible PA pages of variable-length decode evenly."""
-    pages_per_request = [(length + PAGE - 1) // PAGE for length in lengths]
-    total = sum(pages_per_request)
-    lanes = [[] for _ in range(AIC)]
-    consumed = lane = 0
-    for request, pages in enumerate(pages_per_request):
-        offset = 0
-        while offset < pages:
-            room = total * (lane + 1) // AIC - consumed
-            if room == 0:
-                lane += 1
-                continue
-            take = min(room, pages - offset)
-            lanes[lane].append((request, offset, offset + take))
-            offset += take
-            consumed += take
-    rounds = max(map(len, lanes))
-    tasks = [lane[i] if i < len(lane) else (0, 0, 0) for i in range(rounds) for lane in lanes]
-    return torch.tensor(tasks, dtype=torch.int32, device=device)
-
-
-def visible_lengths(query_lengths, key_lengths):
-    """Build the causal visible length for each packed query on the host."""
-    return torch.cat([torch.arange(k - q + 1, k + 1, dtype=torch.int32) for q, k in zip(query_lengths, key_lengths)])
 
 
 def bind_chunk(inp, chunk, visible, output, scores, context, *, mixed):
@@ -329,8 +299,6 @@ def bind_chunk(inp, chunk, visible, output, scores, context, *, mixed):
         elif context == 131072 and 3 <= batch <= 10:
             topk_extra = (65536,)
 
-    if score == "score_decode":
-        shape = (*shape, 0, 0)
     score_launch = _bind(_kernel(score, "qli_scores"), _views(payload, lengths), shape, AIC)
     aiv = 48 if rows < 48 else 64
     candidate_shape = (rows, MAX_SHARE * (3 * TOPK + 8)) if aiv >= 2 * rows else (1, 8)
@@ -344,7 +312,7 @@ def bind_chunk(inp, chunk, visible, output, scores, context, *, mixed):
     return Stage((score_launch, topk_launch))
 
 
-def prepare(q, k, sq, sk, weights, block_table, *, query_lengths, key_lengths):
+def prepare_compatible(q, k, sq, sk, weights, block_table, *, query_lengths, key_lengths):
     """Prepare a QLI call over packed requests using host-known sequence lengths.
 
     Q/K are packed uint8 storage for E2M1 (64 bytes) or E4M3FN (128 bytes).
@@ -354,7 +322,7 @@ def prepare(q, k, sq, sk, weights, block_table, *, query_lengths, key_lengths):
     queries, keys = tuple(query_lengths), tuple(key_lengths)
     width = q.size(1) if q.ndim == 2 else 0
     if width == DIM and host_variant(queries, keys) is not None:
-        from ..pa128.operator import prepare as prepare_pa128
+        from .operator import prepare as prepare_pa128
 
         return prepare_pa128(q, k, sq, sk, weights, block_table, query_lengths=queries, key_lengths=keys)
 

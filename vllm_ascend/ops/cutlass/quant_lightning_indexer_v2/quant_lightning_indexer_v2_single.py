@@ -386,13 +386,17 @@ def _prepare_external_backend(
     width = int(q.shape[-1])
     if width != 128:
         raise ValueError("external backend currently requires MXFP8 width 128")
-    from .kernels.external import prepare as external_prepare
+    from .kernels.pa128.dispatch import prepare_compatible
 
-    return external_prepare(
+    paged_keys = not (k.is_contiguous() and descale_k.is_contiguous())
+    key_bytes = k.view(torch.uint8)
+    scale_bytes = descale_k.view(torch.uint8)
+
+    return prepare_compatible(
         q[:rows].view(torch.uint8).reshape(rows * 32, width),
-        k.view(torch.uint8).reshape(-1, width),
+        key_bytes.squeeze(2) if paged_keys else key_bytes.view(-1, width),
         descale_q[:rows].view(torch.uint8).reshape(rows * 32, 4),
-        descale_k.view(torch.uint8).reshape(-1, 4),
+        scale_bytes.view(key_bytes.size(0), 128, 4) if paged_keys else scale_bytes.view(-1, 4),
         w[:rows],
         table,
         query_lengths=queries,
@@ -486,7 +490,7 @@ def quant_lightning_indexer_v2_external(
     """
     _check_external_inputs(q, k, topk)
     if isinstance(key_lengths, torch.Tensor):
-        from .kernels.external.operator import GRAPH_DECODE_QUERY_LEN, run_graph_decode
+        from .kernels.pa128.dispatch import GRAPH_DECODE_QUERY_LEN, run_graph_decode
 
         rows = q.shape[0]
         if (
