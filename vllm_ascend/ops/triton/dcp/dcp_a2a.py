@@ -12,7 +12,6 @@ from vllm.utils.torch_utils import direct_register_custom_op
 from vllm_ascend.device.device_config import AscendDeviceType, get_ascend_device_type, is_950
 from vllm_ascend.device.hardware_profile import get_current_hardware_profile
 from vllm_ascend.ops.triton.dcp.dcp_a2a_batched import (
-    _decode_lse_significand,
     _encode_lse_fields,
     _fused_dcp_lse_combine_head_scatter_kernel,
     _pack_dcp_output_lse_batched_kernel,
@@ -23,7 +22,12 @@ from vllm_ascend.ops.triton.dcp.dcp_a2a_rank_tiled import (
 )
 from vllm_ascend.ops.triton.dcp.dcp_jit import _launch_kernel
 from vllm_ascend.ops.triton.dcp.sfa_dcp_exchange import can_exchange, exchange
-from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num, init_device_properties_triton
+from vllm_ascend.ops.triton.triton_utils import (
+    DEFAULT_UB_SIZE_BYTES,
+    get_ub_size_bytes,
+    get_vectorcore_num,
+    init_device_properties_triton,
+)
 
 # Fallback decode token buckets from the merged DCP decode budget (#16350).
 # Warmup prefers the engine's actual ACLGraph capture sizes, which are the
@@ -44,6 +48,18 @@ _A3_WARMING = False
 _A3_WARMING_SHAPES: frozenset[tuple[int, int, int, int]] = frozenset()
 _A3_RECORDED: set[tuple[int, ...]] = set()
 _UNWARMED_LOGGED: set[tuple[int, int, int, int]] = set()
+
+# Row-tiled fallback: one iteration keeps an int64 address tile, the FP32 rank
+# values and the FP32 accumulator live for every feature of the tile.
+_MULTIROW_BYTES_PER_ELEMENT = 20
+# A full-width feature tile keeps one weight computation per row; splitting it
+# re-reads the LSE and repeats the softmax math for every feature chunk.
+_MULTIROW_BLOCK_ROWS = 16
+_MULTIROW_SMALL_BLOCK_ROWS = 8
+# Once every core owns several row tiles, the wider row block wins.
+_MULTIROW_WIDE_ROWS_PER_CORE = 8
+# Ping-pong staging doubles the address tile and the loaded values.
+_MULTIROW_STAGE_BYTES_PER_ELEMENT = 8
 
 
 def begin_a3_static_warmup(shape_keys) -> None:
@@ -168,6 +184,17 @@ def _pack_dcp_output_lse_kernel(
 
 
 @triton.jit
+def _decode_packed_lse(exponent_code, significand_hi, significand_mid, significand_lo):
+    """Rebuild FP32 LSE from the four-lane wire format without transcendentals."""
+    significand = significand_hi * 65536.0 + significand_mid * 256.0 + significand_lo
+    bits = (tl.maximum(tl.abs(exponent_code).to(tl.int32) - 2, 0) << 23) + significand.to(tl.int32)
+    magnitude = tl.where(significand != 0.0, bits, 0).to(tl.float32, bitcast=True)
+    lse = tl.where(exponent_code < 0.0, -magnitude, magnitude)
+    valid = (exponent_code != 0.0) & (lse == lse) & (tl.abs(lse) != float("inf"))
+    return lse, valid
+
+
+@triton.jit
 def _fused_dcp_lse_combine_kernel(
     recv_ptr,
     output_ptr,
@@ -192,117 +219,123 @@ def _fused_dcp_lse_combine_kernel(
     SCATTER_TOKENS: tl.constexpr,
     LSE_PACK_DIM: tl.constexpr,
     BLOCK_D: tl.constexpr,
+    BLOCK_ROWS: tl.constexpr,
+    TILES_PER_HEAD: tl.constexpr = 1,
     RETURN_LSE: tl.constexpr = False,
     HAS_LOCAL: tl.constexpr = False,
     local_output_mask_ptr=None,
     HAS_LOCAL_OUTPUT_MASK: tl.constexpr = False,
 ):
+    """Merge rank outputs in [BLOCK_ROWS, BLOCK_D] tiles.
+
+    A5 streams a whole row tile per iteration: the rank-row loads become large
+    transfers and the row index arithmetic is amortized. The LSE lanes are
+    loaded as [BLOCK_ROWS, DCP_SIZE] tiles instead of scalar loads, and the rank
+    loop stays rolled so the live tile set stays small. Weights and
+    accumulation are FP32; the parallel reduction can round differently from a
+    per-row scalar loop. With BLOCK_ROWS == 1 this is the per-row fallback used
+    on other backends.
+    """
     program_idx = tl.program_id(0)
     num_programs = tl.num_programs(0)
     d_offsets = tl.arange(0, BLOCK_D)
+    rank_ids = tl.arange(0, DCP_SIZE)
+    rows_in_tile = tl.arange(0, BLOCK_ROWS)
 
-    for linear_idx in range(program_idx, total_rows, num_programs):
-        token_idx = (linear_idx // num_heads).to(tl.int64)
-        head_idx = (linear_idx % num_heads).to(tl.int64)
-
+    tile_count = tl.cdiv(total_rows, BLOCK_ROWS) * TILES_PER_HEAD
+    quotient = tile_count // num_programs
+    remainder = tile_count % num_programs
+    first_tile = program_idx * quotient + tl.minimum(program_idx, remainder)
+    stop_tile = first_tile + quotient + (program_idx < remainder).to(tl.int32)
+    for job in range(first_tile, stop_tile):
+        if TILES_PER_HEAD == 1:
+            rows = job * BLOCK_ROWS + rows_in_tile
+            dim = d_offsets
+        else:
+            rows = (job // TILES_PER_HEAD) * BLOCK_ROWS + rows_in_tile
+            dim = (job % TILES_PER_HEAD) * BLOCK_D + d_offsets
+        mask = dim < head_dim
+        row_mask = rows < total_rows
+        token_idx = (rows // num_heads).to(tl.int64)
+        head_idx = (rows % num_heads).to(tl.int64)
         if SCATTER_TOKENS:
             scatter_idx = token_idx
             replicated_idx = head_idx
         else:
             scatter_idx = head_idx
             replicated_idx = token_idx
-
-        # Keep only scalar LSE state and one D-vector accumulator live. A
-        # [DCP_SIZE, BLOCK_D] reduction causes excessive register/UB pressure
-        # on Ascend for the GLM-5.2 D=256 path.
-        lse_max = -float("inf")
-        if HAS_LOCAL:
-            local_lse = tl.load(local_lse_ptr + token_idx * local_lse_stride_t + head_idx * local_lse_stride_h).to(
+        recv_base = scatter_idx * recv_stride_scatter + replicated_idx * recv_stride_replicated
+        lse_offsets = recv_base[:, None] + rank_ids[None, :] * recv_stride_rank + head_dim * recv_stride_d
+        field_mask = row_mask[:, None]
+        if LSE_PACK_DIM == 1:
+            lse = tl.load(recv_ptr + lse_offsets, mask=field_mask, other=float("-inf")).to(tl.float32)
+            valid = (lse == lse) & (tl.abs(lse) != float("inf"))
+        else:
+            exponent_code = tl.load(recv_ptr + lse_offsets, mask=field_mask, other=0.0).to(tl.float32)
+            significand_hi = tl.load(recv_ptr + lse_offsets + recv_stride_d, mask=field_mask, other=0.0).to(tl.float32)
+            significand_mid = tl.load(recv_ptr + lse_offsets + 2 * recv_stride_d, mask=field_mask, other=0.0).to(
                 tl.float32
             )
-            if HAS_LOCAL_OUTPUT_MASK:
-                invalid = tl.load(local_output_mask_ptr + token_idx).to(tl.int1)
-                local_lse = tl.where(invalid, -float("inf"), local_lse)
-            local_valid = (local_lse == local_lse) & (local_lse != float("inf")) & (local_lse != -float("inf"))
-            lse_max = tl.where(local_valid, local_lse, -float("inf"))
-        for rank_idx in tl.static_range(DCP_SIZE):
-            recv_base = (
-                rank_idx * recv_stride_rank
-                + scatter_idx * recv_stride_scatter
-                + replicated_idx * recv_stride_replicated
+            significand_lo = tl.load(recv_ptr + lse_offsets + 3 * recv_stride_d, mask=field_mask, other=0.0).to(
+                tl.float32
             )
-            if LSE_PACK_DIM == 1:
-                lse = tl.load(recv_ptr + recv_base + head_dim * recv_stride_d).to(tl.float32)
-                valid_lse = (lse == lse) & (lse != float("inf")) & (lse != -float("inf"))
-            else:
-                exponent_code = tl.load(recv_ptr + recv_base + head_dim * recv_stride_d).to(tl.float32)
-                significand_hi = tl.load(recv_ptr + recv_base + (head_dim + 1) * recv_stride_d).to(tl.float32)
-                significand_mid = tl.load(recv_ptr + recv_base + (head_dim + 2) * recv_stride_d).to(tl.float32)
-                significand_lo = tl.load(recv_ptr + recv_base + (head_dim + 3) * recv_stride_d).to(tl.float32)
-                packed_valid = exponent_code != 0.0
-                sign = tl.where(exponent_code < 0.0, -1.0, 1.0)
-                exponent_magnitude = tl.where(exponent_code < 0.0, -exponent_code, exponent_code)
-                safe_exponent = exponent_magnitude - 128.0
-                significand = _decode_lse_significand(significand_hi, significand_mid, significand_lo)
-                lse = sign * significand * tl.exp2(safe_exponent - 23.0)
-                valid_lse = packed_valid & (lse == lse) & (lse != float("inf")) & (lse != -float("inf"))
-            lse_max = tl.maximum(lse_max, tl.where(valid_lse, lse, -float("inf")))
-
-        any_valid_lse = lse_max != -float("inf")
-        safe_lse_max = tl.where(any_valid_lse, lse_max, 0.0)
-        weight_sum = 0.0
-        merged = tl.zeros([BLOCK_D], dtype=tl.float32)
-        d_mask = d_offsets < head_dim
-        for rank_idx in tl.static_range(DCP_SIZE):
-            recv_base = (
-                rank_idx * recv_stride_rank
-                + scatter_idx * recv_stride_scatter
-                + replicated_idx * recv_stride_replicated
-            )
-            if LSE_PACK_DIM == 1:
-                lse = tl.load(recv_ptr + recv_base + head_dim * recv_stride_d).to(tl.float32)
-                valid_lse = (lse == lse) & (lse != float("inf")) & (lse != -float("inf"))
-            else:
-                exponent_code = tl.load(recv_ptr + recv_base + head_dim * recv_stride_d).to(tl.float32)
-                significand_hi = tl.load(recv_ptr + recv_base + (head_dim + 1) * recv_stride_d).to(tl.float32)
-                significand_mid = tl.load(recv_ptr + recv_base + (head_dim + 2) * recv_stride_d).to(tl.float32)
-                significand_lo = tl.load(recv_ptr + recv_base + (head_dim + 3) * recv_stride_d).to(tl.float32)
-                packed_valid = exponent_code != 0.0
-                sign = tl.where(exponent_code < 0.0, -1.0, 1.0)
-                exponent_magnitude = tl.where(exponent_code < 0.0, -exponent_code, exponent_code)
-                safe_exponent = exponent_magnitude - 128.0
-                significand = _decode_lse_significand(significand_hi, significand_mid, significand_lo)
-                lse = sign * significand * tl.exp2(safe_exponent - 23.0)
-                valid_lse = packed_valid & (lse == lse) & (lse != float("inf")) & (lse != -float("inf"))
-            weight = tl.where(valid_lse, tl.exp(lse - safe_lse_max), 0.0)
-            partial_output = tl.load(
-                recv_ptr + recv_base + d_offsets * recv_stride_d,
-                mask=d_mask,
-                other=0.0,
-            ).to(tl.float32)
-            # Select before multiplication: multiplying a zero weight by a
-            # NaN from an invalid rank would otherwise contaminate the result.
-            partial_output = tl.where(valid_lse, partial_output, 0.0)
-            merged += partial_output * weight
-            weight_sum += weight
+            lse, valid = _decode_packed_lse(exponent_code, significand_hi, significand_mid, significand_lo)
+        lse_max = tl.max(tl.where(valid, lse, float("-inf")), axis=1)
 
         if HAS_LOCAL:
-            local_weight = tl.where(local_valid, tl.exp(local_lse - safe_lse_max), 0.0)
-            local_offsets = (
-                token_idx * local_output_stride_t + head_idx * local_output_stride_h + d_offsets * local_output_stride_d
-            )
-            local_output = tl.load(local_output_ptr + local_offsets, mask=d_mask, other=0.0).to(tl.float32)
-            merged += tl.where(local_valid, local_output, 0.0) * local_weight
+            local_lse = tl.load(
+                local_lse_ptr + token_idx * local_lse_stride_t + head_idx * local_lse_stride_h,
+                mask=row_mask,
+                other=float("-inf"),
+            ).to(tl.float32)
+            if HAS_LOCAL_OUTPUT_MASK:
+                invalid = tl.load(local_output_mask_ptr + token_idx, mask=row_mask, other=True).to(tl.int1)
+                local_lse = tl.where(invalid, -float("inf"), local_lse)
+            local_valid = (local_lse == local_lse) & (tl.abs(local_lse) != float("inf"))
+            lse_max = tl.maximum(lse_max, tl.where(local_valid, local_lse, float("-inf")))
+
+        any_valid_lse = lse_max != float("-inf")
+        safe_max = tl.where(any_valid_lse, lse_max, 0.0)
+        weights = tl.where(valid, tl.exp(lse - safe_max[:, None]), 0.0)
+        weight_sum = tl.sum(weights, 1)
+        merged = tl.zeros([BLOCK_ROWS, BLOCK_D], dtype=tl.float32)
+        feature_offsets = dim * recv_stride_d
+        # Keep this loop rolled: a static unroll multiplies the live rows and
+        # loses the batch pipelining this kernel depends on.
+        for rank_idx in tl.range(DCP_SIZE, loop_unroll_factor=1):
+            index = tl.full((BLOCK_ROWS, 1), rank_idx, tl.int32)
+            weight = tl.gather(weights, index, axis=1)
+            finite = tl.gather(valid.to(tl.int32), index, axis=1) != 0
+            partial_output = tl.load(
+                recv_ptr + rank_idx * recv_stride_rank + recv_base[:, None] + feature_offsets[None, :],
+                mask=row_mask[:, None] & mask[None, :],
+                other=0.0,
+            ).to(tl.float32)
+            # Select before multiplication: a zero weight times an invalid-rank
+            # NaN would otherwise contaminate the result.
+            merged += tl.where(finite, partial_output, 0.0) * weight
+
+        if HAS_LOCAL:
+            local_weight = tl.where(local_valid, tl.exp(local_lse - safe_max), 0.0)
+            local_row_ptr = local_output_ptr + token_idx * local_output_stride_t + head_idx * local_output_stride_h
+            local_output = tl.load(
+                local_row_ptr[:, None] + dim[None, :] * local_output_stride_d,
+                mask=row_mask[:, None] & mask[None, :],
+                other=0.0,
+            ).to(tl.float32)
+            merged += tl.where(local_valid[:, None], local_output, 0.0) * local_weight[:, None]
             weight_sum += local_weight
 
         denominator = tl.where(weight_sum > 0.0, weight_sum, 1.0)
-        merged /= denominator
-        output_offsets = token_idx * output_stride_t + head_idx * output_stride_h + d_offsets * output_stride_d
-        tl.store(output_ptr + output_offsets, merged, mask=d_mask)
+        merged /= denominator[:, None]
+        output_offsets = (
+            token_idx[:, None] * output_stride_t + head_idx[:, None] * output_stride_h + dim[None, :] * output_stride_d
+        )
+        tl.store(output_ptr + output_offsets, merged, mask=row_mask[:, None] & mask[None, :])
         if RETURN_LSE:
-            merged_lse = tl.where(any_valid_lse, safe_lse_max + tl.log(denominator), -float("inf"))
+            merged_lse = tl.where(any_valid_lse, safe_max + tl.log(denominator), -float("inf"))
             lse_offset = token_idx * output_stride_t + head_idx * output_stride_h + head_dim * output_stride_d
-            tl.store(output_ptr + lse_offset, merged_lse)
+            tl.store(output_ptr + lse_offset, merged_lse, mask=row_mask)
 
 
 def _lse_pack_dim(output_dtype: torch.dtype) -> int:
@@ -545,6 +578,34 @@ def fused_dcp_lse_combine(
     return output
 
 
+def _combine_tile(total_rows: int, vector_cores: int, head_dim: int) -> tuple[int, int, bool]:
+    """Row block, feature width and ping-pong hint for the combine kernel.
+
+    A5 streams a whole row tile per iteration. Other backends keep one row per
+    tile: a runtime rank-row stride lowers to scalar-rate transfers there, so a
+    wide tile is counterproductive.
+    """
+    block_d = triton.next_power_of_2(head_dim)
+    if not is_950():
+        return 1, block_d, False
+    rows = (
+        _MULTIROW_BLOCK_ROWS
+        if total_rows >= _MULTIROW_WIDE_ROWS_PER_CORE * vector_cores
+        else _MULTIROW_SMALL_BLOCK_ROWS
+    )
+    try:
+        ub_bytes = get_ub_size_bytes()
+    except AssertionError:
+        # Launch construction also runs in compile-only callers (tests, warmup
+        # mocks) before device properties have been probed.
+        ub_bytes = DEFAULT_UB_SIZE_BYTES
+    while rows > 1 and rows * block_d * _MULTIROW_BYTES_PER_ELEMENT > ub_bytes:
+        rows //= 2
+    # Ping-pong staging keeps the next rank-row load in flight; the tile is
+    # small enough to afford it whenever the single tile fits UB.
+    return rows, block_d, 2 * rows * block_d * _MULTIROW_STAGE_BYTES_PER_ELEMENT <= ub_bytes
+
+
 def _launch_fused_dcp_lse_combine(
     recv,
     output,
@@ -684,9 +745,11 @@ def _launch_fused_dcp_lse_combine(
             multibuffer=False,
         )
         return
+    block_rows, block_d, multibuffer = _combine_tile(total_rows, vector_cores, head_dim)
+    tiles = triton.cdiv(total_rows, block_rows) * triton.cdiv(head_dim, block_d)
     launch(
         _fused_dcp_lse_combine_kernel,
-        (grid_size,),
+        (min(tiles, vector_cores),),
         recv,
         output,
         local_output if local_output is not None else recv,
@@ -701,7 +764,10 @@ def _launch_fused_dcp_lse_combine(
         DCP_SIZE=dcp_size,
         SCATTER_TOKENS=scatter_dim == 0,
         LSE_PACK_DIM=lse_pack_dim,
-        BLOCK_D=triton.next_power_of_2(head_dim),
+        BLOCK_D=block_d,
+        BLOCK_ROWS=block_rows,
+        TILES_PER_HEAD=triton.cdiv(head_dim, block_d),
+        multibuffer=multibuffer,
         RETURN_LSE=return_lse,
         local_output_mask_ptr=local_output_mask,
         HAS_LOCAL_OUTPUT_MASK=local_output_mask is not None,
