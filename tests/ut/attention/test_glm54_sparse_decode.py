@@ -434,6 +434,7 @@ def test_fused_refill_reads_shared_miss_from_host_but_writes_once():
 
     load_rows, hot_rows, miss_counts = build_hisparse_fused_refill_plan(physical, source, plan_ids, first_refs)
 
+    assert load_rows.dtype == hot_rows.dtype == miss_counts.dtype == torch.int32
     assert miss_counts.tolist() == [2, 2, 0]
     assert load_rows.tolist() == [[71, 71, 0, -1], [71, 72, 0, -1], [-1, -1, -1, -1]]
     assert hot_rows.tolist() == [[9, -1, 2, -1], [-1, 18, 3, -1], [-1, -1, -1, -1]]

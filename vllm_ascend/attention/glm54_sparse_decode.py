@@ -303,7 +303,7 @@ def build_hisparse_fused_refill_plan(physical, copy_source, plan_ids, first_refs
     hot_rows = physical.masked_fill(cold & (first_refs == 0), -1)
     columns = torch.arange(width, dtype=torch.float32, device=physical.device)
     order = (columns + (~cold).to(columns.dtype) * width).argsort(dim=-1)
-    return load_rows.gather(1, order), hot_rows.gather(1, order), cold.sum(dim=-1, dtype=torch.int32)
+    return load_rows.gather(1, order).to(torch.int32), hot_rows.gather(1, order), cold.sum(dim=-1, dtype=torch.int32)
 
 
 class _GatherQSFAOptions(NamedTuple):
