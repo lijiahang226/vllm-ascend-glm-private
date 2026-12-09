@@ -1125,6 +1125,10 @@ class NPUWorker(GPUWorker):
 
         kernel_warmup(self)
 
+        from vllm_ascend.model_executor.warmup.catlass_prefill import warmup_catlass_prefill
+
+        warmup_catlass_prefill(self)
+
         npugraph_memory_bytes = 0
         if not self.model_config.enforce_eager:
             npugraph_memory_bytes = self.model_runner.capture_model()

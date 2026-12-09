@@ -47,6 +47,7 @@ def attention(
     want_lse=False,
     cmp_causal=True,
     query_positions=None,
+    compile_only=False,
 ):
     rows, heads, _ = q.shape
     batch, ori_width = ori_table.shape
@@ -110,7 +111,8 @@ def attention(
                 resolver_options,
                 base.NPU_ARCH,
             )
-            executor(*args, block_num=min(size, cores * 2))
+            if not compile_only:
+                executor(*args, block_num=min(size, cores * 2))
             aux = lse[0, lo:hi] if want_lse else dummy
             executor, args = launch_args(
                 base._EXECUTOR_CACHE,
@@ -121,8 +123,9 @@ def attention(
                 attention_options,
                 base.NPU_ARCH,
             )
-            executor(*args, block_num=min(size, cores))
-            if want_lse:
+            if not compile_only:
+                executor(*args, block_num=min(size, cores))
+            if want_lse and not compile_only:
                 empty = (desc == -1).all(-1, keepdim=True)
                 aux.masked_fill_(empty, 0.0 if cmp_causal else -torch.inf)
                 if not cmp_causal:
