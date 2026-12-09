@@ -93,6 +93,14 @@ class AscendBlockTables(BlockTables):
         # AttentionGroup owns the kernel-granularity mapping.
         return super().append_block_ids(req_index, new_block_ids, overwrite)
 
+    def apply_staged_writes(self) -> None:
+        # Import after patch_block_table installs this subclass.
+        from vllm_ascend.patch.worker.patch_uva import async_pageable_uva_copies
+
+        # The model stream orders these uploads with the table writes and gathers.
+        with async_pageable_uva_copies():
+            super().apply_staged_writes()
+
     def compute_slot_mappings(
         self,
         idx_mapping: torch.Tensor,
