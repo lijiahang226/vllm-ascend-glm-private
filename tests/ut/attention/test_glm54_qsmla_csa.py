@@ -147,13 +147,15 @@ def test_catlass_qli_pcp_prefill_routes_only_live_rows(offsets):
         num_decode_tokens=0,
         use_catlass_qli=False,
         catlass_qli_pcp_prefill=False,
-        catlass_qli_external_graph=False,
+        catlass_qli_pa128_graph=False,
+        catlass_qli_prefill_plans=None,
     )
     builder = SimpleNamespace(
         _require_catlass_d_attention=False,
         _require_catlass_p_attention=True,
         _use_catlass_dcp=False,
         _use_catlass_qli_pcp_prefill=True,
+        vllm_config=SimpleNamespace(model_config=SimpleNamespace(enforce_eager=True)),
         _metadata_buffer_key=Mock(return_value=0),
         _build=Mock(return_value=metadata),
         speculative_config=None,
@@ -161,7 +163,8 @@ def test_catlass_qli_pcp_prefill_routes_only_live_rows(offsets):
     result = AscendSFAIndexerMetadataBuilder.build(builder, 0, common)
     assert result.use_catlass_qli == result.catlass_qli_pcp_prefill == (offsets[-1] == 792)
     assert result.catlass_qli_fp32_qk
-    assert not result.catlass_qli_external_graph
+    assert result.catlass_qli_prefill_plans == ({} if offsets[-1] == 792 else None)
+    assert not result.catlass_qli_pa128_graph
     assert builder._build.call_args.kwargs["require_catlass_qli"]
 
 

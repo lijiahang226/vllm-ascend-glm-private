@@ -34,7 +34,6 @@ def qli_scores(
     head_dim: tla.Constexpr[int],
     tile_rows: tla.Constexpr[int],
     batch_count: tla.Constexpr[int],
-    short_kv_max: tla.Constexpr[int] = 0,
     key_page_stride: tla.Constexpr[int] = 0,
     scale_page_stride: tla.Constexpr[int] = 0,
 ) -> None:
@@ -153,9 +152,6 @@ def qli_scores(
     if page_groups > pages:
         page_groups = pages
     task_count = tiles_q * page_groups
-    if tla.const_expr(short_kv_max > 0 and batch_count == 1):
-        if key_lengths[0] <= short_kv_max:
-            task_count = 0
 
     with tla.cube():
         _init_fix()
@@ -165,9 +161,6 @@ def qli_scores(
             local_tile = cube_qt % tiles_per_batch
             page_group = cube_task % page_groups
             visible = key_lengths[batch] + (local_tile + 1) * tile_rows - rows
-            if tla.const_expr(short_kv_max > 0 and batch_count > 1):
-                if key_lengths[batch] <= short_kv_max:
-                    visible = 0
             if visible < 0:
                 visible = 0
             page_limit = (visible + page_size - 1) // page_size
@@ -213,8 +206,16 @@ def qli_scores(
                         gm_k = tla.make_tensor(k.ptr + page * tla.Int64(key_page_stride), k_page_layout)
                         gm_sk = tla.make_tensor(sk.ptr + page * tla.Int64(scale_page_stride), sk_page_layout)
                     else:
-                        gm_k = tla.tile_view(k, tla.make_shape(head_dim, page_size), tla.make_coord(0, physical_page))
-                        gm_sk = tla.tile_view(sk, tla.make_shape(sk_cols, page_size), tla.make_coord(0, physical_page))
+                        gm_k = tla.tile_view(
+                            k,
+                            tla.make_shape(head_dim, page_size),
+                            tla.make_coord(0, physical_page),
+                        )
+                        gm_sk = tla.tile_view(
+                            sk,
+                            tla.make_shape(sk_cols, page_size),
+                            tla.make_coord(0, physical_page),
+                        )
                     l1_k_t = tla.make_tensor_like(l1_k, gm_k, tla.arch.nZ)
                     l1_sk_t = tla.make_tensor_like(l1_sk, gm_sk, tla.arch.nNMxScale)
                     mutex_l1k.lock(pipe=tla.pipes.MTE2)
@@ -274,9 +275,6 @@ def qli_scores(
             local_tile = vector_qt % tiles_per_batch
             page_group = vector_task % page_groups
             visible = key_lengths[batch] + (local_tile + 1) * tile_rows - rows
-            if tla.const_expr(short_kv_max > 0 and batch_count > 1):
-                if key_lengths[batch] <= short_kv_max:
-                    visible = 0
             if visible < 0:
                 visible = 0
             page_limit = (visible + page_size - 1) // page_size

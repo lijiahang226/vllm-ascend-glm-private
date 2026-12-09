@@ -354,7 +354,10 @@ def _write_visible_prefix(scores_row, out_idx, out_val, idx_t, val_t, row, vis, 
                 width = vis - value_chunk * CHUNK
                 val_valid = tla.cmp(lane16, tla.full(width.to(tla.Int16), tla.Int16), "lt")
                 dest = tla.tile_view(val_t, tla.make_shape(CHUNK), tla.make_coord(value_chunk))
-                dest.store(tla.where(val_valid, dest.load(), invalid_val))
+                key = dest.load().bitcast(tla.UInt16)
+                sign = tla.full(-32768, tla.Int16).bitcast(tla.UInt16)
+                bits = tla.where(tla.cmp(key, sign, "ge"), tla.bitwise_xor(key, sign), tla.bitwise_not(key))
+                dest.store(tla.where(val_valid, bits.bitcast(tla.Int16), invalid_val))
             for pad_chunk in tla.range_constexpr(prefix_size // CHUNK, topk // CHUNK, 1):
                 tla.tile_view(val_t, tla.make_shape(CHUNK), tla.make_coord(pad_chunk)).store(invalid_val)
         tla.pipe_barrier(tla.pipes.ALL)

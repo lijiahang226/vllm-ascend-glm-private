@@ -1,4 +1,4 @@
-"""Catlass DSL topk decode 900k for GLM QLI on Ascend 950."""
+"""Catlass DSL long-context TopK decode for GLM QLI on Ascend 950."""
 
 from __future__ import annotations
 

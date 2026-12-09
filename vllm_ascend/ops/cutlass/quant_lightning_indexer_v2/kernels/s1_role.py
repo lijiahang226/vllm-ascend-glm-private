@@ -135,9 +135,11 @@ def qli_v2_s1_role_body(
     implicit_pa: tla.Constexpr[bool],
     direct_single: tla.Constexpr[bool],
     key_prefetch: tla.Constexpr[bool],
+    quant_mode: tla.Constexpr[int],
 ) -> None:
     dtype_a = q.ptr.dtype
     dtype_b = k.ptr.dtype
+    fp8_mode = quant_mode == 1
 
     micro_m = S1_MICRO_M  # 96 = three query rows
     tile_k = S1_TILE_K  # 256
@@ -172,6 +174,9 @@ def qli_v2_s1_role_body(
     key_ub_ptr = tla.recast_ptr(arena + _KEY_OFFSET, dtype=tla.UInt16)
     w_f32_ub = tla.recast_ptr(arena + _W_F32_OFFSET, dtype=tla.Float32)
     w_bf_ub = tla.recast_ptr(arena + _W_BF_OFFSET, dtype=tla.BFloat16)
+    sq_ub = tla.allocate(tile_rows * query_heads, tla.Float32, tla.AddressSpace.ub, 256)
+    sk_ub = tla.allocate(tile_k, tla.Float32, tla.AddressSpace.ub, 256)
+    sk_bf_ub = tla.allocate(tile_k, tla.BFloat16, tla.AddressSpace.ub, 256)
 
     mutex_l1q = (
         tla.mutex(resource="qli6_l1q0", id=0),
@@ -203,6 +208,7 @@ def qli_v2_s1_role_body(
     )
     mutex_w = tla.mutex(resource="qli6_w", id=11)
     mutex_score = tla.mutex(resource="qli6_score", id=12)
+    mutex_sk = tla.mutex(resource="qli6_sk", id=17)
 
     ready0 = tla.cross_flag("qli6_ready0", mode=4)
     ready1 = tla.cross_flag("qli6_ready1", mode=4)
@@ -321,11 +327,13 @@ def qli_v2_s1_role_body(
                             tla.make_coord(q_row_start * query_heads, 0),
                             tla.make_shape(micro_rows * query_heads, head_dim),
                         )
-                        gm_sq = tla.get_tile(
-                            sq,
-                            tla.make_coord(q_row_start * query_heads, 0),
-                            tla.make_shape(micro_rows * query_heads, sk_cols),
-                        )
+                        gm_sq = None
+                        if tla.const_expr(not fp8_mode):
+                            gm_sq = tla.get_tile(
+                                sq,
+                                tla.make_coord(q_row_start * query_heads, 0),
+                                tla.make_shape(micro_rows * query_heads, sk_cols),
+                            )
                         l1_q_t = l1_q_t_descs[micro]
                         l1_sq_t = l1_sq_t_descs[micro]
                         mutex_l1q[micro].lock(pipe=tla.pipes.MTE2)
@@ -338,23 +346,27 @@ def qli_v2_s1_role_body(
                             gm_q,
                         )
                         mutex_l1q[micro].unlock(pipe=tla.pipes.MTE2)
-                        mutex_l1sq[micro].lock(pipe=tla.pipes.MTE2)
-                        tla.copy(
-                            tla.get_tile(
-                                l1_sq_t,
-                                tla.make_coord(0, 0),
-                                tla.make_shape(micro_rows * query_heads, sk_cols),
-                            ),
-                            gm_sq,
-                        )
-                        mutex_l1sq[micro].unlock(pipe=tla.pipes.MTE2)
+                        if tla.const_expr(not fp8_mode):
+                            mutex_l1sq[micro].lock(pipe=tla.pipes.MTE2)
+                            tla.copy(
+                                tla.get_tile(
+                                    l1_sq_t,
+                                    tla.make_coord(0, 0),
+                                    tla.make_shape(micro_rows * query_heads, sk_cols),
+                                ),
+                                gm_sq,
+                            )
+                            mutex_l1sq[micro].unlock(pipe=tla.pipes.MTE2)
                         l0_q_t = l0_q_t_descs[micro]
                         mutex_l1q[micro].lock(pipe=tla.pipes.MTE1)
-                        mutex_l1sq[micro].lock(pipe=tla.pipes.MTE1)
                         mutex_l0q[micro].lock(pipe=tla.pipes.MTE1)
-                        tla.copy(l0_q_t, l1_q_t, scale=l1_sq_t)
+                        if tla.const_expr(fp8_mode):
+                            tla.copy(l0_q_t, l1_q_t)
+                        else:
+                            mutex_l1sq[micro].lock(pipe=tla.pipes.MTE1)
+                            tla.copy(l0_q_t, l1_q_t, scale=l1_sq_t)
+                            mutex_l1sq[micro].unlock(pipe=tla.pipes.MTE1)
                         mutex_l0q[micro].unlock(pipe=tla.pipes.MTE1)
-                        mutex_l1sq[micro].unlock(pipe=tla.pipes.MTE1)
                         mutex_l1q[micro].unlock(pipe=tla.pipes.MTE1)
 
                 for tile in tla.range(tile_begin, tile_end, 1):
@@ -422,18 +434,20 @@ def qli_v2_s1_role_body(
                                 layoutTag=tla.arch.ColumnMajor,
                             ),
                         )
-                        gm_sk = tla.make_tensor(
-                            tla.recast_ptr(
-                                tla.recast_ptr(sk.ptr, dtype=tla.UInt8) + global_token * tla.Int64(sk_cols),
-                                dtype=tla.Float8E8M0,
-                            ),
-                            tla.make_layout(
-                                tla.make_shape((2, sk_cols // 2), (1, tile_valid)),
-                                tla.make_stride((1, 2), (k_len - k_len, sk_cols)),
-                                origin_shape=tla.make_shape(sk_cols, tile_valid),
-                                layoutTag=tla.arch.ColMajorMxScaleB,
-                            ),
-                        )
+                        gm_sk = None
+                        if tla.const_expr(not fp8_mode):
+                            gm_sk = tla.make_tensor(
+                                tla.recast_ptr(
+                                    tla.recast_ptr(sk.ptr, dtype=tla.UInt8) + global_token * tla.Int64(sk_cols),
+                                    dtype=tla.Float8E8M0,
+                                ),
+                                tla.make_layout(
+                                    tla.make_shape((2, sk_cols // 2), (1, tile_valid)),
+                                    tla.make_stride((1, 2), (k_len - k_len, sk_cols)),
+                                    origin_shape=tla.make_shape(sk_cols, tile_valid),
+                                    layoutTag=tla.arch.ColMajorMxScaleB,
+                                ),
+                            )
                         tla.copy(
                             tla.get_tile(
                                 l1_k_t,
@@ -442,15 +456,16 @@ def qli_v2_s1_role_body(
                             ),
                             gm_k,
                         )
-                        tla.copy(
-                            tla.get_tile(
-                                l1_sk_t,
-                                tla.make_coord(0, 0),
-                                tla.make_shape(sk_cols, tile_valid),
-                            ),
-                            gm_sk,
-                        )
-                    elif tla.const_expr(page_size == 128 and _PA128_NATIVE):
+                        if tla.const_expr(not fp8_mode):
+                            tla.copy(
+                                tla.get_tile(
+                                    l1_sk_t,
+                                    tla.make_coord(0, 0),
+                                    tla.make_shape(sk_cols, tile_valid),
+                                ),
+                                gm_sk,
+                            )
+                    elif tla.const_expr(page_size == 128 and _PA128_NATIVE and not fp8_mode):
                         # PA128: every 256-token tile starts at a page boundary.
                         # Emit the two physical-page copies directly; only the
                         # final partial page needs a runtime width check.
@@ -503,18 +518,20 @@ def qli_v2_s1_role_body(
                                         layoutTag=tla.arch.ColumnMajor,
                                     ),
                                 )
-                                gm_sk = tla.make_tensor(
-                                    tla.recast_ptr(
-                                        tla.recast_ptr(sk.ptr, dtype=tla.UInt8) + global_token * tla.Int64(sk_cols),
-                                        dtype=tla.Float8E8M0,
-                                    ),
-                                    tla.make_layout(
-                                        tla.make_shape((2, sk_cols // 2), (1, chunk)),
-                                        tla.make_stride((1, 2), (k_len - k_len, sk_cols)),
-                                        origin_shape=tla.make_shape(sk_cols, chunk),
-                                        layoutTag=tla.arch.ColMajorMxScaleB,
-                                    ),
-                                )
+                                gm_sk = None
+                                if tla.const_expr(not fp8_mode):
+                                    gm_sk = tla.make_tensor(
+                                        tla.recast_ptr(
+                                            tla.recast_ptr(sk.ptr, dtype=tla.UInt8) + global_token * tla.Int64(sk_cols),
+                                            dtype=tla.Float8E8M0,
+                                        ),
+                                        tla.make_layout(
+                                            tla.make_shape((2, sk_cols // 2), (1, chunk)),
+                                            tla.make_stride((1, 2), (k_len - k_len, sk_cols)),
+                                            origin_shape=tla.make_shape(sk_cols, chunk),
+                                            layoutTag=tla.arch.ColMajorMxScaleB,
+                                        ),
+                                    )
                                 tla.copy(
                                     tla.get_tile(
                                         l1_k_t,
@@ -523,14 +540,15 @@ def qli_v2_s1_role_body(
                                     ),
                                     gm_k,
                                 )
-                                tla.copy(
-                                    tla.get_tile(
-                                        l1_sk_t,
-                                        tla.make_coord(0, seg_start),
-                                        tla.make_shape(sk_cols, chunk),
-                                    ),
-                                    gm_sk,
-                                )
+                                if tla.const_expr(not fp8_mode):
+                                    tla.copy(
+                                        tla.get_tile(
+                                            l1_sk_t,
+                                            tla.make_coord(0, seg_start),
+                                            tla.make_shape(sk_cols, chunk),
+                                        ),
+                                        gm_sk,
+                                    )
                                 seg_start = seg_start + chunk
                     if tla.const_expr(not k_prefetch):
                         mutex_l1sk.unlock(pipe=tla.pipes.MTE2)
@@ -546,7 +564,10 @@ def qli_v2_s1_role_body(
                     )
                     l1_k_mutex.lock(pipe=tla.pipes.MTE1)
                     l0_b_mutex.lock(pipe=tla.pipes.MTE1)
-                    tla.copy(l0_b_t, l1_k_t, scale=l1_sk_t)
+                    if tla.const_expr(fp8_mode):
+                        tla.copy(l0_b_t, l1_k_t)
+                    else:
+                        tla.copy(l0_b_t, l1_k_t, scale=l1_sk_t)
                     l0_b_mutex.unlock(pipe=tla.pipes.MTE1)
                     l1_k_mutex.unlock(pipe=tla.pipes.MTE1)
 
@@ -566,7 +587,10 @@ def qli_v2_s1_role_body(
                             mutex_l0q[micro].lock(pipe=tla.pipes.CUBE)
                             l0_b_mutex.lock(pipe=tla.pipes.CUBE)
                             mutex_l0c[micro].lock(pipe=tla.pipes.CUBE)
-                            tla.mmad_mx(l0_c_t, l0_q_t, l0_b_t, init_c=True)
+                            if tla.const_expr(fp8_mode):
+                                tla.mmad(l0_c_t, l0_q_t, l0_b_t, init_c=True)
+                            else:
+                                tla.mmad_mx(l0_c_t, l0_q_t, l0_b_t, init_c=True)
                             mutex_l0c[micro].unlock(pipe=tla.pipes.CUBE)
                             l0_b_mutex.unlock(pipe=tla.pipes.CUBE)
                             mutex_l0q[micro].unlock(pipe=tla.pipes.CUBE)
@@ -673,11 +697,15 @@ def qli_v2_s1_role_body(
                 vector_qt = vector_begin + vector_loop
                 q_start = task_metadata[vector_qt, 0]
                 q_rows = task_metadata[vector_qt, 1]
+                k_base = task_metadata[vector_qt, 2]
                 k_len = task_metadata[vector_qt, 3]
+                batch_index = task_metadata[vector_qt, 4]
                 if vector_qt >= active_tasks:
                     q_start = 0
                     q_rows = 0
+                    k_base = 0
                     k_len = 0
+                    batch_index = 0
                 if q_rows > 0 and k_len > 0:
                     # Same absolute S2 tile range as the AIC micro loop, with the
                     # same visible/scores clamps, so the per-micro flags pair.
@@ -717,11 +745,37 @@ def qli_v2_s1_role_body(
                             origin_shape=tla.make_shape(w_rows, query_heads),
                         ),
                     )
+                    sq_f32_t = tla.make_tensor(
+                        sq_ub,
+                        tla.make_layout(
+                            tla.make_shape(tile_rows, query_heads),
+                            tla.make_stride(query_heads, 1),
+                            origin_shape=tla.make_shape(w_rows, query_heads),
+                        ),
+                    )
                     mutex_w.lock(pipe=tla.pipes.MTE2)
                     tla.copy(w_f32_t, gm_w)
+                    if tla.const_expr(fp8_mode):
+                        gm_sq = tla.make_tensor(
+                            sq.ptr + q_start.to(tla.Int64) * tla.Int64(query_heads),
+                            tla.make_layout(
+                                tla.make_shape(tile_rows, query_heads),
+                                tla.make_stride(query_heads, 1),
+                                origin_shape=tla.make_shape(w_rows, query_heads),
+                                layoutTag=tla.arch.RowMajor,
+                            ),
+                        )
+                        tla.copy(sq_f32_t, gm_sq)
                     mutex_w.unlock(pipe=tla.pipes.MTE2)
                     w_f32_flat = tla.make_tensor(
                         w_f32_ub,
+                        tla.make_layout(
+                            tla.make_shape(tile_rows * query_heads),
+                            tla.make_stride(1),
+                        ),
+                    )
+                    sq_f32_flat = tla.make_tensor(
+                        sq_ub,
                         tla.make_layout(
                             tla.make_shape(tile_rows * query_heads),
                             tla.make_stride(1),
@@ -755,6 +809,13 @@ def qli_v2_s1_role_body(
                                 tla.make_coord(w_chunk),
                             )
                             wv = wv_t.load()
+                            if tla.const_expr(fp8_mode):
+                                sqv = tla.tile_view(
+                                    sq_f32_flat,
+                                    tla.make_shape(64),
+                                    tla.make_coord(w_chunk),
+                                ).load()
+                                wv = tla.mul(wv, sqv, mask=w_mask_f)
                             wv_bf = wv.to(tla.BFloat16, w_cast_rint, w_mask_f)
                             tla.tile_view(
                                 w_bf_flat_store,
@@ -763,6 +824,127 @@ def qli_v2_s1_role_body(
                             ).store(wv_bf, pack_store, mask=w_mask_b)
 
                     for tile in tla.range(tile_begin, tile_end, 1):
+                        logical_token = tile * tile_k
+                        tile_valid = k_len - logical_token
+                        if tile_valid > tile_k:
+                            tile_valid = tile_k
+                        if tile_valid < 0:
+                            tile_valid = 0
+                        if tla.const_expr(fp8_mode):
+                            mutex_sk.lock(pipe=tla.pipes.MTE2)
+                            if tile_valid > 0:
+                                if tla.const_expr(layout_k == "TND"):
+                                    global_token = k_base.to(tla.Int64) + logical_token.to(tla.Int64)
+                                    gm_sk = tla.make_tensor(
+                                        sk.ptr + global_token,
+                                        tla.make_layout(
+                                            tla.make_shape(1, tile_valid),
+                                            tla.make_stride(tile_valid, 1),
+                                            origin_shape=tla.make_shape(1, tile_valid),
+                                            layoutTag=tla.arch.RowMajor,
+                                        ),
+                                    )
+                                    sk_dst = tla.make_tensor(
+                                        sk_ub,
+                                        tla.make_layout(
+                                            tla.make_shape(1, tile_k),
+                                            tla.make_stride(tile_k, 1),
+                                        ),
+                                    )
+                                    tla.copy(
+                                        tla.get_tile(
+                                            sk_dst,
+                                            tla.make_coord(0, 0),
+                                            tla.make_shape(1, tile_valid),
+                                        ),
+                                        gm_sk,
+                                    )
+                                else:
+                                    seg_start = tla.Int32(0)
+                                    for seg in tla.range_constexpr(0, max_segments, 1):
+                                        if seg_start < tile_valid:
+                                            logical = logical_token + seg_start
+                                            logical_page = logical // page_size
+                                            page_offset = logical % page_size
+                                            physical_page = logical_page
+                                            if tla.const_expr(not implicit_pa):
+                                                physical_page = block_table[batch_index, logical_page]
+                                            global_token = physical_page.to(tla.Int64) * tla.Int64(
+                                                page_size
+                                            ) + page_offset.to(tla.Int64)
+                                            chunk = tile_valid - seg_start
+                                            page_left = page_size - page_offset
+                                            if chunk > page_left:
+                                                chunk = page_left
+                                            gm_sk = tla.make_tensor(
+                                                sk.ptr + global_token,
+                                                tla.make_layout(
+                                                    tla.make_shape(1, chunk),
+                                                    tla.make_stride(chunk, 1),
+                                                    origin_shape=tla.make_shape(1, chunk),
+                                                    layoutTag=tla.arch.RowMajor,
+                                                ),
+                                            )
+                                            sk_dst = tla.make_tensor(
+                                                sk_ub + seg_start.to(tla.Int64),
+                                                tla.make_layout(
+                                                    tla.make_shape(1, chunk),
+                                                    tla.make_stride(chunk, 1),
+                                                ),
+                                            )
+                                            tla.copy(sk_dst, gm_sk)
+                                            seg_start = seg_start + chunk
+                            mutex_sk.unlock(pipe=tla.pipes.MTE2)
+                            sk_tile_ub = tla.make_tensor(
+                                sk_ub,
+                                tla.make_layout(
+                                    tla.make_shape(1, tile_k),
+                                    tla.make_stride(tile_k, 1),
+                                    origin_shape=tla.make_shape(1, tile_k),
+                                ),
+                            )
+                            sk_bf_tile = tla.make_tensor(
+                                sk_bf_ub,
+                                tla.make_layout(
+                                    tla.make_shape(1, tile_k),
+                                    tla.make_stride(tile_k, 1),
+                                    origin_shape=tla.make_shape(1, tile_k),
+                                ),
+                            )
+                            mutex_sk.lock(pipe=tla.pipes.VECTOR)
+                            with tla.vec.func(mode="simd"):
+                                cast_rint = tla.params.CastParams(
+                                    reg_slot=tla.params.RegSlot.ZERO,
+                                    sat_mode=tla.params.SatMode.SAT,
+                                    round_mode=tla.params.RoundMode.CAST_RINT,
+                                )
+                                mask64_f, _ = tla.update_mask(64, tla.Float32)
+                                mask128_b, _ = tla.update_mask(128, tla.BFloat16)
+                                pack_store = tla.params.NormalStoreParams(store_dist=tla.params.StoreDist.DIST_PACK_B32)
+                                for sk_chunk in tla.range_constexpr(0, 4, 1):
+                                    skv = tla.tile_view(
+                                        sk_tile_ub,
+                                        tla.make_shape(1, 64),
+                                        tla.make_coord(0, sk_chunk),
+                                    ).load()
+                                    skv_bf = skv.to(
+                                        tla.BFloat16,
+                                        cast_rint,
+                                        mask64_f,
+                                    )
+                                    tla.tile_view(
+                                        sk_bf_tile,
+                                        tla.make_shape(1, 64),
+                                        tla.make_coord(0, sk_chunk),
+                                    ).store(
+                                        skv_bf,
+                                        pack_store,
+                                        mask=mask128_b,
+                                    )
+                                tla.local_mem_bar(
+                                    tla.params.MemType.VEC_STORE,
+                                    tla.params.MemType.VEC_LOAD,
+                                )
                         for micro in tla.range_constexpr(0, 2, 1):
                             aiv_row_start = q_start + micro * 3
                             aiv_m = q_rows - micro * 3
@@ -1027,6 +1209,18 @@ def qli_v2_s1_role_body(
                                                 valid_width = 128
                                             if valid_width < 0:
                                                 valid_width = 0
+                                            if tla.const_expr(fp8_mode):
+                                                skv_bf = tla.tile_view(
+                                                    sk_bf_tile,
+                                                    tla.make_shape(1, 128),
+                                                    tla.make_coord(0, score_chunk),
+                                                ).load()
+                                                active_bf_mask, _ = tla.update_mask(valid_width, tla.BFloat16)
+                                                acc_bf = tla.mul(
+                                                    acc_bf,
+                                                    skv_bf,
+                                                    mask=active_bf_mask,
+                                                )
                                             active_u16, _ = tla.update_mask(valid_width, tla.UInt16)
                                             # Canonical BF16 +0.0 before key encoding.
                                             acc_bf = tla.add(acc_bf, zero_bf, mask=full_bf_mask)
@@ -1079,6 +1273,8 @@ def qli_v2_s1_role_body(
                                 mutex_score.lock(pipe=tla.pipes.MTE3)
                                 tla.copy(key_gm, key_ub_out)
                                 mutex_score.unlock(pipe=tla.pipes.MTE3)
+                        if tla.const_expr(fp8_mode):
+                            mutex_sk.unlock(pipe=tla.pipes.VECTOR)
                     mutex_w.unlock(pipe=tla.pipes.VECTOR)
                 # Publish one completion per task, after its key DMAs drain.
                 tla.pipe_barrier(tla.pipes.ALL)

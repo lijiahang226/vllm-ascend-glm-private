@@ -1,4 +1,11 @@
-"""Device-side LI/LD metadata and schedule generation for QLI V2."""
+"""Fused metadata/plan implementation and reference kernels for QLI V2.
+
+Production entry points:
+- ``qli_v2_metadata_plan`` / ``run_qli_v2_metadata_plan``
+Reference kernels used by the plan differential test:
+- ``qli_v2_metadata_li_ld``
+- ``qli_v2_strict_plan``
+"""
 
 from __future__ import annotations
 
@@ -8,6 +15,39 @@ import catlass.tla as tla
 import torch
 
 from vllm_ascend.ops.cutlass.compiler import compile_with_cache_lock
+
+"""Device-side cannBot-compatible LI/LD scheduler for QLI v2 metadata.
+
+This module is additive: it does not alter the existing QLI v2 public entry,
+the existing device metadata module, or the legacy quant_lightning_indexer.
+
+The scheduler is a faithful port of the ordinary (non sparse, non owner-tile)
+path of ``ops-transformer/attention/quant_lightning_indexer_v2/op_dsl/
+quant_lightning_indexer_metadata.py``:
+
+* six query rows per group and 256-token S2 tiles;
+* group cost ``6 * ceil(active * heads / 16) + 20``;
+* AssignByBatch -> AssignByRow -> AssignByBlock, with the same half-block
+  tolerances and partial-cursor rules;
+* the same cost-aware contiguous LD binary repartition;
+* the same FD grouping, LI ``first_ld_slot`` cursor and SplitFD records.
+
+All dynamic sequence reads and every batch/group/worker loop run in one TLA
+kernel.  Python only validates shapes and allocates static buffers.
+
+Flat metadata ABI (int32[1024], eight int32 per record):
+    LI records 0..35:
+        enable, start_B, start_M, start_S2,
+        end_B, end_M, end_S2, first_ld_slot
+    LD records 36..:
+        enable, B, M, workspace_base, part_count, m_start, rows, reserved
+
+``start_M``/``end_M`` are local six-row group indices within a batch and
+``start_S2``/``end_S2`` are 256-token tile indices, matching the reference ABI.
+The fixed int64 scratch is ``[B+1+6]``: ``B+1`` group-prefix entries followed by
+six reserved zero words.
+"""
+
 
 METADATA_ELEMENTS = 1024
 METADATA_FIELDS = 8
@@ -1494,6 +1534,7 @@ def qli_v2_strict_plan(
         workers_wide = tla.Int64(workers)
         rows_wide = tla.Int64(query_rows)
         tile_wide = tla.Int64(s2_tile)
+        _ratio_wide = tla.Int64(cmp_ratio)
         max_tasks_wide = tla.Int64(max_tasks)
         max_segments_wide = tla.Int64(max_segments)
         max_slots_wide = tla.Int64(max_slots)
@@ -2130,7 +2171,7 @@ This module is additive: the existing ``quant_lightning_indexer_v2_metadata_li_l
 kernel, the existing ``quant_lightning_indexer_v2_strict_plan`` kernel and
 their tests are untouched and remain the reference implementations.
 
-The two verified single-block kernels are factored into pure-scalar
+The two verified single-block kernels are factored into
 ``@tla.jit`` bodies so that a persistent C1V2 kernel can reuse them inside its
 own vector region:
 
@@ -2139,15 +2180,14 @@ own vector region:
 * ``qli_v2_plan_body``: the LI/LD -> S1 task / segment / LD row expansion.
 
 Neither body opens a ``with tla.vector()`` region, neither allocates state, and
-neither issues any cross-core or DMA operation: both are plain scalar loops, so
-the caller decides whether the tensors live in GM or UB.
+neither issues any cross-core or DMA operation. The planner clears independent
+GM entries with SIMT on the small and medium Q path before expanding the
+records in scalar code.
 
 ``qli_v2_metadata_plan`` fuses them into one standalone AIV-only kernel
 (``block_num=1``): it runs the metadata body, ``tla.pipe_barrier(ALL)``, then
-the plan body, writing the LI/LD metadata and every plan array to caller-owned
-GM tensors.  The kernel-completion ordering makes the GM plan visible to the
-next kernel (S1 / segmented TopK / LD merge), so no DMA publish and no
-cross-core ``sync_all`` are required.
+the plan body. On the SIMT path, the records stay in UB until the final copy
+to GM. The plan arrays become visible to the next kernel at completion.
 
 The host API (``alloc_qli_v2_metadata_plan`` / ``compile_qli_v2_metadata_plan``
 / ``run_qli_v2_metadata_plan`` / ``build_qli_v2_metadata_plan``) validates the
@@ -2181,6 +2221,8 @@ _METADATA_PLAN_CACHE: dict[tuple, object] = {}
 
 # Per-group UB descriptors.  RUN_END is the exclusive end of the
 # consecutive (tiles, weight) run, which may extend across batches.
+# Keep the larger group cache on the scalar path, which has no SIMT UB reserve.
+_SIMT_PLAN_MAX_Q = 32768
 _GROUP_FIELDS = 5
 _GROUP_BATCH = 0
 _GROUP_ACTIVE = 1
@@ -2738,6 +2780,47 @@ def qli_v2_metadata_body(
 
 
 @tla.jit
+def _clear_plan_arrays(
+    ld_base,
+    ld_parts,
+    ld_m,
+    s1_tasks,
+    seg_valid,
+    seg_qrow,
+    seg_visible,
+    seg_kbegin,
+    seg_klocal,
+    seg_active,
+    seg_slot,
+    seg_span,
+    seg_row_visible,
+    total_q: tla.Constexpr[int],
+    max_tasks: tla.Constexpr[int],
+    max_segments: tla.Constexpr[int],
+    query_rows: tla.Constexpr[int],
+    start,
+    stride: tla.Constexpr[int],
+):
+    for row_index in tla.range(start, total_q, stride):
+        ld_base[row_index] = 0
+        ld_parts[row_index] = 0
+        ld_m[row_index] = 0
+    for task_index in tla.range(start, max_tasks * S1_TASK_FIELDS, stride):
+        s1_tasks[task_index] = 0
+    for segment_index in tla.range(start, max_segments, stride):
+        seg_valid[segment_index] = 0
+        seg_qrow[segment_index] = 0
+        seg_visible[segment_index] = 0
+        seg_kbegin[segment_index] = 0
+        seg_klocal[segment_index] = 0
+        seg_active[segment_index] = 0
+        seg_slot[segment_index] = -1
+        seg_span[segment_index] = 0
+    for visible_index in tla.range(start, max_segments * query_rows, stride):
+        seg_row_visible[visible_index] = 0
+
+
+@tla.jit
 def qli_v2_plan_body(
     cu_seqlens_q: tla.Tensor,  # i32 [B+1] or placeholder
     cu_seqlens_k: tla.Tensor,  # i32 [B+1] or placeholder
@@ -2779,9 +2862,8 @@ def qli_v2_plan_body(
 ) -> None:
     """Expand LI/LD records into S1 tasks, segments and LD row arrays.
 
-    Pure scalar loops; the body clears every output first, exactly like the
-    reference plan kernel.  The caller must already be inside a vector/scalar
-    region.  ``metadata`` may live in GM (fused kernel) or UB (persistent use).
+    The caller must already be inside a vector/scalar region.
+    Clear unused output entries as in the reference plan kernel.
     """
     # TLA scalar SSA requires every name reassigned by a dynamic loop/if
     # to exist before that region.  Predeclare all planner scalars once.
@@ -2797,14 +2879,13 @@ def qli_v2_plan_body(
     workers_wide = tla.Int64(workers)
     rows_wide = tla.Int64(query_rows)
     tile_wide = tla.Int64(s2_tile)
+    _ratio_wide = tla.Int64(cmp_ratio)
     max_tasks_wide = tla.Int64(max_tasks)
     max_segments_wide = tla.Int64(max_segments)
     max_slots_wide = tla.Int64(max_slots)
     total_q_wide = tla.Int64(total_q)
     batch_wide = tla.Int64(batch_size)
 
-    index = tla.Int64(0)
-    index2 = tla.Int64(0)
     base = tla.Int64(0)
 
     w = tla.Int64(0)
@@ -2857,44 +2938,56 @@ def qli_v2_plan_body(
     out_row = tla.Int64(0)
     j = tla.Int64(0)
 
-    # Clear every output so unused entries have a defined value.
-    index = zero
-    while index < total_q_wide:
-        ld_base[index] = 0
-        ld_parts[index] = 0
-        ld_m[index] = 0
-        index = index + one
-    index = zero
-    while index < max_tasks_wide:
-        base = index * tla.Int64(S1_TASK_FIELDS)
-        index2 = zero
-        while index2 < tla.Int64(S1_TASK_FIELDS):
-            s1_tasks[base + index2] = 0
-            index2 = index2 + one
-        index = index + one
-    index = zero
-    while index < max_segments_wide:
-        seg_valid[index] = 0
-        seg_qrow[index] = 0
-        seg_visible[index] = 0
-        seg_kbegin[index] = 0
-        seg_klocal[index] = 0
-        seg_active[index] = 0
-        seg_slot[index] = -1
-        seg_span[index] = 0
-        index2 = zero
-        while index2 < rows_wide:
-            seg_row_visible[index * rows_wide + index2] = 0
-            index2 = index2 + one
-        index = index + one
-    index = zero
-    while index < tla.Int64(1 + 2 * workers):
-        s1_control[index] = 0
-        index = index + one
-    index = zero
-    while index < tla.Int64(CONTROL_SLOTS):
-        control[index] = 0
-        index = index + one
+    if tla.const_expr(total_q <= _SIMT_PLAN_MAX_Q):
+        with tla.vec.func(mode="simt", thread_block_dim=256):
+            tid, _, _ = tla.arch.thread_idx()
+            _clear_plan_arrays(
+                ld_base,
+                ld_parts,
+                ld_m,
+                s1_tasks,
+                seg_valid,
+                seg_qrow,
+                seg_visible,
+                seg_kbegin,
+                seg_klocal,
+                seg_active,
+                seg_slot,
+                seg_span,
+                seg_row_visible,
+                total_q,
+                max_tasks,
+                max_segments,
+                query_rows,
+                tid,
+                256,
+            )
+        tla.pipe_barrier(tla.pipes.ALL)
+    else:
+        _clear_plan_arrays(
+            ld_base,
+            ld_parts,
+            ld_m,
+            s1_tasks,
+            seg_valid,
+            seg_qrow,
+            seg_visible,
+            seg_kbegin,
+            seg_klocal,
+            seg_active,
+            seg_slot,
+            seg_span,
+            seg_row_visible,
+            total_q,
+            max_tasks,
+            max_segments,
+            query_rows,
+            0,
+            1,
+        )
+    # Worker ranges and task count are assigned on every expansion.
+    for control_index in tla.range(0, CONTROL_SLOTS, 1):
+        control[control_index] = 0
 
     # ------------------------------------------------------------------
     # LI consumption: rebind every row_ld group of every worker.
@@ -3141,6 +3234,13 @@ def qli_v2_metadata_plan(
         tla.allocate(group_entries, tla.Int32, tla.AddressSpace.ub, 256),
         tla.make_layout(tla.make_shape(group_entries), tla.make_stride(1)),
     )
+    if tla.const_expr(total_q <= _SIMT_PLAN_MAX_Q):
+        records = tla.make_tensor(
+            tla.allocate(METADATA_ELEMENTS, tla.Int32, tla.AddressSpace.ub, 256),
+            tla.make_layout(tla.make_shape(METADATA_ELEMENTS), tla.make_stride(1)),
+        )
+    else:
+        records = metadata
     with tla.vector():
         qli_v2_metadata_body(
             cu_seqlens_q,
@@ -3148,7 +3248,7 @@ def qli_v2_metadata_plan(
             seqused_q,
             seqused_k,
             cmp_residual_k,
-            metadata,
+            records,
             scratch,
             state,
             group_cache,
@@ -3174,7 +3274,7 @@ def qli_v2_metadata_plan(
             seqused_q,
             seqused_k,
             cmp_residual_k,
-            metadata,
+            records,
             s1_tasks,
             s1_control,
             seg_valid,
@@ -3207,6 +3307,8 @@ def qli_v2_metadata_plan(
             max_segments,
             max_slots,
         )
+        if tla.const_expr(total_q <= _SIMT_PLAN_MAX_Q):
+            tla.copy(metadata, records)
         tla.pipe_barrier(tla.pipes.ALL)
 
 
@@ -3490,6 +3592,16 @@ def compile_qli_v2_metadata_plan(plan: QliV2MetadataPlan, **kwargs):
     cache = kwargs.pop("plan_cache", None)
     views, constexpr = _prepare_launch(plan, **kwargs)
     return _metadata_cached_artifact(plan, views, constexpr, cache)
+
+
+def bind_qli_v2_metadata_plan(plan: QliV2MetadataPlan, *, stream, **kwargs):
+    """Bind descriptors once; sequence values are still read at every launch."""
+    views, constexpr = _prepare_launch(plan, **kwargs)
+    artifact = _metadata_cached_artifact(plan, views, constexpr, None)
+
+    from .launch import bind_launch
+
+    return bind_launch(artifact, views, block_num=1, stream=stream)
 
 
 def run_qli_v2_metadata_plan(
