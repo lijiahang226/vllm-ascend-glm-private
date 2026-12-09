@@ -1,0 +1,4 @@
+pr: 163
+entries:
+  - category: performance
+    text: GLM-5.4 eager PCP prefill prepares its shared CATLASS QLI scheduling metadata before the first indexer layer for eligible unsplit batches.
