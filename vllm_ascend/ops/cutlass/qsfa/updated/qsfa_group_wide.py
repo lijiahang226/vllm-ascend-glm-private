@@ -1261,7 +1261,10 @@ def _run_quant_mode2(
     resident_prefill=False,
     aligned=None,
     query_offsets_cpu=None,
+    compile_only=False,
 ):
+    if compile_only and packed_causal_topk:
+        raise ValueError("compile_only supports the live GLM prefill path with packed_causal_topk=False")
     _check_tensor("q", q, torch.bfloat16, 3)
     if tuple(q.shape[1:]) != (Q_ROWS, _MODE2_QUERY_DIM):
         raise ValueError("quant_mode=2 requires BF16 q [T, 64, 576]")
@@ -1428,7 +1431,9 @@ def _run_quant_mode2(
     else:
         from .qsfa_page_group import resolve
 
-        indices = resolve(indices, table, cu_q, kv_lengths, q_span, addressable_pages, mask == 3)
+        indices = resolve(
+            indices, table, cu_q, kv_lengths, q_span, addressable_pages, mask == 3, compile_only=compile_only
+        )
         native_kv = kv.view(torch.uint8) if aligned is None else aligned
     guard_ws = torch.empty((blocks, 16), dtype=torch.float32, device=device)
     inputs = (
@@ -1493,7 +1498,8 @@ def _run_quant_mode2(
         NPU_ARCH,
         _EXECUTOR_CACHE_LIMIT,
     )
-    executor(*args, block_num=blocks)
+    if not compile_only:
+        executor(*args, block_num=blocks)
     if packed_lengths and batch > 1 and not want_lse and sinks is None and q_span > width * _MODE2_PAGE_SIZE:
         out.view(batch, q_span, Q_ROWS, HEAD_DIM)[:, : q_span - width * _MODE2_PAGE_SIZE].zero_()
     if packed_lengths and batch == 1 and not want_lse and sinks is None and rows > width * _MODE2_PAGE_SIZE:
