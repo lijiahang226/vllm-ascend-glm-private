@@ -30,7 +30,6 @@ import catlass.tla as tla
 
 from vllm_ascend.ops.cutlass.compiler import compile_with_cache_lock
 
-
 CHUNK = 128
 N_BINS = 256
 SIMT_THREADS = 256
@@ -86,17 +85,13 @@ def qli_v2_local_topk(
     merge_cap = topk_pad + trunk_pad
 
     merge_ub = tla.allocate(merge_cap, tla.UInt16, tla.AddressSpace.ub, 256)
-    history_key_ub = tla.allocate(
-        2 * topk_pad, tla.UInt16, tla.AddressSpace.ub, 256
-    )
+    history_key_ub = tla.allocate(2 * topk_pad, tla.UInt16, tla.AddressSpace.ub, 256)
     history_idx_ub = tla.allocate(2 * topk_pad, tla.Int64, tla.AddressSpace.ub, 256)
     selected_pos_ub = tla.allocate(topk_pad + CHUNK, tla.Int16, tla.AddressSpace.ub, 256)
     hist_ub = tla.allocate(N_BINS, tla.Int32, tla.AddressSpace.ub, 256)
     cdf_ub = tla.allocate(N_BINS + 32, tla.Int32, tla.AddressSpace.ub, 256)
 
-    merge_t = tla.make_tensor(
-        merge_ub, tla.make_layout(tla.make_shape(merge_cap), tla.make_stride(1))
-    )
+    merge_t = tla.make_tensor(merge_ub, tla.make_layout(tla.make_shape(merge_cap), tla.make_stride(1)))
     history_key_t = tla.make_tensor(
         history_key_ub,
         tla.make_layout(tla.make_shape(2 * topk_pad), tla.make_stride(1)),
@@ -109,12 +104,8 @@ def qli_v2_local_topk(
         selected_pos_ub,
         tla.make_layout(tla.make_shape(topk_pad + CHUNK), tla.make_stride(1)),
     )
-    hist_t = tla.make_tensor(
-        hist_ub, tla.make_layout(tla.make_shape(N_BINS), tla.make_stride(1))
-    )
-    cdf_t = tla.make_tensor(
-        cdf_ub, tla.make_layout(tla.make_shape(N_BINS + 32), tla.make_stride(1))
-    )
+    hist_t = tla.make_tensor(hist_ub, tla.make_layout(tla.make_shape(N_BINS), tla.make_stride(1)))
+    cdf_t = tla.make_tensor(cdf_ub, tla.make_layout(tla.make_shape(N_BINS + 32), tla.make_stride(1)))
 
     bf16_neg_inf = tla.Float32(float("-inf")).to(tla.BFloat16)
 
@@ -190,19 +181,15 @@ def qli_v2_local_topk(
                         first_lorun = tla.Int32(0)
                         first_lorank = first_rank - first_prev
                         first_low = tla.Int32(-1)
-                        first_loprev = tla.Int32(0)
+                        _first_loprev = tla.Int32(0)
                         first_locdf = tla.Int32(0)
                         for first_bin5 in tla.range(0, N_BINS, 1):
                             first_lorun = first_lorun + hist_t[first_bin5]
                             if first_low < 0 and first_lorun >= first_lorank:
                                 first_low = first_bin5
-                                first_loprev = first_lorun - hist_t[first_bin5]
+                                _first_loprev = first_lorun - hist_t[first_bin5]
                                 first_locdf = first_lorun
-                        first_gt = (
-                            first_total
-                            - (first_prev + first_htotal)
-                            + (first_htotal - first_locdf)
-                        )
+                        first_gt = first_total - (first_prev + first_htotal) + (first_htotal - first_locdf)
                         first_kth = (first_target << 8) | first_low
                         first_quota = tla.Int32(topk) - first_gt
                         first_gtw = tla.Int32(0)
@@ -213,13 +200,8 @@ def qli_v2_local_topk(
                                 selected_t[first_gtw] = tla.Int16(first_scan3)
                                 first_gtw = first_gtw + tla.Int32(1)
                             else:
-                                if (
-                                    first_ckey == first_kth
-                                    and first_eqw < first_quota
-                                ):
-                                    selected_t[first_gt + first_eqw] = tla.Int16(
-                                        first_scan3
-                                    )
+                                if first_ckey == first_kth and first_eqw < first_quota:
+                                    selected_t[first_gt + first_eqw] = tla.Int16(first_scan3)
                                     first_eqw = first_eqw + tla.Int32(1)
                 tla.pipe_barrier(tla.pipes.ALL)
 
@@ -246,9 +228,7 @@ def qli_v2_local_topk(
                         for pad_pos in tla.range(next_build_tid, topk_pad, SIMT_THREADS):
                             merge_t[pad_pos] = tla.Int16(0).bitcast(tla.UInt16)
                         for hist_pos in tla.range(next_build_tid, topk, SIMT_THREADS):
-                            merge_t[hist_pos] = history_key_t[
-                                read_slot * topk_pad + hist_pos
-                            ]
+                            merge_t[hist_pos] = history_key_t[read_slot * topk_pad + hist_pos]
                         for trunk_pos in tla.range(next_build_tid, trunk_len, SIMT_THREADS):
                             global_pos = trunk_pos + trunk_idx * trunk
                             trunk_raw = scores[row, global_pos].bitcast(tla.Int16)
@@ -258,9 +238,7 @@ def qli_v2_local_topk(
                                 trunk_key0 = trunk_bits ^ tla.Int32(65535)
                             else:
                                 trunk_key0 = trunk_bits ^ tla.Int32(32768)
-                            merge_t[topk_pad + trunk_pos] = tla.Int16(
-                                trunk_key0
-                            ).bitcast(tla.UInt16)
+                            merge_t[topk_pad + trunk_pos] = tla.Int16(trunk_key0).bitcast(tla.UInt16)
                     tla.pipe_barrier(tla.pipes.ALL)
 
                     with tla.vec.func(mode="simt", thread_block_dim=SIMT_THREADS):
@@ -281,10 +259,7 @@ def qli_v2_local_topk(
                             next_target = tla.Int32(-1)
                             next_prev = tla.Int32(0)
                             for next_bin3 in tla.range(0, N_BINS, 1):
-                                if (
-                                    next_target < 0
-                                    and cdf_t[next_bin3] >= next_rank
-                                ):
+                                if next_target < 0 and cdf_t[next_bin3] >= next_rank:
                                     next_target = next_bin3
                                     if next_bin3 > 0:
                                         next_prev = cdf_t[next_bin3 - 1]
@@ -299,19 +274,15 @@ def qli_v2_local_topk(
                             next_lorun = tla.Int32(0)
                             next_lorank = next_rank - next_prev
                             next_low = tla.Int32(-1)
-                            next_loprev = tla.Int32(0)
+                            _next_loprev = tla.Int32(0)
                             next_locdf = tla.Int32(0)
                             for next_bin5 in tla.range(0, N_BINS, 1):
                                 next_lorun = next_lorun + hist_t[next_bin5]
                                 if next_low < 0 and next_lorun >= next_lorank:
                                     next_low = next_bin5
-                                    next_loprev = next_lorun - hist_t[next_bin5]
+                                    _next_loprev = next_lorun - hist_t[next_bin5]
                                     next_locdf = next_lorun
-                            next_gt = (
-                                next_total
-                                - (next_prev + next_htotal)
-                                + (next_htotal - next_locdf)
-                            )
+                            next_gt = next_total - (next_prev + next_htotal) + (next_htotal - next_locdf)
                             next_kth = (next_target << 8) | next_low
                             next_quota = tla.Int32(topk) - next_gt
                             next_gtw = tla.Int32(0)
@@ -322,13 +293,8 @@ def qli_v2_local_topk(
                                     selected_t[next_gtw] = tla.Int16(next_scan3)
                                     next_gtw = next_gtw + tla.Int32(1)
                                 else:
-                                    if (
-                                        next_ckey == next_kth
-                                        and next_eqw < next_quota
-                                    ):
-                                        selected_t[next_gt + next_eqw] = tla.Int16(
-                                            next_scan3
-                                        )
+                                    if next_ckey == next_kth and next_eqw < next_quota:
+                                        selected_t[next_gt + next_eqw] = tla.Int16(next_scan3)
                                         next_eqw = next_eqw + tla.Int32(1)
                     tla.pipe_barrier(tla.pipes.ALL)
 
@@ -336,39 +302,29 @@ def qli_v2_local_topk(
                         next_map_tid, _, _ = tla.arch.thread_idx()
                         for next_map in tla.range(next_map_tid, topk, SIMT_THREADS):
                             next_pos = selected_t[next_map].to(tla.Int32)
-                            history_key_t[parity * topk_pad + next_map] = merge_t[
-                                next_pos
-                            ]
+                            history_key_t[parity * topk_pad + next_map] = merge_t[next_pos]
                             if next_pos < topk_pad:
-                                history_idx_t[
-                                    parity * topk_pad + next_map
-                                ] = history_idx_t[
+                                history_idx_t[parity * topk_pad + next_map] = history_idx_t[
                                     read_slot * topk_pad + next_pos
                                 ]
                             else:
-                                history_idx_t[
-                                    parity * topk_pad + next_map
-                                ] = trunk_base + (next_pos - topk_pad).to(tla.Int64)
+                                history_idx_t[parity * topk_pad + next_map] = trunk_base + (next_pos - topk_pad).to(
+                                    tla.Int64
+                                )
                     tla.pipe_barrier(tla.pipes.ALL)
 
                 final_slot = (trunk_count - 1) % 2
                 with tla.vec.func(mode="simt", thread_block_dim=SIMT_THREADS):
                     final_tid, _, _ = tla.arch.thread_idx()
                     for out_j in tla.range(final_tid, topk, SIMT_THREADS):
-                        out_idx[row, out_j] = history_idx_t[
-                            final_slot * topk_pad + out_j
-                        ]
-                        out_key = tla.Int32(
-                            history_key_t[final_slot * topk_pad + out_j]
-                        )
+                        out_idx[row, out_j] = history_idx_t[final_slot * topk_pad + out_j]
+                        out_key = tla.Int32(history_key_t[final_slot * topk_pad + out_j])
                         out_bits = tla.Int32(0)
                         if out_key >= 32768:
                             out_bits = out_key - 32768
                         else:
                             out_bits = 65535 - out_key
-                        out_val[row, out_j] = tla.Int16(out_bits).bitcast(
-                            tla.BFloat16
-                        )
+                        out_val[row, out_j] = tla.Int16(out_bits).bitcast(tla.BFloat16)
                 tla.pipe_barrier(tla.pipes.ALL)
 
 
@@ -383,10 +339,7 @@ def _validate(rows: int, max_k: int, topk: int, trunk: int) -> None:
         raise ValueError("trunk must be a multiple of 128 in [128,16384]")
     estimate = estimate_local_topk_ub(topk, trunk)
     if estimate > UB_LIMIT_BYTES:
-        raise ValueError(
-            f"UB estimate {estimate} exceeds {UB_LIMIT_BYTES} for "
-            f"topk={topk}, trunk={trunk}"
-        )
+        raise ValueError(f"UB estimate {estimate} exceeds {UB_LIMIT_BYTES} for topk={topk}, trunk={trunk}")
     if _topk_pad(topk) + trunk > 32767:
         raise ValueError("merge positions exceed Int16; reduce trunk")
 

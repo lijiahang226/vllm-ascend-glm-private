@@ -37,12 +37,9 @@ API used by the tests.
 
 from __future__ import annotations
 
-
 import catlass.tla as tla
 
 from vllm_ascend.ops.cutlass.compiler import compile_with_cache_lock
-
-from .topk import qli_v2_topk_body
 
 from .scores_6q import (
     STRICT_S2_TILE_TOKENS,
@@ -51,7 +48,7 @@ from .scores_6q import (
     _tensor,
     qli_v2_6q_views,
 )
-
+from .topk import qli_v2_topk_body
 
 # --- Static geometry (mirrors kernels.scores_6q.py) ------
 S1_MICRO_M = 96
@@ -95,12 +92,8 @@ S1_ARENA_RAW_BYTES = _align_up(
 S1_ARENA_KEY_BYTES = _align_up(
     S1_KEY_ROWS * S1_TILE_K * 2, S1_ARENA_ALIGN
 )  # UInt16 key staging (aiv_m <= 3 rows), 1536 B
-S1_ARENA_W_F32_BYTES = _align_up(
-    S1_TILE_ROWS * S1_QUERY_HEADS * 4, S1_ARENA_ALIGN
-)  # 768 B
-S1_ARENA_W_BF_BYTES = _align_up(
-    S1_TILE_ROWS * S1_QUERY_HEADS * 2, S1_ARENA_ALIGN
-)  # 512 B
+S1_ARENA_W_F32_BYTES = _align_up(S1_TILE_ROWS * S1_QUERY_HEADS * 4, S1_ARENA_ALIGN)  # 768 B
+S1_ARENA_W_BF_BYTES = _align_up(S1_TILE_ROWS * S1_QUERY_HEADS * 2, S1_ARENA_ALIGN)  # 512 B
 
 S1_ARENA_RAW_OFFSET = 0
 S1_ARENA_KEY_OFFSET = S1_ARENA_RAW_OFFSET + S1_ARENA_RAW_BYTES
@@ -112,6 +105,7 @@ S1_ARENA_FP32_EXTRA_BYTES = S1_ARENA_RAW_BYTES
 
 def s1_arena_bytes(fp32_qk: bool) -> int:
     return S1_ARENA_BYTES + (S1_ARENA_FP32_EXTRA_BYTES if fp32_qk else 0)
+
 
 # Worst-case scratch sizes use MXFP8 (1 byte per logical element); MXFP4 is
 # half.  The 64 KiB L0B limit is exactly met by the MXFP8 table.
@@ -154,6 +148,7 @@ def _assert_s1_arena() -> None:
 
 
 # --- Reusable S1 body -------------------------------------------------------
+
 
 @tla.jit
 def qli_v2_s1_6q256_arena_body(
@@ -220,19 +215,13 @@ def qli_v2_s1_6q256_arena_body(
         tla.allocate(micro_m * sk_cols, tla.Float8E8M0, tla.AddressSpace.l1, 512),
         tla.allocate(micro_m * sk_cols, tla.Float8E8M0, tla.AddressSpace.l1, 512),
     )
-    l1_k_all = tla.allocate(
-        4 * head_dim * tile_k, dtype_b, tla.AddressSpace.l1, 512
-    )
-    l1_sk_all = tla.allocate(
-        4 * sk_cols * tile_k, tla.Float8E8M0, tla.AddressSpace.l1, 512
-    )
+    l1_k_all = tla.allocate(4 * head_dim * tile_k, dtype_b, tla.AddressSpace.l1, 512)
+    l1_sk_all = tla.allocate(4 * sk_cols * tile_k, tla.Float8E8M0, tla.AddressSpace.l1, 512)
     l0_q_slots = (
         tla.allocate(micro_m * head_dim, dtype_a, tla.AddressSpace.l0a, 1024),
         tla.allocate(micro_m * head_dim, dtype_a, tla.AddressSpace.l0a, 1024),
     )
-    l0_b_all = tla.allocate(
-        2 * head_dim * tile_k, dtype_b, tla.AddressSpace.l0b, 1024
-    )
+    l0_b_all = tla.allocate(2 * head_dim * tile_k, dtype_b, tla.AddressSpace.l0b, 1024)
     l0_c_slots = (
         tla.allocate(micro_m * tile_k, tla.Float32, tla.AddressSpace.l0c, 1024),
         tla.allocate(micro_m * tile_k, tla.Float32, tla.AddressSpace.l0c, 1024),
@@ -251,9 +240,7 @@ def qli_v2_s1_6q256_arena_body(
         arena + S1_ARENA_RAW_OFFSET,
         dtype=tla.Float32 if fp32_qk else tla.BFloat16,
     )
-    key_ub_ptr = tla.recast_ptr(
-        arena + S1_ARENA_KEY_OFFSET + extra_raw_bytes, dtype=tla.UInt16
-    )
+    key_ub_ptr = tla.recast_ptr(arena + S1_ARENA_KEY_OFFSET + extra_raw_bytes, dtype=tla.UInt16)
     w_f32_ub = tla.recast_ptr(arena + S1_ARENA_W_F32_OFFSET + extra_raw_bytes, dtype=tla.Float32)
     w_bf_ub = tla.recast_ptr(arena + S1_ARENA_W_BF_OFFSET + extra_raw_bytes, dtype=tla.BFloat16)
 
@@ -345,15 +332,11 @@ def qli_v2_s1_6q256_arena_body(
                 l1_q_t_descs = (
                     tla.make_tensor(
                         l1_q_slots[0],
-                        tla.make_layout_with_tag(
-                            (micro_m, head_dim), dtype_a, tla.arch.zN
-                        ),
+                        tla.make_layout_with_tag((micro_m, head_dim), dtype_a, tla.arch.zN),
                     ),
                     tla.make_tensor(
                         l1_q_slots[1],
-                        tla.make_layout_with_tag(
-                            (micro_m, head_dim), dtype_a, tla.arch.zN
-                        ),
+                        tla.make_layout_with_tag((micro_m, head_dim), dtype_a, tla.arch.zN),
                     ),
                 )
                 l1_sq_t_descs = (
@@ -377,15 +360,11 @@ def qli_v2_s1_6q256_arena_body(
                 l0_q_t_descs = (
                     tla.make_tensor(
                         l0_q_slots[0],
-                        tla.make_layout_with_tag(
-                            (micro_m, head_dim), dtype_a, tla.arch.zN
-                        ),
+                        tla.make_layout_with_tag((micro_m, head_dim), dtype_a, tla.arch.zN),
                     ),
                     tla.make_tensor(
                         l0_q_slots[1],
-                        tla.make_layout_with_tag(
-                            (micro_m, head_dim), dtype_a, tla.arch.zN
-                        ),
+                        tla.make_layout_with_tag((micro_m, head_dim), dtype_a, tla.arch.zN),
                     ),
                 )
 
@@ -413,9 +392,7 @@ def qli_v2_s1_6q256_arena_body(
                             tla.get_tile(
                                 l1_q_t,
                                 tla.make_coord(0, 0),
-                                tla.make_shape(
-                                    micro_rows * query_heads, head_dim
-                                ),
+                                tla.make_shape(micro_rows * query_heads, head_dim),
                             ),
                             gm_q,
                         )
@@ -434,9 +411,7 @@ def qli_v2_s1_6q256_arena_body(
                         mutex_l1q[micro].lock(pipe=tla.pipes.MTE1)
                         mutex_l1sq[micro].lock(pipe=tla.pipes.MTE1)
                         mutex_l0q[micro].lock(pipe=tla.pipes.MTE1)
-                        tla.copy(
-                            l0_q_t, l1_q_t, scale=l1_sq_t
-                        )
+                        tla.copy(l0_q_t, l1_q_t, scale=l1_sq_t)
                         mutex_l0q[micro].unlock(pipe=tla.pipes.MTE1)
                         mutex_l1sq[micro].unlock(pipe=tla.pipes.MTE1)
                         mutex_l1q[micro].unlock(pipe=tla.pipes.MTE1)
@@ -452,19 +427,15 @@ def qli_v2_s1_6q256_arena_body(
                     k_slot = tile % 4
                     l1_k_ptr = tla.recast_ptr(
                         tla.recast_ptr(l1_k_all, dtype=tla.UInt8)
-                        + k_slot.to(tla.Int64)
-                        * tla.Int64(head_dim * tile_k // 2),
+                        + k_slot.to(tla.Int64) * tla.Int64(head_dim * tile_k // 2),
                         dtype=dtype_b,
                     )
                     l1_k_t = tla.make_tensor(
                         l1_k_ptr,
-                        tla.make_layout_with_tag(
-                            (head_dim, tile_k), dtype_b, tla.arch.nZ
-                        ),
+                        tla.make_layout_with_tag((head_dim, tile_k), dtype_b, tla.arch.nZ),
                     )
                     l1_sk_ptr = tla.recast_ptr(
-                        tla.recast_ptr(l1_sk_all, dtype=tla.UInt8)
-                        + k_slot.to(tla.Int64) * tla.Int64(sk_cols * tile_k),
+                        tla.recast_ptr(l1_sk_all, dtype=tla.UInt8) + k_slot.to(tla.Int64) * tla.Int64(sk_cols * tile_k),
                         dtype=tla.Float8E8M0,
                     )
                     l1_sk_t = tla.make_tensor(
@@ -479,14 +450,10 @@ def qli_v2_s1_6q256_arena_body(
                     mutex_l1k.lock(pipe=tla.pipes.MTE2)
                     mutex_l1sk.lock(pipe=tla.pipes.MTE2)
                     if tla.const_expr(layout_k == "TND"):
-                        global_token = (
-                            k_base.to(tla.Int64)
-                            + logical_token.to(tla.Int64)
-                        )
+                        global_token = k_base.to(tla.Int64) + logical_token.to(tla.Int64)
                         gm_k = tla.make_tensor(
                             tla.recast_ptr(
-                                tla.recast_ptr(k.ptr, dtype=tla.UInt8)
-                                + global_token * tla.Int64(data_stride),
+                                tla.recast_ptr(k.ptr, dtype=tla.UInt8) + global_token * tla.Int64(data_stride),
                                 dtype=dtype_b,
                             ),
                             tla.make_layout(
@@ -498,8 +465,7 @@ def qli_v2_s1_6q256_arena_body(
                         )
                         gm_sk = tla.make_tensor(
                             tla.recast_ptr(
-                                tla.recast_ptr(sk.ptr, dtype=tla.UInt8)
-                                + global_token * tla.Int64(sk_cols),
+                                tla.recast_ptr(sk.ptr, dtype=tla.UInt8) + global_token * tla.Int64(sk_cols),
                                 dtype=tla.Float8E8M0,
                             ),
                             tla.make_layout(
@@ -537,13 +503,9 @@ def qli_v2_s1_6q256_arena_body(
                                 page_offset = logical % page_size
                                 physical_page = logical_page
                                 if tla.const_expr(not implicit_pa):
-                                    physical_page = block_table[
-                                        batch_index, logical_page
-                                    ]
-                                global_token = (
-                                    physical_page.to(tla.Int64)
-                                    * tla.Int64(page_size)
-                                    + page_offset.to(tla.Int64)
+                                    physical_page = block_table[batch_index, logical_page]
+                                global_token = physical_page.to(tla.Int64) * tla.Int64(page_size) + page_offset.to(
+                                    tla.Int64
                                 )
                                 chunk = tile_valid - seg_start
                                 page_left = page_size - page_offset
@@ -551,34 +513,25 @@ def qli_v2_s1_6q256_arena_body(
                                     chunk = page_left
                                 gm_k = tla.make_tensor(
                                     tla.recast_ptr(
-                                        tla.recast_ptr(k.ptr, dtype=tla.UInt8)
-                                        + global_token
-                                        * tla.Int64(data_stride),
+                                        tla.recast_ptr(k.ptr, dtype=tla.UInt8) + global_token * tla.Int64(data_stride),
                                         dtype=dtype_b,
                                     ),
                                     tla.make_layout(
                                         tla.make_shape(head_dim, chunk),
                                         tla.make_stride(1, head_dim),
-                                        origin_shape=tla.make_shape(
-                                            head_dim, chunk
-                                        ),
+                                        origin_shape=tla.make_shape(head_dim, chunk),
                                         layoutTag=tla.arch.ColumnMajor,
                                     ),
                                 )
                                 gm_sk = tla.make_tensor(
                                     tla.recast_ptr(
-                                        tla.recast_ptr(sk.ptr, dtype=tla.UInt8)
-                                        + global_token * tla.Int64(sk_cols),
+                                        tla.recast_ptr(sk.ptr, dtype=tla.UInt8) + global_token * tla.Int64(sk_cols),
                                         dtype=tla.Float8E8M0,
                                     ),
                                     tla.make_layout(
                                         tla.make_shape((2, sk_cols // 2), (1, chunk)),
-                                        tla.make_stride(
-                                            (1, 2), (k_len - k_len, sk_cols)
-                                        ),
-                                        origin_shape=tla.make_shape(
-                                            sk_cols, chunk
-                                        ),
+                                        tla.make_stride((1, 2), (k_len - k_len, sk_cols)),
+                                        origin_shape=tla.make_shape(sk_cols, chunk),
                                         layoutTag=tla.arch.ColMajorMxScaleB,
                                     ),
                                 )
@@ -605,15 +558,12 @@ def qli_v2_s1_6q256_arena_body(
                     b_slot = tile % 2
                     l0_b_ptr = tla.recast_ptr(
                         tla.recast_ptr(l0_b_all, dtype=tla.UInt8)
-                        + b_slot.to(tla.Int64)
-                        * tla.Int64(head_dim * tile_k // 2),
+                        + b_slot.to(tla.Int64) * tla.Int64(head_dim * tile_k // 2),
                         dtype=dtype_b,
                     )
                     l0_b_t = tla.make_tensor(
                         l0_b_ptr,
-                        tla.make_layout_with_tag(
-                            (head_dim, tile_k), dtype_b, tla.arch.nZ
-                        ),
+                        tla.make_layout_with_tag((head_dim, tile_k), dtype_b, tla.arch.nZ),
                     )
                     mutex_l1k.lock(pipe=tla.pipes.MTE1)
                     mutex_l0b.lock(pipe=tla.pipes.MTE1)
@@ -628,22 +578,16 @@ def qli_v2_s1_6q256_arena_body(
                                 tla.make_layout(
                                     tla.make_shape(micro_m, tile_k),
                                     tla.make_stride(tile_k, 1),
-                                    origin_shape=tla.make_shape(
-                                        micro_m, tile_k
-                                    ),
+                                    origin_shape=tla.make_shape(micro_m, tile_k),
                                     layoutTag=tla.arch.RowMajor,
                                 ),
                             )
-                            l0_c_t = tla.make_tensor_like(
-                                l0_c_slots[micro], c_ref, tla.arch.L0Clayout
-                            )
+                            l0_c_t = tla.make_tensor_like(l0_c_slots[micro], c_ref, tla.arch.L0Clayout)
                             l0_q_t = l0_q_t_descs[micro]
                             mutex_l0q[micro].lock(pipe=tla.pipes.CUBE)
                             mutex_l0b.lock(pipe=tla.pipes.CUBE)
                             mutex_l0c[micro].lock(pipe=tla.pipes.CUBE)
-                            tla.mmad_mx(
-                                l0_c_t, l0_q_t, l0_b_t, init_c=True
-                            )
+                            tla.mmad_mx(l0_c_t, l0_q_t, l0_b_t, init_c=True)
                             mutex_l0c[micro].unlock(pipe=tla.pipes.CUBE)
                             mutex_l0b.unlock(pipe=tla.pipes.CUBE)
                             mutex_l0q[micro].unlock(pipe=tla.pipes.CUBE)
@@ -658,9 +602,7 @@ def qli_v2_s1_6q256_arena_body(
                             )
                             mutex_l0c[micro].lock(pipe=tla.pipes.FIX)
                             if micro == 0:
-                                tla.cross_core_wait_flag(
-                                    free0, tla.pipes.FIX, aiv_id=0
-                                )
+                                tla.cross_core_wait_flag(free0, tla.pipes.FIX, aiv_id=0)
                                 tla.copy(
                                     raw_t,
                                     l0_c_t,
@@ -670,9 +612,7 @@ def qli_v2_s1_6q256_arena_body(
                                     ),
                                 )
                             else:
-                                tla.cross_core_wait_flag(
-                                    free1, tla.pipes.FIX, aiv_id=1
-                                )
+                                tla.cross_core_wait_flag(free1, tla.pipes.FIX, aiv_id=1)
                                 tla.copy(
                                     raw_t,
                                     l0_c_t,
@@ -683,13 +623,9 @@ def qli_v2_s1_6q256_arena_body(
                                 )
                             mutex_l0c[micro].unlock(pipe=tla.pipes.FIX)
                             if micro == 0:
-                                tla.cross_core_set_flag(
-                                    ready0, tla.pipes.FIX, aiv_id=0
-                                )
+                                tla.cross_core_set_flag(ready0, tla.pipes.FIX, aiv_id=0)
                             else:
-                                tla.cross_core_set_flag(
-                                    ready1, tla.pipes.FIX, aiv_id=1
-                                )
+                                tla.cross_core_set_flag(ready1, tla.pipes.FIX, aiv_id=1)
         tla.pipe_barrier(tla.pipes.ALL)
 
     with tla.vector():
@@ -700,54 +636,40 @@ def qli_v2_s1_6q256_arena_body(
         # keep a static 128-lane load extent.
         raw_row0 = tla.make_tensor(
             tla.recast_ptr(
-                arena
-                + S1_ARENA_RAW_OFFSET
-                + 0 * S1_QUERY_HEADS * S1_TILE_K * raw_elem_bytes,
+                arena + S1_ARENA_RAW_OFFSET + 0 * S1_QUERY_HEADS * S1_TILE_K * raw_elem_bytes,
                 dtype=(tla.Float32 if fp32_qk else tla.BFloat16),
             ),
             tla.make_layout(
                 tla.make_shape(S1_QUERY_HEADS, tile_k),
                 tla.make_stride(tile_k, 1),
-                origin_shape=tla.make_shape(
-                    S1_QUERY_HEADS, tile_k
-                ),
+                origin_shape=tla.make_shape(S1_QUERY_HEADS, tile_k),
             ),
         )
         raw_row1 = tla.make_tensor(
             tla.recast_ptr(
-                arena
-                + S1_ARENA_RAW_OFFSET
-                + 1 * S1_QUERY_HEADS * S1_TILE_K * raw_elem_bytes,
+                arena + S1_ARENA_RAW_OFFSET + 1 * S1_QUERY_HEADS * S1_TILE_K * raw_elem_bytes,
                 dtype=(tla.Float32 if fp32_qk else tla.BFloat16),
             ),
             tla.make_layout(
                 tla.make_shape(S1_QUERY_HEADS, tile_k),
                 tla.make_stride(tile_k, 1),
-                origin_shape=tla.make_shape(
-                    S1_QUERY_HEADS, tile_k
-                ),
+                origin_shape=tla.make_shape(S1_QUERY_HEADS, tile_k),
             ),
         )
         raw_row2 = tla.make_tensor(
             tla.recast_ptr(
-                arena
-                + S1_ARENA_RAW_OFFSET
-                + 2 * S1_QUERY_HEADS * S1_TILE_K * raw_elem_bytes,
+                arena + S1_ARENA_RAW_OFFSET + 2 * S1_QUERY_HEADS * S1_TILE_K * raw_elem_bytes,
                 dtype=(tla.Float32 if fp32_qk else tla.BFloat16),
             ),
             tla.make_layout(
                 tla.make_shape(S1_QUERY_HEADS, tile_k),
                 tla.make_stride(tile_k, 1),
-                origin_shape=tla.make_shape(
-                    S1_QUERY_HEADS, tile_k
-                ),
+                origin_shape=tla.make_shape(S1_QUERY_HEADS, tile_k),
             ),
         )
         w_row0 = tla.make_tensor(
             tla.recast_ptr(
-                arena
-                + weight_base
-                + 0 * S1_QUERY_HEADS * weight_elem_bytes,
+                arena + weight_base + 0 * S1_QUERY_HEADS * weight_elem_bytes,
                 dtype=(tla.Float32 if fp32_qk else tla.BFloat16),
             ),
             tla.make_layout(
@@ -758,9 +680,7 @@ def qli_v2_s1_6q256_arena_body(
         )
         w_row1 = tla.make_tensor(
             tla.recast_ptr(
-                arena
-                + weight_base
-                + 1 * S1_QUERY_HEADS * weight_elem_bytes,
+                arena + weight_base + 1 * S1_QUERY_HEADS * weight_elem_bytes,
                 dtype=(tla.Float32 if fp32_qk else tla.BFloat16),
             ),
             tla.make_layout(
@@ -771,9 +691,7 @@ def qli_v2_s1_6q256_arena_body(
         )
         w_row2 = tla.make_tensor(
             tla.recast_ptr(
-                arena
-                + weight_base
-                + 2 * S1_QUERY_HEADS * weight_elem_bytes,
+                arena + weight_base + 2 * S1_QUERY_HEADS * weight_elem_bytes,
                 dtype=(tla.Float32 if fp32_qk else tla.BFloat16),
             ),
             tla.make_layout(
@@ -831,9 +749,7 @@ def qli_v2_s1_6q256_arena_body(
                     tile_begin = tile_end
 
                 gm_w = tla.make_tensor(
-                    w.ptr
-                    + aiv_row_start.to(tla.Int64)
-                    * tla.Int64(query_heads),
+                    w.ptr + aiv_row_start.to(tla.Int64) * tla.Int64(query_heads),
                     tla.make_layout(
                         tla.make_shape(tile_rows, query_heads),
                         tla.make_stride(query_heads, 1),
@@ -878,9 +794,7 @@ def qli_v2_s1_6q256_arena_body(
                         reg_slot=tla.params.RegSlot.ZERO,
                         round_mode=tla.params.RoundMode.CAST_NONE,
                     )
-                    pack_store = tla.params.NormalStoreParams(
-                        store_dist=tla.params.StoreDist.DIST_PACK_B32
-                    )
+                    pack_store = tla.params.NormalStoreParams(store_dist=tla.params.StoreDist.DIST_PACK_B32)
                     for w_chunk in tla.range_constexpr(0, 2, 1):
                         active = tile_rows * query_heads - w_chunk * 64
                         if active > 64:
@@ -898,15 +812,11 @@ def qli_v2_s1_6q256_arena_body(
                             w_bf_flat_store,
                             tla.make_shape(64),
                             tla.make_coord(w_chunk),
-                        ).store(
-                            wv_bf, pack_store, mask=w_mask_b
-                        )
+                        ).store(wv_bf, pack_store, mask=w_mask_b)
                         # One FP32->BF16 rounding; the rounded value is kept in
                         # F32 so the compatibility path uses the same weight
                         # precision while the FMA branch reads BF16 directly.
-                        wv_round = wv_bf.to(
-                            tla.Float32, w_cast_wide, w_mask_b
-                        )
+                        wv_round = wv_bf.to(tla.Float32, w_cast_wide, w_mask_b)
                         if tla.const_expr(not fp32_qk):
                             wv_t.store(wv_round, mask=w_mask_f)
                 # BF16 broadcast view used by the per-head FMA chain.
@@ -917,19 +827,13 @@ def qli_v2_s1_6q256_arena_body(
                         tla.make_stride(1),
                     ),
                 )
-                w_brc = tla.params.NormalLoadParams(
-                    load_dist=tla.params.LoadDist.DIST_BRC_B16
-                )
+                _w_brc = tla.params.NormalLoadParams(load_dist=tla.params.LoadDist.DIST_BRC_B16)
 
                 for tile in tla.range(tile_begin, tile_end, 1):
                     if sub == 0:
-                        tla.cross_core_wait_flag(
-                            ready0, tla.pipes.VECTOR, aiv_id=0
-                        )
+                        tla.cross_core_wait_flag(ready0, tla.pipes.VECTOR, aiv_id=0)
                     else:
-                        tla.cross_core_wait_flag(
-                            ready1, tla.pipes.VECTOR, aiv_id=1
-                        )
+                        tla.cross_core_wait_flag(ready1, tla.pipes.VECTOR, aiv_id=1)
                     raw_aiv = tla.make_tensor(
                         raw_f32,
                         tla.make_layout(
@@ -968,9 +872,7 @@ def qli_v2_s1_6q256_arena_body(
                         # numeric order.
                         key_sign = tla.full(-32768, tla.Int16).bitcast(tla.UInt16)
                         key_all_one = tla.full(-1, tla.Int16).bitcast(tla.UInt16)
-                        pack_store = tla.params.NormalStoreParams(
-                            store_dist=tla.params.StoreDist.DIST_PACK_B32
-                        )
+                        pack_store = tla.params.NormalStoreParams(store_dist=tla.params.StoreDist.DIST_PACK_B32)
                         cast_rint = tla.params.CastParams(
                             reg_slot=tla.params.RegSlot.ZERO,
                             sat_mode=tla.params.SatMode.SAT,
@@ -981,15 +883,9 @@ def qli_v2_s1_6q256_arena_body(
                             round_mode=tla.params.RoundMode.CAST_NONE,
                         )
                         zero_f = tla.full(0.0, tla.Float32)
-                        unpack16 = tla.params.NormalLoadParams(
-                            load_dist=tla.params.LoadDist.DIST_UNPACK_B16
-                        )
-                        w_brc32 = tla.params.NormalLoadParams(
-                            load_dist=tla.params.LoadDist.DIST_BRC_B32
-                        )
-                        w_brc16 = tla.params.NormalLoadParams(
-                            load_dist=tla.params.LoadDist.DIST_BRC_B16
-                        )
+                        unpack16 = tla.params.NormalLoadParams(load_dist=tla.params.LoadDist.DIST_UNPACK_B16)
+                        w_brc32 = tla.params.NormalLoadParams(load_dist=tla.params.LoadDist.DIST_BRC_B32)
+                        w_brc16 = tla.params.NormalLoadParams(load_dist=tla.params.LoadDist.DIST_BRC_B16)
                         if tla.const_expr(fp32_qk):
                             # aclnn MXFP8 contract: QK and weights stay FP32 and
                             # the 32-head sum is accumulated in FP32; only the
@@ -997,9 +893,7 @@ def qli_v2_s1_6q256_arena_body(
                             # splits 128 tokens into even/odd 64-lane chains; the
                             # two f32 halves are cast into complementary BF16
                             # lanes and merged back into token order.
-                            dintlv32 = tla.params.NormalLoadParams(
-                                load_dist=tla.params.LoadDist.DIST_DINTLV_B32
-                            )
+                            dintlv32 = tla.params.NormalLoadParams(load_dist=tla.params.LoadDist.DIST_DINTLV_B32)
                             cast_odd = tla.params.CastParams(
                                 reg_slot=tla.params.RegSlot.ONE,
                                 sat_mode=tla.params.SatMode.SAT,
@@ -1076,9 +970,7 @@ def qli_v2_s1_6q256_arena_body(
                                         ),
                                     ).load(params=w_brc32)
                                     e0, o0 = tla.make_tensor(
-                                        raw_row0.ptr
-                                        + head64 * tla.Int64(tile_k)
-                                        + tla.Int64(half * 128),
+                                        raw_row0.ptr + head64 * tla.Int64(tile_k) + tla.Int64(half * 128),
                                         tla.make_layout(
                                             tla.make_shape(1, 128),
                                             tla.make_stride(tile_k, 1),
@@ -1086,9 +978,7 @@ def qli_v2_s1_6q256_arena_body(
                                         ),
                                     ).load(params=dintlv32)
                                     e1, o1 = tla.make_tensor(
-                                        raw_row1.ptr
-                                        + head64 * tla.Int64(tile_k)
-                                        + tla.Int64(half * 128),
+                                        raw_row1.ptr + head64 * tla.Int64(tile_k) + tla.Int64(half * 128),
                                         tla.make_layout(
                                             tla.make_shape(1, 128),
                                             tla.make_stride(tile_k, 1),
@@ -1096,33 +986,19 @@ def qli_v2_s1_6q256_arena_body(
                                         ),
                                     ).load(params=dintlv32)
                                     e2, o2 = tla.make_tensor(
-                                        raw_row2.ptr
-                                        + head64 * tla.Int64(tile_k)
-                                        + tla.Int64(half * 128),
+                                        raw_row2.ptr + head64 * tla.Int64(tile_k) + tla.Int64(half * 128),
                                         tla.make_layout(
                                             tla.make_shape(1, 128),
                                             tla.make_stride(tile_k, 1),
                                             origin_shape=tla.make_shape(1, 128),
                                         ),
                                     ).load(params=dintlv32)
-                                    acc_e0 = tla.arch.mul_inplace_add(
-                                        acc_e0, e0, w0
-                                    )
-                                    acc_o0 = tla.arch.mul_inplace_add(
-                                        acc_o0, o0, w0
-                                    )
-                                    acc_e1 = tla.arch.mul_inplace_add(
-                                        acc_e1, e1, w1
-                                    )
-                                    acc_o1 = tla.arch.mul_inplace_add(
-                                        acc_o1, o1, w1
-                                    )
-                                    acc_e2 = tla.arch.mul_inplace_add(
-                                        acc_e2, e2, w2
-                                    )
-                                    acc_o2 = tla.arch.mul_inplace_add(
-                                        acc_o2, o2, w2
-                                    )
+                                    acc_e0 = tla.arch.mul_inplace_add(acc_e0, e0, w0)
+                                    acc_o0 = tla.arch.mul_inplace_add(acc_o0, o0, w0)
+                                    acc_e1 = tla.arch.mul_inplace_add(acc_e1, e1, w1)
+                                    acc_o1 = tla.arch.mul_inplace_add(acc_o1, o1, w1)
+                                    acc_e2 = tla.arch.mul_inplace_add(acc_e2, e2, w2)
+                                    acc_o2 = tla.arch.mul_inplace_add(acc_o2, o2, w2)
                                 for score_row in tla.range_constexpr(0, 3, 1):
                                     if tla.const_expr(score_row == 0):
                                         acc_e = acc_e0
@@ -1143,12 +1019,8 @@ def qli_v2_s1_6q256_arena_body(
                                         cast_odd,
                                         full_f32_mask,
                                     )
-                                    merged = tla.where(
-                                        even_mask, v_even, v_odd
-                                    )
-                                    merged = tla.add(
-                                        merged, zero_bf, mask=full_bf_mask
-                                    )
+                                    merged = tla.where(even_mask, v_even, v_odd)
+                                    merged = tla.add(merged, zero_bf, mask=full_bf_mask)
                                     bits = merged.bitcast(tla.UInt16)
                                     key = tla.bitwise_xor(
                                         bits,
@@ -1158,17 +1030,13 @@ def qli_v2_s1_6q256_arena_body(
                                             key_sign,
                                         ),
                                     )
-                                    logical_base = (
-                                        tile * tile_k + half * 128
-                                    )
+                                    logical_base = tile * tile_k + half * 128
                                     valid_width = k_len - logical_base
                                     if valid_width > 128:
                                         valid_width = 128
                                     if valid_width < 0:
                                         valid_width = 0
-                                    active_u16, _ = tla.update_mask(
-                                        valid_width, tla.UInt16
-                                    )
+                                    active_u16, _ = tla.update_mask(valid_width, tla.UInt16)
                                     tla.tile_view(
                                         score_key_ub,
                                         tla.make_shape(1, 128),
@@ -1272,8 +1140,7 @@ def qli_v2_s1_6q256_arena_body(
                                         ),
                                     ).load(params=w_brc16)
                                     raw00 = tla.make_tensor(
-                                        raw_row0.ptr
-                                        + head64 * tla.Int64(tile_k),
+                                        raw_row0.ptr + head64 * tla.Int64(tile_k),
                                         tla.make_layout(
                                             tla.make_shape(1, 128),
                                             tla.make_stride(tile_k, 1),
@@ -1281,9 +1148,7 @@ def qli_v2_s1_6q256_arena_body(
                                         ),
                                     ).load()
                                     raw01 = tla.make_tensor(
-                                        raw_row0.ptr
-                                        + head64 * tla.Int64(tile_k)
-                                        + tla.Int64(128),
+                                        raw_row0.ptr + head64 * tla.Int64(tile_k) + tla.Int64(128),
                                         tla.make_layout(
                                             tla.make_shape(1, 128),
                                             tla.make_stride(tile_k, 1),
@@ -1291,8 +1156,7 @@ def qli_v2_s1_6q256_arena_body(
                                         ),
                                     ).load()
                                     raw10 = tla.make_tensor(
-                                        raw_row1.ptr
-                                        + head64 * tla.Int64(tile_k),
+                                        raw_row1.ptr + head64 * tla.Int64(tile_k),
                                         tla.make_layout(
                                             tla.make_shape(1, 128),
                                             tla.make_stride(tile_k, 1),
@@ -1300,9 +1164,7 @@ def qli_v2_s1_6q256_arena_body(
                                         ),
                                     ).load()
                                     raw11 = tla.make_tensor(
-                                        raw_row1.ptr
-                                        + head64 * tla.Int64(tile_k)
-                                        + tla.Int64(128),
+                                        raw_row1.ptr + head64 * tla.Int64(tile_k) + tla.Int64(128),
                                         tla.make_layout(
                                             tla.make_shape(1, 128),
                                             tla.make_stride(tile_k, 1),
@@ -1310,8 +1172,7 @@ def qli_v2_s1_6q256_arena_body(
                                         ),
                                     ).load()
                                     raw20 = tla.make_tensor(
-                                        raw_row2.ptr
-                                        + head64 * tla.Int64(tile_k),
+                                        raw_row2.ptr + head64 * tla.Int64(tile_k),
                                         tla.make_layout(
                                             tla.make_shape(1, 128),
                                             tla.make_stride(tile_k, 1),
@@ -1319,33 +1180,19 @@ def qli_v2_s1_6q256_arena_body(
                                         ),
                                     ).load()
                                     raw21 = tla.make_tensor(
-                                        raw_row2.ptr
-                                        + head64 * tla.Int64(tile_k)
-                                        + tla.Int64(128),
+                                        raw_row2.ptr + head64 * tla.Int64(tile_k) + tla.Int64(128),
                                         tla.make_layout(
                                             tla.make_shape(1, 128),
                                             tla.make_stride(tile_k, 1),
                                             origin_shape=tla.make_shape(1, 128),
                                         ),
                                     ).load()
-                                    acc00 = tla.arch.mul_inplace_add(
-                                        acc00, raw00, w0
-                                    )
-                                    acc01 = tla.arch.mul_inplace_add(
-                                        acc01, raw01, w0
-                                    )
-                                    acc10 = tla.arch.mul_inplace_add(
-                                        acc10, raw10, w1
-                                    )
-                                    acc11 = tla.arch.mul_inplace_add(
-                                        acc11, raw11, w1
-                                    )
-                                    acc20 = tla.arch.mul_inplace_add(
-                                        acc20, raw20, w2
-                                    )
-                                    acc21 = tla.arch.mul_inplace_add(
-                                        acc21, raw21, w2
-                                    )
+                                    acc00 = tla.arch.mul_inplace_add(acc00, raw00, w0)
+                                    acc01 = tla.arch.mul_inplace_add(acc01, raw01, w0)
+                                    acc10 = tla.arch.mul_inplace_add(acc10, raw10, w1)
+                                    acc11 = tla.arch.mul_inplace_add(acc11, raw11, w1)
+                                    acc20 = tla.arch.mul_inplace_add(acc20, raw20, w2)
+                                    acc21 = tla.arch.mul_inplace_add(acc21, raw21, w2)
                                 for score_row in tla.range_constexpr(0, 3, 1):
                                     for score_chunk in tla.range_constexpr(0, 2, 1):
                                         combo = score_row * 2 + score_chunk
@@ -1361,21 +1208,15 @@ def qli_v2_s1_6q256_arena_body(
                                             acc_bf = acc20
                                         else:
                                             acc_bf = acc21
-                                        logical_base = (
-                                            tile * tile_k + score_chunk * 128
-                                        )
+                                        logical_base = tile * tile_k + score_chunk * 128
                                         valid_width = k_len - logical_base
                                         if valid_width > 128:
                                             valid_width = 128
                                         if valid_width < 0:
                                             valid_width = 0
-                                        active_u16, _ = tla.update_mask(
-                                            valid_width, tla.UInt16
-                                        )
+                                        active_u16, _ = tla.update_mask(valid_width, tla.UInt16)
                                         # Canonical BF16 +0.0 before key encoding.
-                                        acc_bf = tla.add(
-                                            acc_bf, zero_bf, mask=full_bf_mask
-                                        )
+                                        acc_bf = tla.add(acc_bf, zero_bf, mask=full_bf_mask)
                                         bits = acc_bf.bitcast(tla.UInt16)
                                         key = tla.bitwise_xor(
                                             bits,
@@ -1388,24 +1229,18 @@ def qli_v2_s1_6q256_arena_body(
                                         tla.tile_view(
                                             score_key_ub,
                                             tla.make_shape(1, 128),
-                                            tla.make_coord(
-                                                score_row, score_chunk
-                                            ),
+                                            tla.make_coord(score_row, score_chunk),
                                         ).store(key, mask=active_u16)
                             else:
                                 for score_row in tla.range_constexpr(0, 3, 1):
                                     for score_chunk in tla.range_constexpr(0, 2, 1):
-                                        logical_base = (
-                                            tile * tile_k + score_chunk * 128
-                                        )
+                                        logical_base = tile * tile_k + score_chunk * 128
                                         valid_width = k_len - logical_base
                                         if valid_width > 128:
                                             valid_width = 128
                                         if valid_width < 0:
                                             valid_width = 0
-                                        active_bf, _ = tla.update_mask(
-                                            valid_width, tla.BFloat16
-                                        )
+                                        active_bf, _ = tla.update_mask(valid_width, tla.BFloat16)
                                         acc_bf = tla.mul(
                                             tla.tile_view(
                                                 raw_fma,
@@ -1418,41 +1253,29 @@ def qli_v2_s1_6q256_arena_body(
                                             tla.tile_view(
                                                 w_bf_flat,
                                                 tla.make_shape(1),
-                                                tla.make_coord(
-                                                    score_row * query_heads
-                                                ),
+                                                tla.make_coord(score_row * query_heads),
                                             ).load(params=w_brc16),
                                         )
-                                        for head in tla.range_constexpr(
-                                            1, query_heads, 1
-                                        ):
+                                        for head in tla.range_constexpr(1, query_heads, 1):
                                             acc_bf = tla.arch.mul_inplace_add(
                                                 acc_bf,
                                                 tla.tile_view(
                                                     raw_fma,
                                                     tla.make_shape(1, 128),
                                                     tla.make_coord(
-                                                        score_row * query_heads
-                                                        + head,
+                                                        score_row * query_heads + head,
                                                         score_chunk,
                                                     ),
                                                 ).load(),
                                                 tla.tile_view(
                                                     w_bf_flat,
                                                     tla.make_shape(1),
-                                                    tla.make_coord(
-                                                        score_row * query_heads
-                                                        + head
-                                                    ),
+                                                    tla.make_coord(score_row * query_heads + head),
                                                 ).load(params=w_brc16),
                                             )
                                         # Canonical BF16 +0.0 before key encoding.
-                                        acc_bf = tla.add(
-                                            acc_bf, zero_bf, mask=full_bf_mask
-                                        )
-                                        active_u16, _ = tla.update_mask(
-                                            valid_width, tla.UInt16
-                                        )
+                                        acc_bf = tla.add(acc_bf, zero_bf, mask=full_bf_mask)
+                                        active_u16, _ = tla.update_mask(valid_width, tla.UInt16)
                                         bits = acc_bf.bitcast(tla.UInt16)
                                         key = tla.bitwise_xor(
                                             bits,
@@ -1465,32 +1288,22 @@ def qli_v2_s1_6q256_arena_body(
                                         tla.tile_view(
                                             score_key_ub,
                                             tla.make_shape(1, 128),
-                                            tla.make_coord(
-                                                score_row, score_chunk
-                                            ),
+                                            tla.make_coord(score_row, score_chunk),
                                         ).store(key, mask=active_u16)
                         else:
                             for score_row in tla.range(0, aiv_m, 1):
                                 for score_chunk in tla.range_constexpr(0, 4, 1):
-                                    logical_base = (
-                                        tile * tile_k + score_chunk * 64
-                                    )
+                                    logical_base = tile * tile_k + score_chunk * 64
                                     valid_width = k_len - logical_base
                                     if valid_width > 64:
                                         valid_width = 64
                                     if valid_width < 0:
                                         valid_width = 0
-                                    active_bf, _ = tla.update_mask(
-                                        valid_width * 2, tla.BFloat16
-                                    )
-                                    active_f, _ = tla.update_mask(
-                                        valid_width, tla.Float32
-                                    )
+                                    active_bf, _ = tla.update_mask(valid_width * 2, tla.BFloat16)
+                                    active_f, _ = tla.update_mask(valid_width, tla.Float32)
                                     acc_bf = tla.full(0.0, tla.BFloat16)
                                     acc_f = tla.full(0.0, tla.Float32)
-                                    for head in tla.range_constexpr(
-                                        0, query_heads, 1
-                                    ):
+                                    for head in tla.range_constexpr(0, query_heads, 1):
                                         raw_head = tla.tile_view(
                                             raw_aiv,
                                             tla.make_shape(1, 64),
@@ -1501,27 +1314,19 @@ def qli_v2_s1_6q256_arena_body(
                                         )
                                         # UNPACK_B16 preserves logical token
                                         # order and widens to F32.
-                                        qk_f = raw_head.load(
-                                            params=unpack16
-                                        ).to(tla.Float32, cast_wide)
-                                        qk_f = tla.max(
-                                            qk_f, zero_f, mask=active_f
-                                        )
+                                        qk_f = raw_head.load(params=unpack16).to(tla.Float32, cast_wide)
+                                        qk_f = tla.max(qk_f, zero_f, mask=active_f)
                                         # BF16*BF16 is exact in F32, so a
                                         # single F32 add followed by one BF16
                                         # round equals the rounded FMA.
                                         w_f = tla.tile_view(
                                             w_f32_flat,
                                             tla.make_shape(1),
-                                            tla.make_coord(
-                                                score_row * query_heads + head
-                                            ),
+                                            tla.make_coord(score_row * query_heads + head),
                                         ).load(params=w_brc32)
                                         acc_f = tla.add(
                                             acc_f,
-                                            tla.mul(
-                                                qk_f, w_f, mask=active_f
-                                            ),
+                                            tla.mul(qk_f, w_f, mask=active_f),
                                             mask=active_f,
                                         )
                                         acc_bf = acc_f.to(
@@ -1538,9 +1343,7 @@ def qli_v2_s1_6q256_arena_body(
                                             active_bf,
                                         )
                                     # Canonical BF16 +0.0 before key encoding.
-                                    acc_bf = tla.add(
-                                        acc_bf, zero_bf, mask=full_bf_mask
-                                    )
+                                    acc_bf = tla.add(acc_bf, zero_bf, mask=full_bf_mask)
                                     bits = acc_bf.bitcast(tla.UInt16)
                                     key = tla.bitwise_xor(
                                         bits,
@@ -1554,18 +1357,12 @@ def qli_v2_s1_6q256_arena_body(
                                         score_key_ub,
                                         tla.make_shape(1, 64),
                                         tla.make_coord(score_row, score_chunk),
-                                    ).store(
-                                        key, pack_store, mask=full_u16
-                                    )
+                                    ).store(key, pack_store, mask=full_u16)
                     mutex_score.unlock(pipe=tla.pipes.VECTOR)
                     if sub == 0:
-                        tla.cross_core_set_flag(
-                            free0, tla.pipes.VECTOR, aiv_id=0
-                        )
+                        tla.cross_core_set_flag(free0, tla.pipes.VECTOR, aiv_id=0)
                     else:
-                        tla.cross_core_set_flag(
-                            free1, tla.pipes.VECTOR, aiv_id=1
-                        )
+                        tla.cross_core_set_flag(free1, tla.pipes.VECTOR, aiv_id=1)
 
                     # Keys are consumed by the later exact TopK as-is, so only
                     # the visible columns of this tile are DMA'd; padding lanes
@@ -1578,10 +1375,7 @@ def qli_v2_s1_6q256_arena_body(
                         out_cols = max_cols
                     if out_cols < 0:
                         out_cols = 0
-                    key_offset = (
-                        aiv_row_start.to(tla.Int64) * tla.Int64(max_k)
-                        + tla.Int64(tile * tile_k)
-                    )
+                    key_offset = aiv_row_start.to(tla.Int64) * tla.Int64(max_k) + tla.Int64(tile * tile_k)
                     key_gm = tla.make_tensor(
                         keys.ptr + key_offset,
                         tla.make_layout(
@@ -1657,9 +1451,7 @@ def qli_v2_s1_6q256_arena_kernel(
     quant_mode: tla.Constexpr[int],
 ) -> None:
     """Thin C1V2 wrapper: allocate the UB arena and run the S1 body once."""
-    arena = tla.allocate(
-        S1_ARENA_BYTES, tla.UInt8, tla.AddressSpace.ub, S1_ARENA_ALIGN
-    )
+    arena = tla.allocate(S1_ARENA_BYTES, tla.UInt8, tla.AddressSpace.ub, S1_ARENA_ALIGN)
     qli_v2_s1_6q256_arena_body(
         q,
         k,
@@ -1800,9 +1592,7 @@ def compile_qli_v2_s1_6q256_arena(
         raise ValueError("FP8 quant_mode=1 requires the PA128/topk=2048 role pipeline")
     worker_count, _ = _check_strict_launch(control, worker_count, None)
     _assert_s1_arena()
-    layout_k, page_size = _layout_and_page(
-        _as_uint8(k), layout_k, page_size
-    )
+    layout_k, page_size = _layout_and_page(_as_uint8(k), layout_k, page_size)
     views = _s1_6q256_keys_views(
         q,
         k,
@@ -1855,9 +1645,7 @@ def run_qli_v2_s1_6q256_arena(
     """Run a compiled arena plan with fresh tensor pointers."""
     import torch
 
-    worker_count, block_num = _check_strict_launch(
-        control, worker_count, block_num
-    )
+    worker_count, block_num = _check_strict_launch(control, worker_count, block_num)
     views = _s1_6q256_keys_views(
         q,
         k,
@@ -1909,12 +1697,8 @@ def quant_lightning_indexer_v2_single_s1_6q256(
     """
     if plan_cache is None:
         plan_cache = _PLAN_CACHE
-    worker_count, block_num = _check_strict_launch(
-        control, worker_count, block_num
-    )
-    layout_k, page_size = _layout_and_page(
-        _as_uint8(k), layout_k, page_size
-    )
+    worker_count, block_num = _check_strict_launch(control, worker_count, block_num)
+    layout_k, page_size = _layout_and_page(_as_uint8(k), layout_k, page_size)
     key = (
         q.shape[0],
         q.shape[-1],

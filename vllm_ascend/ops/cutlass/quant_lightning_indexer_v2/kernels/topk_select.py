@@ -89,7 +89,6 @@ from .topk_sizing import (
     estimate_local_topk_ub,
 )
 
-
 CHUNK = 128
 N_BINS = 256
 SIMT_THREADS = 256
@@ -131,9 +130,7 @@ PAR_GT = 6
 PAR_QUOTA = 7
 
 
-def estimate_local_topk_seg_ub(
-    topk: int, trunk: int, select_mode: int = SELECT_MODE_HW
-) -> int:
+def estimate_local_topk_seg_ub(topk: int, trunk: int, select_mode: int = SELECT_MODE_HW) -> int:
     """UB bytes for the segment kernel for the selected selection mode."""
     topk_pad = _topk_pad(topk)
     trunk_pad = (trunk + CHUNK - 1) // CHUNK * CHUNK
@@ -204,19 +201,15 @@ def _serial_select(merge_t, hist_t, cdf_t, selected_t, merge_len, topk):
             sel_lorun = tla.Int32(0)
             sel_lorank = sel_rank - sel_prev
             sel_low = tla.Int32(-1)
-            sel_loprev = tla.Int32(0)
+            _sel_loprev = tla.Int32(0)
             sel_locdf = tla.Int32(0)
             for sel_bin5 in tla.range(0, N_BINS, 1):
                 sel_lorun = sel_lorun + hist_t[sel_bin5]
                 if sel_low < 0 and sel_lorun >= sel_lorank:
                     sel_low = sel_bin5
-                    sel_loprev = sel_lorun - hist_t[sel_bin5]
+                    _sel_loprev = sel_lorun - hist_t[sel_bin5]
                     sel_locdf = sel_lorun
-            sel_gt = (
-                sel_total
-                - (sel_prev + sel_htotal)
-                + (sel_htotal - sel_locdf)
-            )
+            sel_gt = sel_total - (sel_prev + sel_htotal) + (sel_htotal - sel_locdf)
             sel_kth = (sel_target << 8) | sel_low
             sel_quota = tla.Int32(topk) - sel_gt
             sel_gtw = tla.Int32(0)
@@ -341,9 +334,7 @@ def _par_select(
             par_scal_t[PAR_QUOTA] = tla.Int32(topk) - lo_gt
     tla.pipe_barrier(tla.pipes.ALL)
 
-    _chunk_compact(
-        merge_t, selected_t, cnt_gt_t, cnt_eq_t, par_scal_t, merge_len
-    )
+    _chunk_compact(merge_t, selected_t, cnt_gt_t, cnt_eq_t, par_scal_t, merge_len)
 
 
 @tla.jit
@@ -423,7 +414,6 @@ def _chunk_compact(merge_t, selected_t, cnt_gt_t, cnt_eq_t, par_scal_t, merge_le
     tla.pipe_barrier(tla.pipes.ALL)
 
 
-
 @tla.jit
 def _hw_select_legacy(
     merge_t,
@@ -458,12 +448,8 @@ def _hw_select_legacy(
         hw_hist_hi = tla.full(0, tla.Int16)
         hw_pairs = (merge_len + tla.Int32(255)) // tla.Int32(256)
         for hw_pair in tla.range(0, hw_pairs, 1):
-            hw_k0 = tla.tile_view(
-                merge_t, tla.make_shape(CHUNK), tla.make_coord(hw_pair * 2)
-            ).load()
-            hw_k1 = tla.tile_view(
-                merge_t, tla.make_shape(CHUNK), tla.make_coord(hw_pair * 2 + 1)
-            ).load()
+            hw_k0 = tla.tile_view(merge_t, tla.make_shape(CHUNK), tla.make_coord(hw_pair * 2)).load()
+            hw_k1 = tla.tile_view(merge_t, tla.make_shape(CHUNK), tla.make_coord(hw_pair * 2 + 1)).load()
             hw_hb0 = tla.pack(
                 tla.shift_right(hw_k0.bitcast(tla.Int16), 8),
                 part=tla.RegPart.LOW,
@@ -477,18 +463,10 @@ def _hw_select_legacy(
             if hw_width > tla.Int32(256):
                 hw_width = tla.Int32(256)
             hw_valid, _ = tla.update_mask(hw_width, dtype=tla.UInt8)
-            hw_hist_lo = tla.histograms(
-                hw_high, hw_hist_lo, hw_acc_lo, mask=hw_valid
-            )
-            hw_hist_hi = tla.histograms(
-                hw_high, hw_hist_hi, hw_acc_hi, mask=hw_valid
-            )
-        tla.tile_view(cdf16_t, tla.make_shape(CHUNK), tla.make_coord(0)).store(
-            hw_hist_lo
-        )
-        tla.tile_view(cdf16_t, tla.make_shape(CHUNK), tla.make_coord(1)).store(
-            hw_hist_hi
-        )
+            hw_hist_lo = tla.histograms(hw_high, hw_hist_lo, hw_acc_lo, mask=hw_valid)
+            hw_hist_hi = tla.histograms(hw_high, hw_hist_hi, hw_acc_hi, mask=hw_valid)
+        tla.tile_view(cdf16_t, tla.make_shape(CHUNK), tla.make_coord(0)).store(hw_hist_lo)
+        tla.tile_view(cdf16_t, tla.make_shape(CHUNK), tla.make_coord(1)).store(hw_hist_hi)
     tla.pipe_barrier(tla.pipes.ALL)
 
     # Unchanged high-byte rank/target/prev/htotal arithmetic.
@@ -530,12 +508,8 @@ def _hw_select_legacy(
         hw_hist_hi2 = tla.full(0, tla.Int16)
         hw_pairs2 = (merge_len + tla.Int32(255)) // tla.Int32(256)
         for hw_pair2 in tla.range(0, hw_pairs2, 1):
-            hw_k0b = tla.tile_view(
-                merge_t, tla.make_shape(CHUNK), tla.make_coord(hw_pair2 * 2)
-            ).load()
-            hw_k1b = tla.tile_view(
-                merge_t, tla.make_shape(CHUNK), tla.make_coord(hw_pair2 * 2 + 1)
-            ).load()
+            hw_k0b = tla.tile_view(merge_t, tla.make_shape(CHUNK), tla.make_coord(hw_pair2 * 2)).load()
+            hw_k1b = tla.tile_view(merge_t, tla.make_shape(CHUNK), tla.make_coord(hw_pair2 * 2 + 1)).load()
             hw_hb0b = tla.pack(
                 tla.shift_right(hw_k0b.bitcast(tla.Int16), 8),
                 part=tla.RegPart.LOW,
@@ -554,18 +528,10 @@ def _hw_select_legacy(
                 hw_width2 = tla.Int32(256)
             hw_valid2, _ = tla.update_mask(hw_width2, dtype=tla.UInt8)
             hw_sel = tla.bitwise_and(hw_match, hw_valid2)
-            hw_hist_lo2 = tla.histograms(
-                hw_low, hw_hist_lo2, hw_acc_lo2, mask=hw_sel
-            )
-            hw_hist_hi2 = tla.histograms(
-                hw_low, hw_hist_hi2, hw_acc_hi2, mask=hw_sel
-            )
-        tla.tile_view(cdf16_t, tla.make_shape(CHUNK), tla.make_coord(0)).store(
-            hw_hist_lo2
-        )
-        tla.tile_view(cdf16_t, tla.make_shape(CHUNK), tla.make_coord(1)).store(
-            hw_hist_hi2
-        )
+            hw_hist_lo2 = tla.histograms(hw_low, hw_hist_lo2, hw_acc_lo2, mask=hw_sel)
+            hw_hist_hi2 = tla.histograms(hw_low, hw_hist_hi2, hw_acc_hi2, mask=hw_sel)
+        tla.tile_view(cdf16_t, tla.make_shape(CHUNK), tla.make_coord(0)).store(hw_hist_lo2)
+        tla.tile_view(cdf16_t, tla.make_shape(CHUNK), tla.make_coord(1)).store(hw_hist_hi2)
     tla.pipe_barrier(tla.pipes.ALL)
 
     # Unchanged conditional low-byte arithmetic (CDF is already cumulative).
@@ -591,10 +557,7 @@ def _hw_select_legacy(
             par_scal_t[PAR_QUOTA] = tla.Int32(topk) - hw_gt
     tla.pipe_barrier(tla.pipes.ALL)
 
-    _chunk_compact(
-        merge_t, selected_t, cnt_gt_t, cnt_eq_t, par_scal_t, merge_len
-    )
-
+    _chunk_compact(merge_t, selected_t, cnt_gt_t, cnt_eq_t, par_scal_t, merge_len)
 
 
 @tla.jit
@@ -635,12 +598,8 @@ def _hw_radix_select(
         for blk in tla.range(0, full_blocks, 1):
             # group 0
             hp_pair = blk * tla.Int32(4)
-            hp_k0 = tla.tile_view(
-                merge_t, tla.make_shape(CHUNK), tla.make_coord(hp_pair * 2)
-            ).load()
-            hp_k1 = tla.tile_view(
-                merge_t, tla.make_shape(CHUNK), tla.make_coord(hp_pair * 2 + 1)
-            ).load()
+            hp_k0 = tla.tile_view(merge_t, tla.make_shape(CHUNK), tla.make_coord(hp_pair * 2)).load()
+            hp_k1 = tla.tile_view(merge_t, tla.make_shape(CHUNK), tla.make_coord(hp_pair * 2 + 1)).load()
             hp_hb0 = tla.pack(
                 tla.shift_right(hp_k0.bitcast(tla.Int16), 8),
                 part=tla.RegPart.LOW,
@@ -654,12 +613,8 @@ def _hw_radix_select(
             hist_hi = tla.histograms(hp_high, hist_hi, acc_hi)
             # group 1
             hp_pair = hp_pair + tla.Int32(1)
-            hp_k0 = tla.tile_view(
-                merge_t, tla.make_shape(CHUNK), tla.make_coord(hp_pair * 2)
-            ).load()
-            hp_k1 = tla.tile_view(
-                merge_t, tla.make_shape(CHUNK), tla.make_coord(hp_pair * 2 + 1)
-            ).load()
+            hp_k0 = tla.tile_view(merge_t, tla.make_shape(CHUNK), tla.make_coord(hp_pair * 2)).load()
+            hp_k1 = tla.tile_view(merge_t, tla.make_shape(CHUNK), tla.make_coord(hp_pair * 2 + 1)).load()
             hp_hb0 = tla.pack(
                 tla.shift_right(hp_k0.bitcast(tla.Int16), 8),
                 part=tla.RegPart.LOW,
@@ -673,12 +628,8 @@ def _hw_radix_select(
             hist_hi = tla.histograms(hp_high, hist_hi, acc_hi)
             # group 2
             hp_pair = hp_pair + tla.Int32(1)
-            hp_k0 = tla.tile_view(
-                merge_t, tla.make_shape(CHUNK), tla.make_coord(hp_pair * 2)
-            ).load()
-            hp_k1 = tla.tile_view(
-                merge_t, tla.make_shape(CHUNK), tla.make_coord(hp_pair * 2 + 1)
-            ).load()
+            hp_k0 = tla.tile_view(merge_t, tla.make_shape(CHUNK), tla.make_coord(hp_pair * 2)).load()
+            hp_k1 = tla.tile_view(merge_t, tla.make_shape(CHUNK), tla.make_coord(hp_pair * 2 + 1)).load()
             hp_hb0 = tla.pack(
                 tla.shift_right(hp_k0.bitcast(tla.Int16), 8),
                 part=tla.RegPart.LOW,
@@ -692,12 +643,8 @@ def _hw_radix_select(
             hist_hi = tla.histograms(hp_high, hist_hi, acc_hi)
             # group 3
             hp_pair = hp_pair + tla.Int32(1)
-            hp_k0 = tla.tile_view(
-                merge_t, tla.make_shape(CHUNK), tla.make_coord(hp_pair * 2)
-            ).load()
-            hp_k1 = tla.tile_view(
-                merge_t, tla.make_shape(CHUNK), tla.make_coord(hp_pair * 2 + 1)
-            ).load()
+            hp_k0 = tla.tile_view(merge_t, tla.make_shape(CHUNK), tla.make_coord(hp_pair * 2)).load()
+            hp_k1 = tla.tile_view(merge_t, tla.make_shape(CHUNK), tla.make_coord(hp_pair * 2 + 1)).load()
             hp_hb0 = tla.pack(
                 tla.shift_right(hp_k0.bitcast(tla.Int16), 8),
                 part=tla.RegPart.LOW,
@@ -712,12 +659,8 @@ def _hw_radix_select(
         tail_start = full_blocks * tla.Int32(4)
         tail_end = (merge_len + tla.Int32(255)) // tla.Int32(256)
         for ht_pair in tla.range(tail_start, tail_end, 1):
-            ht_k0 = tla.tile_view(
-                merge_t, tla.make_shape(CHUNK), tla.make_coord(ht_pair * 2)
-            ).load()
-            ht_k1 = tla.tile_view(
-                merge_t, tla.make_shape(CHUNK), tla.make_coord(ht_pair * 2 + 1)
-            ).load()
+            ht_k0 = tla.tile_view(merge_t, tla.make_shape(CHUNK), tla.make_coord(ht_pair * 2)).load()
+            ht_k1 = tla.tile_view(merge_t, tla.make_shape(CHUNK), tla.make_coord(ht_pair * 2 + 1)).load()
             ht_hb0 = tla.pack(
                 tla.shift_right(ht_k0.bitcast(tla.Int16), 8),
                 part=tla.RegPart.LOW,
@@ -733,21 +676,13 @@ def _hw_radix_select(
             ht_valid, _ = tla.update_mask(ht_width, tla.UInt8)
             hist_lo = tla.histograms(ht_high, hist_lo, acc_lo, mask=ht_valid)
             hist_hi = tla.histograms(ht_high, hist_hi, acc_hi, mask=ht_valid)
-        tla.tile_view(cdf16_t, tla.make_shape(128), tla.make_coord(0)).store(
-            hist_lo
-        )
-        tla.tile_view(cdf16_t, tla.make_shape(128), tla.make_coord(1)).store(
-            hist_hi
-        )
+        tla.tile_view(cdf16_t, tla.make_shape(128), tla.make_coord(0)).store(hist_lo)
+        tla.tile_view(cdf16_t, tla.make_shape(128), tla.make_coord(1)).store(hist_hi)
     tla.pipe_barrier(tla.pipes.ALL)
 
     with tla.vec.func(mode="simd"):
-        cdf_lo = tla.tile_view(
-            cdf16_t, tla.make_shape(128), tla.make_coord(0)
-        ).load()
-        cdf_hi = tla.tile_view(
-            cdf16_t, tla.make_shape(128), tla.make_coord(1)
-        ).load()
+        cdf_lo = tla.tile_view(cdf16_t, tla.make_shape(128), tla.make_coord(0)).load()
+        cdf_hi = tla.tile_view(cdf16_t, tla.make_shape(128), tla.make_coord(1)).load()
         lane = tla.arange(0, order="increase", dtype=tla.Int16)
         mask_i16, _ = tla.update_mask(128, tla.Int16)
         all_ones = tla.full(32767, tla.Int16)
@@ -759,42 +694,30 @@ def _hw_radix_select(
         total_frag = cdf_hi.reduce(tla.ReductionOp.MAX, mask=mask_i16)
         total_v = tla.full(total_frag, tla.Int16)
         rank_v = tla.add(
-            tla.sub(
-                total_v, tla.full(tla.Int16(topk), tla.Int16), mask=mask_i16
-            ),
+            tla.sub(total_v, tla.full(tla.Int16(topk), tla.Int16), mask=mask_i16),
             tla.full(1, tla.Int16),
             mask=mask_i16,
         )
-        cand_lo = tla.where(
-            tla.cmp(cdf_lo, rank_v, "ge"), lane, all_ones
-        )
+        cand_lo = tla.where(tla.cmp(cdf_lo, rank_v, "ge"), lane, all_ones)
         cand_hi = tla.where(
             tla.cmp(cdf_hi, rank_v, "ge"),
             tla.add(lane, tla.full(128, tla.Int16), mask=mask_i16),
             all_ones,
         )
-        target_frag = tla.min(cand_lo, cand_hi, mask=mask_i16).reduce(
-            tla.ReductionOp.MIN, mask=mask_i16
-        )
+        target_frag = tla.min(cand_lo, cand_hi, mask=mask_i16).reduce(tla.ReductionOp.MIN, mask=mask_i16)
         target_v = tla.full(target_frag, tla.Int16)
         one_i16 = tla.full(1, tla.Int16)
         c128 = tla.full(128, tla.Int16)
         tm1 = tla.sub(target_v, one_i16, mask=mask_i16)
-        prev_lo = tla.where(
-            tla.cmp(lane, tm1, "eq"), cdf_lo, zero_i16
-        ).reduce(tla.ReductionOp.ADD, mask=mask_i16)
+        prev_lo = tla.where(tla.cmp(lane, tm1, "eq"), cdf_lo, zero_i16).reduce(tla.ReductionOp.ADD, mask=mask_i16)
         prev_hi = tla.where(
             tla.cmp(lane, tla.sub(tm1, c128, mask=mask_i16), "eq"),
             cdf_hi,
             zero_i16,
         ).reduce(tla.ReductionOp.ADD, mask=mask_i16)
         prev = tla.add(prev_lo, prev_hi)
-        lorank_v = tla.sub(
-            rank_v, tla.full(prev, tla.Int16), mask=mask_i16
-        )
-        target_i8_vec = tla.bitwise_or(
-            target_v, tla.shift_left(target_v, 8)
-        ).bitcast(tla.UInt8)
+        lorank_v = tla.sub(rank_v, tla.full(prev, tla.Int16), mask=mask_i16)
+        target_i8_vec = tla.bitwise_or(target_v, tla.shift_left(target_v, 8)).bitcast(tla.UInt8)
         half_u8b = tla.create_mask(pattern=tla.mask.H, dtype=tla.UInt8)
         acc_lo2 = tla.params.HistogramsParams(
             mode=tla.params.HistogramsBinType.BIN0,
@@ -810,12 +733,8 @@ def _hw_radix_select(
         for blk in tla.range(0, full_blocks2, 1):
             lp_pair = blk * tla.Int32(4)
             # group 0
-            lp_k0 = tla.tile_view(
-                merge_t, tla.make_shape(CHUNK), tla.make_coord(lp_pair * 2)
-            ).load()
-            lp_k1 = tla.tile_view(
-                merge_t, tla.make_shape(CHUNK), tla.make_coord(lp_pair * 2 + 1)
-            ).load()
+            lp_k0 = tla.tile_view(merge_t, tla.make_shape(CHUNK), tla.make_coord(lp_pair * 2)).load()
+            lp_k1 = tla.tile_view(merge_t, tla.make_shape(CHUNK), tla.make_coord(lp_pair * 2 + 1)).load()
             lp_hb0 = tla.pack(
                 tla.shift_right(lp_k0.bitcast(tla.Int16), 8),
                 part=tla.RegPart.LOW,
@@ -833,12 +752,8 @@ def _hw_radix_select(
             low_hist_hi = tla.histograms(lp_low, low_hist_hi, acc_hi2, mask=lp_sel)
             # group 1
             lp_pair = lp_pair + tla.Int32(1)
-            lp_k0 = tla.tile_view(
-                merge_t, tla.make_shape(CHUNK), tla.make_coord(lp_pair * 2)
-            ).load()
-            lp_k1 = tla.tile_view(
-                merge_t, tla.make_shape(CHUNK), tla.make_coord(lp_pair * 2 + 1)
-            ).load()
+            lp_k0 = tla.tile_view(merge_t, tla.make_shape(CHUNK), tla.make_coord(lp_pair * 2)).load()
+            lp_k1 = tla.tile_view(merge_t, tla.make_shape(CHUNK), tla.make_coord(lp_pair * 2 + 1)).load()
             lp_hb0 = tla.pack(
                 tla.shift_right(lp_k0.bitcast(tla.Int16), 8),
                 part=tla.RegPart.LOW,
@@ -856,12 +771,8 @@ def _hw_radix_select(
             low_hist_hi = tla.histograms(lp_low, low_hist_hi, acc_hi2, mask=lp_sel)
             # group 2
             lp_pair = lp_pair + tla.Int32(1)
-            lp_k0 = tla.tile_view(
-                merge_t, tla.make_shape(CHUNK), tla.make_coord(lp_pair * 2)
-            ).load()
-            lp_k1 = tla.tile_view(
-                merge_t, tla.make_shape(CHUNK), tla.make_coord(lp_pair * 2 + 1)
-            ).load()
+            lp_k0 = tla.tile_view(merge_t, tla.make_shape(CHUNK), tla.make_coord(lp_pair * 2)).load()
+            lp_k1 = tla.tile_view(merge_t, tla.make_shape(CHUNK), tla.make_coord(lp_pair * 2 + 1)).load()
             lp_hb0 = tla.pack(
                 tla.shift_right(lp_k0.bitcast(tla.Int16), 8),
                 part=tla.RegPart.LOW,
@@ -879,12 +790,8 @@ def _hw_radix_select(
             low_hist_hi = tla.histograms(lp_low, low_hist_hi, acc_hi2, mask=lp_sel)
             # group 3
             lp_pair = lp_pair + tla.Int32(1)
-            lp_k0 = tla.tile_view(
-                merge_t, tla.make_shape(CHUNK), tla.make_coord(lp_pair * 2)
-            ).load()
-            lp_k1 = tla.tile_view(
-                merge_t, tla.make_shape(CHUNK), tla.make_coord(lp_pair * 2 + 1)
-            ).load()
+            lp_k0 = tla.tile_view(merge_t, tla.make_shape(CHUNK), tla.make_coord(lp_pair * 2)).load()
+            lp_k1 = tla.tile_view(merge_t, tla.make_shape(CHUNK), tla.make_coord(lp_pair * 2 + 1)).load()
             lp_hb0 = tla.pack(
                 tla.shift_right(lp_k0.bitcast(tla.Int16), 8),
                 part=tla.RegPart.LOW,
@@ -903,12 +810,8 @@ def _hw_radix_select(
         tail_start2 = full_blocks2 * tla.Int32(4)
         tail_end2 = (merge_len + tla.Int32(255)) // tla.Int32(256)
         for lt_pair in tla.range(tail_start2, tail_end2, 1):
-            lt_k0 = tla.tile_view(
-                merge_t, tla.make_shape(CHUNK), tla.make_coord(lt_pair * 2)
-            ).load()
-            lt_k1 = tla.tile_view(
-                merge_t, tla.make_shape(CHUNK), tla.make_coord(lt_pair * 2 + 1)
-            ).load()
+            lt_k0 = tla.tile_view(merge_t, tla.make_shape(CHUNK), tla.make_coord(lt_pair * 2)).load()
+            lt_k1 = tla.tile_view(merge_t, tla.make_shape(CHUNK), tla.make_coord(lt_pair * 2 + 1)).load()
             lt_hb0 = tla.pack(
                 tla.shift_right(lt_k0.bitcast(tla.Int16), 8),
                 part=tla.RegPart.LOW,
@@ -925,26 +828,16 @@ def _hw_radix_select(
             if lt_width > tla.Int32(256):
                 lt_width = tla.Int32(256)
             lt_valid, _ = tla.update_mask(lt_width, tla.UInt8)
-            lt_sel = tla.bitwise_and(
-                tla.cmp(lt_high, target_i8_vec, "eq"), lt_valid
-            )
+            lt_sel = tla.bitwise_and(tla.cmp(lt_high, target_i8_vec, "eq"), lt_valid)
             low_hist_lo = tla.histograms(lt_low, low_hist_lo, acc_lo2, mask=lt_sel)
             low_hist_hi = tla.histograms(lt_low, low_hist_hi, acc_hi2, mask=lt_sel)
-        tla.tile_view(cdf16_t, tla.make_shape(128), tla.make_coord(2)).store(
-            low_hist_lo
-        )
-        tla.tile_view(cdf16_t, tla.make_shape(128), tla.make_coord(3)).store(
-            low_hist_hi
-        )
+        tla.tile_view(cdf16_t, tla.make_shape(128), tla.make_coord(2)).store(low_hist_lo)
+        tla.tile_view(cdf16_t, tla.make_shape(128), tla.make_coord(3)).store(low_hist_hi)
     tla.pipe_barrier(tla.pipes.ALL)
 
     with tla.vec.func(mode="simd"):
-        cdf_lo = tla.tile_view(
-            cdf16_t, tla.make_shape(128), tla.make_coord(0)
-        ).load()
-        cdf_hi = tla.tile_view(
-            cdf16_t, tla.make_shape(128), tla.make_coord(1)
-        ).load()
+        cdf_lo = tla.tile_view(cdf16_t, tla.make_shape(128), tla.make_coord(0)).load()
+        cdf_hi = tla.tile_view(cdf16_t, tla.make_shape(128), tla.make_coord(1)).load()
         lane = tla.arange(0, order="increase", dtype=tla.Int16)
         mask_i16, _ = tla.update_mask(128, tla.Int16)
         all_ones = tla.full(32767, tla.Int16)
@@ -956,84 +849,62 @@ def _hw_radix_select(
         total_frag = cdf_hi.reduce(tla.ReductionOp.MAX, mask=mask_i16)
         total_v = tla.full(total_frag, tla.Int16)
         rank_v = tla.add(
-            tla.sub(
-                total_v, tla.full(tla.Int16(topk), tla.Int16), mask=mask_i16
-            ),
+            tla.sub(total_v, tla.full(tla.Int16(topk), tla.Int16), mask=mask_i16),
             tla.full(1, tla.Int16),
             mask=mask_i16,
         )
-        cand_lo = tla.where(
-            tla.cmp(cdf_lo, rank_v, "ge"), lane, all_ones
-        )
+        cand_lo = tla.where(tla.cmp(cdf_lo, rank_v, "ge"), lane, all_ones)
         cand_hi = tla.where(
             tla.cmp(cdf_hi, rank_v, "ge"),
             tla.add(lane, tla.full(128, tla.Int16), mask=mask_i16),
             all_ones,
         )
-        target_frag = tla.min(cand_lo, cand_hi, mask=mask_i16).reduce(
-            tla.ReductionOp.MIN, mask=mask_i16
-        )
+        target_frag = tla.min(cand_lo, cand_hi, mask=mask_i16).reduce(tla.ReductionOp.MIN, mask=mask_i16)
         target_v = tla.full(target_frag, tla.Int16)
         one_i16 = tla.full(1, tla.Int16)
         c128 = tla.full(128, tla.Int16)
         tm1 = tla.sub(target_v, one_i16, mask=mask_i16)
-        prev_lo = tla.where(
-            tla.cmp(lane, tm1, "eq"), cdf_lo, zero_i16
-        ).reduce(tla.ReductionOp.ADD, mask=mask_i16)
+        prev_lo = tla.where(tla.cmp(lane, tm1, "eq"), cdf_lo, zero_i16).reduce(tla.ReductionOp.ADD, mask=mask_i16)
         prev_hi = tla.where(
             tla.cmp(lane, tla.sub(tm1, c128, mask=mask_i16), "eq"),
             cdf_hi,
             zero_i16,
         ).reduce(tla.ReductionOp.ADD, mask=mask_i16)
         prev = tla.add(prev_lo, prev_hi)
-        lorank_v = tla.sub(
-            rank_v, tla.full(prev, tla.Int16), mask=mask_i16
-        )
-        cdf_l0 = tla.tile_view(
-            cdf16_t, tla.make_shape(128), tla.make_coord(2)
-        ).load()
-        cdf_l1 = tla.tile_view(
-            cdf16_t, tla.make_shape(128), tla.make_coord(3)
-        ).load()
+        lorank_v = tla.sub(rank_v, tla.full(prev, tla.Int16), mask=mask_i16)
+        cdf_l0 = tla.tile_view(cdf16_t, tla.make_shape(128), tla.make_coord(2)).load()
+        cdf_l1 = tla.tile_view(cdf16_t, tla.make_shape(128), tla.make_coord(3)).load()
         lane2 = tla.arange(0, order="increase", dtype=tla.Int16)
         mask_i16b, _ = tla.update_mask(128, tla.Int16)
         all_ones2 = tla.full(32767, tla.Int16)
         zero_i16b = tla.full(0, tla.Int16)
-        cand_l0 = tla.where(
-            tla.cmp(cdf_l0, lorank_v, "ge"), lane2, all_ones2
-        )
+        cand_l0 = tla.where(tla.cmp(cdf_l0, lorank_v, "ge"), lane2, all_ones2)
         cand_l1 = tla.where(
             tla.cmp(cdf_l1, lorank_v, "ge"),
             tla.add(lane2, tla.full(128, tla.Int16), mask=mask_i16b),
             all_ones2,
         )
-        low_target_frag = tla.min(cand_l0, cand_l1, mask=mask_i16b).reduce(
-            tla.ReductionOp.MIN, mask=mask_i16b
-        )
+        low_target_frag = tla.min(cand_l0, cand_l1, mask=mask_i16b).reduce(tla.ReductionOp.MIN, mask=mask_i16b)
         low_target_v = tla.full(low_target_frag, tla.Int16)
         c128b = tla.full(128, tla.Int16)
-        locdf0 = tla.where(
-            tla.cmp(lane2, low_target_v, "eq"), cdf_l0, zero_i16b
-        ).reduce(tla.ReductionOp.ADD, mask=mask_i16b)
+        locdf0 = tla.where(tla.cmp(lane2, low_target_v, "eq"), cdf_l0, zero_i16b).reduce(
+            tla.ReductionOp.ADD, mask=mask_i16b
+        )
         locdf1 = tla.where(
             tla.cmp(lane2, tla.sub(low_target_v, c128b, mask=mask_i16b), "eq"),
             cdf_l1,
             zero_i16b,
         ).reduce(tla.ReductionOp.ADD, mask=mask_i16b)
-        locdf = tla.add(locdf0, locdf1)
+        _locdf = tla.add(locdf0, locdf1)
         kth_vec = tla.bitwise_or(
             tla.shift_left(target_v, 8),
             tla.full(low_target_frag, tla.Int16),
         ).bitcast(tla.UInt16)
-        selected_store = tla.tile_view(
-            selected_t, tla.make_shape(128), tla.make_coord(0)
-        )
+        selected_store = tla.tile_view(selected_t, tla.make_shape(128), tla.make_coord(0))
         tla.arch.clear_ar()
         chunk_count = (merge_len + tla.Int32(127)) // tla.Int32(128)
         for gt_chunk in tla.range(0, chunk_count, 1):
-            gt_keys = tla.tile_view(
-                merge_t, tla.make_shape(CHUNK), tla.make_coord(gt_chunk)
-            ).load()
+            gt_keys = tla.tile_view(merge_t, tla.make_shape(CHUNK), tla.make_coord(gt_chunk)).load()
             gt_pos = tla.arange(
                 gt_chunk * tla.Int32(128),
                 order="increase",
@@ -1045,20 +916,14 @@ def _hw_radix_select(
             if gt_width > tla.Int32(128):
                 gt_width = tla.Int32(128)
             gt_valid, _ = tla.update_mask(gt_width, tla.Int16)
-            gt_mask = tla.bitwise_and(
-                tla.cmp(gt_keys, kth_vec, "gt"), gt_valid
-            )
+            gt_mask = tla.bitwise_and(tla.cmp(gt_keys, kth_vec, "gt"), gt_valid)
             gt_packed = tla.squeeze(gt_pos, gt_mask, record_nbytes=True)
             selected_store.store(
                 gt_packed,
-                tla.params.UnalignStoreParams(
-                    post_mode=tla.params.PostMode.POST_MODE_UPDATE_NBYTES
-                ),
+                tla.params.UnalignStoreParams(post_mode=tla.params.PostMode.POST_MODE_UPDATE_NBYTES),
             )
         for eq_chunk in tla.range(0, chunk_count, 1):
-            eq_keys = tla.tile_view(
-                merge_t, tla.make_shape(CHUNK), tla.make_coord(eq_chunk)
-            ).load()
+            eq_keys = tla.tile_view(merge_t, tla.make_shape(CHUNK), tla.make_coord(eq_chunk)).load()
             eq_pos = tla.arange(
                 eq_chunk * tla.Int32(128),
                 order="increase",
@@ -1068,21 +933,14 @@ def _hw_radix_select(
             if eq_width > tla.Int32(128):
                 eq_width = tla.Int32(128)
             eq_valid, _ = tla.update_mask(eq_width, tla.Int16)
-            eq_mask = tla.bitwise_and(
-                tla.cmp(eq_keys, kth_vec, "eq"), eq_valid
-            )
+            eq_mask = tla.bitwise_and(tla.cmp(eq_keys, kth_vec, "eq"), eq_valid)
             eq_packed = tla.squeeze(eq_pos, eq_mask, record_nbytes=True)
             selected_store.store(
                 eq_packed,
-                tla.params.UnalignStoreParams(
-                    post_mode=tla.params.PostMode.POST_MODE_UPDATE_NBYTES
-                ),
+                tla.params.UnalignStoreParams(post_mode=tla.params.PostMode.POST_MODE_UPDATE_NBYTES),
             )
-        tla.local_mem_bar(
-            tla.params.MemType.VEC_ALL, tla.params.MemType.VEC_ALL
-        )
+        tla.local_mem_bar(tla.params.MemType.VEC_ALL, tla.params.MemType.VEC_ALL)
     tla.pipe_barrier(tla.pipes.ALL)
-
 
 
 @tla.kernel
@@ -1116,15 +974,11 @@ def qli_v2_local_topk_seg(
     merge_alloc = (merge_cap + 255) // 256 * 256
 
     merge_ub = tla.allocate(merge_alloc, tla.UInt16, tla.AddressSpace.ub, 256)
-    history_key_ub = tla.allocate(
-        2 * topk_pad, tla.UInt16, tla.AddressSpace.ub, 256
-    )
+    history_key_ub = tla.allocate(2 * topk_pad, tla.UInt16, tla.AddressSpace.ub, 256)
     history_idx_ub = tla.allocate(2 * topk_pad, tla.Int64, tla.AddressSpace.ub, 256)
     selected_pos_ub = tla.allocate(merge_cap, tla.Int16, tla.AddressSpace.ub, 256)
 
-    merge_t = tla.make_tensor(
-        merge_ub, tla.make_layout(tla.make_shape(merge_alloc), tla.make_stride(1))
-    )
+    merge_t = tla.make_tensor(merge_ub, tla.make_layout(tla.make_shape(merge_alloc), tla.make_stride(1)))
     history_key_t = tla.make_tensor(
         history_key_ub,
         tla.make_layout(tla.make_shape(2 * topk_pad), tla.make_stride(1)),
@@ -1152,33 +1006,21 @@ def qli_v2_local_topk_seg(
     else:
         hist_ub = tla.allocate(N_BINS, tla.Int32, tla.AddressSpace.ub, 256)
         cdf_ub = tla.allocate(N_BINS + 32, tla.Int32, tla.AddressSpace.ub, 256)
-        hist_t = tla.make_tensor(
-            hist_ub, tla.make_layout(tla.make_shape(N_BINS), tla.make_stride(1))
-        )
+        hist_t = tla.make_tensor(hist_ub, tla.make_layout(tla.make_shape(N_BINS), tla.make_stride(1)))
         cdf_t = tla.make_tensor(
             cdf_ub,
             tla.make_layout(tla.make_shape(N_BINS + 32), tla.make_stride(1)),
         )
         if tla.const_expr(select_mode == SELECT_MODE_PAR):
-            par_hist_ub = tla.allocate(
-                PAR_H * N_BINS, tla.Int32, tla.AddressSpace.ub, 256
-            )
+            par_hist_ub = tla.allocate(PAR_H * N_BINS, tla.Int32, tla.AddressSpace.ub, 256)
             par_hist_t = tla.make_tensor(
                 par_hist_ub,
-                tla.make_layout(
-                    tla.make_shape(PAR_H * N_BINS), tla.make_stride(1)
-                ),
+                tla.make_layout(tla.make_shape(PAR_H * N_BINS), tla.make_stride(1)),
             )
     if tla.const_expr(select_mode != SELECT_MODE_SERIAL):
-        cnt_gt_ub = tla.allocate(
-            par_max_chunks, tla.Int32, tla.AddressSpace.ub, 256
-        )
-        cnt_eq_ub = tla.allocate(
-            par_max_chunks, tla.Int32, tla.AddressSpace.ub, 256
-        )
-        par_scal_ub = tla.allocate(
-            PAR_SCALARS, tla.Int32, tla.AddressSpace.ub, 256
-        )
+        cnt_gt_ub = tla.allocate(par_max_chunks, tla.Int32, tla.AddressSpace.ub, 256)
+        cnt_eq_ub = tla.allocate(par_max_chunks, tla.Int32, tla.AddressSpace.ub, 256)
+        par_scal_ub = tla.allocate(PAR_SCALARS, tla.Int32, tla.AddressSpace.ub, 256)
         cnt_gt_t = tla.make_tensor(
             cnt_gt_ub,
             tla.make_layout(tla.make_shape(par_max_chunks), tla.make_stride(1)),
@@ -1243,23 +1085,15 @@ def qli_v2_local_topk_seg(
                                 else:
                                     part_idx[prow, short_pad64] = tla.Int64(-1)
                                     part_bits[prow, short_pad64] = neg_inf_bits
-                            for short_pos in tla.range(
-                                short_tid, local_len, SIMT_THREADS
-                            ):
+                            for short_pos in tla.range(short_tid, local_len, SIMT_THREADS):
                                 short_pos64 = short_pos.to(tla.Int64)
                                 short_src = kbegin64 + short_pos64
                                 if slot < tla.Int32(0):
-                                    out_idx[grow, short_pos64] = (
-                                        short_src + row_offset
-                                    )
-                                    out_val[grow, short_pos64] = scores[
-                                        grow, short_src
-                                    ]
+                                    out_idx[grow, short_pos64] = short_src + row_offset
+                                    out_val[grow, short_pos64] = scores[grow, short_src]
                                 else:
                                     part_idx[prow, short_pos64] = short_src
-                                    part_bits[prow, short_pos64] = scores[
-                                        grow, short_src
-                                    ].bitcast(tla.UInt16)
+                                    part_bits[prow, short_pos64] = scores[grow, short_src].bitcast(tla.UInt16)
                         tla.pipe_barrier(tla.pipes.ALL)
                     else:
                         trunk_count = (local_len + trunk - 1) // trunk
@@ -1270,23 +1104,15 @@ def qli_v2_local_topk_seg(
                         # First trunk: encode scores to monotonic keys.
                         with tla.vec.func(mode="simt", thread_block_dim=SIMT_THREADS):
                             first_key_tid, _, _ = tla.arch.thread_idx()
-                            for first_pos in tla.range(
-                                first_key_tid, first_len, SIMT_THREADS
-                            ):
-                                first_raw = scores[
-                                    grow, kbegin64 + first_pos.to(tla.Int64)
-                                ].bitcast(tla.Int16)
-                                first_bits = (
-                                    tla.Int32(first_raw) & tla.Int32(65535)
-                                )
+                            for first_pos in tla.range(first_key_tid, first_len, SIMT_THREADS):
+                                first_raw = scores[grow, kbegin64 + first_pos.to(tla.Int64)].bitcast(tla.Int16)
+                                first_bits = tla.Int32(first_raw) & tla.Int32(65535)
                                 first_key = tla.Int32(0)
                                 if first_bits >= 32768:
                                     first_key = first_bits ^ tla.Int32(65535)
                                 else:
                                     first_key = first_bits ^ tla.Int32(32768)
-                                merge_t[first_pos] = tla.Int16(first_key).bitcast(
-                                    tla.UInt16
-                                )
+                                merge_t[first_pos] = tla.Int16(first_key).bitcast(tla.UInt16)
                         tla.pipe_barrier(tla.pipes.ALL)
 
                         if tla.const_expr(select_mode == SELECT_MODE_HW):
@@ -1322,22 +1148,16 @@ def qli_v2_local_topk_seg(
 
                         with tla.vec.func(mode="simt", thread_block_dim=SIMT_THREADS):
                             first_map_tid, _, _ = tla.arch.thread_idx()
-                            for first_map in tla.range(
-                                first_map_tid, topk, SIMT_THREADS
-                            ):
+                            for first_map in tla.range(first_map_tid, topk, SIMT_THREADS):
                                 first_mpos = selected_t[first_map].to(tla.Int32)
                                 history_key_t[first_map] = merge_t[first_mpos]
-                                history_idx_t[first_map] = (
-                                    kbegin64 + first_mpos.to(tla.Int64)
-                                )
+                                history_idx_t[first_map] = kbegin64 + first_mpos.to(tla.Int64)
                         tla.pipe_barrier(tla.pipes.ALL)
 
                         for trunk_idx in tla.range(1, trunk_count, 1):
                             parity = trunk_idx % 2
                             read_slot = 1 - parity
-                            trunk_base = (
-                                trunk_idx.to(tla.Int64) * tla.Int64(trunk)
-                            )
+                            trunk_base = trunk_idx.to(tla.Int64) * tla.Int64(trunk)
                             trunk_len = local_len - trunk_idx * trunk
                             if trunk_len > trunk:
                                 trunk_len = trunk
@@ -1345,44 +1165,22 @@ def qli_v2_local_topk_seg(
 
                             # Merge order is history first, then this
                             # contiguous trunk.
-                            with tla.vec.func(
-                                mode="simt", thread_block_dim=SIMT_THREADS
-                            ):
+                            with tla.vec.func(mode="simt", thread_block_dim=SIMT_THREADS):
                                 next_build_tid, _, _ = tla.arch.thread_idx()
-                                for next_pad in tla.range(
-                                    next_build_tid, topk_pad, SIMT_THREADS
-                                ):
-                                    merge_t[next_pad] = tla.Int16(0).bitcast(
-                                        tla.UInt16
-                                    )
-                                for next_hist in tla.range(
-                                    next_build_tid, topk, SIMT_THREADS
-                                ):
-                                    merge_t[next_hist] = history_key_t[
-                                        read_slot * topk_pad + next_hist
-                                    ]
-                                for next_pos in tla.range(
-                                    next_build_tid, trunk_len, SIMT_THREADS
-                                ):
-                                    next_src = (
-                                        kbegin64
-                                        + trunk_base
-                                        + next_pos.to(tla.Int64)
-                                    )
-                                    next_raw = scores[grow, next_src].bitcast(
-                                        tla.Int16
-                                    )
-                                    next_bits = (
-                                        tla.Int32(next_raw) & tla.Int32(65535)
-                                    )
+                                for next_pad in tla.range(next_build_tid, topk_pad, SIMT_THREADS):
+                                    merge_t[next_pad] = tla.Int16(0).bitcast(tla.UInt16)
+                                for next_hist in tla.range(next_build_tid, topk, SIMT_THREADS):
+                                    merge_t[next_hist] = history_key_t[read_slot * topk_pad + next_hist]
+                                for next_pos in tla.range(next_build_tid, trunk_len, SIMT_THREADS):
+                                    next_src = kbegin64 + trunk_base + next_pos.to(tla.Int64)
+                                    next_raw = scores[grow, next_src].bitcast(tla.Int16)
+                                    next_bits = tla.Int32(next_raw) & tla.Int32(65535)
                                     next_key0 = tla.Int32(0)
                                     if next_bits >= 32768:
                                         next_key0 = next_bits ^ tla.Int32(65535)
                                     else:
                                         next_key0 = next_bits ^ tla.Int32(32768)
-                                    merge_t[topk_pad + next_pos] = tla.Int16(
-                                        next_key0
-                                    ).bitcast(tla.UInt16)
+                                    merge_t[topk_pad + next_pos] = tla.Int16(next_key0).bitcast(tla.UInt16)
                             tla.pipe_barrier(tla.pipes.ALL)
 
                             if tla.const_expr(select_mode == SELECT_MODE_HW):
@@ -1416,32 +1214,18 @@ def qli_v2_local_topk_seg(
                                     topk,
                                 )
 
-                            with tla.vec.func(
-                                mode="simt", thread_block_dim=SIMT_THREADS
-                            ):
+                            with tla.vec.func(mode="simt", thread_block_dim=SIMT_THREADS):
                                 next_map_tid, _, _ = tla.arch.thread_idx()
-                                for next_map in tla.range(
-                                    next_map_tid, topk, SIMT_THREADS
-                                ):
+                                for next_map in tla.range(next_map_tid, topk, SIMT_THREADS):
                                     next_pos2 = selected_t[next_map].to(tla.Int32)
-                                    history_key_t[
-                                        parity * topk_pad + next_map
-                                    ] = merge_t[next_pos2]
+                                    history_key_t[parity * topk_pad + next_map] = merge_t[next_pos2]
                                     if next_pos2 < topk_pad:
-                                        history_idx_t[
-                                            parity * topk_pad + next_map
-                                        ] = history_idx_t[
+                                        history_idx_t[parity * topk_pad + next_map] = history_idx_t[
                                             read_slot * topk_pad + next_pos2
                                         ]
                                     else:
-                                        history_idx_t[
-                                            parity * topk_pad + next_map
-                                        ] = (
-                                            kbegin64
-                                            + trunk_base
-                                            + (next_pos2 - topk_pad).to(
-                                                tla.Int64
-                                            )
+                                        history_idx_t[parity * topk_pad + next_map] = (
+                                            kbegin64 + trunk_base + (next_pos2 - topk_pad).to(tla.Int64)
                                         )
                             tla.pipe_barrier(tla.pipes.ALL)
 
@@ -1450,29 +1234,19 @@ def qli_v2_local_topk_seg(
                             final_tid, _, _ = tla.arch.thread_idx()
                             for final_j in tla.range(final_tid, topk, SIMT_THREADS):
                                 final_j64 = final_j.to(tla.Int64)
-                                final_idx = history_idx_t[
-                                    final_slot * topk_pad + final_j
-                                ]
-                                final_key = tla.Int32(
-                                    history_key_t[final_slot * topk_pad + final_j]
-                                )
+                                final_idx = history_idx_t[final_slot * topk_pad + final_j]
+                                final_key = tla.Int32(history_key_t[final_slot * topk_pad + final_j])
                                 final_bits = tla.Int32(0)
                                 if final_key >= 32768:
                                     final_bits = final_key - 32768
                                 else:
                                     final_bits = 65535 - final_key
                                 if slot < tla.Int32(0):
-                                    out_idx[grow, final_j64] = (
-                                        final_idx + row_offset
-                                    )
-                                    out_val[grow, final_j64] = tla.Int16(
-                                        final_bits
-                                    ).bitcast(tla.BFloat16)
+                                    out_idx[grow, final_j64] = final_idx + row_offset
+                                    out_val[grow, final_j64] = tla.Int16(final_bits).bitcast(tla.BFloat16)
                                 else:
                                     part_idx[prow, final_j64] = final_idx
-                                    part_bits[prow, final_j64] = tla.Int16(
-                                        final_bits
-                                    ).bitcast(tla.UInt16)
+                                    part_bits[prow, final_j64] = tla.Int16(final_bits).bitcast(tla.UInt16)
                         tla.pipe_barrier(tla.pipes.ALL)
 
 
@@ -1502,15 +1276,11 @@ def _validate(
     ):
         raise ValueError(f"unknown select_mode={select_mode}")
     if select_mode == SELECT_MODE_PAR and topk > PARALLEL_SEL_MAX_TOPK:
-        raise ValueError(
-            "select_mode=PAR only supports topk <= "
-            f"{PARALLEL_SEL_MAX_TOPK}; use HW or SERIAL"
-        )
+        raise ValueError(f"select_mode=PAR only supports topk <= {PARALLEL_SEL_MAX_TOPK}; use HW or SERIAL")
     estimate = estimate_local_topk_seg_ub(topk, trunk, select_mode)
     if estimate > UB_LIMIT_BYTES:
         raise ValueError(
-            f"UB estimate {estimate} exceeds {UB_LIMIT_BYTES} for "
-            f"topk={topk}, trunk={trunk}, select_mode={select_mode}"
+            f"UB estimate {estimate} exceeds {UB_LIMIT_BYTES} for topk={topk}, trunk={trunk}, select_mode={select_mode}"
         )
     if _topk_pad(topk) + trunk > 32767:
         raise ValueError("merge positions exceed Int16; reduce trunk")

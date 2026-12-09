@@ -18,7 +18,7 @@ Neither body allocates UB, writes ``with tla.vector()``, or adds a grid barrier.
 
 Cross-AIV ownership uses the flattened AIV id::
 
-    aiv       = block_idx() * sub_block_num() + sub_block_idx()
+    aiv = block_idx() * sub_block_num() + sub_block_idx()
     aiv_total = block_num() * sub_block_num()
 
 so the two AIVs of a C1V2 core never process the same (segment, row) pair.  An
@@ -53,9 +53,8 @@ import catlass.tla as tla
 
 from vllm_ascend.ops.cutlass.compiler import compile_with_cache_lock
 
-from .topk_sizing import MAX_TOPK, UB_LIMIT_BYTES
 from .topk_select import _hw_radix_select
-
+from .topk_sizing import MAX_TOPK, UB_LIMIT_BYTES
 
 CHUNK = 128
 N_BINS = 256
@@ -91,9 +90,7 @@ def _coprime_row_stride(rows: int) -> int:
     return 1
 
 
-def topk_arena_offsets(
-    topk: int, trunk: int, key_prefetch: bool = False
-) -> dict[str, int]:
+def topk_arena_offsets(topk: int, trunk: int, key_prefetch: bool = False) -> dict[str, int]:
     """Byte offsets of every TopK UB view, packed from zero."""
     topk_pad = _topk_pad(topk)
     trunk_pad = _align(trunk, CHUNK)
@@ -128,14 +125,9 @@ def topk_arena_offsets(
     return offsets
 
 
-def topk_arena_bytes(
-    topk: int, trunk: int, key_prefetch: bool = False
-) -> int:
+def topk_arena_bytes(topk: int, trunk: int, key_prefetch: bool = False) -> int:
     total = topk_arena_offsets(topk, trunk, key_prefetch)["total"]
-    assert total <= UB_LIMIT_BYTES, (
-        f"topk arena {total} exceeds UB limit {UB_LIMIT_BYTES} "
-        f"(topk={topk}, trunk={trunk})"
-    )
+    assert total <= UB_LIMIT_BYTES, f"topk arena {total} exceeds UB limit {UB_LIMIT_BYTES} (topk={topk}, trunk={trunk})"
     return total
 
 
@@ -169,8 +161,7 @@ def ld_arena_offsets(topk: int, parts_per_round: int) -> dict[str, int]:
 def ld_arena_bytes(topk: int, parts_per_round: int) -> int:
     total = ld_arena_offsets(topk, parts_per_round)["total"]
     assert total <= UB_LIMIT_BYTES, (
-        f"ld arena {total} exceeds UB limit {UB_LIMIT_BYTES} "
-        f"(topk={topk}, parts_per_round={parts_per_round})"
+        f"ld arena {total} exceeds UB limit {UB_LIMIT_BYTES} (topk={topk}, parts_per_round={parts_per_round})"
     )
     return total
 
@@ -235,24 +226,16 @@ def qli_v2_topk_body(
     merge_ptr = tla.recast_ptr(arena + off["merge"], dtype=tla.UInt16)
     merge_prefetch_ptr = merge_ptr
     if tla.const_expr(key_prefetch):
-        merge_prefetch_ptr = tla.recast_ptr(
-            arena + off["merge_prefetch"], dtype=tla.UInt16
-        )
-    history_key_ptr = tla.recast_ptr(
-        arena + off["history_key"], dtype=tla.UInt16
-    )
-    history_idx_ptr = tla.recast_ptr(
-        arena + off["history_idx"], dtype=tla.Int32
-    )
+        merge_prefetch_ptr = tla.recast_ptr(arena + off["merge_prefetch"], dtype=tla.UInt16)
+    history_key_ptr = tla.recast_ptr(arena + off["history_key"], dtype=tla.UInt16)
+    history_idx_ptr = tla.recast_ptr(arena + off["history_idx"], dtype=tla.Int32)
     selected_ptr = tla.recast_ptr(arena + off["selected"], dtype=tla.Int16)
     cdf16_ptr = tla.recast_ptr(arena + off["cdf16"], dtype=tla.Int16)
     cnt_gt_ptr = tla.recast_ptr(arena + off["cnt_gt"], dtype=tla.Int32)
     cnt_eq_ptr = tla.recast_ptr(arena + off["cnt_eq"], dtype=tla.Int32)
     par_scal_ptr = tla.recast_ptr(arena + off["par_scal"], dtype=tla.Int32)
     stage_idx_ptr = tla.recast_ptr(arena + off["stage_idx"], dtype=tla.Int32)
-    stage_bits_ptr = tla.recast_ptr(
-        arena + off["stage_bits"], dtype=tla.UInt16
-    )
+    stage_bits_ptr = tla.recast_ptr(arena + off["stage_bits"], dtype=tla.UInt16)
 
     merge_t = tla.make_tensor(
         merge_ptr,
@@ -280,15 +263,15 @@ def qli_v2_topk_body(
         cdf16_ptr,
         tla.make_layout(tla.make_shape(2 * N_BINS), tla.make_stride(1)),
     )
-    cnt_gt_t = tla.make_tensor(
+    _cnt_gt_t = tla.make_tensor(
         cnt_gt_ptr,
         tla.make_layout(tla.make_shape(chunks), tla.make_stride(1)),
     )
-    cnt_eq_t = tla.make_tensor(
+    _cnt_eq_t = tla.make_tensor(
         cnt_eq_ptr,
         tla.make_layout(tla.make_shape(chunks), tla.make_stride(1)),
     )
-    par_scal_t = tla.make_tensor(
+    _par_scal_t = tla.make_tensor(
         par_scal_ptr,
         tla.make_layout(tla.make_shape(PAR_SCALARS), tla.make_stride(1)),
     )
@@ -301,7 +284,7 @@ def qli_v2_topk_body(
         tla.make_layout(tla.make_shape(STAGE), tla.make_stride(1)),
     )
 
-    bf16_neg_inf = tla.Float32(float("-inf")).to(tla.BFloat16)
+    _bf16_neg_inf = tla.Float32(float("-inf")).to(tla.BFloat16)
     neg_inf_bits = tla.UInt16(0xFF80)
     six = tla.Int64(ROWS_PER_GROUP)
     key_row_stride = tla.Int64(max_k)
@@ -333,9 +316,7 @@ def qli_v2_topk_body(
 
     for pair in tla.range(aiv, total_pairs, aiv_total):
         seg = pair // tla.Int32(ROWS_PER_GROUP) + seg_base
-        row = pair - (pair // tla.Int32(ROWS_PER_GROUP)) * tla.Int32(
-            ROWS_PER_GROUP
-        )
+        row = pair - (pair // tla.Int32(ROWS_PER_GROUP)) * tla.Int32(ROWS_PER_GROUP)
         seg64 = seg.to(tla.Int64)
         row64 = row.to(tla.Int64)
         if seg_valid[seg64] > tla.Int32(0):
@@ -364,9 +345,7 @@ def qli_v2_topk_body(
                 if local_len <= tla.Int32(topk):
                     # Short local range: DMA the keys, then stage all output.
                     if local_len > tla.Int32(0):
-                        short_dma = (
-                            (local_len + tla.Int32(15)) // tla.Int32(16)
-                        ) * tla.Int32(16)
+                        short_dma = ((local_len + tla.Int32(15)) // tla.Int32(16)) * tla.Int32(16)
                         tla.copy(
                             tla.make_tensor(
                                 merge_ptr,
@@ -387,34 +366,22 @@ def qli_v2_topk_body(
                     for stage in range(stage_count):
                         base = stage * STAGE
                         n_dma = min(STAGE, stride - base)
-                        with tla.vec.func(
-                            mode="simt", thread_block_dim=SIMT_THREADS
-                        ):
+                        with tla.vec.func(mode="simt", thread_block_dim=SIMT_THREADS):
                             stage_tid, _, _ = tla.arch.thread_idx()
-                            for stage_j in tla.range(
-                                stage_tid, n_dma, SIMT_THREADS
-                            ):
+                            for stage_j in tla.range(stage_tid, n_dma, SIMT_THREADS):
                                 stage_pos = base + stage_j
                                 if stage_pos < local_len:
-                                    stage_key = tla.Int32(
-                                        merge_t[stage_pos]
-                                    )
-                                    stage_idx = (
-                                        kbegin64 + tla.Int64(stage_pos)
-                                    )
+                                    stage_key = tla.Int32(merge_t[stage_pos])
+                                    stage_idx = kbegin64 + tla.Int64(stage_pos)
                                     if slot < tla.Int32(0):
                                         stage_idx = stage_idx + row_offset
-                                    stage_idx_t[stage_j] = stage_idx.to(
-                                        tla.Int32
-                                    )
+                                    stage_idx_t[stage_j] = stage_idx.to(tla.Int32)
                                     stage_bits = tla.Int32(0)
                                     if stage_key >= 32768:
                                         stage_bits = stage_key - 32768
                                     else:
                                         stage_bits = 65535 - stage_key
-                                    stage_bits_t[stage_j] = tla.Int16(
-                                        stage_bits
-                                    ).bitcast(tla.UInt16)
+                                    stage_bits_t[stage_j] = tla.Int16(stage_bits).bitcast(tla.UInt16)
                                 else:
                                     stage_idx_t[stage_j] = tla.Int32(-1)
                                     stage_bits_t[stage_j] = neg_inf_bits
@@ -422,9 +389,7 @@ def qli_v2_topk_body(
                         if slot < tla.Int32(0):
                             tla.copy(
                                 tla.make_tensor(
-                                    out_idx32.ptr
-                                    + grow * tla.Int64(stride)
-                                    + tla.Int64(base),
+                                    out_idx32.ptr + grow * tla.Int64(stride) + tla.Int64(base),
                                     tla.make_layout(
                                         tla.make_shape(n_dma),
                                         tla.make_stride(1),
@@ -440,9 +405,7 @@ def qli_v2_topk_body(
                             )
                             tla.copy(
                                 tla.make_tensor(
-                                    tla.recast_ptr(
-                                        out_val.ptr, dtype=tla.UInt16
-                                    )
+                                    tla.recast_ptr(out_val.ptr, dtype=tla.UInt16)
                                     + grow * tla.Int64(stride)
                                     + tla.Int64(base),
                                     tla.make_layout(
@@ -461,9 +424,7 @@ def qli_v2_topk_body(
                         else:
                             tla.copy(
                                 tla.make_tensor(
-                                    part_idx.ptr
-                                    + prow * tla.Int64(stride)
-                                    + tla.Int64(base),
+                                    part_idx.ptr + prow * tla.Int64(stride) + tla.Int64(base),
                                     tla.make_layout(
                                         tla.make_shape(n_dma),
                                         tla.make_stride(1),
@@ -479,9 +440,7 @@ def qli_v2_topk_body(
                             )
                             tla.copy(
                                 tla.make_tensor(
-                                    part_bits.ptr
-                                    + prow * tla.Int64(stride)
-                                    + tla.Int64(base),
+                                    part_bits.ptr + prow * tla.Int64(stride) + tla.Int64(base),
                                     tla.make_layout(
                                         tla.make_shape(n_dma),
                                         tla.make_stride(1),
@@ -502,16 +461,10 @@ def qli_v2_topk_body(
                     if first_len > trunk:
                         first_len = trunk
 
-                    merge_ready0 = tla.flag(
-                        "qli_topk_merge_ready0", tla.pipes.MTE2, tla.pipes.VECTOR
-                    )
-                    merge_ready1 = tla.flag(
-                        "qli_topk_merge_ready1", tla.pipes.MTE2, tla.pipes.VECTOR
-                    )
+                    merge_ready0 = tla.flag("qli_topk_merge_ready0", tla.pipes.MTE2, tla.pipes.VECTOR)
+                    merge_ready1 = tla.flag("qli_topk_merge_ready1", tla.pipes.MTE2, tla.pipes.VECTOR)
                     # First trunk keys come straight from GM into merge_t.
-                    first_dma = (
-                        (first_len + tla.Int32(15)) // tla.Int32(16)
-                    ) * tla.Int32(16)
+                    first_dma = ((first_len + tla.Int32(15)) // tla.Int32(16)) * tla.Int32(16)
                     tla.copy(
                         tla.make_tensor(
                             merge_ptr,
@@ -535,9 +488,7 @@ def qli_v2_topk_body(
                             second_len = local_len - trunk
                             if second_len > trunk:
                                 second_len = trunk
-                            second_dma = (
-                                (second_len + tla.Int32(15)) // tla.Int32(16)
-                            ) * tla.Int32(16)
+                            second_dma = ((second_len + tla.Int32(15)) // tla.Int32(16)) * tla.Int32(16)
                             tla.copy(
                                 tla.make_tensor(
                                     merge_prefetch_ptr + tla.Int64(topk_pad),
@@ -569,50 +520,34 @@ def qli_v2_topk_body(
                     if tla.const_expr(direct_single):
                         direct_row = (slot < tla.Int32(0)) & (local_len <= trunk)
                     if not direct_row:
-                        with tla.vec.func(
-                            mode="simt", thread_block_dim=SIMT_THREADS
-                        ):
+                        with tla.vec.func(mode="simt", thread_block_dim=SIMT_THREADS):
                             first_map_tid, _, _ = tla.arch.thread_idx()
-                            for first_map in tla.range(
-                                first_map_tid, topk, SIMT_THREADS
-                            ):
+                            for first_map in tla.range(first_map_tid, topk, SIMT_THREADS):
                                 first_mpos = selected_t[first_map].to(tla.Int32)
                                 history_key_t[first_map] = merge_t[first_mpos]
-                                history_idx_t[first_map] = (
-                                    kbegin64 + first_mpos.to(tla.Int64)
-                                ).to(tla.Int32)
+                                history_idx_t[first_map] = (kbegin64 + first_mpos.to(tla.Int64)).to(tla.Int32)
                         tla.pipe_barrier(tla.pipes.ALL)
 
                     if tla.const_expr(key_prefetch):
                         # The second slot receives the first carry prefix only
                         # after the initial selection has published history.
                         if trunk_count > tla.Int32(1):
-                            with tla.vec.func(
-                                mode="simt", thread_block_dim=SIMT_THREADS
-                            ):
+                            with tla.vec.func(mode="simt", thread_block_dim=SIMT_THREADS):
                                 first_prefix_tid, _, _ = tla.arch.thread_idx()
                                 for first_pad in tla.range(
                                     first_prefix_tid,
                                     topk_pad - topk,
                                     SIMT_THREADS,
                                 ):
-                                    merge_prefetch_t[topk + first_pad] = (
-                                        tla.Int16(0).bitcast(tla.UInt16)
-                                    )
-                                for first_carry in tla.range(
-                                    first_prefix_tid, topk, SIMT_THREADS
-                                ):
-                                    merge_prefetch_t[first_carry] = (
-                                        history_key_t[first_carry]
-                                    )
+                                    merge_prefetch_t[topk + first_pad] = tla.Int16(0).bitcast(tla.UInt16)
+                                for first_carry in tla.range(first_prefix_tid, topk, SIMT_THREADS):
+                                    merge_prefetch_t[first_carry] = history_key_t[first_carry]
                             tla.pipe_barrier(tla.pipes.ALL)
                             if trunk_count > tla.Int32(2):
                                 third_len = local_len - 2 * trunk
                                 if third_len > trunk:
                                     third_len = trunk
-                                third_dma = (
-                                    (third_len + tla.Int32(15)) // tla.Int32(16)
-                                ) * tla.Int32(16)
+                                third_dma = ((third_len + tla.Int32(15)) // tla.Int32(16)) * tla.Int32(16)
                                 tla.copy(
                                     tla.make_tensor(
                                         merge_ptr + tla.Int64(topk_pad),
@@ -639,23 +574,17 @@ def qli_v2_topk_body(
                         if trunk_len > trunk:
                             trunk_len = trunk
                         merge_len = topk_pad + trunk_len
-                        next_dma = (
-                            (trunk_len + tla.Int32(15)) // tla.Int32(16)
-                        ) * tla.Int32(16)
+                        next_dma = ((trunk_len + tla.Int32(15)) // tla.Int32(16)) * tla.Int32(16)
                         current_ptr = merge_ptr
                         current_merge = merge_t
                         if tla.const_expr(key_prefetch):
                             current_ptr = tla.recast_ptr(
-                                arena
-                                + off["merge"]
-                                + parity * (off["merge_prefetch"] - off["merge"]),
+                                arena + off["merge"] + parity * (off["merge_prefetch"] - off["merge"]),
                                 dtype=tla.UInt16,
                             )
                             current_merge = tla.make_tensor(
                                 current_ptr,
-                                tla.make_layout(
-                                    tla.make_shape(merge_alloc), tla.make_stride(1)
-                                ),
+                                tla.make_layout(tla.make_shape(merge_alloc), tla.make_stride(1)),
                             )
                             if parity == 0:
                                 tla.wait_flag(merge_ready0)
@@ -664,22 +593,12 @@ def qli_v2_topk_body(
                         else:
                             # Next trunk keys: history padding + carry keys in UB,
                             # the new key block DMA'd to topk_pad.
-                            with tla.vec.func(
-                                mode="simt", thread_block_dim=SIMT_THREADS
-                            ):
+                            with tla.vec.func(mode="simt", thread_block_dim=SIMT_THREADS):
                                 next_build_tid, _, _ = tla.arch.thread_idx()
-                                for next_pad in tla.range(
-                                    next_build_tid, topk_pad - topk, SIMT_THREADS
-                                ):
-                                    merge_t[topk + next_pad] = tla.Int16(
-                                        0
-                                    ).bitcast(tla.UInt16)
-                                for next_hist in tla.range(
-                                    next_build_tid, topk, SIMT_THREADS
-                                ):
-                                    merge_t[next_hist] = history_key_t[
-                                        read_slot * topk_pad + next_hist
-                                    ]
+                                for next_pad in tla.range(next_build_tid, topk_pad - topk, SIMT_THREADS):
+                                    merge_t[topk + next_pad] = tla.Int16(0).bitcast(tla.UInt16)
+                                for next_hist in tla.range(next_build_tid, topk, SIMT_THREADS):
+                                    merge_t[next_hist] = history_key_t[read_slot * topk_pad + next_hist]
                             tla.pipe_barrier(tla.pipes.ALL)
                             tla.copy(
                                 tla.make_tensor(
@@ -707,30 +626,18 @@ def qli_v2_topk_body(
                             topk,
                         )
 
-                        with tla.vec.func(
-                            mode="simt", thread_block_dim=SIMT_THREADS
-                        ):
+                        with tla.vec.func(mode="simt", thread_block_dim=SIMT_THREADS):
                             next_map_tid, _, _ = tla.arch.thread_idx()
-                            for next_map in tla.range(
-                                next_map_tid, topk, SIMT_THREADS
-                            ):
+                            for next_map in tla.range(next_map_tid, topk, SIMT_THREADS):
                                 next_pos2 = selected_t[next_map].to(tla.Int32)
-                                history_key_t[
-                                    parity * topk_pad + next_map
-                                ] = current_merge[next_pos2]
+                                history_key_t[parity * topk_pad + next_map] = current_merge[next_pos2]
                                 if next_pos2 < topk_pad:
-                                    history_idx_t[
-                                        parity * topk_pad + next_map
-                                    ] = history_idx_t[
+                                    history_idx_t[parity * topk_pad + next_map] = history_idx_t[
                                         read_slot * topk_pad + next_pos2
                                     ]
                                 else:
-                                    history_idx_t[
-                                        parity * topk_pad + next_map
-                                    ] = (
-                                        kbegin64
-                                        + trunk_base
-                                        + (next_pos2 - topk_pad).to(tla.Int64)
+                                    history_idx_t[parity * topk_pad + next_map] = (
+                                        kbegin64 + trunk_base + (next_pos2 - topk_pad).to(tla.Int64)
                                     ).to(tla.Int32)
                         tla.pipe_barrier(tla.pipes.ALL)
 
@@ -738,10 +645,7 @@ def qli_v2_topk_body(
                             if trunk_idx + 1 < trunk_count:
                                 next_parity = 1 - parity
                                 next_ptr = tla.recast_ptr(
-                                    arena
-                                    + off["merge"]
-                                    + next_parity
-                                    * (off["merge_prefetch"] - off["merge"]),
+                                    arena + off["merge"] + next_parity * (off["merge_prefetch"] - off["merge"]),
                                     dtype=tla.UInt16,
                                 )
                                 next_merge = tla.make_tensor(
@@ -751,30 +655,18 @@ def qli_v2_topk_body(
                                         tla.make_stride(1),
                                     ),
                                 )
-                                with tla.vec.func(
-                                    mode="simt", thread_block_dim=SIMT_THREADS
-                                ):
+                                with tla.vec.func(mode="simt", thread_block_dim=SIMT_THREADS):
                                     prefix_tid, _, _ = tla.arch.thread_idx()
-                                    for prefix_pad in tla.range(
-                                        prefix_tid, topk_pad - topk, SIMT_THREADS
-                                    ):
-                                        next_merge[topk + prefix_pad] = tla.Int16(
-                                            0
-                                        ).bitcast(tla.UInt16)
-                                    for prefix_hist in tla.range(
-                                        prefix_tid, topk, SIMT_THREADS
-                                    ):
-                                        next_merge[prefix_hist] = history_key_t[
-                                            parity * topk_pad + prefix_hist
-                                        ]
+                                    for prefix_pad in tla.range(prefix_tid, topk_pad - topk, SIMT_THREADS):
+                                        next_merge[topk + prefix_pad] = tla.Int16(0).bitcast(tla.UInt16)
+                                    for prefix_hist in tla.range(prefix_tid, topk, SIMT_THREADS):
+                                        next_merge[prefix_hist] = history_key_t[parity * topk_pad + prefix_hist]
                                 tla.pipe_barrier(tla.pipes.ALL)
                                 if trunk_idx + 2 < trunk_count:
                                     future_len = local_len - (trunk_idx + 2) * trunk
                                     if future_len > trunk:
                                         future_len = trunk
-                                    future_dma = (
-                                        (future_len + tla.Int32(15)) // tla.Int32(16)
-                                    ) * tla.Int32(16)
+                                    future_dma = ((future_len + tla.Int32(15)) // tla.Int32(16)) * tla.Int32(16)
                                     tla.copy(
                                         tla.make_tensor(
                                             current_ptr + tla.Int64(topk_pad),
@@ -784,10 +676,7 @@ def qli_v2_topk_body(
                                             ),
                                         ),
                                         tla.make_tensor(
-                                            keys.ptr
-                                            + key_base
-                                            + (trunk_idx + 2).to(tla.Int64)
-                                            * tla.Int64(trunk),
+                                            keys.ptr + key_base + (trunk_idx + 2).to(tla.Int64) * tla.Int64(trunk),
                                             tla.make_layout(
                                                 tla.make_shape(future_dma),
                                                 tla.make_stride(1),
@@ -803,47 +692,29 @@ def qli_v2_topk_body(
                     for stage in range(stage_count):
                         base = stage * STAGE
                         n_dma = min(STAGE, stride - base)
-                        with tla.vec.func(
-                            mode="simt", thread_block_dim=SIMT_THREADS
-                        ):
+                        with tla.vec.func(mode="simt", thread_block_dim=SIMT_THREADS):
                             stage_tid, _, _ = tla.arch.thread_idx()
-                            for stage_j in tla.range(
-                                stage_tid, n_dma, SIMT_THREADS
-                            ):
+                            for stage_j in tla.range(stage_tid, n_dma, SIMT_THREADS):
                                 stage_pos = base + stage_j
                                 if stage_pos < topk:
                                     stage_key = tla.Int32(0)
                                     stage_idx = tla.Int64(0)
                                     if direct_row:
-                                        selected_pos = selected_t[stage_pos].to(
-                                            tla.Int32
-                                        )
+                                        selected_pos = selected_t[stage_pos].to(tla.Int32)
                                         stage_key = merge_t[selected_pos].to(tla.Int32)
-                                        stage_idx = (
-                                            kbegin64 + selected_pos.to(tla.Int64)
-                                        ).to(tla.Int32).to(tla.Int64)
+                                        stage_idx = (kbegin64 + selected_pos.to(tla.Int64)).to(tla.Int32).to(tla.Int64)
                                     else:
-                                        stage_key = tla.Int32(
-                                            history_key_t[
-                                                final_slot * topk_pad + stage_pos
-                                            ]
-                                        )
-                                        stage_idx = history_idx_t[
-                                            final_slot * topk_pad + stage_pos
-                                        ].to(tla.Int64)
+                                        stage_key = tla.Int32(history_key_t[final_slot * topk_pad + stage_pos])
+                                        stage_idx = history_idx_t[final_slot * topk_pad + stage_pos].to(tla.Int64)
                                     if slot < tla.Int32(0):
                                         stage_idx = stage_idx + row_offset
-                                    stage_idx_t[stage_j] = stage_idx.to(
-                                        tla.Int32
-                                    )
+                                    stage_idx_t[stage_j] = stage_idx.to(tla.Int32)
                                     stage_bits = tla.Int32(0)
                                     if stage_key >= 32768:
                                         stage_bits = stage_key - 32768
                                     else:
                                         stage_bits = 65535 - stage_key
-                                    stage_bits_t[stage_j] = tla.Int16(
-                                        stage_bits
-                                    ).bitcast(tla.UInt16)
+                                    stage_bits_t[stage_j] = tla.Int16(stage_bits).bitcast(tla.UInt16)
                                 else:
                                     stage_idx_t[stage_j] = tla.Int32(-1)
                                     stage_bits_t[stage_j] = neg_inf_bits
@@ -851,9 +722,7 @@ def qli_v2_topk_body(
                         if slot < tla.Int32(0):
                             tla.copy(
                                 tla.make_tensor(
-                                    out_idx32.ptr
-                                    + grow * tla.Int64(stride)
-                                    + tla.Int64(base),
+                                    out_idx32.ptr + grow * tla.Int64(stride) + tla.Int64(base),
                                     tla.make_layout(
                                         tla.make_shape(n_dma),
                                         tla.make_stride(1),
@@ -869,9 +738,7 @@ def qli_v2_topk_body(
                             )
                             tla.copy(
                                 tla.make_tensor(
-                                    tla.recast_ptr(
-                                        out_val.ptr, dtype=tla.UInt16
-                                    )
+                                    tla.recast_ptr(out_val.ptr, dtype=tla.UInt16)
                                     + grow * tla.Int64(stride)
                                     + tla.Int64(base),
                                     tla.make_layout(
@@ -890,9 +757,7 @@ def qli_v2_topk_body(
                         else:
                             tla.copy(
                                 tla.make_tensor(
-                                    part_idx.ptr
-                                    + prow * tla.Int64(stride)
-                                    + tla.Int64(base),
+                                    part_idx.ptr + prow * tla.Int64(stride) + tla.Int64(base),
                                     tla.make_layout(
                                         tla.make_shape(n_dma),
                                         tla.make_stride(1),
@@ -908,9 +773,7 @@ def qli_v2_topk_body(
                             )
                             tla.copy(
                                 tla.make_tensor(
-                                    part_bits.ptr
-                                    + prow * tla.Int64(stride)
-                                    + tla.Int64(base),
+                                    part_bits.ptr + prow * tla.Int64(stride) + tla.Int64(base),
                                     tla.make_layout(
                                         tla.make_shape(n_dma),
                                         tla.make_stride(1),
@@ -967,9 +830,7 @@ def qli_v2_ld_body(
     selected_ptr = tla.recast_ptr(arena + off["selected"], dtype=tla.Int16)
     cdf16_ptr = tla.recast_ptr(arena + off["cdf16"], dtype=tla.Int16)
     stage_idx_ptr = tla.recast_ptr(arena + off["stage_idx"], dtype=tla.Int32)
-    stage_bits_ptr = tla.recast_ptr(
-        arena + off["stage_bits"], dtype=tla.UInt16
-    )
+    stage_bits_ptr = tla.recast_ptr(arena + off["stage_bits"], dtype=tla.UInt16)
 
     merge_t = tla.make_tensor(
         merge_ptr,
@@ -1000,7 +861,7 @@ def qli_v2_ld_body(
         tla.make_layout(tla.make_shape(stride), tla.make_stride(1)),
     )
 
-    bf16_neg_inf = tla.Float32(float("-inf")).to(tla.BFloat16)
+    _bf16_neg_inf = tla.Float32(float("-inf")).to(tla.BFloat16)
     neg_inf_bits = tla.UInt16(0xFF80)
     topk_i32 = tla.Int32(topk)
     sub_blocks = tla.arch.sub_block_num().to(tla.Int32)
@@ -1037,65 +898,41 @@ def qli_v2_ld_body(
             merge_len = prefix + parts_this * topk
 
             if use_carry:
-                with tla.vec.func(
-                    mode="simt", thread_block_dim=SIMT_THREADS
-                ):
+                with tla.vec.func(mode="simt", thread_block_dim=SIMT_THREADS):
                     ld_pad_tid, _, _ = tla.arch.thread_idx()
-                    for ld_pad in tla.range(
-                        ld_pad_tid, topk_pad - topk, SIMT_THREADS
-                    ):
-                        merge_t[topk + ld_pad] = tla.Int16(0).bitcast(
-                            tla.UInt16
-                        )
-                    for ld_hist in tla.range(
-                        ld_pad_tid, topk, SIMT_THREADS
-                    ):
+                    for ld_pad in tla.range(ld_pad_tid, topk_pad - topk, SIMT_THREADS):
+                        merge_t[topk + ld_pad] = tla.Int16(0).bitcast(tla.UInt16)
+                    for ld_hist in tla.range(ld_pad_tid, topk, SIMT_THREADS):
                         merge_t[ld_hist] = carry_key_t[ld_hist]
                 tla.pipe_barrier(tla.pipes.ALL)
 
             # DMA each part row into UB, then rebuild its keys into merge_t.
             for ld_part in tla.range(0, parts_this, 1):
-                ld_src = (
-                    (part_base + tla.Int64(part_begin + ld_part))
-                    * tla.Int64(6)
-                    + group_row
-                )
+                ld_src = (part_base + tla.Int64(part_begin + ld_part)) * tla.Int64(6) + group_row
                 tla.copy(
                     tla.make_tensor(
                         stage_bits_ptr,
-                        tla.make_layout(
-                            tla.make_shape(stride), tla.make_stride(1)
-                        ),
+                        tla.make_layout(tla.make_shape(stride), tla.make_stride(1)),
                     ),
                     tla.make_tensor(
                         part_bits.ptr + ld_src * tla.Int64(stride),
-                        tla.make_layout(
-                            tla.make_shape(stride), tla.make_stride(1)
-                        ),
+                        tla.make_layout(tla.make_shape(stride), tla.make_stride(1)),
                     ),
                 )
                 tla.copy(
                     tla.make_tensor(
                         stage_idx_ptr,
-                        tla.make_layout(
-                            tla.make_shape(stride), tla.make_stride(1)
-                        ),
+                        tla.make_layout(tla.make_shape(stride), tla.make_stride(1)),
                     ),
                     tla.make_tensor(
                         part_idx.ptr + ld_src * tla.Int64(stride),
-                        tla.make_layout(
-                            tla.make_shape(stride), tla.make_stride(1)
-                        ),
+                        tla.make_layout(tla.make_shape(stride), tla.make_stride(1)),
                     ),
                 )
                 tla.pipe_barrier(tla.pipes.ALL)
-                with tla.vec.func(
-                    mode="simt", thread_block_dim=SIMT_THREADS
-                ):
+                with tla.vec.func(mode="simt", thread_block_dim=SIMT_THREADS):
                     ld_build_tid, _, _ = tla.arch.thread_idx()
-                    for ld_elem in tla.range(
-                        ld_build_tid, topk, SIMT_THREADS
-                    ):
+                    for ld_elem in tla.range(ld_build_tid, topk, SIMT_THREADS):
                         ld_index = stage_idx_t[ld_elem]
                         ld_key = tla.Int32(0)
                         if ld_index >= tla.Int32(0):
@@ -1104,9 +941,7 @@ def qli_v2_ld_body(
                                 ld_key = ld_raw ^ tla.Int32(65535)
                             else:
                                 ld_key = ld_raw ^ tla.Int32(32768)
-                        merge_t[
-                            prefix + ld_part * topk + ld_elem
-                        ] = tla.Int16(ld_key).bitcast(tla.UInt16)
+                        merge_t[prefix + ld_part * topk + ld_elem] = tla.Int16(ld_key).bitcast(tla.UInt16)
                 tla.pipe_barrier(tla.pipes.ALL)
 
             _hw_radix_select(
@@ -1126,9 +961,7 @@ def qli_v2_ld_body(
                 for ld_m0 in tla.range(ld_init_tid, topk, SIMT_THREADS):
                     ld_pos0 = selected_t[ld_m0].to(tla.Int32)
                     carry_key_t[ld_m0] = merge_t[ld_pos0]
-                    carry_idx_t[
-                        write_slot * topk_pad + ld_m0
-                    ] = tla.Int32(-1)
+                    carry_idx_t[write_slot * topk_pad + ld_m0] = tla.Int32(-1)
             tla.pipe_barrier(tla.pipes.ALL)
 
             with tla.vec.func(mode="simt", thread_block_dim=SIMT_THREADS):
@@ -1137,44 +970,30 @@ def qli_v2_ld_body(
                     ld_pos1 = selected_t[ld_m1].to(tla.Int32)
                     if use_carry and ld_pos1 < topk_pad:
                         if ld_pos1 < topk:
-                            carry_idx_t[
-                                write_slot * topk_pad + ld_m1
-                            ] = carry_idx_t[read_slot * topk_pad + ld_pos1]
+                            carry_idx_t[write_slot * topk_pad + ld_m1] = carry_idx_t[read_slot * topk_pad + ld_pos1]
             tla.pipe_barrier(tla.pipes.ALL)
 
             for ld_part2 in tla.range(0, parts_this, 1):
-                ld_src3 = (
-                    (part_base + tla.Int64(part_begin + ld_part2))
-                    * tla.Int64(6)
-                    + group_row
-                )
+                ld_src3 = (part_base + tla.Int64(part_begin + ld_part2)) * tla.Int64(6) + group_row
                 tla.copy(
                     tla.make_tensor(
                         stage_idx_ptr,
-                        tla.make_layout(
-                            tla.make_shape(stride), tla.make_stride(1)
-                        ),
+                        tla.make_layout(tla.make_shape(stride), tla.make_stride(1)),
                     ),
                     tla.make_tensor(
                         part_idx.ptr + ld_src3 * tla.Int64(stride),
-                        tla.make_layout(
-                            tla.make_shape(stride), tla.make_stride(1)
-                        ),
+                        tla.make_layout(tla.make_shape(stride), tla.make_stride(1)),
                     ),
                 )
                 tla.pipe_barrier(tla.pipes.ALL)
-                with tla.vec.func(
-                    mode="simt", thread_block_dim=SIMT_THREADS
-                ):
+                with tla.vec.func(mode="simt", thread_block_dim=SIMT_THREADS):
                     ld_idx_tid, _, _ = tla.arch.thread_idx()
                     for ld_m2 in tla.range(ld_idx_tid, topk, SIMT_THREADS):
                         ld_pos2 = selected_t[ld_m2].to(tla.Int32)
                         ld_rel2 = ld_pos2 - prefix - ld_part2 * topk_i32
                         if ld_rel2 >= tla.Int32(0):
                             if ld_rel2 < topk_i32:
-                                carry_idx_t[
-                                    write_slot * topk_pad + ld_m2
-                                ] = stage_idx_t[ld_rel2]
+                                carry_idx_t[write_slot * topk_pad + ld_m2] = stage_idx_t[ld_rel2]
                 tla.pipe_barrier(tla.pipes.ALL)
 
         if actual_parts > 0:
@@ -1182,31 +1001,21 @@ def qli_v2_ld_body(
             for stage in range(stage_count):
                 base = stage * STAGE
                 n_dma = min(STAGE, stride - base)
-                with tla.vec.func(
-                    mode="simt", thread_block_dim=SIMT_THREADS
-                ):
+                with tla.vec.func(mode="simt", thread_block_dim=SIMT_THREADS):
                     ld_out_tid, _, _ = tla.arch.thread_idx()
                     for ld_out in tla.range(ld_out_tid, n_dma, SIMT_THREADS):
                         stage_pos = base + ld_out
                         if stage_pos < topk:
-                            ld_final_idx = carry_idx_t[
-                                final_slot * topk_pad + stage_pos
-                            ]
-                            ld_out_key = tla.Int32(
-                                carry_key_t[stage_pos]
-                            )
+                            ld_final_idx = carry_idx_t[final_slot * topk_pad + stage_pos]
+                            ld_out_key = tla.Int32(carry_key_t[stage_pos])
                             if ld_final_idx >= tla.Int32(0):
-                                stage_idx_t[ld_out] = (
-                                    ld_final_idx.to(tla.Int64) + row_offset
-                                ).to(tla.Int32)
+                                stage_idx_t[ld_out] = (ld_final_idx.to(tla.Int64) + row_offset).to(tla.Int32)
                                 ld_out_bits = tla.Int32(0)
                                 if ld_out_key >= 32768:
                                     ld_out_bits = ld_out_key - 32768
                                 else:
                                     ld_out_bits = 65535 - ld_out_key
-                                stage_bits_t[ld_out] = tla.Int16(
-                                    ld_out_bits
-                                ).bitcast(tla.UInt16)
+                                stage_bits_t[ld_out] = tla.Int16(ld_out_bits).bitcast(tla.UInt16)
                             else:
                                 stage_idx_t[ld_out] = tla.Int32(-1)
                                 stage_bits_t[ld_out] = neg_inf_bits
@@ -1216,18 +1025,12 @@ def qli_v2_ld_body(
                 tla.pipe_barrier(tla.pipes.ALL)
                 tla.copy(
                     tla.make_tensor(
-                        out_idx32.ptr
-                        + row.to(tla.Int64) * tla.Int64(stride)
-                        + tla.Int64(base),
-                        tla.make_layout(
-                            tla.make_shape(n_dma), tla.make_stride(1)
-                        ),
+                        out_idx32.ptr + row.to(tla.Int64) * tla.Int64(stride) + tla.Int64(base),
+                        tla.make_layout(tla.make_shape(n_dma), tla.make_stride(1)),
                     ),
                     tla.make_tensor(
                         stage_idx_ptr,
-                        tla.make_layout(
-                            tla.make_shape(n_dma), tla.make_stride(1)
-                        ),
+                        tla.make_layout(tla.make_shape(n_dma), tla.make_stride(1)),
                     ),
                 )
                 tla.copy(
@@ -1235,15 +1038,11 @@ def qli_v2_ld_body(
                         tla.recast_ptr(out_val.ptr, dtype=tla.UInt16)
                         + row.to(tla.Int64) * tla.Int64(stride)
                         + tla.Int64(base),
-                        tla.make_layout(
-                            tla.make_shape(n_dma), tla.make_stride(1)
-                        ),
+                        tla.make_layout(tla.make_shape(n_dma), tla.make_stride(1)),
                     ),
                     tla.make_tensor(
                         stage_bits_ptr,
-                        tla.make_layout(
-                            tla.make_shape(n_dma), tla.make_stride(1)
-                        ),
+                        tla.make_layout(tla.make_shape(n_dma), tla.make_stride(1)),
                     ),
                 )
                 tla.pipe_barrier(tla.pipes.ALL)
@@ -1275,9 +1074,7 @@ def qli_v2_single_topk(
     has_offset: tla.Constexpr[bool],
 ) -> None:
     """AIV-only wrapper: allocate the TopK arena and run the body."""
-    arena = tla.allocate(
-        topk_arena_bytes(topk, trunk), tla.UInt8, tla.AddressSpace.ub, 256
-    )
+    arena = tla.allocate(topk_arena_bytes(topk, trunk), tla.UInt8, tla.AddressSpace.ub, 256)
     with tla.vector():
         qli_v2_topk_body(
             keys,
