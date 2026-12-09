@@ -1,4 +1,4 @@
 pr: 155
 entries:
   - category: feature
-    text: GLM-5.4 disaggregated prefill can capture its single-step MTP draft in ACL graphs while the target runs eagerly. Select the PrefillDraftGraphWorker with --worker-cls and enable graphs in the draft configuration.
+    text: GLM-5.4 disaggregated prefill can capture its single-step MTP draft in ACL graphs for full prefill chunks and small uniform batches while the target runs eagerly. Select the PrefillDraftGraphWorker with --worker-cls and enable graphs in the draft configuration.
