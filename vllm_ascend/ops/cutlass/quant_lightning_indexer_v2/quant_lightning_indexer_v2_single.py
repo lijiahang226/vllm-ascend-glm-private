@@ -94,6 +94,47 @@ _COMPILE_CACHE_LIMIT = 32
 _WORKSPACE_CACHE_LIMIT = 8
 
 
+def _prepared_plan_key(
+    batch, total_q, capacity, workers, topk, device, stream, layout_k, mask_mode, cmp_ratio, total_k
+):
+    meta_key = (batch, total_q, capacity, int(workers), int(topk), device, stream)
+    return meta_key, layout_k, int(mask_mode), int(cmp_ratio), total_k
+
+
+def prepare_qli_v2_paged_prefill_plan(
+    query_start_loc: torch.Tensor,
+    key_lengths: torch.Tensor,
+    block_table: torch.Tensor,
+    *,
+    total_q: int,
+    page_size: int,
+    topk: int,
+    workers: int = 32,
+) -> dict[tuple, QliV2MetadataPlan]:
+    """Enqueue the unsplit causal prefill plan before the first layer needs Q/K."""
+    device = query_start_loc.device
+    if device.type != "npu" or torch.npu.is_current_stream_capturing():
+        return {}
+    batch, pages = block_table.shape
+    if not pages or query_start_loc.shape != (batch + 1,) or key_lengths.shape != (batch,):
+        return {}
+    capacity = pages * page_size
+    query_start_loc = query_start_loc.to(torch.int32).contiguous()
+    key_lengths = key_lengths.to(torch.int32).contiguous()
+    # Get the raw handle after queuing casts so the CATLASS launch follows them.
+    stream = torch.npu.current_stream(device).npu_stream
+    key = _prepared_plan_key(batch, total_q, capacity, workers, topk, device, stream, "PA_BBND", 3, 1, None)
+    plan = alloc_qli_v2_metadata_plan(batch, total_q, capacity, workers=workers, topk=topk, device=device)
+    run_qli_v2_metadata_plan(
+        plan,
+        cu_seqlens_q=query_start_loc,
+        seqused_k=key_lengths,
+        mask_mode=3,
+        stream=stream,
+    )
+    return {key: plan}
+
+
 def _cache_put(cache: dict, key: tuple, value, limit: int) -> None:
     """Insert with a FIFO bound; explicit clear_* still drops everything."""
     if key in cache:
@@ -490,9 +531,11 @@ def quant_lightning_indexer_v2_single(
     capturing = q.device.type == "npu" and torch.npu.is_current_stream_capturing()
     if capturing or _prepare_only:
         prepared_plans = None
-    meta_key = (batch, total_q, capacity, int(workers), int(topk), q.device, stream)
     total_k = int(k.shape[0]) if layout_k == "TND" else None
-    prepared_key = (meta_key, layout_k, int(mask_mode), int(cmp_ratio), total_k)
+    prepared_key = _prepared_plan_key(
+        batch, total_q, capacity, workers, topk, q.device, stream, layout_k, mask_mode, cmp_ratio, total_k
+    )
+    meta_key = prepared_key[0]
     if prepared_plans is None:
         meta_plan = None if capturing or _prepare_only else _META_CACHE.get(meta_key)
     else:

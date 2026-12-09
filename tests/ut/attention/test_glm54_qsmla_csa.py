@@ -131,7 +131,19 @@ def test_catlass_csa_pcp_prefill_keeps_separate_causal_ends_and_excludes_padding
 
 
 @pytest.mark.parametrize("offsets", [(0, 400, 792), (0, 400, 800)])
-def test_catlass_qli_pcp_prefill_routes_only_live_rows(offsets):
+@pytest.mark.parametrize("partitioned", [False, True])
+def test_catlass_qli_pcp_prefill_routes_only_live_rows(monkeypatch, offsets, partitioned):
+    plan_module = ModuleType("quant_lightning_indexer_v2_single")
+    plan = Mock(return_value={("plan",): object()})
+    plan_module.prepare_qli_v2_paged_prefill_plan = plan
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm_ascend.ops.cutlass.quant_lightning_indexer_v2.quant_lightning_indexer_v2_single",
+        plan_module,
+    )
+    starts = torch.tensor(offsets, dtype=torch.int32)
+    lengths = torch.tensor([400, 420], dtype=torch.int32)
+    table = torch.zeros((2, 4), dtype=torch.int32)
     common = SimpleNamespace(
         causal=True,
         pcp_context=SimpleNamespace(global_batch=SimpleNamespace(is_dummy=False, is_prefilling_np=np.array([True]))),
@@ -149,13 +161,20 @@ def test_catlass_qli_pcp_prefill_routes_only_live_rows(offsets):
         catlass_qli_pcp_prefill=False,
         catlass_qli_pa128_graph=False,
         catlass_qli_prefill_plans=None,
+        catlass_qli_prefill_layout=(offsets, 420) if partitioned else None,
+        query_start_loc=starts,
+        actual_seq_lengths_key=lengths,
+        block_table=table,
+        block_size=128,
     )
     builder = SimpleNamespace(
         _require_catlass_d_attention=False,
         _require_catlass_p_attention=True,
         _use_catlass_dcp=False,
         _use_catlass_qli_pcp_prefill=True,
-        vllm_config=SimpleNamespace(model_config=SimpleNamespace(enforce_eager=True)),
+        vllm_config=SimpleNamespace(
+            model_config=SimpleNamespace(enforce_eager=True, hf_text_config=SimpleNamespace(index_topk=2048))
+        ),
         _metadata_buffer_key=Mock(return_value=0),
         _build=Mock(return_value=metadata),
         speculative_config=None,
@@ -163,7 +182,12 @@ def test_catlass_qli_pcp_prefill_routes_only_live_rows(offsets):
     result = AscendSFAIndexerMetadataBuilder.build(builder, 0, common)
     assert result.use_catlass_qli == result.catlass_qli_pcp_prefill == (offsets[-1] == 792)
     assert result.catlass_qli_fp32_qk
-    assert result.catlass_qli_prefill_plans == ({} if offsets[-1] == 792 else None)
+    if offsets[-1] == 792 and not partitioned:
+        plan.assert_called_once_with(starts, lengths, table, total_q=792, page_size=128, topk=2048)
+        assert result.catlass_qli_prefill_plans[((starts, lengths), None)] is plan.return_value
+    else:
+        plan.assert_not_called()
+        assert result.catlass_qli_prefill_plans == ({} if offsets[-1] == 792 else None)
     assert not result.catlass_qli_pa128_graph
     assert builder._build.call_args.kwargs["require_catlass_qli"]
 
