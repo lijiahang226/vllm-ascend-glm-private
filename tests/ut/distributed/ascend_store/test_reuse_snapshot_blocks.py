@@ -47,6 +47,9 @@ class Store:
         assert all(key in self.committed for key in keys)
         return [0] * len(keys)
 
+    def batch_remove_lease(self, keys):
+        return 0
+
 
 def worker():
     w = module.LayerwiseKVPoolWorker.__new__(module.LayerwiseKVPoolWorker)
@@ -62,6 +65,7 @@ def worker():
     w.cache_coordinator = None
     w.dcp_size = 1
     w.cache_transfer_granularity = 128
+    w.layerwise_max_transfer_blocks = 0
     w.token_database = SimpleNamespace(load_mask=lambda *_: None, store_mask=lambda *_: None)
     w.vllm_config = SimpleNamespace(speculative_config=None)
     w._reused_layers_by_group = {0: {1}}

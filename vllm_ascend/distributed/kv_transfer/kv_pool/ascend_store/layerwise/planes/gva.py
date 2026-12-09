@@ -206,6 +206,7 @@ class GvaDataPlane(LayerwiseDataPlane):
             ):
                 worker._snapshot_keys.pop(request.req_id, None)
             if worker.can_put:
+                request.partial_save_gva_per_group = [0] * worker.num_kv_cache_groups
                 plans.append(
                     (
                         request,
