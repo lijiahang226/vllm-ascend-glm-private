@@ -282,9 +282,9 @@ def test_sfa_indexer_native_dcp_decode_boundary(mock_cos_sin, mock_get_ascend_co
 
 def test_qli_graph_capture_uses_logical_1m_indexer_table_width(monkeypatch):
     builder = _make_builder(num_speculative_tokens=5, max_model_len=1048576)
-    builder._use_catlass_qli_external_graph = True
+    builder._use_catlass_qli_pa128_graph = True
     table = torch.zeros((1, 8196), dtype=torch.int32)
-    metadata = SimpleNamespace(block_table=table, catlass_qli_external_graph=False)
+    metadata = SimpleNamespace(block_table=table, catlass_qli_pa128_graph=False)
     monkeypatch.setattr(indexer_module.AttentionMetadataBuilder, "build_for_cudagraph_capture", lambda *args: metadata)
     common = SimpleNamespace(
         num_reqs=1,
@@ -294,7 +294,7 @@ def test_qli_graph_capture_uses_logical_1m_indexer_table_width(monkeypatch):
         query_start_loc_cpu=torch.tensor([0, 6], dtype=torch.int32),
     )
     captured = builder.build_for_cudagraph_capture(common)
-    assert captured.catlass_qli_external_graph
+    assert captured.catlass_qli_pa128_graph
     assert captured.block_table.shape == (1, 8192)
     assert captured.block_table.data_ptr() == table.data_ptr()
 

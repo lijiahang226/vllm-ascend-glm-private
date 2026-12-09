@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import catlass.tla as tla
 
+MX_SCALE_GROUP_NUM = 32
+
 from .score_common import (
     WEIGHT_ROW_OFFSETS,
     _fix_to_aivs,
@@ -11,29 +13,28 @@ from .score_common import (
     _reduce_score_page,
 )
 
-MX_SCALE_GROUP_NUM = 32
-
-
 # ---- TopK 常量（全部与 max_k 无关） ---------------------------------------
 # =========================================================================
 # S1: QK + per-head ReLU 加权 BF16 归约
 # =========================================================================
 @tla.kernel
 def qli_scores(
-    q: tla.Tensor,  # fp4 packed [rows*32, 128]
-    k: tla.Tensor,  # fp4 packed, column-major (128, pages*page)
-    sq: tla.Tensor,  # e8m0 [rows*32, 4]
-    sk: tla.Tensor,  # e8m0 column-major (4, pages*page)
-    w: tla.Tensor,  # f32 [rows, 32]
+    q: tla.Tensor,           # fp4 packed [rows*32, 128]
+    k: tla.Tensor,           # fp4 packed, column-major (128, pages*page)
+    sq: tla.Tensor,          # e8m0 [rows*32, 4]
+    sk: tla.Tensor,          # e8m0 column-major (4, pages*page)
+    w: tla.Tensor,           # f32 [rows, 32]
     block_table: tla.Tensor,  # i32 [1, pages]
     key_lengths: tla.Tensor,  # i32 [batch]
-    scores: tla.Tensor,  # bf16 [rows, pages*page]
+    scores: tla.Tensor,      # bf16 [rows, pages*page]
     page_size: tla.Constexpr[int],
     rows: tla.Constexpr[int],
     query_heads: tla.Constexpr[int],
     head_dim: tla.Constexpr[int],
     tile_rows: tla.Constexpr[int],
     batch_count: tla.Constexpr[int],
+    key_page_stride: tla.Constexpr[int] = 0,
+    scale_page_stride: tla.Constexpr[int] = 0,
 ) -> None:
     if tla.const_expr(batch_count is None):
         batch_count = block_table.origin_shape[0]
@@ -42,8 +43,21 @@ def qli_scores(
 
     tile_m = tile_rows * query_heads
     raw_pitch = 2 * page_size
+    pages = block_table.origin_shape[1]
     max_blocks = scores.origin_shape[1]
     sk_cols = (head_dim // MX_SCALE_GROUP_NUM + 1) // 2 * 2
+    if tla.const_expr(key_page_stride != 0):
+        k_page_layout = tla.make_layout(
+            tla.make_shape(head_dim, page_size),
+            tla.make_stride(1, head_dim),
+            layoutTag=tla.arch.ColumnMajor,
+        )
+        sk_page_layout = tla.make_layout(
+            tla.make_shape((2, sk_cols // 2), (1, page_size)),
+            tla.make_stride((1, 2), (1, sk_cols)),
+            origin_shape=tla.make_shape(sk_cols, page_size),
+            layoutTag=tla.arch.ColMajorMxScaleB,
+        )
 
     # --- On-chip buffers ---------------------------------------------------
     l1_q = tla.allocate(tile_m * head_dim, dtype_a, tla.AddressSpace.l1, 512)
@@ -67,20 +81,18 @@ def qli_scores(
     )
     # FIXP and Vector access different 256-byte halves of each 512-byte
     # UB row while producing and consuming adjacent 128-key pages.
-    raw_ub = tla.allocate(tile_m // 2 * raw_pitch + page_size, tla.BFloat16, tla.AddressSpace.ub, 512)
+    raw_ub = tla.allocate(
+        tile_m // 2 * raw_pitch + page_size, tla.BFloat16, tla.AddressSpace.ub, 512
+    )
     raw_slots = (raw_ub, raw_ub + page_size)
     score_slots = (
         tla.allocate(
             (tile_m // 2) // query_heads * page_size,
-            tla.BFloat16,
-            tla.AddressSpace.ub,
-            256,
+            tla.BFloat16, tla.AddressSpace.ub, 256,
         ),
         tla.allocate(
             (tile_m // 2) // query_heads * page_size,
-            tla.BFloat16,
-            tla.AddressSpace.ub,
-            256,
+            tla.BFloat16, tla.AddressSpace.ub, 256,
         ),
     )
     w_ub = tla.allocate(tile_rows * query_heads, tla.Float32, tla.AddressSpace.ub, 256)
@@ -145,8 +157,12 @@ def qli_scores(
             page_end = lane_end - offset
             if page_end > visible_pages:
                 page_end = visible_pages
-            gm_q = tla.tile_view(q, tla.make_shape(tile_m, head_dim), tla.make_coord(cube_qt, 0))
-            gm_sq = tla.tile_view(sq, tla.make_shape(tile_m, sk_cols), tla.make_coord(cube_qt, 0))
+            gm_q = tla.tile_view(
+                q, tla.make_shape(tile_m, head_dim), tla.make_coord(cube_qt, 0)
+            )
+            gm_sq = tla.tile_view(
+                sq, tla.make_shape(tile_m, sk_cols), tla.make_coord(cube_qt, 0)
+            )
             l1_q_t = tla.make_tensor_like(l1_q, gm_q, tla.arch.zN)
             l1_sq_t = tla.make_tensor_like(l1_sq, gm_sq, tla.arch.zZMxScale)
             mutex_l1q.lock(pipe=tla.pipes.MTE2)
@@ -180,16 +196,19 @@ def qli_scores(
                     l0_k = l0_ks[slot]
                     mutex_l0k = mutex_l0ks[slot]
                     physical_page = block_table[batch, cube_page]
-                    gm_k = tla.tile_view(
-                        k,
-                        tla.make_shape(head_dim, page_size),
-                        tla.make_coord(0, physical_page),
-                    )
-                    gm_sk = tla.tile_view(
-                        sk,
-                        tla.make_shape(sk_cols, page_size),
-                        tla.make_coord(0, physical_page),
-                    )
+                    if tla.const_expr(key_page_stride != 0):
+                        page = physical_page.to(tla.Int64)
+                        gm_k = tla.make_tensor(k.ptr + page * tla.Int64(key_page_stride), k_page_layout)
+                        gm_sk = tla.make_tensor(sk.ptr + page * tla.Int64(scale_page_stride), sk_page_layout)
+                    else:
+                        gm_k = tla.tile_view(
+                            k, tla.make_shape(head_dim, page_size),
+                            tla.make_coord(0, physical_page),
+                        )
+                        gm_sk = tla.tile_view(
+                            sk, tla.make_shape(sk_cols, page_size),
+                            tla.make_coord(0, physical_page),
+                        )
                     l1_k_t = tla.make_tensor_like(l1_k, gm_k, tla.arch.nZ)
                     l1_sk_t = tla.make_tensor_like(l1_sk, gm_sk, tla.arch.nNMxScale)
                     mutex_l1k.lock(pipe=tla.pipes.MTE2)
@@ -224,13 +243,8 @@ def qli_scores(
                     tla.cross_core_wait_flag(free_flags[slot], tla.pipes.FIX, aiv_id=1)
                     mutex_l0c.lock(pipe=tla.pipes.FIX)
                     _fix_to_aivs(
-                        raw_slots[slot],
-                        l0_cs[slot],
-                        page_size,
-                        raw_pitch,
-                        first_m,
-                        second_m,
-                        first_m + second_m,
+                        raw_slots[slot], l0_cs[slot], page_size, raw_pitch,
+                        first_m, second_m, first_m + second_m,
                     )
                     mutex_l0c.unlock(pipe=tla.pipes.FIX)
                     tla.cross_core_set_flag(ready_flags[slot], tla.pipes.FIX, aiv_id=0)
@@ -238,7 +252,11 @@ def qli_scores(
         tla.pipe_barrier(tla.pipes.ALL)
 
     with tla.vector():
-        tla.arch.set_ctrl(tla.params.CTRLValue(saturation_strategy=tla.params.OverrideStrategy.USE_API))
+        tla.arch.set_ctrl(
+            tla.params.CTRLValue(
+                saturation_strategy=tla.params.OverrideStrategy.USE_API
+            )
+        )
         sub = tla.arch.sub_block_idx()
         for prime_slot in (0, 1):
             tla.cross_core_set_flag(free_flags[prime_slot], tla.pipes.VECTOR, aiv_id=0)
@@ -281,7 +299,9 @@ def qli_scores(
             mutex_w.unlock(pipe=tla.pipes.MTE2)
             w_flat = tla.make_tensor(
                 w_ub,
-                tla.make_layout(tla.make_shape(tile_rows * query_heads), tla.make_stride(1)),
+                tla.make_layout(
+                    tla.make_shape(tile_rows * query_heads), tla.make_stride(1)
+                ),
             )
             mutex_w.lock(pipe=tla.pipes.VECTOR)
             with tla.vec.func(mode="simd"):
@@ -305,8 +325,12 @@ def qli_scores(
                     vector_page = page_begin + pair_i * 2 + slot
                     if vector_page >= page_end:
                         vector_page = page_end - 1
-                    tla.cross_core_wait_flag(ready_flags[slot], tla.pipes.VECTOR, aiv_id=0)
-                    tla.cross_core_wait_flag(ready_flags[slot], tla.pipes.VECTOR, aiv_id=1)
+                    tla.cross_core_wait_flag(
+                        ready_flags[slot], tla.pipes.VECTOR, aiv_id=0
+                    )
+                    tla.cross_core_wait_flag(
+                        ready_flags[slot], tla.pipes.VECTOR, aiv_id=1
+                    )
                     mutex_score = score_mutexes[slot]
                     mutex_score.lock(pipe=tla.pipes.VECTOR)
                     score_full = tla.make_tensor(
@@ -317,16 +341,16 @@ def qli_scores(
                         ),
                     )
                     _reduce_score_page(
-                        raw_slots[slot],
-                        w_bf16_ub,
-                        score_full,
-                        raw_pitch,
-                        query_heads,
-                        tile_rows,
+                        raw_slots[slot], w_bf16_ub, score_full,
+                        raw_pitch, query_heads, tile_rows,
                     )
                     mutex_score.unlock(pipe=tla.pipes.VECTOR)
-                    tla.cross_core_set_flag(free_flags[slot], tla.pipes.VECTOR, aiv_id=0)
-                    tla.cross_core_set_flag(free_flags[slot], tla.pipes.VECTOR, aiv_id=1)
+                    tla.cross_core_set_flag(
+                        free_flags[slot], tla.pipes.VECTOR, aiv_id=0
+                    )
+                    tla.cross_core_set_flag(
+                        free_flags[slot], tla.pipes.VECTOR, aiv_id=1
+                    )
                     score_gm = tla.make_tensor(
                         scores.ptr
                         + aiv_row_start.to(tla.Int64) * tla.Int64(max_blocks)

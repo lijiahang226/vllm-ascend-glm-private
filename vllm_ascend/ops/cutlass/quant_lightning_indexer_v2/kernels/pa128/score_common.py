@@ -14,7 +14,6 @@ import catlass.tla as tla
 MX_SCALE_GROUP_NUM = 32
 WEIGHT_ROW_OFFSETS = (0, 128, 512, 640)  # BF16 elements
 
-
 # ---- TopK 常量（全部与 max_k 无关） ---------------------------------------
 # =========================================================================
 # S1: QK + per-head ReLU 加权 BF16 归约
@@ -23,8 +22,7 @@ WEIGHT_ROW_OFFSETS = (0, 128, 512, 640)  # BF16 elements
 def _store_score_row(scores, row, acc, zero, mask):
     # Canonicalize signed zero so the radix order agrees with BF16 comparisons.
     tla.tile_view(scores, tla.make_shape(1, 128), tla.make_coord(row, 0)).store(
-        tla.add(acc, zero, mask=mask),
-        mask=mask,
+        tla.add(acc, zero, mask=mask), mask=mask,
     )
 
 
@@ -44,7 +42,9 @@ def _reduce_score_page(raw, weights, score_full, raw_pitch, query_heads, tile_ro
     with tla.vec.func(mode="simd"):
         mask = tla.create_mask(pattern=tla.mask.ALL, dtype=tla.BFloat16)
         zero = tla.full(0.0, tla.BFloat16)
-        broadcast = tla.params.NormalLoadParams(load_dist=tla.params.LoadDist.DIST_BRC_B16)
+        broadcast = tla.params.NormalLoadParams(
+            load_dist=tla.params.LoadDist.DIST_BRC_B16
+        )
         acc0 = zero
         acc1 = zero
         acc2 = zero
@@ -129,6 +129,7 @@ def _fix_to_aivs(
 ) -> None: ...
 
 
+
 _FIX_SOURCE_PF = r"""
 #include "kernel_operator.h"
 
@@ -170,6 +171,7 @@ def _fix_to_aivs_pf(
     src_stride: tla.Int32,
     sub_block: tla.Int32,
 ) -> None: ...
+
 
 
 __all__ = [

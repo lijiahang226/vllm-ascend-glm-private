@@ -40,28 +40,35 @@ def qli_v2_single_init(
     pidx_ptr = tla.recast_ptr(arena + INIT_PIDX_OFFSET, dtype=tla.Int32)
     pbits_ptr = tla.recast_ptr(arena + INIT_PBITS_OFFSET, dtype=tla.UInt16)
 
-    idx_stage = tla.make_tensor(idx_ptr, tla.make_layout(tla.make_shape(INIT_STAGE), tla.make_stride(1)))
-    val_stage = tla.make_tensor(val_ptr, tla.make_layout(tla.make_shape(INIT_STAGE), tla.make_stride(1)))
-    pidx_stage = tla.make_tensor(pidx_ptr, tla.make_layout(tla.make_shape(INIT_STAGE), tla.make_stride(1)))
-    # Use signless scalar stores while preserving the BF16 bits passed to DMA.
-    pbits_fill = tla.make_tensor(
-        tla.recast_ptr(pbits_ptr, dtype=tla.Int16),
-        tla.make_layout(tla.make_shape(INIT_STAGE), tla.make_stride(1)),
+    idx_stage = tla.make_tensor(
+        idx_ptr, tla.make_layout(tla.make_shape(INIT_STAGE), tla.make_stride(1))
     )
-    pbits_stage = tla.make_tensor(pbits_ptr, tla.make_layout(tla.make_shape(INIT_STAGE), tla.make_stride(1)))
+    val_stage = tla.make_tensor(
+        val_ptr, tla.make_layout(tla.make_shape(INIT_STAGE), tla.make_stride(1))
+    )
+    pidx_stage = tla.make_tensor(
+        pidx_ptr, tla.make_layout(tla.make_shape(INIT_STAGE), tla.make_stride(1))
+    )
+    pbits_stage = tla.make_tensor(
+        pbits_ptr, tla.make_layout(tla.make_shape(INIT_STAGE), tla.make_stride(1))
+    )
 
     with tla.vec.func(mode="simt", thread_block_dim=256):
         fill_tid, _, _ = tla.arch.thread_idx()
         for fill_pos in tla.range(fill_tid, INIT_STAGE, 256):
             idx_stage[fill_pos] = tla.Int32(-1)
             pidx_stage[fill_pos] = tla.Int32(-1)
-            val_stage[fill_pos] = tla.Float32(float("-inf")).to(tla.BFloat16)
-            pbits_fill[fill_pos] = tla.Int16(-128)
+            val_stage[fill_pos] = tla.Float32(float("-inf")).to(
+                tla.BFloat16
+            )
+            pbits_stage[fill_pos] = tla.Int16(-128).bitcast(tla.UInt16)
     tla.pipe_barrier(tla.pipes.ALL)
 
-    sub_num = tla.Int32(2)
+    sub_num = tla.arch.sub_block_num().to(tla.Int32)
     aiv = tla.arch.block_idx() * sub_num + tla.arch.sub_block_idx()
     aiv_total = tla.arch.block_num() * sub_num
+    aiv64 = aiv.to(tla.Int64)
+    total64 = aiv_total.to(tla.Int64)
 
     for row in tla.range(aiv, rows, aiv_total):
         row64 = row.to(tla.Int64)
@@ -79,11 +86,15 @@ def qli_v2_single_init(
             )
             tla.copy(
                 gm_idx,
-                tla.tile_view(idx_stage, tla.make_shape(ocount), tla.make_coord(0)),
+                tla.tile_view(
+                    idx_stage, tla.make_shape(ocount), tla.make_coord(0)
+                ),
             )
             tla.copy(
                 gm_val,
-                tla.tile_view(val_stage, tla.make_shape(ocount), tla.make_coord(0)),
+                tla.tile_view(
+                    val_stage, tla.make_shape(ocount), tla.make_coord(0)
+                ),
             )
     for slot_row in tla.range(aiv, live_slot_rows, aiv_total):
         sr64 = slot_row.to(tla.Int64)
@@ -101,14 +112,17 @@ def qli_v2_single_init(
             )
             tla.copy(
                 gm_pidx,
-                tla.tile_view(pidx_stage, tla.make_shape(scount), tla.make_coord(0)),
+                tla.tile_view(
+                    pidx_stage, tla.make_shape(scount), tla.make_coord(0)
+                ),
             )
             tla.copy(
                 gm_pbits,
-                tla.tile_view(pbits_stage, tla.make_shape(scount), tla.make_coord(0)),
+                tla.tile_view(
+                    pbits_stage, tla.make_shape(scount), tla.make_coord(0)
+                ),
             )
     tla.pipe_barrier(tla.pipes.ALL)
-
 
 FUSED = 0
 INIT = 1
@@ -171,6 +185,7 @@ def qli_v2_single_main(
     direct_single: tla.Constexpr[bool],
     key_prefetch: tla.Constexpr[bool],
     implicit_pa: tla.Constexpr[bool],
+    quant_mode: tla.Constexpr[int],
     phase: tla.Constexpr[int],
     fp32_qk: tla.Constexpr[bool] = False,
 ) -> None:
@@ -251,6 +266,7 @@ def qli_v2_single_main(
                 implicit_pa,
                 direct_single,
                 key_prefetch,
+                quant_mode,
             )
         else:
             qli_v2_s1_6q256_arena_body(
@@ -294,6 +310,7 @@ def qli_v2_single_main(
                 local_topk,
                 data_stride,
                 implicit_pa,
+                quant_mode,
                 fp32_qk,
             )
 

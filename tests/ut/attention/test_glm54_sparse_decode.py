@@ -360,26 +360,31 @@ def test_catlass_qli_device_dispatch_preserves_qk_precision(monkeypatch, page_si
 
 
 @pytest.mark.parametrize(
-    "external_graph,table_pages,context,eligible",
+    "pa128_graph,table_pages,context,eligible",
     [
         (True, 2, 253, True),
-        (False, 2, 253, False),
+        (False, 2, 253, True),
         (True, 8192, 253, True),
         (True, 8193, 253, False),
-        (False, 8192, 900000, False),
+        (False, 8192, 900000, True),
         (False, 8196, 1048576, True),
         (False, 8196, 1048577, False),
     ],
 )
-def test_catlass_qli_strided_cache_dispatch(monkeypatch, external_graph, table_pages, context, eligible):
+def test_catlass_qli_strided_cache_dispatch(monkeypatch, pa128_graph, table_pages, context, eligible):
     monkeypatch.setattr(glm54_sparse_decode, "_is_npu", lambda _: True)
-    monkeypatch.setattr(glm54_sparse_decode, "_is_eager_npu", lambda _: not external_graph)
+    monkeypatch.setattr(glm54_sparse_decode, "_is_eager_npu", lambda _: not pa128_graph)
     prefix = "vllm_ascend.ops.cutlass.quant_lightning_indexer_v2"
     kernel_name = f"{prefix}.quant_lightning_indexer_v2_single"
     kernel = ModuleType(kernel_name)
     indices = torch.empty((6, 1, 2048), dtype=torch.int32)
-    kernel.quant_lightning_indexer_v2_external = Mock(return_value=(indices, None))
+    kernel.quant_lightning_indexer_v2_single = Mock(return_value=(indices, None))
     monkeypatch.setitem(sys.modules, kernel_name, kernel)
+    operator_name = f"{prefix}.kernels.pa128.operator"
+    operator = ModuleType(operator_name)
+    operator.run_graph_decode = Mock(return_value=indices)
+    monkeypatch.setitem(sys.modules, operator_name, operator)
+    monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: pa128_graph)
 
     raw = torch.empty((2, 16896), dtype=torch.uint8)
     key = raw[:, :16384].view(torch.float8_e4m3fn).unflatten(1, (128, 1, 128))
@@ -410,16 +415,25 @@ def test_catlass_qli_strided_cache_dispatch(monkeypatch, external_graph, table_p
         lengths,
         2048,
         host_lengths=host_lengths,
-        external_graph_decode=external_graph,
+        pa128_graph_decode=pa128_graph,
     )
     if not eligible:
         assert result is None
-        kernel.quant_lightning_indexer_v2_external.assert_not_called()
+        operator.run_graph_decode.assert_not_called()
+        kernel.quant_lightning_indexer_v2_single.assert_not_called()
+    elif pa128_graph:
+        assert result is indices
+        args, _ = operator.run_graph_decode.call_args
+        assert args[1] is key and args[4] is scale and args[6] is lengths
+        assert args[5].shape[1] == table_pages
+        kernel.quant_lightning_indexer_v2_single.assert_not_called()
     else:
         assert result is indices
-        args, _ = kernel.quant_lightning_indexer_v2_external.call_args
+        args, kwargs = kernel.quant_lightning_indexer_v2_single.call_args
         assert args[1] is key and args[4] is scale
-        assert args[5].shape[1] == min(table_pages, 8192)
+        assert kwargs["block_table"].shape[1] == (context + 127) // 128
+        assert kwargs["query_lengths"] == (6,) and kwargs["key_lengths"] == (context,)
+        operator.run_graph_decode.assert_not_called()
 
 
 def test_catlass_qsfa_model_attention_fake_dispatch():

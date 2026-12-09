@@ -28,11 +28,9 @@ CATLASS_QLI_MAX_TOPK = 8192
 CATLASS_QLI_HEADS = 32
 CATLASS_QLI_HEAD_DIM = 128
 _CATLASS_QLI_SCORE_WORKSPACE_BYTES = 256 * 1024 * 1024
-CATLASS_QLI_EXTERNAL_MAX_BATCH = 100
-CATLASS_QLI_EXTERNAL_DECODE_QUERY_LEN = 6
-CATLASS_QLI_EXTERNAL_QUERY_LENGTHS = (CATLASS_QLI_EXTERNAL_DECODE_QUERY_LEN, 2048)
+CATLASS_QLI_PA128_GRAPH_MAX_BATCH = 100
+CATLASS_QLI_PA128_DECODE_QUERY_LEN = 6
 CATLASS_QLI_MAX_CONTEXT_TOKENS = 1_048_576
-CATLASS_QLI_EXTERNAL_KEY_LENGTHS = (131072, 262144, CATLASS_QLI_MAX_CONTEXT_TOKENS)
 QSFA_QUERY_TOKENS = 6
 QSFA_MAX_BATCH = 50
 QSFA_TABLE_WIDTH = 1024
@@ -232,7 +230,7 @@ def get_fixed_qli_length(metadata: "AscendCommonAttentionMetadata") -> int | Non
 
 def _is_long_catlass_qli_decode(queries: tuple[int, ...], keys: tuple[int, ...]) -> bool:
     return max(keys, default=0) == CATLASS_QLI_MAX_CONTEXT_TOKENS and all(
-        query == CATLASS_QLI_EXTERNAL_DECODE_QUERY_LEN for query in queries
+        query == CATLASS_QLI_PA128_DECODE_QUERY_LEN for query in queries
     )
 
 
@@ -241,7 +239,7 @@ def get_catlass_qli_host_lengths(
 ) -> tuple[tuple[int, ...], tuple[int, ...]] | None:
     batch = metadata.num_reqs
     if not (
-        1 <= batch <= CATLASS_QLI_EXTERNAL_MAX_BATCH
+        1 <= batch <= CATLASS_QLI_PA128_GRAPH_MAX_BATCH
         and metadata.causal is True
         and metadata.num_input_tokens == metadata.num_actual_tokens
         and metadata.seq_lens_cpu_is_exact
@@ -256,17 +254,18 @@ def get_catlass_qli_host_lengths(
     keys = tuple(metadata.seq_lens_cpu[:batch].tolist())
     from vllm_ascend.ops.cutlass.quant_lightning_indexer_v2.kernels.pa128 import host_variant
 
-    if host_variant(queries, keys) is not None:
+    if host_variant(queries, keys) is not None or _is_long_catlass_qli_decode(queries, keys):
         return queries, keys
+    # Mixed six-token decode and chunked prefill use the device-length planner.
     if (
-        len(keys) != batch
-        or max(keys) not in CATLASS_QLI_EXTERNAL_KEY_LENGTHS
-        or any(query not in CATLASS_QLI_EXTERNAL_QUERY_LENGTHS for query in queries)
-        or queries.count(2048) > 1
-        or any(key < query for query, key in zip(queries, keys))
+        len(keys) == batch
+        and max(keys) <= CATLASS_QLI_MAX_CONTEXT_TOKENS
+        and queries.count(2048) == 1
+        and all(query in (CATLASS_QLI_PA128_DECODE_QUERY_LEN, 2048) for query in queries)
+        and all(key >= query for key, query in zip(keys, queries))
     ):
-        return None
-    return queries, keys
+        return queries, keys
+    return None
 
 
 class _SparseDecodeWorkspace:
@@ -513,7 +512,7 @@ def try_catlass_qli(
     *,
     host_lengths: tuple[tuple[int, ...], tuple[int, ...]] | None = None,
     prefill_layout: tuple[tuple[int, ...], int] | None = None,
-    external_graph_decode: bool = False,
+    pa128_graph_decode: bool = False,
     allow_device_fallback: bool = True,
     fp32_qk: bool = False,
     prefill_plan_cache: dict | None = None,
@@ -522,16 +521,30 @@ def try_catlass_qli(
     contiguous_cache = key.is_contiguous() and key_scale.is_contiguous()
     graph_pages = CATLASS_QLI_MAX_CONTEXT_TOKENS // PAGE_SIZE
     long_eager_decode = (
-        not external_graph_decode
+        not pa128_graph_decode
         and host_lengths is not None
         and topk == TOPK
         and _is_long_catlass_qli_decode(*host_lengths)
         and _is_eager_npu(query)
         and table.ndim == 2
-        and rows == table.shape[0] * CATLASS_QLI_EXTERNAL_DECODE_QUERY_LEN
+        and rows == table.shape[0] * CATLASS_QLI_PA128_DECODE_QUERY_LEN
         and table.shape[1] >= (max(host_lengths[1]) + PAGE_SIZE - 1) // PAGE_SIZE
     )
-    external_decode = external_graph_decode or long_eager_decode
+    live_pa128_decode = pa128_graph_decode or long_eager_decode
+    host_pa128_decode = (
+        not fp32_qk
+        and host_lengths is not None
+        and topk == TOPK
+        and _is_eager_npu(query)
+        and 1 <= len(host_lengths[0]) <= 20
+        and all(length == CATLASS_QLI_PA128_DECODE_QUERY_LEN for length in host_lengths[0])
+        and table.ndim == 2
+        and rows == table.shape[0] * CATLASS_QLI_PA128_DECODE_QUERY_LEN
+        and table.shape[0] == len(host_lengths[0])
+        and table.shape[1] >= (max(host_lengths[1]) + PAGE_SIZE - 1) // PAGE_SIZE
+    )
+    if host_pa128_decode and not pa128_graph_decode:
+        live_pa128_decode = False
     if (
         not _is_npu(query)
         or query.shape != (rows, CATLASS_QLI_HEADS, CATLASS_QLI_HEAD_DIM)
@@ -546,7 +559,7 @@ def try_catlass_qli(
         or (
             not contiguous_cache
             and (
-                not external_decode
+                not (live_pa128_decode or host_pa128_decode)
                 or key.stride()[1:] != (128, 128, 1)
                 or key_scale.stride()[1:] != (4, 4, 2, 1)
                 or key.stride(0) < PAGE_SIZE * 128
@@ -561,67 +574,60 @@ def try_catlass_qli(
         return None
 
     batch = table.shape[0]
-    if external_decode:
-        from vllm_ascend.ops.cutlass.quant_lightning_indexer_v2.quant_lightning_indexer_v2_single import (
-            quant_lightning_indexer_v2_external,
-        )
+    if live_pa128_decode:
+        from vllm_ascend.ops.cutlass.quant_lightning_indexer_v2.kernels.pa128.operator import run_graph_decode
 
         if long_eager_decode:
-            # Reuse one width for each eager engine as live key lengths grow.
             table = table[:, :graph_pages]
         if table.shape[1] > graph_pages:
             return None
-        indices, _ = quant_lightning_indexer_v2_external(
+        indices = run_graph_decode(
             query.contiguous(),
             key,
             weights.to(torch.float32).contiguous(),
             query_scale.contiguous(),
             key_scale,
             table.contiguous(),
-            (CATLASS_QLI_EXTERNAL_DECODE_QUERY_LEN,) * batch,
             lengths.to(torch.int32).contiguous(),
-            topk=topk,
-            return_value=False,
         )
         if torch.npu.is_current_stream_capturing():
-            logger.info_once(
-                "CATLASS QLI captured quant_lightning_indexer_v2_external (batch=%d, rows=%d)",
-                batch,
-                rows,
-            )
+            logger.info_once("CATLASS QLI captured PA128 with live KV lengths (batch=%d, rows=%d)", batch, rows)
         return indices
-    if host_lengths is not None and topk == TOPK and _is_eager_npu(query):
+
+    if host_lengths is not None and not fp32_qk and topk == TOPK and _is_eager_npu(query):
+        from vllm_ascend.ops.cutlass.quant_lightning_indexer_v2.kernels.pa128 import host_variant
+
         query_lengths, key_lengths = host_lengths
         pages = (max(key_lengths) + PAGE_SIZE - 1) // PAGE_SIZE
-        if batch == len(query_lengths) and rows == sum(query_lengths) and table.shape[1] >= pages:
+        if (
+            batch == len(query_lengths)
+            and rows == sum(query_lengths)
+            and table.shape[1] >= pages
+            and host_variant(query_lengths, key_lengths) is not None
+        ):
             from vllm_ascend.ops.cutlass.quant_lightning_indexer_v2.quant_lightning_indexer_v2_single import (
-                quant_lightning_indexer_v2_external,
-                supports_quant_lightning_indexer_v2_external,
+                quant_lightning_indexer_v2_single,
             )
 
-            if supports_quant_lightning_indexer_v2_external():
-                logger.info_once(
-                    "CATLASS QLI entering quant_lightning_indexer_v2_external (batch=%d, max_q=%d, max_k=%d)",
-                    batch,
-                    max(query_lengths),
-                    max(key_lengths),
-                )
-                indices, _ = quant_lightning_indexer_v2_external(
-                    query.contiguous(),
-                    key,
-                    weights.to(torch.float32).contiguous(),
-                    query_scale.view(torch.uint8).contiguous(),
-                    key_scale,
-                    table[:, :pages].contiguous(),
-                    query_lengths,
-                    key_lengths,
-                    topk=topk,
-                    return_value=False,
-                )
-                return indices.contiguous()
-            logger.warning_once("CATLASS external QLI is unavailable with the loaded DSL runtime")
+            indices, _ = quant_lightning_indexer_v2_single(
+                query.contiguous(),
+                key,
+                weights.to(torch.float32).contiguous(),
+                query_scale.contiguous(),
+                key_scale,
+                cu_seqlens_q=query_start_loc,
+                seqused_k=lengths,
+                block_table=table[:, :pages].contiguous(),
+                query_lengths=query_lengths,
+                key_lengths=key_lengths,
+                topk=topk,
+                quant_mode=3,
+                mask_mode=3,
+            )
+            return indices.contiguous()
+
     if (
-        not allow_device_fallback
+        (not allow_device_fallback and host_lengths is None)
         or query_start_loc is None
         or query_start_loc.shape != (batch + 1,)
         or lengths.shape != (batch,)

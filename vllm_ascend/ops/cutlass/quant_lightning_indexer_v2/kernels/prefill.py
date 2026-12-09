@@ -7,17 +7,13 @@ import catlass.tla as tla
 from .pa128.score_common import (
     MX_SCALE_GROUP_NUM,
     WEIGHT_ROW_OFFSETS,
-)
-from .pa128.score_common import (
     _fix_to_aivs_pf as _fix_to_aivs,
-)
-from .pa128.score_common import (
     _init_fix_pf as _init_fix,
 )
 
 # ---- TopK 常量（全部与 max_k 无关） ---------------------------------------
-CHUNK = 128  # 一次向量处理的元素数
-N_BINS = 256  # 8-bit 直方图 bin 数
+CHUNK = 128          # 一次向量处理的元素数
+N_BINS = 256         # 8-bit 直方图 bin 数
 SIMT_THREADS = 256
 MAX_SHARE = 8
 
@@ -29,8 +25,7 @@ MAX_SHARE = 8
 def _store_score_row(scores, row, acc, zero, mask):
     # Canonicalize signed zero so the radix order agrees with BF16 comparisons.
     tla.tile_view(scores, tla.make_shape(1, 128), tla.make_coord(row, 0)).store(
-        _encode_score(tla.add(acc, zero, mask=mask).bitcast(tla.UInt16)).bitcast(tla.BFloat16),
-        mask=mask,
+        _encode_score(tla.add(acc, zero, mask=mask).bitcast(tla.UInt16)).bitcast(tla.BFloat16), mask=mask,
     )
 
 
@@ -50,7 +45,9 @@ def _reduce_score_page(raw, weights, score_full, raw_pitch, query_heads, tile_ro
     with tla.vec.func(mode="simd"):
         mask = tla.create_mask(pattern=tla.mask.ALL, dtype=tla.BFloat16)
         zero = tla.full(0.0, tla.BFloat16)
-        broadcast = tla.params.NormalLoadParams(load_dist=tla.params.LoadDist.DIST_BRC_B16)
+        broadcast = tla.params.NormalLoadParams(
+            load_dist=tla.params.LoadDist.DIST_BRC_B16
+        )
         acc0 = zero
         acc1 = zero
         acc2 = zero
@@ -118,7 +115,9 @@ def _load_score_block(load_t, scores_row, key_block, max_k, block_elems=BLOCK_EL
 @tla.jit
 def _encode_score(bits):
     sign = tla.full(-32768, tla.Int16).bitcast(tla.UInt16)
-    return tla.where(tla.cmp(bits, sign, "ge"), tla.bitwise_not(bits), tla.bitwise_xor(bits, sign))
+    return tla.where(
+        tla.cmp(bits, sign, "ge"), tla.bitwise_not(bits), tla.bitwise_xor(bits, sign)
+    )
 
 
 @tla.jit
@@ -169,7 +168,9 @@ def _accumulate_cdf(load_t, hist_t, vis, base, high_bin, digit, complete):
                 cdf0 = tla.histograms(high, cdf0, params0, mask=valid)
                 cdf1 = tla.histograms(high, cdf1, params1, mask=valid)
             else:
-                low = tla.where(half, tla.pack(key0, part=tla.RegPart.LOW), tla.pack(key1, part=tla.RegPart.HIGH))
+                low = tla.where(
+                    half, tla.pack(key0, part=tla.RegPart.LOW), tla.pack(key1, part=tla.RegPart.HIGH)
+                )
                 hit = tla.bitwise_and(valid, tla.cmp(high, match_high, "eq"))
                 cdf0 = tla.histograms(low, cdf0, params0, mask=hit)
                 cdf1 = tla.histograms(low, cdf1, params1, mask=hit)
@@ -180,17 +181,7 @@ def _accumulate_cdf(load_t, hist_t, vis, base, high_bin, digit, complete):
 
 @tla.jit
 def _radix_cdf(
-    load_t,
-    hist_t,
-    cdf_t,
-    scores_row,
-    first,
-    last,
-    vis,
-    high_bin,
-    digit,
-    max_k,
-    cached=False,
+    load_t, hist_t, cdf_t, scores_row, first, last, vis, high_bin, digit, max_k, cached=False,
 ):
     with tla.vec.func(mode="simt", thread_block_dim=SIMT_THREADS):
         tid_zero, _, _ = tla.arch.thread_idx()
@@ -224,6 +215,7 @@ def _radix_cdf(
         tla.pipe_barrier(tla.pipes.ALL)
 
 
+
 @tla.jit
 def _find_radix_bin(cdf_t, quota):
     with tla.vec.func(mode="simt", thread_block_dim=SIMT_THREADS):
@@ -241,6 +233,7 @@ def _find_radix_bin(cdf_t, quota):
             cdf_t[0] = tid
             cdf_t[1] = left
     tla.pipe_barrier(tla.pipes.ALL)
+
 
 
 @tla.jit
@@ -272,22 +265,9 @@ def _pack_matching_lanes(load_t, packed_lanes, base, vis, threshold, complete, c
 
 @tla.jit
 def _emit_block(
-    load_t,
-    gt_lane_t,
-    eq_lane_t,
-    idx_t,
-    val_t,
-    eq_idx_t,
-    base,
-    vis,
-    offset,
-    threshold,
-    quota,
-    used_gt,
-    used_eq,
-    complete,
-    source_idx,
-    compact,
+    load_t, gt_lane_t, eq_lane_t, idx_t, val_t, eq_idx_t,
+    base, vis, offset, threshold, quota, used_gt, used_eq,
+    complete, source_idx, compact,
 ):
     ng = _pack_matching_lanes(load_t, gt_lane_t, base, vis, threshold, complete, "gt")
     ne = _pack_matching_lanes(load_t, eq_lane_t, base, vis, threshold, complete, "eq")
@@ -324,7 +304,9 @@ def _emit_block(
 def _write_topk(out_idx, out_val, idx_t, val_t, row, topk):
     layout_topk = tla.make_layout(tla.make_shape(topk), tla.make_stride(1))
     tla.copy(tla.make_tensor(out_idx.ptr + row * topk, layout_topk), idx_t)
-    tla.copy(tla.make_tensor(tla.recast_ptr(out_val.ptr, dtype=tla.Int16) + row * topk, layout_topk), val_t)
+    tla.copy(tla.make_tensor(
+        tla.recast_ptr(out_val.ptr, dtype=tla.Int16) + row * topk, layout_topk
+    ), val_t)
     tla.pipe_barrier(tla.pipes.ALL)
 
 
@@ -354,7 +336,10 @@ def _write_visible_prefix(scores_row, out_idx, out_val, idx_t, val_t, row, vis, 
                 width = vis - value_chunk * CHUNK
                 val_valid = tla.cmp(lane16, tla.full(width.to(tla.Int16), tla.Int16), "lt")
                 dest = tla.tile_view(val_t, tla.make_shape(CHUNK), tla.make_coord(value_chunk))
-                dest.store(tla.where(val_valid, dest.load(), invalid_val))
+                key = dest.load().bitcast(tla.UInt16)
+                sign = tla.full(-32768, tla.Int16).bitcast(tla.UInt16)
+                bits = tla.where(tla.cmp(key, sign, "ge"), tla.bitwise_xor(key, sign), tla.bitwise_not(key))
+                dest.store(tla.where(val_valid, bits.bitcast(tla.Int16), invalid_val))
             for pad_chunk in tla.range_constexpr(prefix_size // CHUNK, topk // CHUNK, 1):
                 tla.tile_view(val_t, tla.make_shape(CHUNK), tla.make_coord(pad_chunk)).store(invalid_val)
         tla.pipe_barrier(tla.pipes.ALL)
@@ -446,7 +431,9 @@ def _filter_score_block(load_t, packed_lanes, width, raw_cutoff, complete, posit
             post_mode=tla.params.PostMode.POST_MODE_UPDATE_NBYTES,
         )
         for ch in tla.range(0, FILTER_CHUNKS, 1):
-            bits = tla.tile_view(load_t, tla.make_shape(CHUNK), tla.make_coord(ch)).load().bitcast(tla.Int16)
+            bits = tla.tile_view(
+                load_t, tla.make_shape(CHUNK), tla.make_coord(ch)
+            ).load().bitcast(tla.Int16)
             keep = tla.cmp(bits.bitcast(tla.UInt16), target.bitcast(tla.UInt16), "ge")
             if tla.const_expr(not complete):
                 n_valid = width - ch * CHUNK
@@ -457,7 +444,8 @@ def _filter_score_block(load_t, packed_lanes, width, raw_cutoff, complete, posit
                 valid, _ = tla.update_mask(n_valid, tla.Int16)
                 keep = tla.bitwise_and(keep, valid)
             packed_lanes.store(
-                tla.squeeze(lane + tla.full((ch * CHUNK).to(tla.Int16), tla.Int16), keep, record_nbytes=True),
+                tla.squeeze(lane + tla.full((ch * CHUNK).to(tla.Int16), tla.Int16),
+                            keep, record_nbytes=True),
                 append,
             )
     tla.pipe_barrier(tla.pipes.ALL)
@@ -466,18 +454,8 @@ def _filter_score_block(load_t, packed_lanes, width, raw_cutoff, complete, posit
 
 @tla.jit
 def _filter_scores(
-    scores_row,
-    load_t,
-    packed_lanes,
-    compact_scores,
-    compact_idx,
-    first,
-    last,
-    vis,
-    offset,
-    pivot,
-    max_k,
-    filter_capacity,
+    scores_row, load_t, packed_lanes, compact_scores, compact_idx,
+    first, last, vis, offset, pivot, max_k, filter_capacity,
 ):
     src_bits = tla.make_tensor(
         tla.recast_ptr(load_t.ptr, dtype=tla.Int16),
@@ -533,21 +511,10 @@ def _compact_cdf(compact_scores, hist_t, cdf_t, filled, high_bin, digit):
 
 
 @tla.jit
-def _tile_topk(
-    scores,
-    visible,
-    out_idx,
-    out_val,
-    query_row,
-    ring_row,
-    tile_rows: tla.Constexpr[int],
-    max_k,
-    short_prefill: tla.Constexpr[bool],
-    key_length=None,
-    query_length=None,
-    query_offset=None,
-    cache_16k=False,
-):
+def _tile_topk(scores, visible, out_idx, out_val, query_row, ring_row,
+               tile_rows: tla.Constexpr[int], max_k,
+               short_prefill: tla.Constexpr[bool],
+               key_length=None, query_length=None, query_offset=None, cache_16k=False):
     topk = 2048
     layout_block = tla.make_layout(tla.make_shape(BLOCK_ELEMS), tla.make_stride(1))
     layout_bins = tla.make_layout(tla.make_shape(N_BINS), tla.make_stride(1))
@@ -583,13 +550,18 @@ def _tile_topk(
     filter_capacity = SHORT_FILTER_CAPACITY if short_prefill else FILTER_CAPACITY
     compact_size = filter_capacity if use_candidate_filter else 1
     # CDF and emission read a whole block and mask the tail.
-    compact_score_size = (compact_size + BLOCK_ELEMS - 1) // BLOCK_ELEMS * BLOCK_ELEMS if use_candidate_filter else 1
+    compact_score_size = (
+        (compact_size + BLOCK_ELEMS - 1) // BLOCK_ELEMS * BLOCK_ELEMS
+        if use_candidate_filter else 1
+    )
     compact_score_layout = tla.make_layout(tla.make_shape(compact_score_size), tla.make_stride(1))
     compact_idx_layout = tla.make_layout(tla.make_shape(compact_size), tla.make_stride(1))
     compact_scores = tla.make_tensor(
         tla.allocate(compact_score_size, tla.BFloat16, tla.AddressSpace.ub, 256), compact_score_layout
     )
-    compact_idx = tla.make_tensor(tla.allocate(compact_size, tla.Int32, tla.AddressSpace.ub, 256), compact_idx_layout)
+    compact_idx = tla.make_tensor(
+        tla.allocate(compact_size, tla.Int32, tla.AddressSpace.ub, 256), compact_idx_layout
+    )
 
     if tla.const_expr(key_length is None):
         prefix_cols = max_k
@@ -597,7 +569,9 @@ def _tile_topk(
         prefix_cols = topk
     if tla.const_expr(cache_16k):
         cache_layout = tla.make_layout(tla.make_shape(16384), tla.make_stride(1))
-        cache = tla.make_tensor(tla.allocate(16384, tla.BFloat16, tla.AddressSpace.ub, 256), cache_layout)
+        cache = tla.make_tensor(
+            tla.allocate(16384, tla.BFloat16, tla.AddressSpace.ub, 256), cache_layout
+        )
     for local_row in tla.range(0, tile_rows, 1):
         row = query_row + local_row
         if tla.const_expr(key_length is None):
@@ -625,22 +599,12 @@ def _tile_topk(
                     if tla.const_expr(sample_twice):
                         cut = _sample_cutoff(scores_row, filter_load, hist_t, cdf_t, vis, topk, sample_blocks=2)
                     else:
-                        cut = _sample_cutoff(scores_row, load_t, hist_t, cdf_t, vis, topk, short_prefill=short_prefill)
+                        cut = _sample_cutoff(scores_row, load_t, hist_t, cdf_t, vis, topk,
+                                             short_prefill=short_prefill)
                     filter_blocks = (vis + FILTER_ELEMS - 1) // FILTER_ELEMS
-                    filled = _filter_scores(
-                        scores_row,
-                        filter_load,
-                        filter_lanes,
-                        compact_scores,
-                        compact_idx,
-                        tla.Int32(0),
-                        filter_blocks,
-                        vis,
-                        offset,
-                        cut,
-                        max_k,
-                        filter_capacity,
-                    )
+                    filled = _filter_scores(scores_row, filter_load, filter_lanes, compact_scores, compact_idx,
+                                            tla.Int32(0), filter_blocks, vis, offset, cut, max_k,
+                                            filter_capacity)
                     if filled >= topk and filled <= filter_capacity:
                         use_filter = tla.Int32(1)
             if tla.const_expr(cache_16k):
@@ -665,24 +629,13 @@ def _tile_topk(
             threshold = high_bin * 256 + cdf_t[0]
             if use_candidate_filter and use_filter != 0:
                 for cb in tla.range(0, (filled + BLOCK_ELEMS - 1) // BLOCK_ELEMS, 1):
-                    compact_block = tla.make_tensor(compact_scores.ptr + cb * BLOCK_ELEMS, layout_block)
+                    compact_block = tla.make_tensor(
+                        compact_scores.ptr + cb * BLOCK_ELEMS, layout_block
+                    )
                     used_gt, used_eq = _emit_block(
-                        compact_block,
-                        gt_lane_t,
-                        eq_lane_t,
-                        idx_t,
-                        val_t,
-                        eq_idx_t,
-                        cb * BLOCK_ELEMS,
-                        filled,
-                        offset,
-                        threshold,
-                        quota,
-                        used_gt,
-                        used_eq,
-                        False,
-                        compact_idx,
-                        True,
+                        compact_block, gt_lane_t, eq_lane_t, idx_t, val_t, eq_idx_t,
+                        cb * BLOCK_ELEMS, filled, offset, threshold, quota, used_gt, used_eq,
+                        False, compact_idx, True,
                     )
             else:
                 for emit_block in tla.range(first, last, 1):
@@ -693,41 +646,13 @@ def _tile_topk(
                         emit_load = load_t
                     if (emit_block + 1) * BLOCK_ELEMS <= vis:
                         used_gt, used_eq = _emit_block(
-                            emit_load,
-                            gt_lane_t,
-                            eq_lane_t,
-                            idx_t,
-                            val_t,
-                            eq_idx_t,
-                            emit_block * BLOCK_ELEMS,
-                            vis,
-                            offset,
-                            threshold,
-                            quota,
-                            used_gt,
-                            used_eq,
-                            True,
-                            idx_t,
-                            False,
+                            emit_load, gt_lane_t, eq_lane_t, idx_t, val_t, eq_idx_t,
+                            emit_block * BLOCK_ELEMS, vis, offset, threshold, quota, used_gt, used_eq, True, idx_t, False,
                         )
                     else:
                         used_gt, used_eq = _emit_block(
-                            emit_load,
-                            gt_lane_t,
-                            eq_lane_t,
-                            idx_t,
-                            val_t,
-                            eq_idx_t,
-                            emit_block * BLOCK_ELEMS,
-                            vis,
-                            offset,
-                            threshold,
-                            quota,
-                            used_gt,
-                            used_eq,
-                            False,
-                            idx_t,
-                            False,
+                            emit_load, gt_lane_t, eq_lane_t, idx_t, val_t, eq_idx_t,
+                            emit_block * BLOCK_ELEMS, vis, offset, threshold, quota, used_gt, used_eq, False, idx_t, False,
                         )
 
             with tla.vec.func(mode="simt", thread_block_dim=SIMT_THREADS):
@@ -763,14 +688,14 @@ def _query_tile_batch(q_prefix, tile, batch_count, tile_rows):
 
 @tla.jit
 def _prefill_body(
-    q: tla.Tensor,  # fp4 packed [rows*32, 128]
-    k: tla.Tensor,  # fp4 packed, column-major (128, pages*page)
-    sq: tla.Tensor,  # e8m0 [rows*32, 4]
-    sk: tla.Tensor,  # e8m0 column-major (4, pages*page)
-    w: tla.Tensor,  # f32 [rows, 32]
+    q: tla.Tensor,           # fp4 packed [rows*32, 128]
+    k: tla.Tensor,           # fp4 packed, column-major (128, pages*page)
+    sq: tla.Tensor,          # e8m0 [rows*32, 4]
+    sk: tla.Tensor,          # e8m0 column-major (4, pages*page)
+    w: tla.Tensor,           # f32 [rows, 32]
     block_table: tla.Tensor,  # i32 [batch, pages]
     key_lengths: tla.Tensor,  # i32 [batch]
-    scores: tla.Tensor,  # bf16 [cores * tile_rows, score_cols]
+    scores: tla.Tensor,      # bf16 [cores * tile_rows, score_cols]
     visible_rows: tla.Tensor,
     out_idx: tla.Tensor,
     out_val: tla.Tensor,
@@ -815,20 +740,18 @@ def _prefill_body(
     )
     # FIXP and Vector access different 256-byte halves of each 512-byte
     # UB row while producing and consuming adjacent 128-key pages.
-    raw_ub = tla.allocate(tile_m // 2 * raw_pitch + page_size, tla.BFloat16, tla.AddressSpace.ub, 512)
+    raw_ub = tla.allocate(
+        tile_m // 2 * raw_pitch + page_size, tla.BFloat16, tla.AddressSpace.ub, 512
+    )
     raw_slots = (raw_ub, raw_ub + page_size)
     score_slots = (
         tla.allocate(
             (tile_m // 2) // query_heads * page_size,
-            tla.BFloat16,
-            tla.AddressSpace.ub,
-            256,
+            tla.BFloat16, tla.AddressSpace.ub, 256,
         ),
         tla.allocate(
             (tile_m // 2) // query_heads * page_size,
-            tla.BFloat16,
-            tla.AddressSpace.ub,
-            256,
+            tla.BFloat16, tla.AddressSpace.ub, 256,
         ),
     )
     w_ub = tla.allocate(tile_rows * query_heads, tla.Float32, tla.AddressSpace.ub, 256)
@@ -888,7 +811,9 @@ def _prefill_body(
 
     with tla.cube():
         _init_fix()
-        for cube_task in tla.range(tla.arch.block_idx(), task_count, blocks):
+        for cube_task in tla.range(
+            tla.arch.block_idx(), task_count, blocks
+        ):
             cube_qt = cube_task // page_groups
             if tla.const_expr(dynamic_lengths):
                 batch, local_tile, batch_rows = _query_tile_batch(q_prefix, cube_qt, batch_count, tile_rows)
@@ -903,8 +828,12 @@ def _prefill_body(
             page_limit = (visible + page_size - 1) // page_size
             page_begin = page_limit * page_group // page_groups
             page_end = page_limit * (page_group + 1) // page_groups
-            gm_q = tla.tile_view(q, tla.make_shape(tile_m, head_dim), tla.make_coord(cube_qt, 0))
-            gm_sq = tla.tile_view(sq, tla.make_shape(tile_m, sk_cols), tla.make_coord(cube_qt, 0))
+            gm_q = tla.tile_view(
+                q, tla.make_shape(tile_m, head_dim), tla.make_coord(cube_qt, 0)
+            )
+            gm_sq = tla.tile_view(
+                sq, tla.make_shape(tile_m, sk_cols), tla.make_coord(cube_qt, 0)
+            )
             l1_q_t = tla.make_tensor_like(l1_q, gm_q, tla.arch.zN)
             l1_sq_t = tla.make_tensor_like(l1_sq, gm_sq, tla.arch.zZMxScale)
             mutex_l1q.lock(pipe=tla.pipes.MTE2)
@@ -939,13 +868,11 @@ def _prefill_body(
                     mutex_l0k = mutex_l0ks[slot]
                     physical_page = block_table[batch, cube_page]
                     gm_k = tla.tile_view(
-                        k,
-                        tla.make_shape(head_dim, page_size),
+                        k, tla.make_shape(head_dim, page_size),
                         tla.make_coord(0, physical_page),
                     )
                     gm_sk = tla.tile_view(
-                        sk,
-                        tla.make_shape(sk_cols, page_size),
+                        sk, tla.make_shape(sk_cols, page_size),
                         tla.make_coord(0, physical_page),
                     )
                     l1_k_t = tla.make_tensor_like(l1_k, gm_k, tla.arch.nZ)
@@ -979,23 +906,29 @@ def _prefill_body(
                     # Each AIV starts as soon as its own copy completes.
                     mutex_l0c.lock(pipe=tla.pipes.FIX)
                     tla.cross_core_wait_flag(free_flags[slot], tla.pipes.FIX, aiv_id=0)
-                    _fix_to_aivs(raw_slots[slot], l0_cs[slot], page_size, raw_pitch, 0, first_m, first_m + second_m, 0)
+                    _fix_to_aivs(raw_slots[slot], l0_cs[slot], page_size, raw_pitch,
+                                 0, first_m, first_m + second_m, 0)
                     tla.cross_core_set_flag(ready_flags[slot], tla.pipes.FIX, aiv_id=0)
                     tla.cross_core_wait_flag(free_flags[slot], tla.pipes.FIX, aiv_id=1)
-                    _fix_to_aivs(
-                        raw_slots[slot], l0_cs[slot], page_size, raw_pitch, first_m, second_m, first_m + second_m, 1
-                    )
+                    _fix_to_aivs(raw_slots[slot], l0_cs[slot], page_size, raw_pitch,
+                                 first_m, second_m, first_m + second_m, 1)
                     mutex_l0c.unlock(pipe=tla.pipes.FIX)
                     tla.cross_core_set_flag(ready_flags[slot], tla.pipes.FIX, aiv_id=1)
         tla.pipe_barrier(tla.pipes.ALL)
 
     with tla.vector():
-        tla.arch.set_ctrl(tla.params.CTRLValue(saturation_strategy=tla.params.OverrideStrategy.USE_API))
+        tla.arch.set_ctrl(
+            tla.params.CTRLValue(
+                saturation_strategy=tla.params.OverrideStrategy.USE_API
+            )
+        )
         sub = tla.arch.sub_block_idx()
         for prime_slot in (0, 1):
             tla.cross_core_set_flag(free_flags[prime_slot], tla.pipes.VECTOR, aiv_id=0)
             tla.cross_core_set_flag(free_flags[prime_slot], tla.pipes.VECTOR, aiv_id=1)
-        for vector_task in tla.range(tla.arch.block_idx(), task_count, blocks):
+        for vector_task in tla.range(
+            tla.arch.block_idx(), task_count, blocks
+        ):
             vector_qt = vector_task // page_groups
             if tla.const_expr(dynamic_lengths):
                 batch, local_tile, batch_rows = _query_tile_batch(q_prefix, vector_qt, batch_count, tile_rows)
@@ -1040,7 +973,9 @@ def _prefill_body(
             mutex_w.unlock(pipe=tla.pipes.MTE2)
             w_flat = tla.make_tensor(
                 w_ub,
-                tla.make_layout(tla.make_shape(tile_rows * query_heads), tla.make_stride(1)),
+                tla.make_layout(
+                    tla.make_shape(tile_rows * query_heads), tla.make_stride(1)
+                ),
             )
             mutex_w.lock(pipe=tla.pipes.VECTOR)
             with tla.vec.func(mode="simd"):
@@ -1064,8 +999,12 @@ def _prefill_body(
                     vector_page = page_begin + pair_i * 2 + slot
                     if vector_page >= page_end:
                         vector_page = page_end - 1
-                    tla.cross_core_wait_flag(ready_flags[slot], tla.pipes.VECTOR, aiv_id=0)
-                    tla.cross_core_wait_flag(ready_flags[slot], tla.pipes.VECTOR, aiv_id=1)
+                    tla.cross_core_wait_flag(
+                        ready_flags[slot], tla.pipes.VECTOR, aiv_id=0
+                    )
+                    tla.cross_core_wait_flag(
+                        ready_flags[slot], tla.pipes.VECTOR, aiv_id=1
+                    )
                     mutex_score = score_mutexes[slot]
                     mutex_score.lock(pipe=tla.pipes.VECTOR)
                     score_full = tla.make_tensor(
@@ -1076,16 +1015,16 @@ def _prefill_body(
                         ),
                     )
                     _reduce_score_page(
-                        raw_slots[slot],
-                        w_bf16_ub,
-                        score_full,
-                        raw_pitch,
-                        query_heads,
-                        tile_rows,
+                        raw_slots[slot], w_bf16_ub, score_full,
+                        raw_pitch, query_heads, tile_rows,
                     )
                     mutex_score.unlock(pipe=tla.pipes.VECTOR)
-                    tla.cross_core_set_flag(free_flags[slot], tla.pipes.VECTOR, aiv_id=0)
-                    tla.cross_core_set_flag(free_flags[slot], tla.pipes.VECTOR, aiv_id=1)
+                    tla.cross_core_set_flag(
+                        free_flags[slot], tla.pipes.VECTOR, aiv_id=0
+                    )
+                    tla.cross_core_set_flag(
+                        free_flags[slot], tla.pipes.VECTOR, aiv_id=1
+                    )
                     score_gm = tla.make_tensor(
                         scores.ptr
                         + ring_row_start.to(tla.Int64) * tla.Int64(score_cols)
@@ -1111,72 +1050,23 @@ def _prefill_body(
             mutex_w.unlock(pipe=tla.pipes.VECTOR)
             tla.pipe_barrier(tla.pipes.ALL)
             if tla.const_expr(dynamic_lengths):
-                _tile_topk(
-                    scores,
-                    visible_rows,
-                    out_idx,
-                    out_val,
-                    aiv_row_start,
-                    ring_row_start,
-                    tile_rows // 2,
-                    score_cols,
-                    True,
-                    key_lengths[batch],
-                    batch_rows,
-                    local_tile * tile_rows + sub * first_rows,
-                    cache_16k,
-                )
+                _tile_topk(scores, visible_rows, out_idx, out_val, aiv_row_start,
+                           ring_row_start, tile_rows // 2, score_cols, True,
+                           key_lengths[batch], batch_rows, local_tile * tile_rows + sub * first_rows, cache_16k)
             else:
-                _tile_topk(
-                    scores,
-                    visible_rows,
-                    out_idx,
-                    out_val,
-                    aiv_row_start,
-                    ring_row_start,
-                    tile_rows // 2,
-                    score_cols,
-                    score_cols <= 65536,
-                )
+                _tile_topk(scores, visible_rows, out_idx, out_val, aiv_row_start,
+                           ring_row_start, tile_rows // 2, score_cols, score_cols <= 65536)
         tla.pipe_barrier(tla.pipes.ALL)
 
 
 @tla.kernel(core_ratio=tla.arch.C1V2)
 def qli_v2_prefill_main(
-    q: tla.Tensor,
-    k: tla.Tensor,
-    sq: tla.Tensor,
-    sk: tla.Tensor,
-    w: tla.Tensor,
-    block_table: tla.Tensor,
-    key_lengths: tla.Tensor,
-    scores: tla.Tensor,
-    out_idx: tla.Tensor,
-    out_val: tla.Tensor,
-    q_prefix: tla.Tensor,
+    q: tla.Tensor, k: tla.Tensor, sq: tla.Tensor, sk: tla.Tensor, w: tla.Tensor,
+    block_table: tla.Tensor, key_lengths: tla.Tensor, scores: tla.Tensor,
+    out_idx: tla.Tensor, out_val: tla.Tensor, q_prefix: tla.Tensor,
     cache_16k: tla.Constexpr[bool] = False,
 ):
     batches = block_table.origin_shape[0]
-    _prefill_body(
-        q,
-        k,
-        sq,
-        sk,
-        w,
-        block_table,
-        key_lengths,
-        scores,
-        key_lengths,
-        out_idx,
-        out_val,
-        128,
-        8,
-        32,
-        128,
-        8,
-        batches,
-        scores.origin_shape[1],
-        True,
-        q_prefix,
-        cache_16k,
-    )
+    _prefill_body(q, k, sq, sk, w, block_table, key_lengths, scores, key_lengths,
+                  out_idx, out_val, 128, 8, 32, 128, 8, batches,
+                  scores.origin_shape[1], True, q_prefix, cache_16k)

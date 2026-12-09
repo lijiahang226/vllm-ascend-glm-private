@@ -34,6 +34,7 @@ import catlass.tla as tla
 
 from vllm_ascend.ops.cutlass.compiler import compile_with_cache_lock
 
+
 CHUNK = 128
 N_BINS = 256
 SIMT_THREADS = 256
@@ -101,7 +102,9 @@ def qli_v2_ld_merge_slots(
     hist_ub = tla.allocate(N_BINS, tla.Int32, tla.AddressSpace.ub, 256)
     cdf_ub = tla.allocate(N_BINS + 32, tla.Int32, tla.AddressSpace.ub, 256)
 
-    merge_t = tla.make_tensor(merge_ub, tla.make_layout(tla.make_shape(merge_cap), tla.make_stride(1)))
+    merge_t = tla.make_tensor(
+        merge_ub, tla.make_layout(tla.make_shape(merge_cap), tla.make_stride(1))
+    )
     carry_idx_t = tla.make_tensor(
         carry_idx_ub,
         tla.make_layout(tla.make_shape(2 * topk_pad), tla.make_stride(1)),
@@ -114,8 +117,12 @@ def qli_v2_ld_merge_slots(
         selected_pos_ub,
         tla.make_layout(tla.make_shape(topk_pad + CHUNK), tla.make_stride(1)),
     )
-    hist_t = tla.make_tensor(hist_ub, tla.make_layout(tla.make_shape(N_BINS), tla.make_stride(1)))
-    cdf_t = tla.make_tensor(cdf_ub, tla.make_layout(tla.make_shape(N_BINS + 32), tla.make_stride(1)))
+    hist_t = tla.make_tensor(
+        hist_ub, tla.make_layout(tla.make_shape(N_BINS), tla.make_stride(1))
+    )
+    cdf_t = tla.make_tensor(
+        cdf_ub, tla.make_layout(tla.make_shape(N_BINS + 32), tla.make_stride(1))
+    )
     bf16_neg_inf = tla.Float32(float("-inf")).to(tla.BFloat16)
 
     with tla.vector():
@@ -143,16 +150,24 @@ def qli_v2_ld_merge_slots(
                 with tla.vec.func(mode="simt", thread_block_dim=SIMT_THREADS):
                     ld_build_tid, _, _ = tla.arch.thread_idx()
                     if use_carry:
-                        for ld_pad in tla.range(ld_build_tid, topk_pad - topk, SIMT_THREADS):
-                            merge_t[topk + ld_pad] = tla.Int16(0).bitcast(tla.UInt16)
+                        for ld_pad in tla.range(
+                            ld_build_tid, topk_pad - topk, SIMT_THREADS
+                        ):
+                            merge_t[topk + ld_pad] = tla.Int16(0).bitcast(
+                                tla.UInt16
+                            )
                         for ld_hist in tla.range(ld_build_tid, topk, SIMT_THREADS):
                             merge_t[ld_hist] = carry_key_t[ld_hist]
-                    for ld_elem in tla.range(ld_build_tid, parts_this * topk, SIMT_THREADS):
+                    for ld_elem in tla.range(
+                        ld_build_tid, parts_this * topk, SIMT_THREADS
+                    ):
                         ld_part = ld_elem // topk
                         ld_in_part = ld_elem - ld_part * topk
-                        ld_src = ((part_base + tla.Int64(part_begin + ld_part)) * tla.Int64(6) + group_row).to(
-                            tla.Int32
-                        )
+                        ld_src = (
+                            (part_base + tla.Int64(part_begin + ld_part))
+                            * tla.Int64(6)
+                            + group_row
+                        ).to(tla.Int32)
                         ld_spos = ld_in_part
                         ld_index = partial_idx[ld_src, ld_spos]
                         ld_key = tla.Int32(0)
@@ -162,7 +177,9 @@ def qli_v2_ld_merge_slots(
                                 ld_key = ld_raw ^ tla.Int32(65535)
                             else:
                                 ld_key = ld_raw ^ tla.Int32(32768)
-                        merge_t[prefix + ld_elem] = tla.Int16(ld_key).bitcast(tla.UInt16)
+                        merge_t[prefix + ld_elem] = tla.Int16(ld_key).bitcast(
+                            tla.UInt16
+                        )
                 tla.pipe_barrier(tla.pipes.ALL)
 
                 # Two-level radix and fixed-slot compaction.
@@ -199,13 +216,19 @@ def qli_v2_ld_merge_slots(
                         ld_lorun = tla.Int32(0)
                         ld_lorank = ld_rank - ld_prev
                         ld_low = tla.Int32(-1)
+                        ld_loprev = tla.Int32(0)
                         ld_locdf = tla.Int32(0)
                         for ld_bin5 in tla.range(0, N_BINS, 1):
                             ld_lorun = ld_lorun + hist_t[ld_bin5]
                             if ld_low < 0 and ld_lorun >= ld_lorank:
                                 ld_low = ld_bin5
+                                ld_loprev = ld_lorun - hist_t[ld_bin5]
                                 ld_locdf = ld_lorun
-                        ld_gt = ld_total - (ld_prev + ld_htotal) + (ld_htotal - ld_locdf)
+                        ld_gt = (
+                            ld_total
+                            - (ld_prev + ld_htotal)
+                            + (ld_htotal - ld_locdf)
+                        )
                         ld_kth = (ld_target << 8) | ld_low
                         ld_quota = tla.Int32(topk) - ld_gt
                         ld_gtw = tla.Int32(0)
@@ -217,7 +240,9 @@ def qli_v2_ld_merge_slots(
                                 ld_gtw = ld_gtw + tla.Int32(1)
                             else:
                                 if ld_ckey == ld_kth and ld_eqw < ld_quota:
-                                    selected_t[ld_gt + ld_eqw] = tla.Int16(ld_scan3)
+                                    selected_t[ld_gt + ld_eqw] = tla.Int16(
+                                        ld_scan3
+                                    )
                                     ld_eqw = ld_eqw + tla.Int32(1)
                 tla.pipe_barrier(tla.pipes.ALL)
 
@@ -230,14 +255,18 @@ def qli_v2_ld_merge_slots(
                         ld_index_out = tla.Int64(-1)
                         if use_carry and ld_pos < topk_pad:
                             if ld_pos < topk:
-                                ld_index_out = carry_idx_t[read_slot * topk_pad + ld_pos]
+                                ld_index_out = carry_idx_t[
+                                    read_slot * topk_pad + ld_pos
+                                ]
                         else:
                             ld_rel = ld_pos - prefix
                             ld_src_part = ld_rel // topk
                             ld_src_elem = ld_rel - ld_src_part * topk
-                            ld_src2 = ((part_base + tla.Int64(part_begin + ld_src_part)) * tla.Int64(6) + group_row).to(
-                                tla.Int32
-                            )
+                            ld_src2 = (
+                                (part_base + tla.Int64(part_begin + ld_src_part))
+                                * tla.Int64(6)
+                                + group_row
+                            ).to(tla.Int32)
                             ld_index_out = partial_idx[ld_src2, ld_src_elem]
                         carry_idx_t[write_slot * topk_pad + ld_map] = ld_index_out
                 tla.pipe_barrier(tla.pipes.ALL)
@@ -262,7 +291,9 @@ def qli_v2_ld_merge_slots(
                                 ld_out_bits = ld_out_key - 32768
                             else:
                                 ld_out_bits = 65535 - ld_out_key
-                            out_val[row, ld_out] = tla.Int16(ld_out_bits).bitcast(tla.BFloat16)
+                            out_val[row, ld_out] = tla.Int16(ld_out_bits).bitcast(
+                                tla.BFloat16
+                            )
                 tla.pipe_barrier(tla.pipes.ALL)
 
 
@@ -280,7 +311,8 @@ def _validate(rows: int, topk: int, max_parts: int, parts_per_round: int) -> Non
     estimate = estimate_ld_merge_ub(topk, parts_per_round)
     if estimate > UB_LIMIT_BYTES:
         raise ValueError(
-            f"UB estimate {estimate} exceeds {UB_LIMIT_BYTES} for topk={topk}, parts_per_round={parts_per_round}"
+            f"UB estimate {estimate} exceeds {UB_LIMIT_BYTES} for topk={topk}, "
+            f"parts_per_round={parts_per_round}"
         )
 
 
@@ -301,7 +333,9 @@ def compile_qli_v2_ld_merge_slots(
     parts_per_round=None,
 ):
     """Compile the strict slot-layout LD carry-merge kernel."""
-    rows, topk, max_parts, slot_rows = (int(rows), int(topk), int(max_parts), int(slot_rows))
+    rows, topk, max_parts, slot_rows = (
+        int(rows), int(topk), int(max_parts), int(slot_rows)
+    )
     if parts_per_round is None:
         parts_per_round = choose_parts_per_round(topk)
     parts_per_round = int(parts_per_round)

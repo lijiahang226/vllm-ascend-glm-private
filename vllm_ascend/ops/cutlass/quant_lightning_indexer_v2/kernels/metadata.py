@@ -1,13 +1,54 @@
-"""Device-side LI/LD metadata and schedule generation for QLI V2."""
+"""Fused metadata/plan implementation and reference kernels for QLI V2.
+
+Production entry points:
+- ``qli_v2_metadata_plan`` / ``run_qli_v2_metadata_plan``
+Reference kernels used by the plan differential test:
+- ``qli_v2_metadata_li_ld``
+- ``qli_v2_strict_plan``
+"""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+"""Device-side cannBot-compatible LI/LD scheduler for QLI v2 metadata.
 
-import catlass.tla as tla
+This module is additive: it does not alter the existing QLI v2 public entry,
+the existing device metadata module, or the legacy quant_lightning_indexer.
+
+The scheduler is a faithful port of the ordinary (non sparse, non owner-tile)
+path of ``ops-transformer/attention/quant_lightning_indexer_v2/op_dsl/
+quant_lightning_indexer_metadata.py``:
+
+* six query rows per group and 256-token S2 tiles;
+* group cost ``6 * ceil(active * heads / 16) + 20``;
+* AssignByBatch -> AssignByRow -> AssignByBlock, with the same half-block
+  tolerances and partial-cursor rules;
+* the same cost-aware contiguous LD binary repartition;
+* the same FD grouping, LI ``first_ld_slot`` cursor and SplitFD records.
+
+All dynamic sequence reads and every batch/group/worker loop run in one TLA
+kernel.  Python only validates shapes and allocates static buffers.
+
+Flat metadata ABI (int32[1024], eight int32 per record):
+    LI records 0..35:
+        enable, start_B, start_M, start_S2,
+        end_B, end_M, end_S2, first_ld_slot
+    LD records 36..:
+        enable, B, M, workspace_base, part_count, m_start, rows, reserved
+
+``start_M``/``end_M`` are local six-row group indices within a batch and
+``start_S2``/``end_S2`` are 256-token tile indices, matching the reference ABI.
+The fixed int64 scratch is ``[B+1+6]``: ``B+1`` group-prefix entries followed by
+six reserved zero words.
+"""
+
+from dataclasses import dataclass
+from typing import Optional
+
 import torch
+import catlass.tla as tla
 
 from vllm_ascend.ops.cutlass.compiler import compile_with_cache_lock
+
 
 METADATA_ELEMENTS = 1024
 METADATA_FIELDS = 8
@@ -126,12 +167,21 @@ def _qli_group_info(
     if tla.const_expr(has_sku):
         actual = used_k[batch_index].to(tla.Int64)
     elif tla.const_expr(has_cuk):
-        actual = cu_k[batch_index + tla.Int64(1)].to(tla.Int64) - cu_k[batch_index].to(tla.Int64)
+        actual = (
+            cu_k[batch_index + tla.Int64(1)].to(tla.Int64)
+            - cu_k[batch_index].to(tla.Int64)
+        )
     rem = tla.Int64(0)
     if tla.const_expr(has_residual):
         rem = residual[batch_index].to(tla.Int64)
     if tla.const_expr(mask_mode == 3):
-        numerator = actual * tla.Int64(cmp_ratio) + rem - used + qoff + active
+        numerator = (
+            actual * tla.Int64(cmp_ratio)
+            + rem
+            - used
+            + qoff
+            + active
+        )
         visible = tla.Int64(0)
         if numerator > tla.Int64(0):
             visible = numerator // tla.Int64(cmp_ratio)
@@ -144,8 +194,10 @@ def _qli_group_info(
         if active == tla.Int64(0):
             visible = tla.Int64(0)
     tiles = (visible + tla.Int64(s2_tile) - tla.Int64(1)) // tla.Int64(s2_tile)
-    cost = tla.Int64(LD_FIXED_COST) * ((active * tla.Int64(num_heads) + tla.Int64(15)) // tla.Int64(16)) + tla.Int64(
-        ROW_BASE_COST
+    cost = (
+        tla.Int64(LD_FIXED_COST)
+        * ((active * tla.Int64(num_heads) + tla.Int64(15)) // tla.Int64(16))
+        + tla.Int64(ROW_BASE_COST)
     )
     return batch_index, qoff, active, visible, tiles, cost
 
@@ -300,7 +352,9 @@ def qli_v2_metadata_li_ld(
         if tla.const_expr(has_cuk):
             if tla.const_expr(has_sku):
                 if valid != zero_wide:
-                    valid = _qli_check_cu_used(cu_seqlens_k, seqused_k, batch_size)
+                    valid = _qli_check_cu_used(
+                        cu_seqlens_k, seqused_k, batch_size
+                    )
             else:
                 if valid != zero_wide:
                     valid = _qli_check_cu(cu_seqlens_k, batch_size)
@@ -325,11 +379,16 @@ def qli_v2_metadata_li_ld(
                 physical = tla.Int64(total_q)
                 used = physical
                 if tla.const_expr(has_cuq):
-                    physical = cu_seqlens_q[b + one_wide].to(tla.Int64) - cu_seqlens_q[b].to(tla.Int64)
+                    physical = (
+                        cu_seqlens_q[b + one_wide].to(tla.Int64)
+                        - cu_seqlens_q[b].to(tla.Int64)
+                    )
                     used = physical
                 if tla.const_expr(has_squ):
                     used = seqused_q[b].to(tla.Int64)
-                count = (used + tla.Int64(query_rows) - one_wide) // tla.Int64(query_rows)
+                count = (used + tla.Int64(query_rows) - one_wide) // tla.Int64(
+                    query_rows
+                )
                 if count * tla.Int64(query_rows) < physical:
                     all_groups_scheduled = tla.Int64(0)
                 groups = groups + count
@@ -376,7 +435,11 @@ def qli_v2_metadata_li_ld(
             remaining = total_cost
             used_cores = tla.Int64(0)
             c = tla.Int64(0)
-            while c < workers_wide and g < groups and remaining > zero_wide:
+            while (
+                c < workers_wide
+                and g < groups
+                and remaining > zero_wide
+            ):
                 state[c * eight_wide + tla.Int64(0)] = g
                 state[c * eight_wide + two_wide] = at
                 limit = remaining // (workers_wide - c)
@@ -387,25 +450,10 @@ def qli_v2_metadata_li_ld(
                 batch_stop = tla.Int64(0)
                 while g < groups and batch_stop == zero_wide:
                     batch_idx, _, _, _, _, _ = _qli_group_info(
-                        cu_seqlens_q,
-                        cu_seqlens_k,
-                        seqused_q,
-                        seqused_k,
-                        cmp_residual_k,
-                        scratch,
-                        g,
-                        batch_size,
-                        total_q,
-                        capacity,
-                        num_heads,
-                        query_rows,
-                        s2_tile,
-                        mask_mode,
-                        cmp_ratio,
-                        has_cuq,
-                        has_cuk,
-                        has_squ,
-                        has_sku,
+                        cu_seqlens_q, cu_seqlens_k, seqused_q, seqused_k,
+                        cmp_residual_k, scratch, g, batch_size, total_q,
+                        capacity, num_heads, query_rows, s2_tile, mask_mode,
+                        cmp_ratio, has_cuq, has_cuk, has_squ, has_sku,
                         has_residual,
                     )
                     end = g
@@ -415,25 +463,10 @@ def qli_v2_metadata_li_ld(
                     same_batch = one_wide
                     while end < groups and same_batch != zero_wide:
                         end_batch, _, _, _, n, weight = _qli_group_info(
-                            cu_seqlens_q,
-                            cu_seqlens_k,
-                            seqused_q,
-                            seqused_k,
-                            cmp_residual_k,
-                            scratch,
-                            end,
-                            batch_size,
-                            total_q,
-                            capacity,
-                            num_heads,
-                            query_rows,
-                            s2_tile,
-                            mask_mode,
-                            cmp_ratio,
-                            has_cuq,
-                            has_cuk,
-                            has_squ,
-                            has_sku,
+                            cu_seqlens_q, cu_seqlens_k, seqused_q, seqused_k,
+                            cmp_residual_k, scratch, end, batch_size, total_q,
+                            capacity, num_heads, query_rows, s2_tile, mask_mode,
+                            cmp_ratio, has_cuq, has_cuk, has_squ, has_sku,
                             has_residual,
                         )
                         if end_batch != batch_idx:
@@ -447,7 +480,10 @@ def qli_v2_metadata_li_ld(
                                 batch_blocks = batch_blocks + n - start
                                 batch_last = weight
                             end = end + one_wide
-                    if batch_cost != zero_wide and used + batch_cost > limit + batch_last // two_wide:
+                    if (
+                        batch_cost != zero_wide
+                        and used + batch_cost > limit + batch_last // two_wide
+                    ):
                         batch_stop = one_wide
                     else:
                         used = used + batch_cost
@@ -459,25 +495,10 @@ def qli_v2_metadata_li_ld(
                 row_stop = tla.Int64(0)
                 while g < groups and row_stop == zero_wide:
                     _, _, _, _, n, weight = _qli_group_info(
-                        cu_seqlens_q,
-                        cu_seqlens_k,
-                        seqused_q,
-                        seqused_k,
-                        cmp_residual_k,
-                        scratch,
-                        g,
-                        batch_size,
-                        total_q,
-                        capacity,
-                        num_heads,
-                        query_rows,
-                        s2_tile,
-                        mask_mode,
-                        cmp_ratio,
-                        has_cuq,
-                        has_cuk,
-                        has_squ,
-                        has_sku,
+                        cu_seqlens_q, cu_seqlens_k, seqused_q, seqused_k,
+                        cmp_residual_k, scratch, g, batch_size, total_q,
+                        capacity, num_heads, query_rows, s2_tile, mask_mode,
+                        cmp_ratio, has_cuq, has_cuk, has_squ, has_sku,
                         has_residual,
                     )
                     row_cost = tla.Int64(0)
@@ -494,25 +515,10 @@ def qli_v2_metadata_li_ld(
                 # S2 tiles from a partial M row (LD is always enabled here).
                 if g < groups:
                     _, _, _, _, n, weight = _qli_group_info(
-                        cu_seqlens_q,
-                        cu_seqlens_k,
-                        seqused_q,
-                        seqused_k,
-                        cmp_residual_k,
-                        scratch,
-                        g,
-                        batch_size,
-                        total_q,
-                        capacity,
-                        num_heads,
-                        query_rows,
-                        s2_tile,
-                        mask_mode,
-                        cmp_ratio,
-                        has_cuq,
-                        has_cuk,
-                        has_squ,
-                        has_sku,
+                        cu_seqlens_q, cu_seqlens_k, seqused_q, seqused_k,
+                        cmp_residual_k, scratch, g, batch_size, total_q,
+                        capacity, num_heads, query_rows, s2_tile, mask_mode,
+                        cmp_ratio, has_cuq, has_cuk, has_squ, has_sku,
                         has_residual,
                     )
                     room = (limit + weight // two_wide - used) // weight
@@ -543,7 +549,10 @@ def qli_v2_metadata_li_ld(
             split_groups = tla.Int64(0)
             c = tla.Int64(0)
             while c < used_cores:
-                if state[c * eight_wide + two_wide] != zero_wide or state[c * eight_wide + three_wide] != zero_wide:
+                if (
+                    state[c * eight_wide + two_wide] != zero_wide
+                    or state[c * eight_wide + three_wide] != zero_wide
+                ):
                     split_groups = one_wide
                 c = c + one_wide
 
@@ -556,25 +565,10 @@ def qli_v2_metadata_li_ld(
                 g = tla.Int64(0)
                 while g < groups:
                     _, _, _, _, n, weight = _qli_group_info(
-                        cu_seqlens_q,
-                        cu_seqlens_k,
-                        seqused_q,
-                        seqused_k,
-                        cmp_residual_k,
-                        scratch,
-                        g,
-                        batch_size,
-                        total_q,
-                        capacity,
-                        num_heads,
-                        query_rows,
-                        s2_tile,
-                        mask_mode,
-                        cmp_ratio,
-                        has_cuq,
-                        has_cuk,
-                        has_squ,
-                        has_sku,
+                        cu_seqlens_q, cu_seqlens_k, seqused_q, seqused_k,
+                        cmp_residual_k, scratch, g, batch_size, total_q,
+                        capacity, num_heads, query_rows, s2_tile, mask_mode,
+                        cmp_ratio, has_cuq, has_cuk, has_squ, has_sku,
                         has_residual,
                     )
                     if n > zero_wide:
@@ -594,26 +588,11 @@ def qli_v2_metadata_li_ld(
                         stop = tla.Int64(0)
                         while g < groups and stop == zero_wide:
                             _, _, _, _, n, weight = _qli_group_info(
-                                cu_seqlens_q,
-                                cu_seqlens_k,
-                                seqused_q,
-                                seqused_k,
-                                cmp_residual_k,
-                                scratch,
-                                g,
-                                batch_size,
-                                total_q,
-                                capacity,
-                                num_heads,
-                                query_rows,
-                                s2_tile,
-                                mask_mode,
-                                cmp_ratio,
-                                has_cuq,
-                                has_cuk,
-                                has_squ,
-                                has_sku,
-                                has_residual,
+                                cu_seqlens_q, cu_seqlens_k, seqused_q, seqused_k,
+                                cmp_residual_k, scratch, g, batch_size, total_q,
+                                capacity, num_heads, query_rows, s2_tile,
+                                mask_mode, cmp_ratio, has_cuq, has_cuk, has_squ,
+                                has_sku, has_residual,
                             )
                             if n <= at:
                                 g = g + one_wide
@@ -628,7 +607,9 @@ def qli_v2_metadata_li_ld(
                                 if take == zero_wide:
                                     stop = one_wide
                                 else:
-                                    left = left - (take + tla.Int64(LD_FIXED_COST)) * weight
+                                    left = left - (
+                                        take + tla.Int64(LD_FIXED_COST)
+                                    ) * weight
                                     at = at + take
                                     if at == n:
                                         g = g + one_wide
@@ -651,26 +632,11 @@ def qli_v2_metadata_li_ld(
                     stop = tla.Int64(0)
                     while g < groups and stop == zero_wide:
                         _, _, _, _, n, weight = _qli_group_info(
-                            cu_seqlens_q,
-                            cu_seqlens_k,
-                            seqused_q,
-                            seqused_k,
-                            cmp_residual_k,
-                            scratch,
-                            g,
-                            batch_size,
-                            total_q,
-                            capacity,
-                            num_heads,
-                            query_rows,
-                            s2_tile,
-                            mask_mode,
-                            cmp_ratio,
-                            has_cuq,
-                            has_cuk,
-                            has_squ,
-                            has_sku,
-                            has_residual,
+                            cu_seqlens_q, cu_seqlens_k, seqused_q, seqused_k,
+                            cmp_residual_k, scratch, g, batch_size, total_q,
+                            capacity, num_heads, query_rows, s2_tile,
+                            mask_mode, cmp_ratio, has_cuq, has_cuk, has_squ,
+                            has_sku, has_residual,
                         )
                         if n <= at:
                             g = g + one_wide
@@ -685,7 +651,9 @@ def qli_v2_metadata_li_ld(
                             if take == zero_wide:
                                 stop = one_wide
                             else:
-                                left = left - (take + tla.Int64(LD_FIXED_COST)) * weight
+                                left = left - (
+                                    take + tla.Int64(LD_FIXED_COST)
+                                ) * weight
                                 at = at + take
                                 if at == n:
                                     g = g + one_wide
@@ -709,56 +677,30 @@ def qli_v2_metadata_li_ld(
                 end_group = state[c * eight_wide + one_wide]
                 if start_group < groups:
                     sb, sm, _, _, _, _ = _qli_group_info(
-                        cu_seqlens_q,
-                        cu_seqlens_k,
-                        seqused_q,
-                        seqused_k,
-                        cmp_residual_k,
-                        scratch,
-                        start_group,
-                        batch_size,
-                        total_q,
-                        capacity,
-                        num_heads,
-                        query_rows,
-                        s2_tile,
-                        mask_mode,
-                        cmp_ratio,
-                        has_cuq,
-                        has_cuk,
-                        has_squ,
-                        has_sku,
-                        has_residual,
+                        cu_seqlens_q, cu_seqlens_k, seqused_q, seqused_k,
+                        cmp_residual_k, scratch, start_group, batch_size,
+                        total_q, capacity, num_heads, query_rows, s2_tile,
+                        mask_mode, cmp_ratio, has_cuq, has_cuk, has_squ,
+                        has_sku, has_residual,
                     )
                     metadata[base + one_wide] = sb.to(tla.Int32)
                     metadata[base + two_wide] = (sm // tla.Int64(query_rows)).to(tla.Int32)
-                    metadata[base + three_wide] = state[c * eight_wide + two_wide].to(tla.Int32)
+                    metadata[base + three_wide] = state[c * eight_wide + two_wide].to(
+                        tla.Int32
+                    )
                 if end_group < groups:
                     eb, em, _, _, _, _ = _qli_group_info(
-                        cu_seqlens_q,
-                        cu_seqlens_k,
-                        seqused_q,
-                        seqused_k,
-                        cmp_residual_k,
-                        scratch,
-                        end_group,
-                        batch_size,
-                        total_q,
-                        capacity,
-                        num_heads,
-                        query_rows,
-                        s2_tile,
-                        mask_mode,
-                        cmp_ratio,
-                        has_cuq,
-                        has_cuk,
-                        has_squ,
-                        has_sku,
-                        has_residual,
+                        cu_seqlens_q, cu_seqlens_k, seqused_q, seqused_k,
+                        cmp_residual_k, scratch, end_group, batch_size,
+                        total_q, capacity, num_heads, query_rows, s2_tile,
+                        mask_mode, cmp_ratio, has_cuq, has_cuk, has_squ,
+                        has_sku, has_residual,
                     )
                     metadata[base + four_wide] = eb.to(tla.Int32)
                     metadata[base + five_wide] = (em // tla.Int64(query_rows)).to(tla.Int32)
-                    metadata[base + six_wide] = state[c * eight_wide + three_wide].to(tla.Int32)
+                    metadata[base + six_wide] = state[c * eight_wide + three_wide].to(
+                        tla.Int32
+                    )
                 else:
                     metadata[base + four_wide] = batch_size
                 c = c + one_wide
@@ -784,25 +726,10 @@ def qli_v2_metadata_li_ld(
                             extend = tla.Int64(0)
                     parts = end - first + one_wide
                     _, _, active, _, _, _ = _qli_group_info(
-                        cu_seqlens_q,
-                        cu_seqlens_k,
-                        seqused_q,
-                        seqused_k,
-                        cmp_residual_k,
-                        scratch,
-                        group,
-                        batch_size,
-                        total_q,
-                        capacity,
-                        num_heads,
-                        query_rows,
-                        s2_tile,
-                        mask_mode,
-                        cmp_ratio,
-                        has_cuq,
-                        has_cuk,
-                        has_squ,
-                        has_sku,
+                        cu_seqlens_q, cu_seqlens_k, seqused_q, seqused_k,
+                        cmp_residual_k, scratch, group, batch_size, total_q,
+                        capacity, num_heads, query_rows, s2_tile, mask_mode,
+                        cmp_ratio, has_cuq, has_cuk, has_squ, has_sku,
                         has_residual,
                     )
                     fd_base = fd_offset + fd_num * four_wide
@@ -826,20 +753,28 @@ def qli_v2_metadata_li_ld(
                 while f < fd_num and found == zero_wide:
                     fg = state[fd_offset + f * four_wide]
                     if state[owner * eight_wide] <= fg:
-                        cursor = state[fd_offset + f * four_wide + two_wide]
+                        cursor = state[
+                            fd_offset + f * four_wide + two_wide
+                        ]
                         if state[owner * eight_wide] == fg:
                             previous = tla.Int64(0)
                             while previous < owner:
                                 if (
-                                    state[previous * eight_wide + one_wide] == fg
-                                    and state[previous * eight_wide + three_wide] > zero_wide
+                                    state[previous * eight_wide + one_wide]
+                                    == fg
+                                    and state[
+                                        previous * eight_wide + three_wide
+                                    ]
+                                    > zero_wide
                                 ):
                                     cursor = cursor + one_wide
                                 previous = previous + one_wide
                         found = one_wide
                     else:
                         f = f + one_wide
-                metadata[owner * tla.Int64(METADATA_FIELDS) + seven_wide] = cursor.to(tla.Int32)
+                metadata[
+                    owner * tla.Int64(METADATA_FIELDS) + seven_wide
+                ] = cursor.to(tla.Int32)
                 owner = owner + one_wide
 
             # SplitFD: balance parts*rows over 2*workers vectors.
@@ -853,67 +788,52 @@ def qli_v2_metadata_li_ld(
                 rows = state[fd_offset + f * four_wide + three_wide]
                 row_chunk = rows
                 if spare > zero_wide:
-                    count = state[fd_offset + f * four_wide + one_wide] * rows // average
+                    count = (
+                        state[fd_offset + f * four_wide + one_wide]
+                        * rows
+                        // average
+                    )
                     if count < one_wide:
                         count = one_wide
-                    row_chunk = (rows + count - one_wide) // count
+                    row_chunk = (
+                        rows + count - one_wide
+                    ) // count
                     count = (rows + row_chunk - one_wide) // row_chunk
                     max_count = spare + one_wide
                     if count > max_count:
                         count = max_count
                 group = state[fd_offset + f * four_wide]
                 _, qoff, _, _, _, _ = _qli_group_info(
-                    cu_seqlens_q,
-                    cu_seqlens_k,
-                    seqused_q,
-                    seqused_k,
-                    cmp_residual_k,
-                    scratch,
-                    group,
-                    batch_size,
-                    total_q,
-                    capacity,
-                    num_heads,
-                    query_rows,
-                    s2_tile,
-                    mask_mode,
-                    cmp_ratio,
-                    has_cuq,
-                    has_cuk,
-                    has_squ,
-                    has_sku,
+                    cu_seqlens_q, cu_seqlens_k, seqused_q, seqused_k,
+                    cmp_residual_k, scratch, group, batch_size, total_q,
+                    capacity, num_heads, query_rows, s2_tile, mask_mode,
+                    cmp_ratio, has_cuq, has_cuk, has_squ, has_sku,
                     has_residual,
                 )
                 v = tla.Int64(0)
                 while v < count:
-                    dst = tla.Int64(LD_RECORD_START * METADATA_FIELDS) + vector * tla.Int64(METADATA_FIELDS)
+                    dst = (
+                        tla.Int64(LD_RECORD_START * METADATA_FIELDS)
+                        + vector * tla.Int64(METADATA_FIELDS)
+                    )
                     metadata[dst] = 1
                     fb, _, _, _, _, _ = _qli_group_info(
-                        cu_seqlens_q,
-                        cu_seqlens_k,
-                        seqused_q,
-                        seqused_k,
-                        cmp_residual_k,
-                        scratch,
-                        group,
-                        batch_size,
-                        total_q,
-                        capacity,
-                        num_heads,
-                        query_rows,
-                        s2_tile,
-                        mask_mode,
-                        cmp_ratio,
-                        has_cuq,
-                        has_cuk,
-                        has_squ,
-                        has_sku,
+                        cu_seqlens_q, cu_seqlens_k, seqused_q, seqused_k,
+                        cmp_residual_k, scratch, group, batch_size, total_q,
+                        capacity, num_heads, query_rows, s2_tile, mask_mode,
+                        cmp_ratio, has_cuq, has_cuk, has_squ, has_sku,
                         has_residual,
                     )
                     metadata[dst + one_wide] = fb.to(tla.Int32)
-                    metadata[dst + two_wide] = (qoff // tla.Int64(query_rows)).to(tla.Int32)
-                    metadata[dst + three_wide] = state[fd_offset + f * four_wide + two_wide].to(tla.Int32)
-                    metadata[dst + four_wide] = state[fd_offset + f * four_wide + one_wide].to(tla.Int32)
+                    metadata[dst + two_wide] = (qoff // tla.Int64(query_rows)).to(
+                        tla.Int32
+                    )
+                    metadata[dst + three_wide] = state[
+                        fd_offset + f * four_wide + two_wide
+                    ].to(tla.Int32)
+                    metadata[dst + four_wide] = state[
+                        fd_offset + f * four_wide + one_wide
+                    ].to(tla.Int32)
                     metadata[dst + five_wide] = (v * row_chunk).to(tla.Int32)
                     out_rows = row_chunk
                     if v + one_wide == count:
@@ -954,7 +874,7 @@ class QliV2LiLdMetadata:
     def device(self) -> torch.device:
         return self.output.device
 
-    def prepare(self, **kwargs) -> QliV2LiLdMetadata:
+    def prepare(self, **kwargs) -> "QliV2LiLdMetadata":
         return prepare_qli_v2_metadata_li_ld(self, **kwargs)
 
 
@@ -992,8 +912,12 @@ def alloc_qli_v2_metadata_li_ld(
     if device is None:
         raise ValueError("device is required")
     return QliV2LiLdMetadata(
-        output=torch.empty((METADATA_ELEMENTS,), dtype=torch.int32, device=device),
-        scratch=torch.empty((batch_size + 1 + _SCRATCH_RESERVED,), dtype=torch.int64, device=device),
+        output=torch.empty(
+            (METADATA_ELEMENTS,), dtype=torch.int32, device=device
+        ),
+        scratch=torch.empty(
+            (batch_size + 1 + _SCRATCH_RESERVED,), dtype=torch.int64, device=device
+        ),
         batch_size=batch_size,
         total_q=total_q,
         capacity=capacity,
@@ -1005,7 +929,7 @@ def alloc_qli_v2_metadata_li_ld(
 
 
 def _li_ld_check_sequence(
-    tensor: torch.Tensor | None,
+    tensor: Optional[torch.Tensor],
     name: str,
     length: int,
     device: torch.device,
@@ -1015,7 +939,9 @@ def _li_ld_check_sequence(
     if not isinstance(tensor, torch.Tensor):
         raise TypeError(f"{name} must be a torch.Tensor or None")
     if tensor.dtype != torch.int32 or tensor.ndim != 1 or tensor.shape[0] != length:
-        raise ValueError(f"{name} must be int32[{length}], got {tensor.dtype}/{tensor.shape}")
+        raise ValueError(
+            f"{name} must be int32[{length}], got {tensor.dtype}/{tensor.shape}"
+        )
     if tensor.device != device:
         raise ValueError(f"{name} must be on metadata device {device}")
     if not tensor.is_contiguous():
@@ -1030,16 +956,16 @@ def _view(tensor: torch.Tensor):
 def prepare_qli_v2_metadata_li_ld(
     metadata: QliV2LiLdMetadata,
     *,
-    cu_seqlens_q: torch.Tensor | None = None,
-    cu_seqlens_k: torch.Tensor | None = None,
-    seqused_q: torch.Tensor | None = None,
-    seqused_k: torch.Tensor | None = None,
-    cmp_residual_k: torch.Tensor | None = None,
+    cu_seqlens_q: Optional[torch.Tensor] = None,
+    cu_seqlens_k: Optional[torch.Tensor] = None,
+    seqused_q: Optional[torch.Tensor] = None,
+    seqused_k: Optional[torch.Tensor] = None,
+    cmp_residual_k: Optional[torch.Tensor] = None,
     mask_mode: int = 0,
     cmp_ratio: int = 1,
     layout_k: str = "PA_BBND",
     stream=None,
-    plan_cache: dict | None = None,
+    plan_cache: Optional[dict] = None,
 ) -> QliV2LiLdMetadata:
     """Enqueue one device scheduler launch and return the same metadata object.
 
@@ -1082,9 +1008,13 @@ def prepare_qli_v2_metadata_li_ld(
 
     if mask_mode == 3 and cmp_ratio != 1:
         if not has_residual:
-            raise ValueError("cmp_residual_k is required for mask_mode=3 and cmp_ratio!=1")
+            raise ValueError(
+                "cmp_residual_k is required for mask_mode=3 and cmp_ratio!=1"
+            )
     elif has_residual:
-        raise ValueError("cmp_residual_k is only valid for mask_mode=3 and cmp_ratio!=1")
+        raise ValueError(
+            "cmp_residual_k is only valid for mask_mode=3 and cmp_ratio!=1"
+        )
     if mask_mode != 3 or cmp_ratio == 1:
         has_residual = False
 
@@ -1138,11 +1068,11 @@ def build_qli_v2_metadata_li_ld(
     total_q: int,
     capacity: int,
     *,
-    cu_seqlens_q: torch.Tensor | None = None,
-    cu_seqlens_k: torch.Tensor | None = None,
-    seqused_q: torch.Tensor | None = None,
-    seqused_k: torch.Tensor | None = None,
-    cmp_residual_k: torch.Tensor | None = None,
+    cu_seqlens_q: Optional[torch.Tensor] = None,
+    cu_seqlens_k: Optional[torch.Tensor] = None,
+    seqused_q: Optional[torch.Tensor] = None,
+    seqused_k: Optional[torch.Tensor] = None,
+    cmp_residual_k: Optional[torch.Tensor] = None,
     workers: int = 28,
     num_heads: int = 32,
     query_rows: int = QUERY_ROWS,
@@ -1152,7 +1082,7 @@ def build_qli_v2_metadata_li_ld(
     layout_k: str = "PA_BBND",
     device=None,
     stream=None,
-    plan_cache: dict | None = None,
+    plan_cache: Optional[dict] = None,
 ) -> QliV2LiLdMetadata:
     """Allocate and immediately prepare the device scheduler."""
     if device is None:
@@ -1198,7 +1128,6 @@ quant_lightning_indexer_v2_metadata_li_ld = build_qli_v2_metadata_li_ld
 
 def clear_qli_v2_metadata_li_ld_cache() -> None:
     _LI_LD_PLAN_CACHE.clear()
-
 
 """Device-side strict plan expansion for the QLI v2 LI/LD scheduler.
 
@@ -1271,6 +1200,12 @@ The caller must build the LI/LD metadata with the same ``batch_size``,
 readable provenance on the host and therefore cannot be cross-checked here.
 """
 
+from dataclasses import dataclass
+from typing import Optional
+
+import torch
+import catlass.tla as tla
+
 
 METADATA_ELEMENTS = 1024
 METADATA_FIELDS = 8
@@ -1317,7 +1252,13 @@ def _qli_plan_visible(
 ):
     """Group-level visible length, identical to cannBot ``__call__``."""
     if tla.const_expr(mask_mode == 3):
-        numerator = actual * tla.Int64(cmp_ratio) + residual - used_q + query_offset + active
+        numerator = (
+            actual * tla.Int64(cmp_ratio)
+            + residual
+            - used_q
+            + query_offset
+            + active
+        )
         visible = tla.Int64(0)
         if numerator > tla.Int64(0):
             visible = numerator // tla.Int64(cmp_ratio)
@@ -1344,7 +1285,14 @@ def _qli_plan_row_visible(
 ):
     """Per-row visible length, identical to ``_compute_nonempty_task``."""
     if tla.const_expr(mask_mode == 3):
-        numerator = actual * tla.Int64(cmp_ratio) + residual - used_q + query_offset + row + tla.Int64(1)
+        numerator = (
+            actual * tla.Int64(cmp_ratio)
+            + residual
+            - used_q
+            + query_offset
+            + row
+            + tla.Int64(1)
+        )
         value = tla.Int64(0)
         if numerator > tla.Int64(0):
             value = numerator // tla.Int64(cmp_ratio)
@@ -1385,7 +1333,10 @@ def _qli_plan_sequence(
         actual_s2 = seqused_k[b].to(tla.Int64)
     else:
         if tla.const_expr(has_cuk):
-            actual_s2 = cu_seqlens_k[b + tla.Int64(1)].to(tla.Int64) - cu_seqlens_k[b].to(tla.Int64)
+            actual_s2 = (
+                cu_seqlens_k[b + tla.Int64(1)].to(tla.Int64)
+                - cu_seqlens_k[b].to(tla.Int64)
+            )
     residual = tla.Int64(0)
     if tla.const_expr(has_residual):
         residual = cmp_residual_k[b].to(tla.Int64)
@@ -1494,6 +1445,7 @@ def qli_v2_strict_plan(
         workers_wide = tla.Int64(workers)
         rows_wide = tla.Int64(query_rows)
         tile_wide = tla.Int64(s2_tile)
+        ratio_wide = tla.Int64(cmp_ratio)
         max_tasks_wide = tla.Int64(max_tasks)
         max_segments_wide = tla.Int64(max_segments)
         max_slots_wide = tla.Int64(max_slots)
@@ -1679,15 +1631,31 @@ def qli_v2_strict_plan(
                         if visible > tile_begin * tile_wide and tile_end > tile_begin:
                             if task_count < max_tasks_wide:
                                 task_base = task_count * tla.Int64(S1_TASK_FIELDS)
-                                s1_tasks[task_base + tla.Int64(TASK_Q_START)] = public_row.to(tla.Int32)
-                                s1_tasks[task_base + tla.Int64(TASK_Q_ROWS)] = span.to(tla.Int32)
+                                s1_tasks[task_base + tla.Int64(TASK_Q_START)] = (
+                                    public_row.to(tla.Int32)
+                                )
+                                s1_tasks[task_base + tla.Int64(TASK_Q_ROWS)] = (
+                                    span.to(tla.Int32)
+                                )
                                 k_base = _qli_plan_k_base(cu_seqlens_k, b, has_cuk)
-                                s1_tasks[task_base + tla.Int64(TASK_K_BASE)] = k_base.to(tla.Int32)
-                                s1_tasks[task_base + tla.Int64(TASK_K_LEN)] = visible.to(tla.Int32)
-                                s1_tasks[task_base + tla.Int64(TASK_BATCH)] = b.to(tla.Int32)
-                                s1_tasks[task_base + tla.Int64(TASK_WORKER)] = w.to(tla.Int32)
-                                s1_tasks[task_base + tla.Int64(TASK_TILE_BEGIN)] = tile_begin.to(tla.Int32)
-                                s1_tasks[task_base + tla.Int64(TASK_TILE_END)] = tile_end.to(tla.Int32)
+                                s1_tasks[task_base + tla.Int64(TASK_K_BASE)] = (
+                                    k_base.to(tla.Int32)
+                                )
+                                s1_tasks[task_base + tla.Int64(TASK_K_LEN)] = (
+                                    visible.to(tla.Int32)
+                                )
+                                s1_tasks[task_base + tla.Int64(TASK_BATCH)] = (
+                                    b.to(tla.Int32)
+                                )
+                                s1_tasks[task_base + tla.Int64(TASK_WORKER)] = (
+                                    w.to(tla.Int32)
+                                )
+                                s1_tasks[task_base + tla.Int64(TASK_TILE_BEGIN)] = (
+                                    tile_begin.to(tla.Int32)
+                                )
+                                s1_tasks[task_base + tla.Int64(TASK_TILE_END)] = (
+                                    tile_end.to(tla.Int32)
+                                )
                                 task_count = task_count + one
                             else:
                                 control[tla.Int64(CONTROL_OVERFLOW)] = 1
@@ -1696,7 +1664,9 @@ def qli_v2_strict_plan(
                                 seg_valid[seg_count] = 1
                                 seg_qrow[seg_count] = public_row.to(tla.Int32)
                                 seg_visible[seg_count] = visible.to(tla.Int32)
-                                seg_kbegin[seg_count] = (tile_begin * tile_wide).to(tla.Int32)
+                                seg_kbegin[seg_count] = (
+                                    tile_begin * tile_wide
+                                ).to(tla.Int32)
                                 klocal = visible
                                 if tile_end * tile_wide < klocal:
                                     klocal = tile_end * tile_wide
@@ -1727,7 +1697,9 @@ def qli_v2_strict_plan(
                                             mask_mode,
                                             cmp_ratio,
                                         )
-                                    seg_row_visible[seg_base + r] = row_vis.to(tla.Int32)
+                                    seg_row_visible[seg_base + r] = row_vis.to(
+                                        tla.Int32
+                                    )
                                     r = r + one
                                 seg_count = seg_count + one
                             else:
@@ -1816,7 +1788,7 @@ class QliV2StrictPlan:
     def batch(self) -> int:
         return self.batch_size
 
-    def prepare(self, li_ld_metadata, **kwargs) -> QliV2StrictPlan:
+    def prepare(self, li_ld_metadata, **kwargs) -> "QliV2StrictPlan":
         return prepare_qli_v2_strict_plan(self, li_ld_metadata, **kwargs)
 
 
@@ -1856,7 +1828,9 @@ def alloc_qli_v2_strict_plan(
     if device is None:
         raise ValueError("device is required")
 
-    groups_upper, max_tasks, max_segments, max_slots = _plan_capacities(total_q, batch_size, workers, query_rows)
+    groups_upper, max_tasks, max_segments, max_slots = _plan_capacities(
+        total_q, batch_size, workers, query_rows
+    )
 
     def _i32(shape):
         return torch.empty(shape, dtype=torch.int32, device=device)
@@ -1893,7 +1867,7 @@ def alloc_qli_v2_strict_plan(
 
 
 def _strict_check_sequence(
-    tensor: torch.Tensor | None,
+    tensor: Optional[torch.Tensor],
     name: str,
     length: int,
     device: torch.device,
@@ -1903,7 +1877,9 @@ def _strict_check_sequence(
     if not isinstance(tensor, torch.Tensor):
         raise TypeError(f"{name} must be a torch.Tensor or None")
     if tensor.dtype != torch.int32 or tensor.ndim != 1 or tensor.shape[0] != length:
-        raise ValueError(f"{name} must be int32[{length}], got {tensor.dtype}/{tensor.shape}")
+        raise ValueError(
+            f"{name} must be int32[{length}], got {tensor.dtype}/{tensor.shape}"
+        )
     if tensor.device != device:
         raise ValueError(f"{name} must be on plan device {device}")
     if not tensor.is_contiguous():
@@ -1919,17 +1895,17 @@ def prepare_qli_v2_strict_plan(
     plan: QliV2StrictPlan,
     li_ld_metadata: torch.Tensor,
     *,
-    cu_seqlens_q: torch.Tensor | None = None,
-    cu_seqlens_k: torch.Tensor | None = None,
-    seqused_q: torch.Tensor | None = None,
-    seqused_k: torch.Tensor | None = None,
-    cmp_residual_k: torch.Tensor | None = None,
+    cu_seqlens_q: Optional[torch.Tensor] = None,
+    cu_seqlens_k: Optional[torch.Tensor] = None,
+    seqused_q: Optional[torch.Tensor] = None,
+    seqused_k: Optional[torch.Tensor] = None,
+    cmp_residual_k: Optional[torch.Tensor] = None,
     mask_mode: int = 0,
     cmp_ratio: int = 1,
     layout_k: str = "PA_BBND",
-    total_k: int | None = None,
+    total_k: Optional[int] = None,
     stream=None,
-    plan_cache: dict | None = None,
+    plan_cache: Optional[dict] = None,
 ) -> QliV2StrictPlan:
     """Enqueue one device plan launch and return the same plan object.
 
@@ -1951,9 +1927,14 @@ def prepare_qli_v2_strict_plan(
         raise ValueError("cmp_ratio must be in [1,128]")
     if not isinstance(li_ld_metadata, torch.Tensor):
         raise TypeError("li_ld_metadata must be a torch.Tensor")
-    if li_ld_metadata.dtype != torch.int32 or li_ld_metadata.ndim != 1 or li_ld_metadata.shape[0] != METADATA_ELEMENTS:
+    if (
+        li_ld_metadata.dtype != torch.int32
+        or li_ld_metadata.ndim != 1
+        or li_ld_metadata.shape[0] != METADATA_ELEMENTS
+    ):
         raise ValueError(
-            f"li_ld_metadata must be int32[{METADATA_ELEMENTS}], got {li_ld_metadata.dtype}/{li_ld_metadata.shape}"
+            f"li_ld_metadata must be int32[{METADATA_ELEMENTS}], "
+            f"got {li_ld_metadata.dtype}/{li_ld_metadata.shape}"
         )
     if li_ld_metadata.device != plan.device:
         raise ValueError("li_ld_metadata must be on the plan device")
@@ -1982,9 +1963,13 @@ def prepare_qli_v2_strict_plan(
 
     if mask_mode == 3 and cmp_ratio != 1:
         if not has_residual:
-            raise ValueError("cmp_residual_k is required for mask_mode=3 and cmp_ratio!=1")
+            raise ValueError(
+                "cmp_residual_k is required for mask_mode=3 and cmp_ratio!=1"
+            )
     elif has_residual:
-        raise ValueError("cmp_residual_k is only valid for mask_mode=3 and cmp_ratio!=1")
+        raise ValueError(
+            "cmp_residual_k is only valid for mask_mode=3 and cmp_ratio!=1"
+        )
     if mask_mode != 3 or cmp_ratio == 1:
         has_residual = False
 
@@ -2070,11 +2055,11 @@ def build_qli_v2_strict_plan(
     capacity: int,
     li_ld_metadata: torch.Tensor,
     *,
-    cu_seqlens_q: torch.Tensor | None = None,
-    cu_seqlens_k: torch.Tensor | None = None,
-    seqused_q: torch.Tensor | None = None,
-    seqused_k: torch.Tensor | None = None,
-    cmp_residual_k: torch.Tensor | None = None,
+    cu_seqlens_q: Optional[torch.Tensor] = None,
+    cu_seqlens_k: Optional[torch.Tensor] = None,
+    seqused_q: Optional[torch.Tensor] = None,
+    seqused_k: Optional[torch.Tensor] = None,
+    cmp_residual_k: Optional[torch.Tensor] = None,
     workers: int = 28,
     topk: int = 2048,
     query_rows: int = QUERY_ROWS,
@@ -2082,10 +2067,10 @@ def build_qli_v2_strict_plan(
     mask_mode: int = 0,
     cmp_ratio: int = 1,
     layout_k: str = "PA_BBND",
-    total_k: int | None = None,
+    total_k: Optional[int] = None,
     device=None,
     stream=None,
-    plan_cache: dict | None = None,
+    plan_cache: Optional[dict] = None,
 ) -> QliV2StrictPlan:
     """Allocate and immediately prepare the strict plan."""
     if device is None:
@@ -2123,14 +2108,13 @@ quant_lightning_indexer_v2_strict_plan = build_qli_v2_strict_plan
 def clear_qli_v2_strict_plan_cache() -> None:
     _STRICT_PLAN_CACHE.clear()
 
-
 """Standalone fused LI/LD metadata + strict plan kernel for QLI v2.
 
 This module is additive: the existing ``quant_lightning_indexer_v2_metadata_li_ld``
 kernel, the existing ``quant_lightning_indexer_v2_strict_plan`` kernel and
 their tests are untouched and remain the reference implementations.
 
-The two verified single-block kernels are factored into pure-scalar
+The two verified single-block kernels are factored into
 ``@tla.jit`` bodies so that a persistent C1V2 kernel can reuse them inside its
 own vector region:
 
@@ -2139,15 +2123,14 @@ own vector region:
 * ``qli_v2_plan_body``: the LI/LD -> S1 task / segment / LD row expansion.
 
 Neither body opens a ``with tla.vector()`` region, neither allocates state, and
-neither issues any cross-core or DMA operation: both are plain scalar loops, so
-the caller decides whether the tensors live in GM or UB.
+neither issues any cross-core or DMA operation. The planner clears independent
+GM entries with SIMT on the small and medium Q path before expanding the
+records in scalar code.
 
 ``qli_v2_metadata_plan`` fuses them into one standalone AIV-only kernel
 (``block_num=1``): it runs the metadata body, ``tla.pipe_barrier(ALL)``, then
-the plan body, writing the LI/LD metadata and every plan array to caller-owned
-GM tensors.  The kernel-completion ordering makes the GM plan visible to the
-next kernel (S1 / segmented TopK / LD merge), so no DMA publish and no
-cross-core ``sync_all`` are required.
+the plan body. On the SIMT path, the records stay in UB until the final copy
+to GM. The plan arrays become visible to the next kernel at completion.
 
 The host API (``alloc_qli_v2_metadata_plan`` / ``compile_qli_v2_metadata_plan``
 / ``run_qli_v2_metadata_plan`` / ``build_qli_v2_metadata_plan``) validates the
@@ -2174,6 +2157,13 @@ Port notes (observable behaviour is identical to the two reference kernels):
   allocates them in UB.
 """
 
+from dataclasses import dataclass
+from typing import Optional
+
+import torch
+import catlass.tla as tla
+
+
 
 _COMPILE_OPTIONS = "--npu-arch 3510"
 _METADATA_PLAN_CACHE: dict[tuple, object] = {}
@@ -2181,6 +2171,8 @@ _METADATA_PLAN_CACHE: dict[tuple, object] = {}
 
 # Per-group UB descriptors.  RUN_END is the exclusive end of the
 # consecutive (tiles, weight) run, which may extend across batches.
+# Keep the larger group cache on the scalar path, which has no SIMT UB reserve.
+_SIMT_PLAN_MAX_Q = 32768
 _GROUP_FIELDS = 5
 _GROUP_BATCH = 0
 _GROUP_ACTIVE = 1
@@ -2358,7 +2350,9 @@ def qli_v2_metadata_body(
     q_valid = one_wide
     if tla.const_expr(has_cuq):
         if tla.const_expr(has_squ):
-            q_valid = _qli_check_cu_used(cu_seqlens_q, seqused_q, batch_size)
+            q_valid = _qli_check_cu_used(
+                cu_seqlens_q, seqused_q, batch_size
+            )
         else:
             q_valid = _qli_check_cu(cu_seqlens_q, batch_size)
     else:
@@ -2367,7 +2361,9 @@ def qli_v2_metadata_body(
     k_valid = one_wide
     if tla.const_expr(has_cuk):
         if tla.const_expr(has_sku):
-            k_valid = _qli_check_cu_used(cu_seqlens_k, seqused_k, batch_size)
+            k_valid = _qli_check_cu_used(
+                cu_seqlens_k, seqused_k, batch_size
+            )
         else:
             k_valid = _qli_check_cu(cu_seqlens_k, batch_size)
     else:
@@ -2403,19 +2399,9 @@ def qli_v2_metadata_body(
         fields = tla.Int64(_GROUP_FIELDS)
         while b < tla.Int64(batch_size):
             q_begin, q_end, used, actual, residual = _qli_plan_sequence(
-                cu_seqlens_q,
-                cu_seqlens_k,
-                seqused_q,
-                seqused_k,
-                cmp_residual_k,
-                b,
-                total_q,
-                capacity,
-                has_cuq,
-                has_cuk,
-                has_squ,
-                has_sku,
-                has_residual,
+                cu_seqlens_q, cu_seqlens_k, seqused_q, seqused_k,
+                cmp_residual_k, b, total_q, capacity, has_cuq, has_cuk,
+                has_squ, has_sku, has_residual,
             )
             physical = q_end - q_begin
             count = (used + rows_wide - one_wide) // rows_wide
@@ -2433,18 +2419,15 @@ def qli_v2_metadata_body(
                 if active < zero_wide:
                     active = zero_wide
                 visible = _qli_plan_visible(
-                    actual,
-                    residual,
-                    used,
-                    qoff,
-                    active,
-                    mask_mode,
-                    cmp_ratio,
+                    actual, residual, used, qoff, active, mask_mode, cmp_ratio,
                 )
                 n = (visible + tile_wide - one_wide) // tile_wide
-                weight = tla.Int64(LD_FIXED_COST) * (
-                    (active * tla.Int64(num_heads) + tla.Int64(15)) // tla.Int64(16)
-                ) + tla.Int64(ROW_BASE_COST)
+                weight = (
+                    tla.Int64(LD_FIXED_COST)
+                    * ((active * tla.Int64(num_heads) + tla.Int64(15))
+                       // tla.Int64(16))
+                    + tla.Int64(ROW_BASE_COST)
+                )
                 base = groups * fields
                 group_cache[base + tla.Int64(_GROUP_BATCH)] = b.to(tla.Int32)
                 group_cache[base + tla.Int64(_GROUP_ACTIVE)] = active.to(tla.Int32)
@@ -2454,7 +2437,9 @@ def qli_v2_metadata_body(
                 if n == zero_wide:
                     all_groups_scheduled = tla.Int64(0)
                 else:
-                    ld_extra_cost = ld_extra_cost + tla.Int64(LD_FIXED_COST) * weight
+                    ld_extra_cost = (
+                        ld_extra_cost + tla.Int64(LD_FIXED_COST) * weight
+                    )
                     candidate = tla.Int64(LD_FIXED_COST + 1) * weight
                     if candidate > ld_min_cost:
                         ld_min_cost = candidate
@@ -2486,7 +2471,11 @@ def qli_v2_metadata_body(
         remaining = total_cost
         used_cores = tla.Int64(0)
         c = tla.Int64(0)
-        while c < workers_wide and g < groups and remaining > zero_wide:
+        while (
+            c < workers_wide
+            and g < groups
+            and remaining > zero_wide
+        ):
             state[c * eight_wide + tla.Int64(0)] = g
             state[c * eight_wide + two_wide] = at
             limit = remaining // (workers_wide - c)
@@ -2496,7 +2485,9 @@ def qli_v2_metadata_body(
             # Complete batches.  Stop flag replaces the reference break.
             batch_stop = tla.Int64(0)
             while g < groups and batch_stop == zero_wide:
-                batch_idx = group_cache[g * fields + tla.Int64(_GROUP_BATCH)].to(tla.Int64)
+                batch_idx = group_cache[
+                    g * fields + tla.Int64(_GROUP_BATCH)
+                ].to(tla.Int64)
                 batch_end = scratch[batch_idx + one_wide]
                 end = g
                 batch_cost = tla.Int64(0)
@@ -2506,7 +2497,9 @@ def qli_v2_metadata_body(
                     base = end * fields
                     n = group_cache[base + tla.Int64(_GROUP_TILES)].to(tla.Int64)
                     weight = group_cache[base + tla.Int64(_GROUP_WEIGHT)].to(tla.Int64)
-                    run_end = group_cache[base + tla.Int64(_GROUP_RUN_END)].to(tla.Int64)
+                    run_end = group_cache[
+                        base + tla.Int64(_GROUP_RUN_END)
+                    ].to(tla.Int64)
                     if run_end > batch_end:
                         run_end = batch_end
                     run_blocks = (run_end - end) * n
@@ -2517,7 +2510,10 @@ def qli_v2_metadata_body(
                         batch_blocks = batch_blocks + run_blocks
                         batch_last = weight
                     end = run_end
-                if batch_cost != zero_wide and used + batch_cost > limit + batch_last // two_wide:
+                if (
+                    batch_cost != zero_wide
+                    and used + batch_cost > limit + batch_last // two_wide
+                ):
                     batch_stop = one_wide
                 else:
                     used = used + batch_cost
@@ -2575,7 +2571,10 @@ def qli_v2_metadata_body(
         split_groups = tla.Int64(0)
         c = tla.Int64(0)
         while c < used_cores:
-            if state[c * eight_wide + two_wide] != zero_wide or state[c * eight_wide + three_wide] != zero_wide:
+            if (
+                state[c * eight_wide + two_wide] != zero_wide
+                or state[c * eight_wide + three_wide] != zero_wide
+            ):
                 split_groups = one_wide
             c = c + one_wide
 
@@ -2626,15 +2625,23 @@ def qli_v2_metadata_body(
             start_group = state[c * eight_wide]
             end_group = state[c * eight_wide + one_wide]
             if start_group < groups:
-                sb = group_cache[start_group * fields + tla.Int64(_GROUP_BATCH)].to(tla.Int64)
+                sb = group_cache[
+                    start_group * fields + tla.Int64(_GROUP_BATCH)
+                ].to(tla.Int64)
                 metadata[base + one_wide] = sb.to(tla.Int32)
                 metadata[base + two_wide] = (start_group - scratch[sb]).to(tla.Int32)
-                metadata[base + three_wide] = state[c * eight_wide + two_wide].to(tla.Int32)
+                metadata[base + three_wide] = state[c * eight_wide + two_wide].to(
+                    tla.Int32
+                )
             if end_group < groups:
-                eb = group_cache[end_group * fields + tla.Int64(_GROUP_BATCH)].to(tla.Int64)
+                eb = group_cache[
+                    end_group * fields + tla.Int64(_GROUP_BATCH)
+                ].to(tla.Int64)
                 metadata[base + four_wide] = eb.to(tla.Int32)
                 metadata[base + five_wide] = (end_group - scratch[eb]).to(tla.Int32)
-                metadata[base + six_wide] = state[c * eight_wide + three_wide].to(tla.Int32)
+                metadata[base + six_wide] = state[c * eight_wide + three_wide].to(
+                    tla.Int32
+                )
             else:
                 metadata[base + four_wide] = batch_size
             c = c + one_wide
@@ -2651,12 +2658,17 @@ def qli_v2_metadata_body(
                 end = c + one_wide
                 extend = one_wide
                 while end < used_cores - one_wide and extend != zero_wide:
-                    if state[end * eight_wide + one_wide] == group and state[end * eight_wide + three_wide] > zero_wide:
+                    if (
+                        state[end * eight_wide + one_wide] == group
+                        and state[end * eight_wide + three_wide] > zero_wide
+                    ):
                         end = end + one_wide
                     else:
                         extend = tla.Int64(0)
                 parts = end - first + one_wide
-                active = group_cache[group * fields + tla.Int64(_GROUP_ACTIVE)].to(tla.Int64)
+                active = group_cache[
+                    group * fields + tla.Int64(_GROUP_ACTIVE)
+                ].to(tla.Int64)
                 fd_base = fd_offset + fd_num * four_wide
                 state[fd_base] = group
                 state[fd_base + one_wide] = parts
@@ -2678,20 +2690,28 @@ def qli_v2_metadata_body(
             while f < fd_num and found == zero_wide:
                 fg = state[fd_offset + f * four_wide]
                 if state[owner * eight_wide] <= fg:
-                    cursor = state[fd_offset + f * four_wide + two_wide]
+                    cursor = state[
+                        fd_offset + f * four_wide + two_wide
+                    ]
                     if state[owner * eight_wide] == fg:
                         previous = tla.Int64(0)
                         while previous < owner:
                             if (
-                                state[previous * eight_wide + one_wide] == fg
-                                and state[previous * eight_wide + three_wide] > zero_wide
+                                state[previous * eight_wide + one_wide]
+                                == fg
+                                and state[
+                                    previous * eight_wide + three_wide
+                                ]
+                                > zero_wide
                             ):
                                 cursor = cursor + one_wide
                             previous = previous + one_wide
                     found = one_wide
                 else:
                     f = f + one_wide
-            metadata[owner * tla.Int64(METADATA_FIELDS) + seven_wide] = cursor.to(tla.Int32)
+            metadata[
+                owner * tla.Int64(METADATA_FIELDS) + seven_wide
+            ] = cursor.to(tla.Int32)
             owner = owner + one_wide
 
         # SplitFD: balance parts*rows over 2*workers vectors.
@@ -2705,25 +2725,40 @@ def qli_v2_metadata_body(
             rows = state[fd_offset + f * four_wide + three_wide]
             row_chunk = rows
             if spare > zero_wide:
-                count = state[fd_offset + f * four_wide + one_wide] * rows // average
+                count = (
+                    state[fd_offset + f * four_wide + one_wide]
+                    * rows
+                    // average
+                )
                 if count < one_wide:
                     count = one_wide
-                row_chunk = (rows + count - one_wide) // count
+                row_chunk = (
+                    rows + count - one_wide
+                ) // count
                 count = (rows + row_chunk - one_wide) // row_chunk
                 max_count = spare + one_wide
                 if count > max_count:
                     count = max_count
             group = state[fd_offset + f * four_wide]
-            fb = group_cache[group * fields + tla.Int64(_GROUP_BATCH)].to(tla.Int64)
+            fb = group_cache[
+                group * fields + tla.Int64(_GROUP_BATCH)
+            ].to(tla.Int64)
             m = group - scratch[fb]
             v = tla.Int64(0)
             while v < count:
-                dst = tla.Int64(LD_RECORD_START * METADATA_FIELDS) + vector * tla.Int64(METADATA_FIELDS)
+                dst = (
+                    tla.Int64(LD_RECORD_START * METADATA_FIELDS)
+                    + vector * tla.Int64(METADATA_FIELDS)
+                )
                 metadata[dst] = 1
                 metadata[dst + one_wide] = fb.to(tla.Int32)
                 metadata[dst + two_wide] = m.to(tla.Int32)
-                metadata[dst + three_wide] = state[fd_offset + f * four_wide + two_wide].to(tla.Int32)
-                metadata[dst + four_wide] = state[fd_offset + f * four_wide + one_wide].to(tla.Int32)
+                metadata[dst + three_wide] = state[
+                    fd_offset + f * four_wide + two_wide
+                ].to(tla.Int32)
+                metadata[dst + four_wide] = state[
+                    fd_offset + f * four_wide + one_wide
+                ].to(tla.Int32)
                 metadata[dst + five_wide] = (v * row_chunk).to(tla.Int32)
                 out_rows = row_chunk
                 if v + one_wide == count:
@@ -2735,6 +2770,34 @@ def qli_v2_metadata_body(
             f = f + one_wide
 
         metadata[METADATA_ELEMENTS - 2] = all_groups_scheduled.to(tla.Int32)
+
+
+@tla.jit
+def _clear_plan_arrays(
+    ld_base, ld_parts, ld_m, s1_tasks,
+    seg_valid, seg_qrow, seg_visible, seg_kbegin,
+    seg_klocal, seg_active, seg_slot, seg_span, seg_row_visible,
+    total_q: tla.Constexpr[int], max_tasks: tla.Constexpr[int],
+    max_segments: tla.Constexpr[int], query_rows: tla.Constexpr[int],
+    start, stride: tla.Constexpr[int],
+):
+    for row_index in tla.range(start, total_q, stride):
+        ld_base[row_index] = 0
+        ld_parts[row_index] = 0
+        ld_m[row_index] = 0
+    for task_index in tla.range(start, max_tasks * S1_TASK_FIELDS, stride):
+        s1_tasks[task_index] = 0
+    for segment_index in tla.range(start, max_segments, stride):
+        seg_valid[segment_index] = 0
+        seg_qrow[segment_index] = 0
+        seg_visible[segment_index] = 0
+        seg_kbegin[segment_index] = 0
+        seg_klocal[segment_index] = 0
+        seg_active[segment_index] = 0
+        seg_slot[segment_index] = -1
+        seg_span[segment_index] = 0
+    for visible_index in tla.range(start, max_segments * query_rows, stride):
+        seg_row_visible[visible_index] = 0
 
 
 @tla.jit
@@ -2779,9 +2842,8 @@ def qli_v2_plan_body(
 ) -> None:
     """Expand LI/LD records into S1 tasks, segments and LD row arrays.
 
-    Pure scalar loops; the body clears every output first, exactly like the
-    reference plan kernel.  The caller must already be inside a vector/scalar
-    region.  ``metadata`` may live in GM (fused kernel) or UB (persistent use).
+    The caller must already be inside a vector/scalar region.
+    Clear unused output entries as in the reference plan kernel.
     """
     # TLA scalar SSA requires every name reassigned by a dynamic loop/if
     # to exist before that region.  Predeclare all planner scalars once.
@@ -2797,14 +2859,13 @@ def qli_v2_plan_body(
     workers_wide = tla.Int64(workers)
     rows_wide = tla.Int64(query_rows)
     tile_wide = tla.Int64(s2_tile)
+    ratio_wide = tla.Int64(cmp_ratio)
     max_tasks_wide = tla.Int64(max_tasks)
     max_segments_wide = tla.Int64(max_segments)
     max_slots_wide = tla.Int64(max_slots)
     total_q_wide = tla.Int64(total_q)
     batch_wide = tla.Int64(batch_size)
 
-    index = tla.Int64(0)
-    index2 = tla.Int64(0)
     base = tla.Int64(0)
 
     w = tla.Int64(0)
@@ -2857,44 +2918,28 @@ def qli_v2_plan_body(
     out_row = tla.Int64(0)
     j = tla.Int64(0)
 
-    # Clear every output so unused entries have a defined value.
-    index = zero
-    while index < total_q_wide:
-        ld_base[index] = 0
-        ld_parts[index] = 0
-        ld_m[index] = 0
-        index = index + one
-    index = zero
-    while index < max_tasks_wide:
-        base = index * tla.Int64(S1_TASK_FIELDS)
-        index2 = zero
-        while index2 < tla.Int64(S1_TASK_FIELDS):
-            s1_tasks[base + index2] = 0
-            index2 = index2 + one
-        index = index + one
-    index = zero
-    while index < max_segments_wide:
-        seg_valid[index] = 0
-        seg_qrow[index] = 0
-        seg_visible[index] = 0
-        seg_kbegin[index] = 0
-        seg_klocal[index] = 0
-        seg_active[index] = 0
-        seg_slot[index] = -1
-        seg_span[index] = 0
-        index2 = zero
-        while index2 < rows_wide:
-            seg_row_visible[index * rows_wide + index2] = 0
-            index2 = index2 + one
-        index = index + one
-    index = zero
-    while index < tla.Int64(1 + 2 * workers):
-        s1_control[index] = 0
-        index = index + one
-    index = zero
-    while index < tla.Int64(CONTROL_SLOTS):
-        control[index] = 0
-        index = index + one
+    if tla.const_expr(total_q <= _SIMT_PLAN_MAX_Q):
+        with tla.vec.func(mode="simt", thread_block_dim=256):
+            tid, _, _ = tla.arch.thread_idx()
+            _clear_plan_arrays(
+                ld_base, ld_parts, ld_m, s1_tasks,
+                seg_valid, seg_qrow, seg_visible, seg_kbegin,
+                seg_klocal, seg_active, seg_slot, seg_span,
+                seg_row_visible, total_q, max_tasks, max_segments,
+                query_rows, tid, 256,
+            )
+        tla.pipe_barrier(tla.pipes.ALL)
+    else:
+        _clear_plan_arrays(
+            ld_base, ld_parts, ld_m, s1_tasks,
+            seg_valid, seg_qrow, seg_visible, seg_kbegin,
+            seg_klocal, seg_active, seg_slot, seg_span,
+            seg_row_visible, total_q, max_tasks, max_segments,
+            query_rows, 0, 1,
+        )
+    # Worker ranges and task count are assigned on every expansion.
+    for control_index in tla.range(0, CONTROL_SLOTS, 1):
+        control[control_index] = 0
 
     # ------------------------------------------------------------------
     # LI consumption: rebind every row_ld group of every worker.
@@ -2982,15 +3027,31 @@ def qli_v2_plan_body(
                     if visible > tile_begin * tile_wide and tile_end > tile_begin:
                         if task_count < max_tasks_wide:
                             task_base = task_count * tla.Int64(S1_TASK_FIELDS)
-                            s1_tasks[task_base + tla.Int64(TASK_Q_START)] = public_row.to(tla.Int32)
-                            s1_tasks[task_base + tla.Int64(TASK_Q_ROWS)] = span.to(tla.Int32)
+                            s1_tasks[task_base + tla.Int64(TASK_Q_START)] = (
+                                public_row.to(tla.Int32)
+                            )
+                            s1_tasks[task_base + tla.Int64(TASK_Q_ROWS)] = (
+                                span.to(tla.Int32)
+                            )
                             k_base = _qli_plan_k_base(cu_seqlens_k, b, has_cuk)
-                            s1_tasks[task_base + tla.Int64(TASK_K_BASE)] = k_base.to(tla.Int32)
-                            s1_tasks[task_base + tla.Int64(TASK_K_LEN)] = visible.to(tla.Int32)
-                            s1_tasks[task_base + tla.Int64(TASK_BATCH)] = b.to(tla.Int32)
-                            s1_tasks[task_base + tla.Int64(TASK_WORKER)] = w.to(tla.Int32)
-                            s1_tasks[task_base + tla.Int64(TASK_TILE_BEGIN)] = tile_begin.to(tla.Int32)
-                            s1_tasks[task_base + tla.Int64(TASK_TILE_END)] = tile_end.to(tla.Int32)
+                            s1_tasks[task_base + tla.Int64(TASK_K_BASE)] = (
+                                k_base.to(tla.Int32)
+                            )
+                            s1_tasks[task_base + tla.Int64(TASK_K_LEN)] = (
+                                visible.to(tla.Int32)
+                            )
+                            s1_tasks[task_base + tla.Int64(TASK_BATCH)] = (
+                                b.to(tla.Int32)
+                            )
+                            s1_tasks[task_base + tla.Int64(TASK_WORKER)] = (
+                                w.to(tla.Int32)
+                            )
+                            s1_tasks[task_base + tla.Int64(TASK_TILE_BEGIN)] = (
+                                tile_begin.to(tla.Int32)
+                            )
+                            s1_tasks[task_base + tla.Int64(TASK_TILE_END)] = (
+                                tile_end.to(tla.Int32)
+                            )
                             task_count = task_count + one
                         else:
                             control[tla.Int64(CONTROL_OVERFLOW)] = 1
@@ -2999,7 +3060,9 @@ def qli_v2_plan_body(
                             seg_valid[seg_count] = 1
                             seg_qrow[seg_count] = public_row.to(tla.Int32)
                             seg_visible[seg_count] = visible.to(tla.Int32)
-                            seg_kbegin[seg_count] = (tile_begin * tile_wide).to(tla.Int32)
+                            seg_kbegin[seg_count] = (
+                                tile_begin * tile_wide
+                            ).to(tla.Int32)
                             klocal = visible
                             if tile_end * tile_wide < klocal:
                                 klocal = tile_end * tile_wide
@@ -3030,7 +3093,9 @@ def qli_v2_plan_body(
                                         mask_mode,
                                         cmp_ratio,
                                     )
-                                seg_row_visible[seg_base + r] = row_vis.to(tla.Int32)
+                                seg_row_visible[seg_base + r] = row_vis.to(
+                                    tla.Int32
+                                )
                                 r = r + one
                             seg_count = seg_count + one
                         else:
@@ -3126,12 +3191,16 @@ def qli_v2_metadata_plan(
     """One AIV computes the LI/LD metadata and then the whole strict plan."""
     state_entries = workers * (METADATA_FIELDS + 4)
     scratch_entries = batch_size + 1 + _SCRATCH_RESERVED
-    state_ptr = tla.allocate(state_entries, tla.Int64, tla.AddressSpace.ub, 256)
+    state_ptr = tla.allocate(
+        state_entries, tla.Int64, tla.AddressSpace.ub, 256
+    )
     state = tla.make_tensor(
         state_ptr,
         tla.make_layout(tla.make_shape(state_entries), tla.make_stride(1)),
     )
-    scratch_ptr = tla.allocate(scratch_entries, tla.Int64, tla.AddressSpace.ub, 256)
+    scratch_ptr = tla.allocate(
+        scratch_entries, tla.Int64, tla.AddressSpace.ub, 256
+    )
     scratch = tla.make_tensor(
         scratch_ptr,
         tla.make_layout(tla.make_shape(scratch_entries), tla.make_stride(1)),
@@ -3141,6 +3210,13 @@ def qli_v2_metadata_plan(
         tla.allocate(group_entries, tla.Int32, tla.AddressSpace.ub, 256),
         tla.make_layout(tla.make_shape(group_entries), tla.make_stride(1)),
     )
+    if tla.const_expr(total_q <= _SIMT_PLAN_MAX_Q):
+        records = tla.make_tensor(
+            tla.allocate(METADATA_ELEMENTS, tla.Int32, tla.AddressSpace.ub, 256),
+            tla.make_layout(tla.make_shape(METADATA_ELEMENTS), tla.make_stride(1)),
+        )
+    else:
+        records = metadata
     with tla.vector():
         qli_v2_metadata_body(
             cu_seqlens_q,
@@ -3148,7 +3224,7 @@ def qli_v2_metadata_plan(
             seqused_q,
             seqused_k,
             cmp_residual_k,
-            metadata,
+            records,
             scratch,
             state,
             group_cache,
@@ -3174,7 +3250,7 @@ def qli_v2_metadata_plan(
             seqused_q,
             seqused_k,
             cmp_residual_k,
-            metadata,
+            records,
             s1_tasks,
             s1_control,
             seg_valid,
@@ -3207,6 +3283,8 @@ def qli_v2_metadata_plan(
             max_segments,
             max_slots,
         )
+        if tla.const_expr(total_q <= _SIMT_PLAN_MAX_Q):
+            tla.copy(metadata, records)
         tla.pipe_barrier(tla.pipes.ALL)
 
 
@@ -3248,7 +3326,7 @@ class QliV2MetadataPlan:
     def batch(self) -> int:
         return self.batch_size
 
-    def run(self, **kwargs) -> QliV2MetadataPlan:
+    def run(self, **kwargs) -> "QliV2MetadataPlan":
         return run_qli_v2_metadata_plan(self, **kwargs)
 
 
@@ -3292,7 +3370,9 @@ def alloc_qli_v2_metadata_plan(
     if device is None:
         raise ValueError("device is required")
 
-    groups_upper, max_tasks, max_segments, max_slots = _plan_capacities(total_q, batch_size, workers, query_rows)
+    groups_upper, max_tasks, max_segments, max_slots = _plan_capacities(
+        total_q, batch_size, workers, query_rows
+    )
 
     def _i32(shape):
         return torch.empty(shape, dtype=torch.int32, device=device)
@@ -3331,7 +3411,7 @@ def alloc_qli_v2_metadata_plan(
 
 
 def _check_sequence(
-    tensor: torch.Tensor | None,
+    tensor: Optional[torch.Tensor],
     name: str,
     length: int,
     device: torch.device,
@@ -3341,7 +3421,9 @@ def _check_sequence(
     if not isinstance(tensor, torch.Tensor):
         raise TypeError(f"{name} must be a torch.Tensor or None")
     if tensor.dtype != torch.int32 or tensor.ndim != 1 or tensor.shape[0] != length:
-        raise ValueError(f"{name} must be int32[{length}], got {tensor.dtype}/{tensor.shape}")
+        raise ValueError(
+            f"{name} must be int32[{length}], got {tensor.dtype}/{tensor.shape}"
+        )
     if tensor.device != device:
         raise ValueError(f"{name} must be on plan device {device}")
     if not tensor.is_contiguous():
@@ -3360,15 +3442,15 @@ def _flat(tensor: torch.Tensor) -> torch.Tensor:
 def _prepare_launch(
     plan: QliV2MetadataPlan,
     *,
-    cu_seqlens_q: torch.Tensor | None = None,
-    cu_seqlens_k: torch.Tensor | None = None,
-    seqused_q: torch.Tensor | None = None,
-    seqused_k: torch.Tensor | None = None,
-    cmp_residual_k: torch.Tensor | None = None,
+    cu_seqlens_q: Optional[torch.Tensor] = None,
+    cu_seqlens_k: Optional[torch.Tensor] = None,
+    seqused_q: Optional[torch.Tensor] = None,
+    seqused_k: Optional[torch.Tensor] = None,
+    cmp_residual_k: Optional[torch.Tensor] = None,
     mask_mode: int = 0,
     cmp_ratio: int = 1,
     layout_k: str = "PA_BBND",
-    total_k: int | None = None,
+    total_k: Optional[int] = None,
 ):
     if not isinstance(plan, QliV2MetadataPlan):
         raise TypeError("plan must come from alloc_qli_v2_metadata_plan")
@@ -3405,9 +3487,13 @@ def _prepare_launch(
 
     if mask_mode == 3 and cmp_ratio != 1:
         if not has_residual:
-            raise ValueError("cmp_residual_k is required for mask_mode=3 and cmp_ratio!=1")
+            raise ValueError(
+                "cmp_residual_k is required for mask_mode=3 and cmp_ratio!=1"
+            )
     elif has_residual:
-        raise ValueError("cmp_residual_k is only valid for mask_mode=3 and cmp_ratio!=1")
+        raise ValueError(
+            "cmp_residual_k is only valid for mask_mode=3 and cmp_ratio!=1"
+        )
     if mask_mode != 3 or cmp_ratio == 1:
         has_residual = False
 
@@ -3416,7 +3502,10 @@ def _prepare_launch(
         if total_k < 0:
             raise ValueError("total_k must be nonnegative")
         if not has_cuk and not has_sku and total_k != plan.capacity:
-            raise ValueError("total_k must equal capacity when neither cu_seqlens_k nor seqused_k is supplied")
+            raise ValueError(
+                "total_k must equal capacity when neither cu_seqlens_k nor "
+                "seqused_k is supplied"
+            )
 
     dummy = plan.metadata
     tensors = (
@@ -3492,20 +3581,30 @@ def compile_qli_v2_metadata_plan(plan: QliV2MetadataPlan, **kwargs):
     return _metadata_cached_artifact(plan, views, constexpr, cache)
 
 
+def bind_qli_v2_metadata_plan(plan: QliV2MetadataPlan, *, stream, **kwargs):
+    """Bind descriptors once; sequence values are still read at every launch."""
+    views, constexpr = _prepare_launch(plan, **kwargs)
+    artifact = _metadata_cached_artifact(plan, views, constexpr, None)
+
+    from .launch import bind_launch
+
+    return bind_launch(artifact, views, block_num=1, stream=stream)
+
+
 def run_qli_v2_metadata_plan(
     plan: QliV2MetadataPlan,
     *,
-    cu_seqlens_q: torch.Tensor | None = None,
-    cu_seqlens_k: torch.Tensor | None = None,
-    seqused_q: torch.Tensor | None = None,
-    seqused_k: torch.Tensor | None = None,
-    cmp_residual_k: torch.Tensor | None = None,
+    cu_seqlens_q: Optional[torch.Tensor] = None,
+    cu_seqlens_k: Optional[torch.Tensor] = None,
+    seqused_q: Optional[torch.Tensor] = None,
+    seqused_k: Optional[torch.Tensor] = None,
+    cmp_residual_k: Optional[torch.Tensor] = None,
     mask_mode: int = 0,
     cmp_ratio: int = 1,
     layout_k: str = "PA_BBND",
-    total_k: int | None = None,
+    total_k: Optional[int] = None,
     stream=None,
-    plan_cache: dict | None = None,
+    plan_cache: Optional[dict] = None,
 ) -> QliV2MetadataPlan:
     """Enqueue one fused metadata+plan launch and return the same plan object."""
     views, constexpr = _prepare_launch(
@@ -3533,11 +3632,11 @@ def build_qli_v2_metadata_plan(
     total_q: int,
     capacity: int,
     *,
-    cu_seqlens_q: torch.Tensor | None = None,
-    cu_seqlens_k: torch.Tensor | None = None,
-    seqused_q: torch.Tensor | None = None,
-    seqused_k: torch.Tensor | None = None,
-    cmp_residual_k: torch.Tensor | None = None,
+    cu_seqlens_q: Optional[torch.Tensor] = None,
+    cu_seqlens_k: Optional[torch.Tensor] = None,
+    seqused_q: Optional[torch.Tensor] = None,
+    seqused_k: Optional[torch.Tensor] = None,
+    cmp_residual_k: Optional[torch.Tensor] = None,
     num_heads: int = 32,
     workers: int = 28,
     topk: int = 2048,
@@ -3546,10 +3645,10 @@ def build_qli_v2_metadata_plan(
     mask_mode: int = 0,
     cmp_ratio: int = 1,
     layout_k: str = "PA_BBND",
-    total_k: int | None = None,
+    total_k: Optional[int] = None,
     device=None,
     stream=None,
-    plan_cache: dict | None = None,
+    plan_cache: Optional[dict] = None,
 ) -> QliV2MetadataPlan:
     """Allocate and immediately run the fused metadata+plan kernel."""
     if device is None:
@@ -3604,7 +3703,9 @@ def plan_output_bytes(
     query_rows: int = QUERY_ROWS,
 ) -> dict:
     """Static GM footprint of one fused output set (bytes)."""
-    _, max_tasks, max_segments, _ = _plan_capacities(total_q, batch_size, workers, query_rows)
+    _, max_tasks, max_segments, _ = _plan_capacities(
+        total_q, batch_size, workers, query_rows
+    )
     words = {
         "metadata": METADATA_ELEMENTS,
         "s1_tasks": max_tasks * S1_TASK_FIELDS,
@@ -3621,7 +3722,6 @@ def plan_output_bytes(
 
 def clear_qli_v2_metadata_plan_cache() -> None:
     _METADATA_PLAN_CACHE.clear()
-
 
 __all__ = [
     "CONTROL_OVERFLOW",
