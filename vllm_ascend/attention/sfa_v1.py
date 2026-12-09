@@ -604,6 +604,7 @@ class AscendSFAMetadata:
     smla_sinks: torch.Tensor | None = None
     use_tilelang_qsfa: bool = False
     catlass_qsfa_query_offsets: tuple[int, ...] | None = None
+    window_indices: torch.Tensor | None = None
 
 
 M = TypeVar("M", bound=AscendSFAMetadata)

@@ -451,11 +451,46 @@ class LoopAttention(nn.Module):
         return self.mla_attn(positions, hidden_states)
 
 
+class Glm54DCPWindowMetadataBuilder(AscendSFAMetadataBuilder):
+    def __init__(self, kv_cache_spec, layer_names, vllm_config, device, **kwargs):
+        super().__init__(kv_cache_spec, layer_names, vllm_config, device, **kwargs)
+        window = kv_cache_spec.sliding_window
+        self.window_offsets = torch.arange(window, dtype=torch.int32, device=device)
+        self.window_capacity = max(
+            vllm_config.scheduler_config.max_num_batched_tokens,
+            vllm_config.compilation_config.max_cudagraph_capture_size or 0,
+        )
+        self.window_buffers: dict[int | None, torch.Tensor] = {}
+
+    def _build(self, common_attn_metadata, draft_index=None, pcp_context=None) -> AscendSFAMetadata:
+        metadata = super()._build(common_attn_metadata, draft_index=draft_index, pcp_context=pcp_context)
+        positions = metadata.positions
+        assert positions is not None
+        # Refresh the same storage before each replay. Target and draft builds
+        # can coexist, so each owns a separate buffer.
+        buffer = self.window_buffers.get(draft_index)
+        if buffer is None:
+            buffer = self.window_offsets.new_empty((self.window_capacity, 1, self.window_offsets.numel()))
+            self.window_buffers[draft_index] = buffer
+        assert positions.numel() <= buffer.shape[0]
+        indices = buffer[: positions.numel()]
+        torch.sub(positions.to(torch.int32)[:, None], self.window_offsets, out=indices[:, 0])
+        indices.clamp_min_(-1)
+        metadata.window_indices = indices
+        return metadata
+
+
 class Glm54WindowSFABackend(AscendSFABackend):
     @staticmethod
     def get_builder_cls():
         # The replicated window uses global page IDs and slots on every rank.
         return AscendSFAMetadataBuilder
+
+
+class Glm54DCPWindowSFABackend(Glm54WindowSFABackend):
+    @staticmethod
+    def get_builder_cls():
+        return Glm54DCPWindowMetadataBuilder
 
 
 class LoopKVCache(AscendMLAAttention):
@@ -491,7 +526,9 @@ class LoopKVCache(AscendMLAAttention):
 
     def get_attn_backend(self):
         source = self._source_ref()
-        if isinstance(source.impl, (AscendSFADCPImpl, AscendHiSparseImpl)):
+        if isinstance(source.impl, AscendSFADCPImpl):
+            return Glm54DCPWindowSFABackend
+        if isinstance(source.impl, AscendHiSparseImpl):
             return Glm54WindowSFABackend
         return source.get_attn_backend()
 
@@ -541,8 +578,11 @@ class LoopKVCache(AscendMLAAttention):
             metadata.seq_lens,
             return_lse=True,
         )
-        # Derive window indices inside the graph from the live positions buffer.
-        window_indices = sliding_window_indices(window_metadata.positions[:num_tokens], self.window)
+        window_indices = window_metadata.window_indices
+        if window_indices is None:
+            window_indices = sliding_window_indices(window_metadata.positions[:num_tokens], self.window)
+        else:
+            window_indices = window_indices[:num_tokens]
         window_output, softmax_max, softmax_sum = DeviceOperator.execute_sparse_flash_attention_process(
             impl,
             q_latent,
