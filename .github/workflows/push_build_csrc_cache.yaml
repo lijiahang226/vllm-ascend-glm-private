@@ -23,7 +23,9 @@ on:
     paths:
       - 'csrc/**'
       - 'setup.py'
-      - 'pyproject.toml'
+      - 'tools/deepgemm/requirements-build.txt'
+      - 'tools/deepgemm/build.py'
+      - 'tools/deepgemm/install_build_deps.sh'
       - 'CMakeLists.txt'
       - 'cmake/**'
       - 'packages.txt'
@@ -39,11 +41,14 @@ concurrency:
   group: ascend-csrc-build-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 jobs:
   prepare-targets:
     runs-on: linux-amd64-cpu-2-hk
     container:
-      image: quay.io/ascend-ci/vllm-ascend:lint
+      image: swr.ap-southeast-1.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend:lint
     outputs:
       targets: ${{ steps.targets.outputs.targets }}
       csrc_hash: ${{ steps.hash.outputs.csrc_hash }}
@@ -68,7 +73,7 @@ jobs:
           cd "$GITHUB_WORKSPACE"
 
           # Limit invalidation to tracked inputs that can change csrc artifacts.
-          CSRC_MANIFEST=$(git ls-files -s -- csrc setup.py CMakeLists.txt cmake)
+          CSRC_MANIFEST=$(git ls-files -s -- csrc setup.py CMakeLists.txt cmake tools/deepgemm/build.py tools/deepgemm/install_build_deps.sh tools/deepgemm/requirements-build.txt)
           if [ -z "$CSRC_MANIFEST" ]; then
             echo "::error::No tracked csrc inputs found."
             exit 1

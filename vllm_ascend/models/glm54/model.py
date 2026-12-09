@@ -8,12 +8,27 @@ from vllm.model_executor.models import deepseek_v2
 from vllm.model_executor.models.deepseek_v2 import DeepseekV2DecoderLayer, DeepseekV2Model, DeepseekV2MoE
 from vllm.model_executor.models.interfaces import SupportsMRoPE
 from vllm.model_executor.models.utils import extract_layer_index
+from vllm.v1.attention.backends.mla.index_group import SparseMLAIndexGroupBuilder, get_sparse_mla_index_group_max_rows
 
+from vllm_ascend.ascend_forward_context import loop_pass
 from vllm_ascend.attention.sfa_v1 import AscendSFAImpl
 from vllm_ascend.models.deepseek_mtp import AscendGlmMoeDsaForCausalLM
 from vllm_ascend.models.glm54.config import validate_glm54_config
 from vllm_ascend.models.glm54.layout import expand_glm54_config, remap_glm54_weight_name
 from vllm_ascend.models.glm54.loop import DampGate, LoopAttention, interleaved_rope, register_mrope
+
+
+def map_glm54_checkpoint_weight(name, tensor, quant_config):
+    if name.startswith("model.language_model."):
+        name = "model." + name.removeprefix("model.language_model.")
+    name = name.replace(".self_attn.indexers_proj.", ".self_attn.indexer.weights_proj.")
+    # Ascend's MXFP8 linear and MoE loaders name their UE8M0 parameter weight_scale.
+    if name.endswith(".weight_scale_inv") and quant_config is not None:
+        if quant_config.get_name() in ("mxfp8", "modelopt_mxfp8"):
+            name = name.removesuffix("_inv")
+            if tensor.dtype == torch.float8_e8m0fnu:
+                tensor = tensor.view(torch.uint8)
+    return name, tensor
 
 
 class Glm54LaterCycleLayer(DeepseekV2DecoderLayer):
@@ -37,7 +52,7 @@ def expand_loop_moe_calls(compilation_config, first_owned_entry, loop):
     repeated = [name for name in owned if loop.start <= extract_layer_index(name) < loop.end]
     coda = [name for name in owned if extract_layer_index(name) >= loop.end]
     # The dispatcher consumes an entry per invocation, including reused layers.
-    registered[first_owned_entry:] = prelude + repeated + repeated + coda
+    registered[first_owned_entry:] = prelude + repeated * loop.cycles + coda
 
 
 @ignore_torch_compile
@@ -74,9 +89,12 @@ class Glm54Model(DeepseekV2Model):
         sources = {}
         buffers = {}
         current_buffer = buffer
+        attention_config = getattr(vllm_config, "attention_config", None)
+        hisparse = getattr(attention_config, "hisparse_config", None) is not None
+        index_group_builder = None
 
         def build_slot(prefix):
-            nonlocal current_buffer
+            nonlocal current_buffer, index_group_builder
             slot = extract_layer_index(prefix)
             physical = layout.physical_layer(slot)
             if layout.first_loop_end <= slot < layout.coda_start:
@@ -85,7 +103,16 @@ class Glm54Model(DeepseekV2Model):
                 current_buffer = buffers[layout.first_loop_end - 1]
             if pattern[slot] == "F":
                 current_buffer = torch.empty_like(buffer) if slot in retained else buffer
-            layer = DeepseekV2DecoderLayer(vllm_config=vllm_config, prefix=prefix, topk_indices_buffer=current_buffer)
+                if hisparse:
+                    index_group_builder = SparseMLAIndexGroupBuilder(
+                        current_buffer, get_sparse_mla_index_group_max_rows(vllm_config)
+                    )
+            layer = DeepseekV2DecoderLayer(
+                vllm_config=vllm_config,
+                prefix=prefix,
+                topk_indices_buffer=current_buffer,
+                index_group_builder=index_group_builder,
+            )
             buffers[slot] = current_buffer
             sources[physical] = layer
             return layer
@@ -103,7 +130,7 @@ class Glm54Model(DeepseekV2Model):
         )
         self.aux_hidden_state_layers = ()
         expand_loop_moe_calls(vllm_config.compilation_config, first_moe_entry, self.loop_config)
-        self.damp_gates = nn.ModuleList(DampGate(self.hidden_size) for _ in range(2))
+        self.damp_gates = nn.ModuleList(DampGate(self.hidden_size) for _ in range(layout.cycles))
         self.attention_impls = [layer.self_attn.mla_attn.mla_attn.impl for layer in self.layers]
         register_mrope(self, self.config, self.device)
         if any(not isinstance(layer.self_attn.mla_attn.mla_attn.impl, AscendSFAImpl) for layer in sources.values()):
@@ -148,7 +175,10 @@ class Glm54Model(DeepseekV2Model):
             for pass_idx, gate in enumerate(self.damp_gates):
                 inputs = hidden_states
                 offset = pass_idx * layout.loop_layers
-                candidate, residual = self._run_layers(positions, inputs.clone(), None, start + offset, end + offset)
+                with loop_pass(pass_idx):
+                    candidate, residual = self._run_layers(
+                        positions, inputs.clone(), None, start + offset, end + offset
+                    )
                 candidate = self._finish_region(candidate, residual, num_tokens)
                 hidden_states = gate(inputs, candidate)
             hidden_states, residual = self._run_layers(
@@ -161,9 +191,11 @@ class Glm54Model(DeepseekV2Model):
                 impl.position_rope = None
 
 
-def check_cycle_gate_weights(loaded: set[str], prefix: str = "") -> None:
+def check_cycle_gate_weights(loaded: set[str], cycles: int, prefix: str = "") -> None:
     required = {
-        f"{prefix}model.damp_gates.{cycle}.proj.{parameter}" for cycle in range(2) for parameter in ("weight", "bias")
+        f"{prefix}model.damp_gates.{cycle}.proj.{parameter}"
+        for cycle in range(cycles)
+        for parameter in ("weight", "bias")
     }
     if missing := required - loaded:
         raise ValueError(f"GLM-5.4 checkpoint is missing cycle gate tensors: {sorted(missing)}")
@@ -189,8 +221,7 @@ class Glm54ForCausalLM(AscendGlmMoeDsaForCausalLM, SupportsMRoPE):
 
         def physical_weights():
             for name, tensor in weights:
-                if name.startswith("model.language_model."):
-                    name = "model." + name[len("model.language_model.") :]
+                name, tensor = map_glm54_checkpoint_weight(name, tensor, getattr(self, "quant_config", None))
                 name = remap_glm54_weight_name(name, layout)
                 if name is None:
                     continue
@@ -198,11 +229,11 @@ class Glm54ForCausalLM(AscendGlmMoeDsaForCausalLM, SupportsMRoPE):
                     gate, parameter = name.split(".", 1)
                     cycle = int(gate.rsplit("_", 1)[1])
                     name = f"model.damp_gates.{cycle}.proj.{parameter}"
-                yield name.replace(".self_attn.indexers_proj.", ".self_attn.indexer.weights_proj."), tensor
+                yield name, tensor
 
         loaded = super().load_weights(physical_weights())
         if self.validate_gate_weights_on_load:
-            check_cycle_gate_weights(loaded)
+            check_cycle_gate_weights(loaded, layout.cycles)
         return loaded
 
 

@@ -1,15 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from types import SimpleNamespace
 
 import pytest
 import torch
 from vllm.config import KVTransferConfig
-from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheConfig, KVCacheGroupSpec, KVCacheTensor, MambaSpec
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheTensor, MambaSpec
 
-from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
+from vllm_ascend.core.kv_cache_compat import (
+    FullAttentionSpec,
+    KVCacheGroupSpec,
+    LegacyMambaSpec,
+)
+from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSlidingWindowMLASpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_planner import (
     LayerwiseCachePlanner,
     get_layerwise_offload_config,
@@ -64,7 +69,10 @@ def _runtime(num_layers, num_buffers, model_type="glm5_next_text", **extra):
 
 def _plan(config, runtime, rules):
     return LayerwiseCachePlanner(
-        config, runtime, runtime.kv_transfer_config.kv_connector_extra_config, spec_reuse_rules=rules
+        config,
+        runtime,
+        runtime.kv_transfer_config.kv_connector_extra_config,
+        spec_reuse_rules=rules,
     ).build()
 
 
@@ -217,7 +225,7 @@ def test_pp_stage_uses_global_independent_layers():
 @pytest.mark.parametrize("num_buffers", [None, 6])
 @pytest.mark.parametrize("model_type", ["glm5_next_text", "deepseek_v4"])
 def test_no_reuse_preserves_native_descriptors(num_buffers, model_type):
-    state = MambaSpec(block_size=2, shapes=((4,),), dtypes=(torch.int8,), mamba_cache_mode="align")
+    state = LegacyMambaSpec(block_size=2, shapes=((4,),), dtypes=(torch.int8,), mamba_cache_mode="align")
     names = [f"model.layers.{index}.state" for index in range(6)]
     config = _native_config([KVCacheGroupSpec(names, state)])
     original_tensors = tuple(config.kv_cache_tensors)
@@ -294,3 +302,45 @@ def test_invalid_native_view_is_rejected(changes, message):
     config.kv_cache_tensors[-1] = replace(config.kv_cache_tensors[-1], **changes)
     with pytest.raises(ValueError, match=message):
         _plan(config, _runtime(3, 1), {FullAttentionSpec: True})
+
+
+@dataclass(frozen=True, kw_only=True)
+class _SourceWindowCacheSpec(AscendSlidingWindowMLASpec):
+    source_layer_index: int | None = field(default=None, compare=False)
+
+
+def test_native_groups_preserve_source_dependencies_for_equal_window_layouts():
+    from vllm_ascend.utils import vllm_version_is
+
+    if vllm_version_is("0.34.0"):
+        pytest.skip("Native KVCacheGroup was introduced after vLLM 0.34")
+    from vllm.v1.kv_cache_interface import KVCacheGroup
+
+    from vllm_ascend.core.kv_cache_compat import legacy_manager_config
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
+        get_layerwise_kv_cache_specs,
+    )
+
+    main_names = [f"model.layers.{index}.attn" for index in (26, 27)]
+    window_names = [f"model.layers.{index}.attn" for index in (54, 55)]
+    main = AscendMLAAttentionSpec(block_size=128, num_kv_heads=1, head_size=656, dtype=torch.int8)
+    windows = {
+        name: _SourceWindowCacheSpec(
+            block_size=128,
+            num_kv_heads=1,
+            head_size=656,
+            dtype=torch.int8,
+            sliding_window=128,
+            source_layer_index=source,
+        )
+        for name, source in zip(window_names, (26, 27))
+    }
+    first, second = windows.values()
+    assert first == second  # Source identity does not change the physical layout.
+    groups = [
+        KVCacheGroup(dict.fromkeys(main_names, main), legacy_manager_config(main), 128),
+        KVCacheGroup(windows, legacy_manager_config(first), 128),
+    ]
+    specs = get_layerwise_kv_cache_specs(SimpleNamespace(kv_cache_groups=groups))
+    assert [specs[name].source_layer_index for name in window_names] == [26, 27]
+    assert all(specs[name] is windows[name] for name in window_names)

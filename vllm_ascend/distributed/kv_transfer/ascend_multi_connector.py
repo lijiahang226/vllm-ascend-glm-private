@@ -12,6 +12,8 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.layout im
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
     get_layerwise_reuse_layout,
 )
+from vllm_ascend.distributed.kv_transfer.utils.utils import ASCEND_STORE_CONNECTORS
+from vllm_ascend.models.glm54.cache_config import glm54_pd_child_index, is_glm54_model
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -30,6 +32,7 @@ if TYPE_CHECKING:
     from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.draft_host_mirror import (
         HiSparseDraftHostMirrorSaveHook,
     )
+    from vllm_ascend.hisparse.connector import HiSparseConnector
 
 
 class AscendMultiConnector(MultiConnector, SupportsHMA):
@@ -38,18 +41,24 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
         cls, vllm_config: "VllmConfig"
     ) -> list[tuple[type["KVConnectorBaseType"], "VllmConfig"]]:
         from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.connector import MooncakeConnectorV2
+        from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake_sfa.connector import MooncakeSFACompatibleConnector
 
         transfer = vllm_config.kv_transfer_config
         assert transfer is not None
+        # Reject unsupported SFA wrapping before expanding child configurations.
+        if any(transfer.has_connector(name) for name in ("MooncakeConnectorV2", "MooncakePullConnector")):
+            MooncakeSFACompatibleConnector._uses_sparse_offload(vllm_config)
         has_hisparse = transfer.has_connector("HiSparseConnector")
         children = super()._get_connector_classes_and_configs(vllm_config)
         for index, (connector_cls, config) in enumerate(children):
-            if connector_cls is MooncakeConnectorV2:
+            if connector_cls in (MooncakeConnectorV2, MooncakeSFACompatibleConnector):
                 assert config.kv_transfer_config is not None
                 child_transfer = config.kv_transfer_config
-                use_hisparse = (
-                    has_hisparse and child_transfer.kv_connector_extra_config.get("transfer_backend") == "memfabric"
-                )
+                # An explicit Pull entry must retain ordinary Pull selection.
+                if child_transfer.kv_connector == "MooncakePullConnector":
+                    continue
+                extra_config = child_transfer.kv_connector_extra_config or {}
+                use_hisparse = has_hisparse and extra_config.get("transfer_backend") == "memfabric"
                 children[index] = (
                     MooncakeConnectorV2._get_connector_cls(child_transfer, use_hisparse=use_hisparse),
                     config,
@@ -92,6 +101,11 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
         assert transfer is not None
         children = transfer.kv_connector_extra_config.get("connectors", ())
         names = {child.get("kv_connector") for child in children}
+        self._glm54_pd_reader_index: int | None = None
+        if is_glm54_model(vllm_config) and names.intersection(ASCEND_STORE_CONNECTORS):
+            pd_index = glm54_pd_child_index(children)
+            if pd_index is not None and children[pd_index].get("kv_role") == "kv_consumer":
+                self._glm54_pd_reader_index = pd_index
         colocated_pair = {"HiSparseConnector", "AscendStoreConnector"}
         if "HiSparseConnector" in names and "MooncakeConnectorStoreV1" in names:
             raise ValueError("Use AscendStoreConnector when combining the pool with HiSparseConnector.")
@@ -112,8 +126,6 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
                 raise ValueError(
                     "HiSparse pooling requires exactly one HiSparseConnector and one AscendStoreConnector."
                 )
-            if vllm_config.parallel_config.prefill_context_parallel_size != 1:
-                raise ValueError("HiSparse with AscendStore requires prefill_context_parallel_size=1.")
             nnodes = vllm_config.parallel_config.nnodes
             if role == KVConnectorRole.WORKER and nnodes == 1:
                 from vllm.distributed.parallel_state import get_node_count
@@ -174,6 +186,20 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
         self.requires_mamba_state_copy_after_load = any(
             getattr(connector, "requires_mamba_state_copy_after_load", False) for connector in self._connectors
         )
+
+    def get_hisparse_child(self) -> "HiSparseConnector":
+        """Return the HiSparse child of the exact pair while the parent owns its lifecycle."""
+        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import (
+            AscendStoreConnector,
+        )
+        from vllm_ascend.hisparse.connector import HiSparseConnector
+
+        if self._hisparse_store_shutdown_order is not None:
+            store_index, source_index = self._hisparse_store_shutdown_order
+            source, store = self._connectors[source_index], self._connectors[store_index]
+            if type(source) is HiSparseConnector and type(store) is AscendStoreConnector:
+                return source
+        raise ValueError("HiSparse PCP requires the exact HiSparseConnector and AscendStoreConnector pair.")
 
     def _configure_draft_host_mirror_save_hook(self) -> None:
         from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.connector import HiSparseConnector
@@ -335,15 +361,24 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
 
     def update_state_after_alloc(self, request: "Request", blocks: "KVCacheBlocks", num_external_tokens: int):
         chosen_connector = self._requests_to_connector.get(request.request_id, -1)
-        empty_blocks = blocks.new_empty()
         for i, connector in enumerate(self._connectors):
-            needs_full_blocks = i == chosen_connector or bool(
+            # Every child connector observes the request's real blocks, which is
+            # the upstream MultiConnector contract (vllm-project/vllm#46865).
+            # The offloading scheduler needs them to notice the block IDs that
+            # another connector allocated and to flush the store jobs that
+            # still reference those blocks (vllm-project/vllm#47046).
+            #
+            # `requires_full_blocks_on_update_after_alloc` keeps its name, but
+            # only the external token count is Ascend-specific now: the
+            # producers that must observe the request's external tokens even
+            # when a sibling connector serves the request still need them.
+            needs_external_tokens = i == chosen_connector or bool(
                 getattr(connector, "requires_full_blocks_on_update_after_alloc", False)
             )
             connector.update_state_after_alloc(
                 request,
-                blocks if needs_full_blocks else empty_blocks,
-                num_external_tokens if needs_full_blocks else 0,
+                blocks,
+                num_external_tokens if needs_external_tokens else 0,
             )
 
     def get_num_new_matched_tokens(
@@ -355,6 +390,12 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
         if getattr(self, "_requires_full_dspark_prompt", False):
             return 0, False
         provider_index = getattr(self, "_dspark_prefix_provider_index", None)
+        pd_reader = getattr(self, "_glm54_pd_reader_index", None)
+        if pd_reader is not None and (request.kv_transfer_params or {}).get("do_remote_prefill"):
+            # A D handoff must acknowledge the producer even on a local full hit.
+            # Looking up Memcache here can also leave a second, loadable window plan.
+            self._requests_to_connector.pop(request.request_id, None)
+            provider_index = pd_reader
         if provider_index is not None:
             tokens, load_async = self._connectors[provider_index].get_num_new_matched_tokens(
                 request, num_computed_tokens
@@ -378,7 +419,38 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
                 return tokens, load_async
             break
 
-        return super().get_num_new_matched_tokens(request, num_computed_tokens)
+        result = super().get_num_new_matched_tokens(request, num_computed_tokens)
+        if result[0] is not None and result[0] > 0:
+            chosen = self._requests_to_connector.get(request.request_id, -1)
+            for index, connector in enumerate(self._connectors):
+                discard = getattr(type(connector), "discard_initial_prefix_load", None)
+                if index != chosen and discard is not None:
+                    discard(connector, request)
+        return result
+
+    def get_local_cache_hit_limit(self, request: "Request", max_cache_hit_length: int | None = None) -> int | None:
+        """Honor existing PD/recompute routing before probing an offload pool."""
+        if getattr(self, "_requires_full_dspark_prompt", False):
+            return None
+        provider = getattr(self, "_dspark_prefix_provider_index", None)
+        pd_reader = getattr(self, "_glm54_pd_reader_index", None)
+        if pd_reader is not None and (request.kv_transfer_params or {}).get("do_remote_prefill"):
+            provider = pd_reader
+        if provider is not None:
+            children = [self._connectors[provider]]
+        else:
+            for connector in self._connectors:
+                has_preempted = getattr(connector, "has_preempted_request", None)
+                if has_preempted is not None and has_preempted(request.request_id):
+                    return None
+            children = self._connectors
+        limits = []
+        for connector in children:
+            prepare = getattr(type(connector), "get_local_cache_hit_limit", None)
+            limit = prepare(connector, request, max_cache_hit_length) if prepare is not None else None
+            if limit is not None:
+                limits.append(limit)
+        return min(limits) if limits else None
 
     def update_state_before_preempt(
         self,

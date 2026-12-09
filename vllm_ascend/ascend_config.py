@@ -35,7 +35,6 @@ from vllm_ascend.config_utils import config
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.expert_transfer.expert_offload_config import validate_expert_offload_config
-from vllm_ascend.kv_trace.kv_trace_config import KVTraceConfig
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -281,21 +280,39 @@ class AscendWarmupConfig:
     enable_early_nz_warmup: bool = False
 
 
+def validate_expert_placement_path(path: Any, field_name: str = "eplb_config.expert_placement_path") -> str:
+    if not isinstance(path, str):
+        raise ValueError(f"{field_name} must point to a .json file.")
+    normalized = path.strip()
+    basename = os.path.basename(normalized)
+    if not normalized or not basename.endswith(".json") or basename == ".json" or os.path.isdir(normalized):
+        raise ValueError(f"{field_name} must point to a .json file.")
+    return normalized
+
+
 @config
 class EplbConfig:
-    """Ascend extensions to the upstream Model Runner V2 EPLB configuration."""
+    """Ascend extensions to the upstream EPLB configuration."""
 
-    # Model Runner V2 only. Restricts which batch phase contributes to the
-    # upstream EPLB expert-load window; any prefill request marks the batch
-    # as prefill.
+    # Restricts which batch phase contributes to the upstream EPLB expert-load
+    # window; any prefill request marks the batch as prefill.
     load_collection_phase: str = "all"
+    mode: Literal["dynamic", "static"] = "dynamic"
     stair_config: StairConfig = dataclasses.field(default_factory=StairConfig)
+    expert_placement_path: str | None = None
+    # Excludes the loop block's first forward pass from the Ascend EPLB load
+    # window. Only load statistics change; model output is unaffected. Requires
+    # --enable-eplb and a model with a loop block (for example GLM-5.4).
+    skip_first_loop_pass: bool = False
 
     @model_validator(mode="after")
     def _validate_config(self):
         if self.load_collection_phase not in ["all", "prefill", "decode"]:
             raise ValueError('load_collection_phase must be one of ["all", "prefill", "decode"]')
-
+        if self.expert_placement_path is not None:
+            self.expert_placement_path = validate_expert_placement_path(self.expert_placement_path)
+        elif self.mode == "static":
+            raise ValueError("Static EPLB requires eplb_config.expert_placement_path")
         return self
 
 
@@ -448,7 +465,7 @@ class SharedEngramConfig:
 
     model_config = ConfigDict(extra="forbid")
     backend: Literal["a2", "a3", "a5"]
-    endpoint: str
+    endpoints: list[str]
     capacity: int = 65536
     library_path: str | None = None
     listen_port: int | None = None
@@ -458,18 +475,35 @@ class SharedEngramConfig:
     @classmethod
     def _validate_backend_options(cls, data: Any) -> Any:
         options = data.kwargs if isinstance(data, ArgsKwargs) else data
-        if isinstance(options, dict) and options.get("backend") == "a3":
-            # Serialized dataclasses include the other backend's default fields.
-            defaults = {"capacity": 65536, "library_path": None, "listen_port": None, "local_comm_res": None}
-            if any(name in options and options[name] != default for name, default in defaults.items()):
-                raise ValueError("A3 does not accept A2/A5 shared Engram options")
+        if isinstance(options, dict):
+            options = dict(options)
+            if "endpoint" in options:
+                if "endpoints" in options:
+                    raise ValueError("set only one of shared Engram endpoint or endpoints")
+                endpoint = options.pop("endpoint")
+                if not isinstance(endpoint, str):
+                    raise ValueError("legacy shared Engram endpoint must be a single host:port string")
+                options["endpoints"] = [endpoint]
+            if options.get("backend") == "a3":
+                # Serialized dataclasses include the other backend's default fields.
+                defaults = {"capacity": 65536, "library_path": None, "listen_port": None, "local_comm_res": None}
+                if any(name in options and options[name] != default for name, default in defaults.items()):
+                    raise ValueError("A3 does not accept A2/A5 shared Engram options")
+            if isinstance(data, ArgsKwargs):
+                return ArgsKwargs(data.args, options)
+            return options
         return data
 
     @model_validator(mode="after")
     def _validate(self):
-        host, separator, port = self.endpoint.rpartition(":")
-        if not separator or not host or not port.isdigit() or not 0 < int(port) < 65536:
-            raise ValueError("shared Engram endpoint must be host:port")
+        if not self.endpoints:
+            raise ValueError("shared Engram endpoints must not be empty")
+        if len(set(self.endpoints)) != len(self.endpoints):
+            raise ValueError("shared Engram endpoints must be distinct")
+        for endpoint in self.endpoints:
+            host, separator, port = endpoint.rpartition(":")
+            if not separator or not host or not port.isdigit() or not 0 < int(port) < 65536:
+                raise ValueError("shared Engram endpoint must be host:port")
         if not 0 < self.capacity <= 262144:
             raise ValueError("shared Engram capacity must be in [1, 262144]")
         if self.listen_port is not None and not 0 < self.listen_port < 65536:
@@ -481,10 +515,14 @@ class SharedEngramConfig:
 
 @config(config=ConfigDict(frozen=True))
 class ExpertOffloadConfig:
-    """Configuration for exact single-worker expert offload."""
+    """Single-worker expert offload with optional lossy DSpark routing."""
 
     enabled: bool = False
     num_device_experts: int | None = Field(default=None, gt=0)
+    # Both parameters must be set to opt in; None preserves native routing.
+    # Protected positions include the anchor; suffix experts may be zero.
+    protected_positions: int | None = None
+    suffix_experts: int | None = None
 
     @model_validator(mode="after")
     def _validate_capacity(self):
@@ -529,9 +567,7 @@ class AscendConfig:
             "enable_prefill_mc2": false,
             "multistream_overlap_shared_expert": false,
             "enable_kv_nz": false,
-            "kv_trace": {"enabled": false, "action": "log"},
             "kv_pool_range_debug": false,
-            "enable_mc2_hierarchy_comm": false,
             "sfa_dcp_force_tmajor_restore": false,
             "enable_force_eplb": false,
             "enable_pcp_o_proj_weight_sharding": true,
@@ -546,6 +582,7 @@ class AscendConfig:
             "msmonitor_use_daemon": false,
             "enable_transpose_kv_cache_by_block": true,
             "weight_nz_mode": 1,
+            "fp8_mode": "mxfp8",
             "enable_shared_expert_dp": false,
             "enable_sparse_sfa_c8": false,
             "enable_sparse_li_c8": false,
@@ -664,9 +701,7 @@ class AscendConfig:
     enable_prefill_mc2: bool = False
     multistream_overlap_shared_expert: bool = False
     enable_kv_nz: bool = False
-    kv_trace: KVTraceConfig = dataclasses.field(default_factory=KVTraceConfig)
     kv_pool_range_debug: bool = False
-    enable_mc2_hierarchy_comm: bool = False  # deprecated, will be replaced by mc2_comm_alg = "hierarchy"
     sfa_dcp_force_tmajor_restore: bool = False
     enable_force_eplb: bool = False
     enable_pcp_o_proj_weight_sharding: bool = True
@@ -700,6 +735,9 @@ class AscendConfig:
 
     # ---- A-family (envs fallback): default = envs module value, before-validator injects ----
     enable_fused_mc2: int = 0
+    # Prefer DeepInfer for A5 shared-expert MegaMoE prefill. Other paths
+    # resolve an omitted selector to CANN in _validate_deepinfer_megamoe.
+    megamoe_backend: Literal["cann", "deepinfer"] = "deepinfer"
     # Derived from enable_fused_mc2=3: MegaMoE runs the shared expert inside
     # the operator instead of the separate shared-expert forward. enable_fused_mc2=2
     # keeps the shared expert separate. Internal flag, not user-settable.
@@ -714,6 +752,11 @@ class AscendConfig:
     msmonitor_use_daemon: bool = False
     enable_transpose_kv_cache_by_block: bool = True
     weight_nz_mode: int = 1
+    fp8_mode: Literal["mxfp8", "native"] = "mxfp8"
+    # NPU operator timeout (ms) used by fault tolerance retry; 0 = disable.
+    operator_timeout_ms: int = 0
+    # NPU operator execution timeout in seconds (default: 60; values below 1 are invalid).
+    npu_op_timeout_seconds: int = 60
 
     # ---- sub-configs (no vllm_config dep): pydantic dict→dataclass coercion ----
     ascend_compilation_config: AscendCompilationConfig = dataclasses.field(default_factory=AscendCompilationConfig)
@@ -760,9 +803,6 @@ class AscendConfig:
     def _validate_user_input_ranges(self):
         if self.weight_nz_mode not in (0, 1, 2):
             raise ValueError(f"weight_nz_mode must be one of 0, 1, or 2; got {self.weight_nz_mode}")
-        # TODO(zzzzwwjj): remove it after deprecating `enable_mc2_hierarchy_comm`.
-        if self.enable_mc2_hierarchy_comm:
-            self.mc2_comm_alg = "hierarchy"
         # TODO(zzzzwwjj): Currently, there are many problems with the megamoe op.
         # We will first roll back the megamoe internally and keep `enable_fused_mc2=2`
         # to enable the megamoe for testing capabilities.
@@ -1059,10 +1099,19 @@ class AscendConfig:
             # Keep the derived flags until the mode-3 hardware and model checks have run.
             self._megamoe_supported = False
             self.megamoe_shared_expert_fusion = False
+        self._validate_deepinfer_megamoe(vc)
         if is_breakable_cudagraph_enabled(vc.compilation_config):
             # Breakable skips model compilation. The worker only compiles static kernels
             # during graph warmup when enable_npugraph_ex is False.
             self.ascend_compilation_config.enable_npugraph_ex = False
+
+        # Reject 0 because HCCL treats it as no timeout.
+        if vc.parallel_config.enable_fault_tolerance and self.npu_op_timeout_seconds < 1:
+            raise ValueError(
+                f"npu_op_timeout_seconds must be an integer of at least 1 second, got {self.npu_op_timeout_seconds}"
+            )
+        if vc.parallel_config.enable_fault_tolerance and is_950():
+            logger.warning_once("[FT] Fault-tolerant scale-down is not supported on Ascend 950 (A5).")
         return self
 
     @property
@@ -1099,6 +1148,42 @@ class AscendConfig:
                 "fused mc2 op cannot be used with hierarchy communication. "
                 "Please set additional_config.enable_fused_mc2 to 0."
             )
+
+    def _validate_deepinfer_megamoe(self, vllm_config: VllmConfig) -> None:
+        """Reject unsupported experimental modes before any weights are transformed."""
+        if self.megamoe_backend != "deepinfer":
+            return
+        transfer = vllm_config.kv_transfer_config
+        decode_only = transfer is not None and transfer.is_kv_consumer and not transfer.is_kv_producer
+        if "megamoe_backend" not in (vllm_config.additional_config or {}):
+            # Changing the MegaMoE default must not opt ordinary MoE, A3 INT8,
+            # or decode-only services into the A5 shared-expert prefill backend.
+            if (
+                not self.megamoe_shared_expert_fusion
+                or not get_current_hardware_profile().supports(HardwareCapability.CANN_MEGAMOE_MXFP)
+                or decode_only
+            ):
+                self.megamoe_backend = "cann"
+                return
+        if not self._megamoe_supported or not self.megamoe_shared_expert_fusion:
+            raise ValueError("megamoe_backend=deepinfer requires enable_fused_mc2=3 and cann_ops_transformer")
+        if not get_current_hardware_profile().supports(HardwareCapability.CANN_MEGAMOE_MXFP):
+            raise ValueError("DeepInfer W8A8 MegaMoE requires Ascend 950 (A5)")
+        parallel = vllm_config.parallel_config
+        if not parallel.enable_expert_parallel or parallel.tensor_parallel_size != 1:
+            raise ValueError("DeepInfer W8A8 currently requires expert parallelism and TP=1")
+        if parallel.enable_eplb or getattr(vllm_config, "lora_config", None) is not None:
+            raise ValueError("DeepInfer W8A8 does not support EPLB or LoRA")
+        # TP=1 already gives each rank full shared weights. The derived SEDP
+        # flag is intentionally false in this case; it only applies to TP>1.
+        if self.multistream_overlap_shared_expert:
+            raise ValueError("DeepInfer W8A8 disables separate shared-expert overlap")
+        if not vllm_config.model_config.enforce_eager:
+            raise ValueError("DeepInfer W8A8 currently requires --enforce-eager; ACLGraph is not qualified")
+        if getattr(vllm_config.model_config, "enable_sleep_mode", False):
+            raise ValueError("DeepInfer W8A8 does not support sleep mode or communicator replacement")
+        if decode_only:
+            raise ValueError("DeepInfer W8A8 supports prefill nodes only; keep the CANN backend on decode nodes")
 
     def _validate_megamoe_shared_expert_fusion(self, vllm_config: VllmConfig) -> None:
         """Reject ``enable_fused_mc2=3`` on unsupported hardware and latent-MoE models.
@@ -1650,12 +1735,14 @@ class XliteGraphConfig:
             return
 
         if spec := vllm_config.speculative_config:
-            # only support speculative methods with a sequential causal chain, e.g., `bonus_token, mtp_1, mtp_2, ...`
-            logger.info_once("xlite graph only supports MTP speculative methods, current method: %s.", spec.method)
-            if (meth := str(spec.method)) not in ("mtp", "draft_model", "extract_hidden_states"):
-                raise RuntimeError("xlite graph only supports SpecDecode with a sequential causal chain.")
-            if meth in ("eagle3", "extract_hidden_states", "dflash", "dspark"):
-                raise RuntimeError("xlite graph does not support SpecDecode methods with intermediate hidden states.")
+            xlite_supports = ("mtp", "eagle3", "extract_hidden_states", "dflash", "dspark", "draft_model")
+            logger.info_once(
+                "xlite graph supports speculative methods: %s; current: %s.", ", ".join(xlite_supports), spec.method
+            )
+            if (meth := str(spec.method)) not in xlite_supports:
+                raise RuntimeError(
+                    f"xlite does not support speculative method {meth!r}; supported: {', '.join(xlite_supports)}."
+                )
             if meth == "draft_model":
                 logger.warning_once("xlite graph may not be compatible with SpecDecode using draft_model.")
         if vllm_config.parallel_config.pipeline_parallel_size > 1:
@@ -1833,6 +1920,20 @@ class SchedulerConfig:
         resolved.update({key: value for key, value in scheduler_config.items() if key not in resolved})
         return cls(**resolved)  # type: ignore[arg-type]
 
+    @model_validator(mode="after")
+    def _warn_balance_scheduling_deprecated(self) -> SchedulerConfig:
+        if self.enable_balance_scheduling:
+            logger.warning_once(
+                "Balance scheduling (scheduler_config.enable_balance_scheduling) is deprecated as of "
+                "vLLM Ascend v0.33.0 and will be removed in a future release. "
+                "It remains active while enabled. Set "
+                "additional_config.scheduler_config.enable_balance_scheduling=false (the default) "
+                "to use the normal scheduler path. See "
+                "https://github.com/vllm-project/vllm-ascend/issues/23229 for the sunset plan "
+                "and to share workloads that still require the global admission gate."
+            )
+        return self
+
 
 @config
 class SparseKVOffloadConfig:
@@ -1963,6 +2064,15 @@ def _is_ascend_config_initialized(config: AscendConfig | None) -> bool:
 
 def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
     additional_config = vllm_config.additional_config if vllm_config.additional_config is not None else {}
+    offload_options = additional_config.get("expert_offload_config")
+    if "dspark_expert_pool" in additional_config or (
+        isinstance(offload_options, dict) and "dspark_expert_pool" in offload_options
+    ):
+        raise ValueError(
+            "dspark_expert_pool configuration has been replaced by "
+            "expert_offload_config.protected_positions and "
+            "expert_offload_config.suffix_experts; set both fields to enable expert-pool routing"
+        )
     # Upstream EngineArgs injects --gdn-prefill-backend / --kda-prefill-backend
     # into additional_config. The generic GDN/KDA model layers consume them
     # (qwen_gdn_linear_attn / kimi_gdn_linear_attn), but on non-CUDA platforms

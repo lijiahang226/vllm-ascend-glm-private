@@ -48,6 +48,9 @@ env:
   AWS_REGION: ap-southeast-1
   RUNS_ON_RUNNER_NAME: ""
 
+permissions:
+  contents: read
+
 jobs:
     resolve-tag:
         runs-on: linux-amd64-cpu-1-hk
@@ -136,7 +139,7 @@ jobs:
               cd "$GITHUB_WORKSPACE"
 
               # Match the standalone cache producer's tracked csrc build inputs.
-              CSRC_MANIFEST=$(git ls-files -s -- csrc setup.py CMakeLists.txt cmake)
+              CSRC_MANIFEST=$(git ls-files -s -- csrc setup.py CMakeLists.txt cmake tools/deepgemm/build.py tools/deepgemm/install_build_deps.sh tools/deepgemm/requirements-build.txt)
               if [ -z "$CSRC_MANIFEST" ]; then
                 echo "::error::No tracked csrc inputs found."
                 exit 1
@@ -164,6 +167,8 @@ jobs:
                 vllm_ascend/*.so
                 vllm_ascend/lib
                 vllm_ascend/include
+
+                vllm_ascend/third_party/deep_gemm
               key: vllm-ascend-build-v2-${{ steps.get_arch.outputs.arch }}-${{ matrix.image_tag }}-${{ steps.get_csrc_hash.outputs.CSRC_HASH }}
               # During the rollout, tolerate misses so CI can fall back to the
               # existing NPU build while CPU cache production proves stable.
@@ -202,11 +207,12 @@ jobs:
               uv pip install vllm_bnb_plugin
               uv pip install msguard openpyxl
               uv pip install --no-deps mhc==0.5.5
+              uv pip install "smg-grpc-servicer==0.16.0"
 
           - name: Install FLA NPU for A2 upstream tests
             run: |
               set -euo pipefail
-              uv pip install --no-deps flash-linear-attention-npu-a2===26.10.0+feature
+              uv pip install --no-deps flash-linear-attention-npu-a2==26.11.0.dev20261126
               python3 -c "import fla_npu.ops.ascendc"
 
           - name: Run vllm-project/vllm test
@@ -287,7 +293,7 @@ jobs:
               cd "$GITHUB_WORKSPACE"
 
               # Match the standalone cache producer's tracked csrc build inputs.
-              CSRC_MANIFEST=$(git ls-files -s -- csrc setup.py CMakeLists.txt cmake)
+              CSRC_MANIFEST=$(git ls-files -s -- csrc setup.py CMakeLists.txt cmake tools/deepgemm/build.py tools/deepgemm/install_build_deps.sh tools/deepgemm/requirements-build.txt)
               if [ -z "$CSRC_MANIFEST" ]; then
                 echo "::error::No tracked csrc inputs found."
                 exit 1
@@ -315,6 +321,8 @@ jobs:
                 vllm_ascend/*.so
                 vllm_ascend/lib
                 vllm_ascend/include
+
+                vllm_ascend/third_party/deep_gemm
               key: vllm-ascend-build-v2-${{ steps.get_arch.outputs.arch }}-${{ matrix.image_tag }}-${{ steps.get_csrc_hash.outputs.CSRC_HASH }}
               # During the rollout, tolerate misses so CI can fall back to the
               # existing NPU build while CPU cache production proves stable.
@@ -346,7 +354,7 @@ jobs:
           - name: Install FLA NPU for A2 upstream tests
             run: |
               set -euo pipefail
-              uv pip install --no-deps flash-linear-attention-npu-a2===26.10.0+feature
+              uv pip install --no-deps flash-linear-attention-npu-a2==26.11.0.dev20261126
               python3 -c "import fla_npu.ops.ascendc"
 
           - name: Run vllm-project/vllm test
@@ -425,7 +433,7 @@ jobs:
               cd "$GITHUB_WORKSPACE"
 
               # Match the standalone cache producer's tracked csrc build inputs.
-              CSRC_MANIFEST=$(git ls-files -s -- csrc setup.py CMakeLists.txt cmake)
+              CSRC_MANIFEST=$(git ls-files -s -- csrc setup.py CMakeLists.txt cmake tools/deepgemm/build.py tools/deepgemm/install_build_deps.sh tools/deepgemm/requirements-build.txt)
               if [ -z "$CSRC_MANIFEST" ]; then
                 echo "::error::No tracked csrc inputs found."
                 exit 1
@@ -453,6 +461,8 @@ jobs:
                 vllm_ascend/*.so
                 vllm_ascend/lib
                 vllm_ascend/include
+
+                vllm_ascend/third_party/deep_gemm
               key: vllm-ascend-build-v2-${{ steps.get_arch.outputs.arch }}-${{ matrix.image_tag }}-${{ steps.get_csrc_hash.outputs.CSRC_HASH }}
               # During the rollout, tolerate misses so CI can fall back to the
               # existing NPU build while CPU cache production proves stable.
@@ -485,7 +495,7 @@ jobs:
           - name: Install FLA NPU for A2 upstream tests
             run: |
               set -euo pipefail
-              uv pip install --no-deps flash-linear-attention-npu-a2===26.10.0+feature
+              uv pip install --no-deps flash-linear-attention-npu-a2==26.11.0.dev20261126
               python3 -c "import fla_npu.ops.ascendc"
 
           - name: Run vllm-project/vllm test

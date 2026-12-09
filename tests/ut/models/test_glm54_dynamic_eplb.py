@@ -10,6 +10,9 @@ from test_glm54_model import config
 from torch import nn
 from vllm.model_executor.models.deepseek_v2 import DeepseekV2DecoderLayer, DeepseekV2MoE
 
+from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.device.hardware_profile import get_hardware_profile
+from vllm_ascend.models.glm54 import config as glm54_config
 from vllm_ascend.models.glm54.config import LoopConfig, validate_glm54_config
 from vllm_ascend.models.glm54.layout import Glm54Layout
 from vllm_ascend.models.glm54.model import Glm54ForCausalLM, expand_loop_moe_calls
@@ -21,14 +24,16 @@ from vllm_ascend.ops.fused_moe.eplb import record_expert_tokens
     [
         (None, "auto", True, "does not support DBO"),
         ("OtherConnector", "auto", False, "PD requires MooncakePullConnector or MooncakeConnectorV2"),
-        ("MooncakePullConnector", "fp8", False, "PD supports BF16 and INT8 KV cache"),
+        ("MooncakePullConnector", "fp8", False, None),
+        ("MooncakePullConnector", "float16", False, "two-bank attention supports BF16, FP8 and INT8 KV"),
         ("MooncakePullConnector", "int8", False, None),
         ("MooncakeConnectorV2", "int8", False, None),
         ("MooncakePullConnector", "auto", False, None),
         ("MooncakePullConnector", "bfloat16", False, None),
     ],
 )
-def test_eplb_respects_pd_and_dbo_constraints(connector, cache_dtype, dbo, error):
+def test_eplb_respects_pd_and_dbo_constraints(monkeypatch, connector, cache_dtype, dbo, error):
+    monkeypatch.setattr(glm54_config, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A3))
     value = config()
     value.parallel_config.enable_expert_parallel = True
     value.parallel_config.enable_eplb = True

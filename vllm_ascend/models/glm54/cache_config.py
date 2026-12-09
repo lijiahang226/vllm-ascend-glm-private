@@ -4,9 +4,13 @@ from collections import defaultdict
 from dataclasses import dataclass, field, replace
 
 from vllm.model_executor.models.utils import extract_layer_index
-from vllm.v1.core.kv_cache_planning import may_override_num_blocks
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroupSpec, KVCacheTensor, UniformTypeKVCacheSpecs
+from vllm.v1.kv_cache_interface import (
+    KVCacheConfig,
+    KVCacheGroupRole,
+    KVCacheTensor,
+)
 
+from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec, UniformTypeKVCacheSpecs, get_group_layer_layouts
 from vllm_ascend.core.kv_cache_interface import (
     AscendMLAAttentionSpec,
     AscendSFAIndexerCacheSpec,
@@ -20,6 +24,12 @@ class Glm54WindowCacheSpec(AscendSlidingWindowMLASpec):
     uses_packed_sfa_main_cache: bool = False
     source_layer_index: int | None = field(default=None, compare=False)
 
+    @classmethod
+    def merge(cls, specs: list["Glm54WindowCacheSpec"]) -> "Glm54WindowCacheSpec":
+        packed = specs[0].uses_packed_sfa_main_cache
+        assert all(spec.uses_packed_sfa_main_cache == packed for spec in specs)
+        return replace(super().merge(specs), uses_packed_sfa_main_cache=packed)
+
 
 def is_glm54_model(config):
     model = getattr(config, "model_config", None)
@@ -29,15 +39,22 @@ def is_glm54_model(config):
     ]
 
 
+def glm54_pd_child_index(children) -> int | None:
+    """Return the unique PD reader's index in MultiConnector construction order."""
+    matches = [
+        i
+        for i, child in enumerate(children)
+        if child.get("kv_connector") in ("MooncakeConnectorV2", "MooncakePullConnector")
+    ]
+    return matches[0] if len(matches) == 1 else None
+
+
 def is_glm54_cache_groups(groups):
+    """Identify the native GLM-5.4 layout, whose windows can alias MLA slots."""
+    if any(group.role is KVCacheGroupRole.HISPARSE_INDEXER for group in groups):
+        return False
     return any(
-        isinstance(spec, Glm54WindowCacheSpec)
-        for group in groups
-        for spec in (
-            group.kv_cache_spec.kv_cache_specs.values()
-            if isinstance(group.kv_cache_spec, UniformTypeKVCacheSpecs)
-            else (group.kv_cache_spec,)
-        )
+        isinstance(spec, Glm54WindowCacheSpec) for group in groups for spec in get_group_layer_layouts(group).values()
     )
 
 
@@ -81,26 +98,29 @@ def glm54_cache_groups(config, specs):
 def glm54_cache_slots(groups):
     slots = defaultdict(list)
     for group in groups:
-        for name in group.layer_names:
-            spec = group.kv_cache_spec.kv_cache_specs[name]
+        owner_counts = defaultdict(int)
+        for name, spec in get_group_layer_layouts(group).items():
             role = "indexer" if isinstance(spec, AscendSFAIndexerCacheSpec) else "mla"
             source_index = getattr(spec, "source_layer_index", None)
             owner = extract_layer_index(name) if source_index is None else source_index
             key = (role, spec.page_size_bytes, owner)
-            slots[key].append(name)
+            # Different cycles in one group use the same block IDs and need
+            # independent storage even when they share a physical layer.
+            ordinal = owner_counts[key]
+            owner_counts[key] += 1
+            slots[(*key, ordinal)].append(name)
     return slots
 
 
 def glm54_pool_bytes(groups):
-    return sum(page_bytes for _, page_bytes, _ in glm54_cache_slots(groups))
+    return sum(page_bytes for _, page_bytes, _, _ in glm54_cache_slots(groups))
 
 
-def glm54_cache_config(config, groups, available_memory):
+def glm54_cache_config(config, groups, num_blocks):
     slots = glm54_cache_slots(groups)
-    num_blocks = may_override_num_blocks(config, available_memory // glm54_pool_bytes(groups))
     tensors = [
         KVCacheTensor(size=num_blocks * page_bytes, layers=names, block_stride=page_bytes, layer_stride=0)
-        for (_, page_bytes, _), names in slots.items()
+        for (_, page_bytes, _, _), names in slots.items()
     ]
     return KVCacheConfig(
         num_blocks=num_blocks,
@@ -112,19 +132,20 @@ def glm54_cache_config(config, groups, available_memory):
 
 def allocate_glm54_cache(config, cache_config, allocate):
     specs = {
-        name: group.kv_cache_spec.kv_cache_specs[name]
-        for group in cache_config.kv_cache_groups
-        for name in group.layer_names
+        name: spec for group in cache_config.kv_cache_groups for name, spec in get_group_layer_layouts(group).items()
     }
     context = config.compilation_config.static_forward_context
     result = {}
     # Different groups own disjoint pool IDs. Their layer views may share a
     # backing slot, but layers in the same group always use different slots.
     for tensor in cache_config.kv_cache_tensors:
+        # Replanned descriptors carry the total backing size for budget accounting.
+        # This allocator gives each slot its own correctly shaped component buffers.
+        slot_bytes = cache_config.num_blocks * tensor.block_stride
         name = tensor.layers[0]
         spec = specs[name]
         if getattr(spec, "uses_packed_sfa_main_cache", False):
-            parts = allocate(tensor.size)
+            parts = allocate(slot_bytes)
         elif isinstance(spec, AscendSFAIndexerCacheSpec):
             scale_bytes = (
                 cache_config.num_blocks
@@ -134,7 +155,7 @@ def allocate_glm54_cache(config, cache_config, allocate):
                 * spec.scale_dim
                 * spec.scale_dtype.itemsize
             )
-            parts = (allocate(tensor.size - scale_bytes),)
+            parts = (allocate(slot_bytes - scale_bytes),)
             if scale_bytes:
                 parts += (allocate(scale_bytes),)
         else:
@@ -144,7 +165,7 @@ def allocate_glm54_cache(config, cache_config, allocate):
             latent_bytes = (
                 cache_config.num_blocks * spec.block_size * spec.num_kv_heads * layer.kv_lora_rank * spec.dtype.itemsize
             )
-            parts = (allocate(latent_bytes), allocate(tensor.size - latent_bytes))
+            parts = (allocate(latent_bytes), allocate(slot_bytes - latent_bytes))
         for owner in tensor.layers:
             result[owner] = parts
     return result

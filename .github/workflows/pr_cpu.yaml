@@ -8,35 +8,50 @@ on:
 permissions:
   contents: read
 
+env:
+  PIP_INDEX_URL: https://repo.huaweicloud.com/repository/pypi/simple/
+  PIP_DEFAULT_TIMEOUT: '60'
+
 concurrency:
   group: cpu-pr-${{ github.event.pull_request.number }}
   cancel-in-progress: true
 
 jobs:
   pre-commit:
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, linux, ARM64, glm-private-cpu]
     timeout-minutes: 20
     steps:
+      - name: Create isolated Python environment
+        run: |
+          python3.12 -m venv "$RUNNER_TEMP/venv"
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+          echo "VIRTUAL_ENV=$RUNNER_TEMP/venv" >> "$GITHUB_ENV"
+          if [ -d /opt/glm-private-ci/vllm-ascend.git/objects ]; then
+            echo "GIT_ALTERNATE_OBJECT_DIRECTORIES=/opt/glm-private-ci/vllm-ascend.git/objects" >> "$GITHUB_ENV"
+          fi
+
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
+          path: vllm-ascend
           persist-credentials: false
 
-      - uses: actions/setup-python@v6
-        with:
-          python-version: '3.12'
-
       - name: Install lint tools
+        working-directory: vllm-ascend
         run: |
           python -m pip install -r requirements-lint.txt
-          archive="$RUNNER_TEMP/gitleaks.tar.gz"
-          curl -fsSL --retry 3 -o "$archive" \
-            https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
-          printf '%s  %s\n' 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb "$archive" | sha256sum -c
+          archive="/opt/glm-private-ci/gitleaks_8.30.1_linux_arm64.tar.gz"
+          if [ ! -r "$archive" ]; then
+            archive="$RUNNER_TEMP/gitleaks.tar.gz"
+            curl -fsSL --connect-timeout 10 --max-time 90 --retry 2 --retry-max-time 200 -o "$archive" \
+              https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_arm64.tar.gz
+          fi
+          printf '%s  %s\n' e4a487ee7ccd7d3a7f7ec08657610aa3606637dab924210b3aee62570fb4b080 "$archive" | sha256sum -c
           tar -xzf "$archive" -C "$RUNNER_TEMP" gitleaks
           echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
 
       - name: Run pre-commit on changed files
+        working-directory: vllm-ascend
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           SHELLCHECK_OPTS: --exclude=SC2046,SC2006,SC2086
@@ -44,7 +59,7 @@ jobs:
 
   cpu-ut:
     name: cpu-ut (${{ matrix.vllm }})
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, linux, ARM64, glm-private-cpu]
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -54,26 +69,36 @@ jobs:
       HF_HUB_OFFLINE: '1'
       TORCH_DEVICE_BACKEND_AUTOLOAD: '0'
       UV_HTTP_TIMEOUT: '120'
-      UV_SYSTEM_PYTHON: '1'
       UV_TORCH_BACKEND: cpu
       VLLM_WORKER_MULTIPROC_METHOD: spawn
     steps:
-      - uses: actions/setup-python@v6
-        with:
-          python-version: '3.12'
-
-      - name: Install system dependencies
+      - name: Create isolated Python environment
         run: |
-          sudo apt-get update -y
-          sudo apt-get install -y --no-install-recommends libnuma-dev
-          python -m pip install uv
+          python3.12 -m venv "$RUNNER_TEMP/venv"
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+          echo "VIRTUAL_ENV=$RUNNER_TEMP/venv" >> "$GITHUB_ENV"
+          if [ -d /opt/glm-private-ci/vllm-ascend.git/objects ]; then
+            echo "GIT_ALTERNATE_OBJECT_DIRECTORIES=/opt/glm-private-ci/vllm-ascend.git/objects" >> "$GITHUB_ENV"
+          fi
+
+      - name: Install package manager
+        run: |
+          requirement=uv==0.13.10
+          wheel=/opt/glm-private-ci/uv-0.13.10-py3-none-manylinux_2_28_aarch64.whl
+          if [ -r "$wheel" ]; then
+            requirement="uv @ file://$wheel"
+          fi
+          printf '%s --hash=sha256:ee3bca6523ed93c3ae0d1a90c2733be307f5f7cc5287c746214e93a3bae0da13\n' "$requirement" \
+            > "$RUNNER_TEMP/uv-requirements.txt"
+          python -m pip install --only-binary=:all: --require-hashes -r "$RUNNER_TEMP/uv-requirements.txt"
 
       - uses: actions/checkout@v7
         with:
+          fetch-depth: 0
           path: vllm-ascend
           persist-credentials: false
 
-      - name: Read pinned vLLM ref
+      - name: Resolve pinned vLLM source
         id: vllm
         working-directory: vllm-ascend
         env:
@@ -81,8 +106,21 @@ jobs:
         run: |
           ref="$(tr -d '[:space:]' < ".github/vllm-${VLLM_PIN}.commit")"
           echo "ref=$ref" >> "$GITHUB_OUTPUT"
+          cache=/opt/glm-private-ci/vllm-pins.git
+          if [ -d "$cache" ] && commit="$(git --git-dir="$cache" rev-parse --verify --quiet --end-of-options "$ref^{commit}")"; then
+            source="$(mktemp -d "$RUNNER_TEMP/vllm-empty.XXXXXX")"
+            if git clone --quiet --no-checkout --shared "$cache" "$source" &&
+              git -C "$source" checkout --quiet --detach "$commit"; then
+              echo "Using cached vLLM commit $commit"
+              echo "path=$source" >> "$GITHUB_OUTPUT"
+              echo "cached=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+          echo "path=vllm-empty" >> "$GITHUB_OUTPUT"
 
       - uses: actions/checkout@v7
+        if: steps.vllm.outputs.cached != 'true'
         with:
           repository: vllm-project/vllm
           ref: ${{ steps.vllm.outputs.ref }}
@@ -90,7 +128,7 @@ jobs:
           persist-credentials: false
 
       - name: Install vLLM without device extensions
-        working-directory: vllm-empty
+        working-directory: ${{ steps.vllm.outputs.path }}
         env:
           VLLM_TARGET_DEVICE: empty
           # The optional Rust server frontend is outside the CPU unit test suite.
@@ -108,8 +146,12 @@ jobs:
           UV_INDEX_STRATEGY: unsafe-best-match
         run: |
           uv pip install nanobind==2.9.2
-          CMAKE_PREFIX_PATH="$(python -m nanobind --cmake_dir)" uv pip install -r requirements-dev.txt
-          uv pip install --no-deps flash-linear-attention-npu-a3===26.10.0+feature
+          nightly=https://repo.huaweicloud.com/ascend/repos/pypi/nightly
+          CMAKE_PREFIX_PATH="$(python -m nanobind --cmake_dir)" uv pip install -r requirements-dev.txt \
+            --find-links "$nightly/memfabric-hybrid/" \
+            --find-links "$nightly/memcache-hybrid/" \
+            --find-links "$nightly/mindie-motor-coord/"
+          uv pip install --no-deps flash-linear-attention-npu-a3==26.11.0.dev20261126
           uv pip install --no-deps --no-build-isolation -e .
 
       - name: Run CPU unit tests

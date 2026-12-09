@@ -7,7 +7,7 @@ import pytest
 import torch
 from torch import nn
 from vllm.compilation.wrapper import TorchCompileWithNoGuardsWrapper
-from vllm.config import CUDAGraphMode
+from vllm.config import CUDAGraphMode, KVTransferConfig
 from vllm.config.compilation import CompilationMode
 from vllm.distributed import parallel_state
 from vllm.model_executor import offloader
@@ -15,12 +15,20 @@ from vllm.model_executor.models import deepseek_v2
 
 from vllm_ascend.attention.sfa_v1 import AscendSFAImpl
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
+from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.device.hardware_profile import get_hardware_profile
+from vllm_ascend.models.glm54 import config as glm54_config
 from vllm_ascend.models.glm54 import model as glm54_model
 from vllm_ascend.models.glm54.cache_config import Glm54WindowCacheSpec
 from vllm_ascend.models.glm54.config import LoopConfig, validate_glm54_config
 from vllm_ascend.models.glm54.layout import Glm54Layout
 from vllm_ascend.models.glm54.loop import DampGate, LoopKVCache
 from vllm_ascend.models.glm54.model import Glm54DummyModel, expand_loop_moe_calls
+
+
+@pytest.fixture(autouse=True)
+def standard_device_profile(monkeypatch):
+    monkeypatch.setattr(glm54_config, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A3))
 
 
 def config():
@@ -33,6 +41,7 @@ def config():
                 loop_window_size=128,
                 num_hidden_layers=6,
                 q_lora_rank=128,
+                kv_lora_rank=512,
                 qk_rope_head_dim=64,
                 num_attention_heads=16,
             ),
@@ -53,6 +62,7 @@ def config():
         quant_config=None,
         speculative_config=None,
         kv_transfer_config=None,
+        additional_config={},
     )
 
 
@@ -82,16 +92,19 @@ def test_unsupported_execution_is_rejected(field):
 
 
 @pytest.mark.parametrize(
-    ("connector", "use_layerwise", "cache_dtype"),
+    ("connector", "use_layerwise", "cache_dtype", "pcp_size"),
     [
-        ("MooncakePullConnector", False, "auto"),
-        ("MooncakeConnectorV2", False, "auto"),
-        ("MooncakeConnectorV2", True, "auto"),
-        ("MooncakePullConnector", False, "int8"),
-        ("MooncakeConnectorV2", False, "int8"),
+        ("MooncakePullConnector", False, "auto", 1),
+        ("MooncakeConnectorV2", False, "auto", 1),
+        ("MooncakeConnectorV2", True, "auto", 1),
+        ("MooncakePullConnector", False, "int8", 1),
+        ("MooncakeConnectorV2", False, "int8", 1),
+        ("MooncakeConnectorV2", False, "int8", 8),
+        ("MooncakeConnectorV2", True, "int8", 1),
+        ("MooncakeConnectorV2", True, "int8", 16),
     ],
 )
-def test_mooncake_pd_connectors_are_accepted(connector, use_layerwise, cache_dtype):
+def test_mooncake_pd_connectors_are_accepted(connector, use_layerwise, cache_dtype, pcp_size):
     value = config()
     value.kv_transfer_config = SimpleNamespace(
         kv_connector=connector,
@@ -99,22 +112,64 @@ def test_mooncake_pd_connectors_are_accepted(connector, use_layerwise, cache_dty
         is_kv_producer=True,
         is_kv_consumer=False,
     )
+    value.parallel_config.prefill_context_parallel_size = pcp_size
     value.cache_config.cache_dtype = cache_dtype
     assert validate_glm54_config(value) == LoopConfig(2, 4, 128)
 
 
-@pytest.mark.parametrize(
-    ("cache_dtype", "use_layerwise", "message"),
-    [("fp8", False, "PD supports BF16 and INT8 KV cache"), ("int8", True, "requires Mooncake pull mode")],
-)
-def test_mooncake_v2_pd_rejects_unsupported_cache(cache_dtype, use_layerwise, message):
+@pytest.mark.parametrize("producer", [True, False])
+def test_glm54_int8_layerwise_pd_with_store(producer):
     value = config()
-    value.kv_transfer_config = SimpleNamespace(
-        kv_connector="MooncakeConnectorV2", kv_connector_extra_config={"use_layerwise": use_layerwise}
+    role = "kv_producer" if producer else "kv_consumer"
+    value.kv_transfer_config = KVTransferConfig(
+        kv_connector="MultiConnector",
+        kv_role=role,
+        kv_connector_extra_config={
+            "connectors": [
+                {
+                    "kv_connector": "MooncakeConnectorV2",
+                    "kv_role": role,
+                    "kv_connector_extra_config": {"use_layerwise": True},
+                },
+                {
+                    "kv_connector": "AscendStoreConnector",
+                    "kv_role": role,
+                    "kv_connector_extra_config": {"backend": "memcache", "use_layerwise": producer},
+                },
+            ]
+        },
     )
+    value.parallel_config.tensor_parallel_size = 1 if producer else 8
+    value.parallel_config.prefill_context_parallel_size = 16 if producer else 1
+    value.parallel_config.decode_context_parallel_size = 1 if producer else 8
+    value.cache_config.cache_dtype = "int8"
+    assert validate_glm54_config(value) == LoopConfig(2, 4, 128)
+
+
+@pytest.mark.parametrize("cache_dtype", ["fp8", "int8"])
+@pytest.mark.parametrize("mode", ["prefill", "decode", "decode_layerwise", "colocated"])
+def test_glm54_config_accepts_hisparse_c8_transfer(mode, cache_dtype):
+    value = config()
+    value.attention_config = SimpleNamespace(hisparse_config=object() if mode != "prefill" else None)
     value.cache_config.cache_dtype = cache_dtype
-    with pytest.raises(ValueError, match=message):
-        validate_glm54_config(value)
+    mooncake = {
+        "kv_connector": "MooncakeConnectorV2",
+        "kv_role": "kv_producer" if mode == "prefill" else "kv_consumer",
+        "kv_connector_extra_config": {"transfer_backend": "memfabric"},
+    }
+    host = {"kv_connector": "HiSparseConnector", "kv_role": "kv_both"}
+    if mode == "prefill":
+        value.kv_transfer_config = KVTransferConfig(**mooncake)
+    elif mode in ("decode", "decode_layerwise"):
+        mooncake["kv_connector_extra_config"]["use_layerwise"] = mode == "decode_layerwise"
+        value.kv_transfer_config = KVTransferConfig(
+            kv_connector="MultiConnector",
+            kv_role="kv_consumer",
+            kv_connector_extra_config={"connectors": [host, mooncake]},
+        )
+    else:
+        value.kv_transfer_config = KVTransferConfig(**host)
+    assert validate_glm54_config(value) == LoopConfig(2, 4, 128)
 
 
 @pytest.mark.parametrize(("tp_size", "dp_size"), [(1, 1), (8, 1), (4, 2), (8, 2)])
@@ -128,6 +183,46 @@ def test_supported_config(tp_size, dp_size, enable_eplb):
     value.cache_config.enable_prefix_caching = True
     value.quant_config = SimpleNamespace(get_name=lambda: "fp8")
     assert validate_glm54_config(value) == LoopConfig(2, 4, 128)
+
+
+def test_glm54_store_accepts_context_parallelism():
+    value = config()
+    value.parallel_config.prefill_context_parallel_size = 8
+    value.parallel_config.decode_context_parallel_size = 8
+    value.kv_transfer_config = SimpleNamespace(
+        kv_connector="AscendStoreConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={"backend": "memcache", "use_layerwise": True},
+    )
+    assert validate_glm54_config(value) == LoopConfig(2, 4, 128)
+
+
+@pytest.mark.parametrize(
+    ("pd_name", "pd_role"),
+    [
+        ("MooncakePullConnector", "kv_producer"),
+        ("MooncakeConnectorV2", "kv_consumer"),
+        ("MooncakeConnectorV2", "kv_both"),
+    ],
+)
+def test_glm54_multi_preserves_child_roles_and_pd_validation(pd_name, pd_role):
+    value = config()
+    children = [
+        {
+            "kv_connector": "AscendStoreConnector",
+            "kv_role": "kv_both",
+            "kv_connector_extra_config": {"backend": "memcache", "use_layerwise": True},
+        },
+        {"kv_connector": pd_name, "kv_role": pd_role},
+    ]
+    value.kv_transfer_config = SimpleNamespace(
+        kv_connector="MultiConnector", kv_role="kv_both", kv_connector_extra_config={"connectors": children}
+    )
+    if pd_role == "kv_both":
+        with pytest.raises(ValueError, match="exactly one KV transfer role"):
+            validate_glm54_config(value)
+    else:
+        assert validate_glm54_config(value) == LoopConfig(2, 4, 128)
 
 
 @pytest.mark.parametrize("dp_size", [1, 2])
@@ -147,7 +242,7 @@ def test_decode_graph_with_mtp_and_c8_cache_is_accepted(dp_size, cache_dtype, en
 
 
 @pytest.mark.parametrize("connector", ["MooncakePullConnector", "MooncakeConnectorV2"])
-@pytest.mark.parametrize("cache_dtype", ["auto", "bfloat16", "int8"])
+@pytest.mark.parametrize("cache_dtype", ["auto", "bfloat16", "fp8", "int8"])
 @pytest.mark.parametrize(("producer", "consumer"), [(True, False), (False, True)])
 def test_pd_accepts_mooncake_and_c8_cache_dtypes(connector, cache_dtype, producer, consumer):
     value = config()
@@ -157,6 +252,19 @@ def test_pd_accepts_mooncake_and_c8_cache_dtypes(connector, cache_dtype, produce
         kv_connector_extra_config={"use_layerwise": False},
         is_kv_producer=producer,
         is_kv_consumer=consumer,
+    )
+
+    assert validate_glm54_config(value) == LoopConfig(2, 4, 128)
+
+
+def test_pd_accepts_a5_fp8_layerwise_v2():
+    value = config()
+    value.cache_config.cache_dtype = "fp8"
+    value.kv_transfer_config = SimpleNamespace(
+        kv_connector="MooncakeConnectorV2",
+        kv_connector_extra_config={"use_layerwise": True},
+        is_kv_producer=True,
+        is_kv_consumer=False,
     )
 
     assert validate_glm54_config(value) == LoopConfig(2, 4, 128)
@@ -282,20 +390,24 @@ def test_single_token_sequence_parallel_restores_live_row_between_layers(monkeyp
     torch.testing.assert_close(states, torch.zeros(1, 4))
 
 
-def test_expanded_slots_share_weights_and_keep_one_topk_buffer_per_anchor(monkeypatch):
+@pytest.mark.parametrize("hisparse", [False, True])
+def test_expanded_slots_share_weights_and_keep_one_topk_buffer_per_anchor(monkeypatch, hisparse):
     value = config()
     text = value.model_config.hf_config
     text.hidden_size, text.vocab_size, text.index_topk = 4, 8, 2
     text.rms_norm_eps = 1e-5
     text.indexer_types = ["full", "shared"] * 3
-    value.scheduler_config = SimpleNamespace(max_num_batched_tokens=8)
+    value.attention_config = SimpleNamespace(hisparse_config=object() if hisparse else None)
+    if hisparse:
+        value.cache_config.cache_dtype = "fp8"
+    value.scheduler_config = SimpleNamespace(max_num_batched_tokens=8, max_num_seqs=2)
     value.parallel_config.enable_eplb = False
     value.parallel_config.eplb_config = SimpleNamespace(num_redundant_experts=0)
     value.compilation_config.static_forward_context = {}
     value.compilation_config.static_all_moe_layers = []
 
     class PhysicalLayer(nn.Module):
-        def __init__(self, *, vllm_config, prefix, topk_indices_buffer):
+        def __init__(self, *, vllm_config, prefix, topk_indices_buffer, index_group_builder):
             super().__init__()
             self.hidden_size, self.use_mha, self.use_sequence_parallel_moe = 4, False, False
             self.routed_scaling_factor = 1.0
@@ -309,6 +421,7 @@ def test_expanded_slots_share_weights_and_keep_one_topk_buffer_per_anchor(monkey
             attention.layer_name = f"{prefix}.self_attn.attn"
             attention.impl = AscendSFAImpl.__new__(AscendSFAImpl)
             attention.impl.topk_indices_buffer = topk_indices_buffer
+            attention.impl.index_group_builder = index_group_builder
             wrapper.mla_attn = attention
             self.self_attn.mla_attn = wrapper
             vllm_config.compilation_config.static_forward_context[attention.layer_name] = attention
@@ -334,6 +447,11 @@ def test_expanded_slots_share_weights_and_keep_one_topk_buffer_per_anchor(monkey
     assert implementations[2].topk_indices_buffer is implementations[3].topk_indices_buffer
     assert implementations[4].topk_indices_buffer is implementations[2].topk_indices_buffer
     assert implementations[5].topk_indices_buffer is implementations[2].topk_indices_buffer
+    if hisparse:
+        group_builder = implementations[2].index_group_builder
+        assert group_builder.logical_topk_indices is implementations[2].topk_indices_buffer
+        assert group_builder is implementations[3].index_group_builder
+        assert group_builder is not implementations[6].index_group_builder
     implementations[2].topk_indices_buffer.fill_(2)
     implementations[6].topk_indices_buffer.fill_(9)
     assert torch.all(implementations[4].topk_indices_buffer == 2)

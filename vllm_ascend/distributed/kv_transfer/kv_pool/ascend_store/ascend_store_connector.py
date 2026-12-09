@@ -313,6 +313,16 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         """Ignore P/D handshake metadata because AscendStore handles PP via pool keys."""
         pass
 
+    def get_local_cache_hit_limit(self, request: Request, max_cache_hit_length: int | None = None) -> int | None:
+        assert self.connector_scheduler is not None
+        if isinstance(self.connector_scheduler, LayerwiseKVPoolScheduler):
+            return self.connector_scheduler.get_local_cache_hit_limit(request, max_cache_hit_length)
+        return None
+
+    def discard_initial_prefix_load(self, request: Request) -> None:
+        if isinstance(self.connector_scheduler, LayerwiseKVPoolScheduler):
+            self.connector_scheduler.discard_initial_prefix_load(request)
+
     def get_num_new_matched_tokens(self, request: "Request", num_computed_tokens: int) -> tuple[int, bool]:
         assert self.connector_scheduler is not None
         return self.connector_scheduler.get_num_new_matched_tokens(request, num_computed_tokens)
@@ -463,11 +473,11 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
             return
         assert self.connector_worker is not None
         worker = cast(LayerwiseKVPoolWorker, self.connector_worker)
-        if layer_name in getattr(worker, "dflash_draft_layer_names", ()):
+        layer = worker._extract_physical_layer_index(layer_name)
+        if layer in getattr(worker, "dflash_draft_layer_indices", ()):
             return
         # PLE and attention can share one physical layer. Load its groups once,
         # then let each cache owner copy its own recurrent state before use.
-        layer = worker._extract_physical_layer_index(layer_name)
         if self._loaded_layer != layer:
             worker.wait_for_layer_load()
             self._loaded_layer = layer
@@ -508,7 +518,8 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
             return
         assert self.connector_worker is not None
         worker = cast(LayerwiseKVPoolWorker, self.connector_worker)
-        if layer_name not in getattr(worker, "dflash_draft_layer_names", ()):
+        layer = worker._extract_physical_layer_index(layer_name)
+        if layer not in getattr(worker, "dflash_draft_layer_indices", ()):
             worker.save_kv_layer(self._get_connector_metadata())
 
     def has_pending_bulk_save(self) -> bool:
@@ -533,6 +544,12 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
 
         assert self.connector_worker is not None
         cast(KVPoolWorker, self.connector_worker).wait_for_save(self._get_connector_metadata())
+
+    def drain_queued_saves(self) -> None:
+        worker = self.connector_worker
+        drain = getattr(worker, "drain_queued_saves", None)
+        if drain is not None:
+            drain()
 
     def get_finished(self, finished_req_ids: set[str]) -> tuple[set[str], set[str]]:
         """Get the finished recving and sending requests."""
