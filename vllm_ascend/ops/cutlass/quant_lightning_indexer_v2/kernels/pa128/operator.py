@@ -55,6 +55,7 @@ def _view(tensor):
 def _views(inp, lengths):
     rows = inp["w"].size(0)
     physical_keys = inp["k"].size(0)
+    paged_keys = inp["k"].ndim == 1
     dtype = tla.Float8E4M3FN
 
     def packed(name, tag, shape, dtype):
@@ -62,9 +63,13 @@ def _views(inp, lengths):
 
     return (
         packed("q", tla.arch.RowMajor, (rows * HEADS, DIM), dtype),
-        packed("k", tla.arch.ColumnMajor, (DIM, physical_keys), dtype),
+        packed("k", tla.arch.RowMajor, inp["k"].shape, dtype)
+        if paged_keys
+        else packed("k", tla.arch.ColumnMajor, (DIM, physical_keys), dtype),
         packed("sq", tla.arch.RowMajorMxScaleA, (rows * HEADS, 4), tla.Float8E8M0),
-        packed("sk", tla.arch.ColMajorMxScaleB, (4, physical_keys), tla.Float8E8M0),
+        packed("sk", tla.arch.RowMajor, inp["sk"].shape, tla.Float8E8M0)
+        if paged_keys
+        else packed("sk", tla.arch.ColMajorMxScaleB, (4, physical_keys), tla.Float8E8M0),
         _view(inp["w"]).mark_layout_dynamic(),
         _view(inp["table"]).mark_layout_dynamic(),
         _view(lengths),
@@ -135,7 +140,8 @@ def _bind_pipeline(inp, s1, key_lengths, visible, output):
         _partition_pages(key_lengths, device) if plan else torch.tensor(key_lengths, dtype=torch.int32, device=device)
     )
 
-    if s1 == 6 and not ragged:
+    page_strides = inp.get("page_strides")
+    if s1 == 6 and not ragged and page_strides is None:
         if not long_context and batch <= 2:
             offsets = torch.zeros(rows, dtype=torch.int32, device=device)
             candidates = torch.empty((rows, MAX_SHARE * (3 * TOPK + 8)), dtype=torch.int32, device=device)
@@ -151,6 +157,10 @@ def _bind_pipeline(inp, s1, key_lengths, visible, output):
         score += "_ragged" if plan else "_balanced" if uneven else ""
         topk = "topk_decode_long_context" if long_context and batch >= 5 else "topk_radix"
 
+    if page_strides is not None:
+        if score == "score_decode":
+            shape = (*shape, 0)  # Disable the graph-only short-KV cutoff.
+        shape = (*shape, *page_strides)
     score_launch = _bind(_kernel(score, "qli_scores"), _views(inp, lengths), shape, AIC, device)
     aiv = 48 if rows < 48 else 64
     candidate_shape = (rows, MAX_SHARE * (3 * TOPK + 8)) if aiv >= 2 * rows else (1, 8)
@@ -190,12 +200,23 @@ def prepare(q, k, sq, sk, weights, block_table, *, query_lengths, key_lengths):
     if pages < min_pages:
         raise ValueError("block_table must cover ceil(max(key_lengths)/128) pages")
     rows = sum(queries)
-    physical_keys = k.size(0) if k.ndim == 2 else 0
+    paged_keys = k.ndim == 3
+    if paged_keys and (
+        variant != "decode"
+        or k.shape[1:] != (PAGE, DIM)
+        or sk.shape != (k.shape[0], PAGE, 4)
+        or k.stride()[1:] != (DIM, 1)
+        or sk.stride()[1:] != (4, 1)
+        or k.stride(0) < PAGE * DIM
+        or sk.stride(0) < PAGE * 4
+    ):
+        raise ValueError("strided PA128 K/scale pages require six-token decode and packed rows")
+    physical_keys = k.size(0) * PAGE if paged_keys else (k.size(0) if k.ndim == 2 else 0)
     expected = (
         (q, (rows * HEADS, width), torch.uint8),
-        (k, (physical_keys, width), torch.uint8),
+        (k, (k.size(0), PAGE, DIM) if paged_keys else (physical_keys, width), torch.uint8),
         (sq, (rows * HEADS, 4), torch.uint8),
-        (sk, (physical_keys, 4), torch.uint8),
+        (sk, (k.size(0), PAGE, 4) if paged_keys else (physical_keys, 4), torch.uint8),
         (weights, (rows, HEADS), torch.float32),
         (block_table, (batch, pages), torch.int32),
     )
@@ -204,7 +225,10 @@ def prepare(q, k, sq, sk, weights, block_table, *, query_lengths, key_lengths):
     if q.device.type != "npu":
         raise ValueError("QLI requires Ascend NPU tensors")
     if any(
-        t.shape != shape or t.dtype != dtype or t.device != q.device or not t.is_contiguous()
+        t.shape != shape
+        or t.dtype != dtype
+        or t.device != q.device
+        or (not t.is_contiguous() and not (paged_keys and (t is k or t is sk)))
         for t, shape, dtype in expected
     ):
         raise ValueError("incompatible shape, dtype, device or strides for packed QLI inputs")
@@ -214,6 +238,10 @@ def prepare(q, k, sq, sk, weights, block_table, *, query_lengths, key_lengths):
         torch.empty((rows, TOPK), dtype=torch.bfloat16, device=q.device),
     )
     inp = dict(q=q, k=k, sq=sq, sk=sk, w=weights, table=block_table)
+    if paged_keys:
+        inp["page_strides"] = (k.stride(0), sk.stride(0))
+        inp["k"] = k.as_strided(((k.size(0) - 1) * k.stride(0) + PAGE * DIM,), (1,))
+        inp["sk"] = sk.as_strided(((sk.size(0) - 1) * sk.stride(0) + PAGE * 4,), (1,))
     # Bound the full score matrix for the split path as in the upstream dispatch.
     split_prefill = context > 131072 and len(set(queries)) == 1 and rows * score_cols <= 16384 * 262144
     if variant == "decode" or split_prefill:

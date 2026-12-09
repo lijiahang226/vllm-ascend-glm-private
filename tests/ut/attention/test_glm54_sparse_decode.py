@@ -363,10 +363,10 @@ def test_catlass_qli_device_dispatch_preserves_qk_precision(monkeypatch, page_si
     "external_graph,table_pages,context,eligible",
     [
         (True, 2, 253, True),
-        (False, 2, 253, False),
+        (False, 2, 253, True),
         (True, 8192, 253, True),
         (True, 8193, 253, False),
-        (False, 8192, 900000, False),
+        (False, 8192, 900000, True),
         (False, 8196, 1048576, True),
         (False, 8196, 1048577, False),
     ],
@@ -379,6 +379,7 @@ def test_catlass_qli_strided_cache_dispatch(monkeypatch, external_graph, table_p
     kernel = ModuleType(kernel_name)
     indices = torch.empty((6, 1, 2048), dtype=torch.int32)
     kernel.quant_lightning_indexer_v2_external = Mock(return_value=(indices, None))
+    kernel.supports_quant_lightning_indexer_v2_external = lambda: True
     monkeypatch.setitem(sys.modules, kernel_name, kernel)
 
     raw = torch.empty((2, 16896), dtype=torch.uint8)
@@ -419,7 +420,10 @@ def test_catlass_qli_strided_cache_dispatch(monkeypatch, external_graph, table_p
         assert result is indices
         args, _ = kernel.quant_lightning_indexer_v2_external.call_args
         assert args[1] is key and args[4] is scale
-        assert args[5].shape[1] == min(table_pages, 8192)
+        graph_dispatch = external_graph or context == 1048576
+        expected_pages = min(table_pages, 8192) if graph_dispatch else (context + 127) // 128
+        assert args[5].shape[1] == expected_pages
+        assert isinstance(args[7], torch.Tensor) == graph_dispatch
 
 
 def test_catlass_qsfa_model_attention_fake_dispatch():

@@ -531,6 +531,11 @@ def try_catlass_qli(
         and table.shape[1] >= (max(host_lengths[1]) + PAGE_SIZE - 1) // PAGE_SIZE
     )
     external_decode = external_graph_decode or long_eager_decode
+    strided_eager_decode = False
+    if not contiguous_cache and not external_decode and host_lengths is not None and topk == TOPK:
+        from vllm_ascend.ops.cutlass.quant_lightning_indexer_v2.kernels.pa128 import host_variant
+
+        strided_eager_decode = host_variant(*host_lengths) == "decode" and _is_eager_npu(query)
     if (
         not _is_npu(query)
         or query.shape != (rows, CATLASS_QLI_HEADS, CATLASS_QLI_HEAD_DIM)
@@ -545,7 +550,7 @@ def try_catlass_qli(
         or (
             not contiguous_cache
             and (
-                not external_decode
+                not (external_decode or strided_eager_decode)
                 or key.stride()[1:] != (128, 128, 1)
                 or key_scale.stride()[1:] != (4, 4, 2, 1)
                 or key.stride(0) < PAGE_SIZE * 128
@@ -619,6 +624,8 @@ def try_catlass_qli(
                 )
                 return indices.contiguous()
             logger.warning_once("CATLASS external QLI is unavailable with the loaded DSL runtime")
+    if strided_eager_decode:
+        return None
     if (
         not allow_device_fallback
         or query_start_loc is None
