@@ -1,0 +1,10 @@
+pr: 158
+entries:
+  - category: performance
+    text: >-
+      GLM-5.4 HiSparse decode on Ascend A3 can use INT8 QSMLA for sparse history
+      and fused main and sliding-window attention when the operator is available.
+      Set VLLM_ASCEND_HISPARSE_QSMLA_LOGICAL_INDICES=1 to let the resolver pass
+      logical row IDs directly on compatible HMA layouts.
+    model: GLM-5.4
+    hardware: [A3]
