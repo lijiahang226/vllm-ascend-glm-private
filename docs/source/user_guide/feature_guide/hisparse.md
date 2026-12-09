@@ -5,15 +5,14 @@
 HiSparse keeps a Host mirror of sparse MLA KV rows and refills only the missing
 rows selected by attention. This reduces the NPU cache capacity needed for long
 contexts. The experimental Ascend backend supports A2/A3 through the arch22
-resolver and 950PR&950DT Products through the SIMT resolver. 950PR&950DT Products require a SIMT-capable CANN 9.2
+resolver and A5 (950PR and 950DT) through the SIMT resolver. A5 (950PR and 950DT) require a SIMT-capable CANN 9.2
 toolchain; build the custom operators for the target architecture.
 
 ### Working Principle
 
 HiSparse keeps recent KV rows in the NPU Resident cache and uses the NPU Hot
 cache for rows refilled from Host memory. The resolver checks the selected rows
-against both NPU caches. Resident and Hot
-hits can be read directly. For misses, HiSparse refills only the missing rows
+against both NPU caches. Resident and Hot hits can be read directly. For misses, HiSparse refills only the missing rows
 from the Host KV mirror into Hot before attention runs. With speculative decoding,
 the resolver considers the selected rows for all query tokens of a request
 together before evicting Hot rows.
@@ -22,10 +21,9 @@ together before evicting Hot rows.
 
 Use HiSparse with Model Runner V2 for sparse RoPE MLA/SFA models serving long
 contexts. A2/A3 support INT8 C8 KV: Main KV stores INT8 values, BF16 RoPE and
-FP32 scales; Indexer KV stores INT8 values with FP16 scales. 950PR&950DT Products retain BF16 KV
+FP32 scales; Indexer KV stores INT8 values with FP16 scales. A5 (950PR and 950DT) retain BF16 KV
 and native C8 (E4M3FN values with FP32 scales), with independent Main and
-Indexer KV dtype selection. The A2/A3 extension does not add a BF16 HiSparse
-serving path or change the existing non-HiSparse BF16 path.
+Indexer KV dtype selection.
 
 On a single A3 or Ascend 950 node with colocated Prefill and Decode, you can
 [combine HiSparse with AscendStore](#combining-hisparse-with-ascendstore)
@@ -36,11 +34,11 @@ across requests.
 
 | Category | Constraint |
 | --- | --- |
-| Hardware and software | A2/A3 with the arch22 custom operators, or 950PR&950DT Products with a SIMT-capable CANN 9.2 toolchain. |
-| Cache formats | A2/A3: INT8 C8. 950PR&950DT Products: BF16 or native E4M3FN C8. C4 and TurboQuant are outside the current support scope. |
+| Hardware and software | A2/A3 with the arch22 custom operators, or A5 (950PR and 950DT) with a SIMT-capable CANN 9.2 toolchain. |
+| Cache formats | A2/A3: INT8 C8. A5 (950PR and 950DT): BF16 or native E4M3FN C8. C4 and TurboQuant are outside the current support scope. |
 | Parallelism and transport | Single-instance serving supports PCP request sharding. For layerwise P/D transfer, use eager Prefill, equal TP sizes and PP=PCP=DCP=1 on both endpoints. DCP is unsupported. |
 | Host storage | Use eager Host mirroring. With PCP > 1, each worker has a private Host pool. |
-| Concurrent Host Pool Initialization | Initializing multiple HiSparse Host pools concurrently on the same host via MemFabric contends for contiguous host physical pages; `offload.initialize()` may fail even when total free host memory appears sufficient. |
+| Concurrent Host pool initialization | Initializing multiple HiSparse Host pools concurrently on the same host via MemFabric contends for contiguous host physical pages; `offload.initialize()` may fail even when total free host memory appears sufficient. |
 | TopK | The existing SFA requirement of divisibility by 128 applies. |
 | Feature mutual exclusion | HiSparse and `additional_config.sparse_kv_offload_config.enabled` cannot be enabled together. |
 
@@ -48,49 +46,72 @@ If HiSparse Host pool initialization fails, check the MemFabric logs for `Try Ha
 
 ## Feature Usage
 
-### Usage Example
+### Configuration Examples
 
-Set `MODEL_PATH` to a compatible sparse MLA model and start the server with
-Model Runner V2. The following example uses BF16 KV on 950PR&950DT Products:
+#### Environment Preparation
 
-```bash
-VLLM_USE_V2_MODEL_RUNNER=1 vllm serve "$MODEL_PATH" \
-  --block-size 128 \
---kv-cache-dtype bfloat16 \
---attention-config '{"indexer_kv_dtype":"bf16","hisparse_config":{"eager_host_mirror":true}}' \
---kv-transfer-config '{"kv_connector":"HiSparseConnector","kv_role":"kv_both","kv_connector_extra_config":{"host_pool_gib":4}}'
-```
+Use the vLLM Core revision pinned by your vLLM-Ascend build and install the
+Ascend custom operators for your device. Set `MODEL_PATH` to a compatible
+sparse MLA checkpoint. Keep any model-specific weight quantization flags.
+The examples below set the main and Indexer KV cache formats independently
+of weight quantization.
 
-For native C8 on 950PR&950DT Products, replace the two dtype options with:
+#### Start a Colocated Prefill and Decode Service
 
-```bash
---kv-cache-dtype fp8 \
---attention-config '{"indexer_kv_dtype":"fp8","hisparse_config":{"eager_host_mirror":true}}'
-```
+Select your hardware below. These examples allocate a 4 GiB Host pool.
+Adjust `host_pool_gib` for your context length and concurrency.
 
-For A2/A3 INT8 C8, use a compatible INT8 KV model and replace the two dtype
-options with:
+=== "A3"
 
-```bash
---kv-cache-dtype int8 \
---attention-config '{"indexer_kv_dtype":"int8","hisparse_config":{"eager_host_mirror":true}}'
-```
+    Use INT8 for both the main KV cache and the Indexer KV cache. The same
+    command applies to A2 when the arch22 custom operators are installed.
 
-These options select KV-cache quantization independently of model-weight
-quantization; keep the weight-quantization options required by the model.
+    ```bash
+    export VLLM_USE_V2_MODEL_RUNNER=1
 
-On A3 with HDK 25.5.1, select MemFabric in the HiSparse connector to provide
-AIV Host-memory mapping. The SDK must include the A3 AccOffload extension.
-If the extension is missing, source the CANN environment and build it with
-`mfcli kernel install --soc-version A3`.
+    vllm serve "$MODEL_PATH" \
+      --block-size 128 \
+      --kv-cache-dtype int8 \
+      --attention-config '{"indexer_kv_dtype":"int8","hisparse_config":{"eager_host_mirror":true}}' \
+      --kv-transfer-config '{
+        "kv_connector": "HiSparseConnector",
+        "kv_role": "kv_both",
+        "kv_connector_extra_config": {"host_pool_gib": 4}
+      }'
+    ```
 
-```bash
---kv-transfer-config '{"kv_connector":"HiSparseConnector","kv_role":"kv_both","kv_connector_extra_config":{"host_pool_gib":4,"transfer_backend":"memfabric"}}'
-```
+    On A3 with HDK 25.5.1, add `"transfer_backend": "memfabric"` to
+    `kv_connector_extra_config` for AIV Host-memory mapping. If the MemFabric
+    SDK lacks the A3 AccOffload extension, source the CANN environment and run
+    `mfcli kernel install --soc-version A3`.
 
-For a `MultiConnector` configuration, put `transfer_backend` in the
-`HiSparseConnector` child's extra configuration. This setting selects
-the private Host allocator. Omitting it uses native ACL Host-memory registration.
+=== "A5 (950PR and 950DT)"
+
+    This example uses native FP8 C8 for both the main KV cache and the
+    Indexer KV cache.
+
+    ```bash
+    export VLLM_USE_V2_MODEL_RUNNER=1
+
+    vllm serve "$MODEL_PATH" \
+      --block-size 128 \
+      --kv-cache-dtype fp8 \
+      --attention-config '{"indexer_kv_dtype":"fp8","hisparse_config":{"eager_host_mirror":true}}' \
+      --kv-transfer-config '{
+        "kv_connector": "HiSparseConnector",
+        "kv_role": "kv_both",
+        "kv_connector_extra_config": {"host_pool_gib": 4}
+      }'
+    ```
+
+    For a model that supports BF16 HiSparse, set `--kv-cache-dtype bfloat16`
+    and `"indexer_kv_dtype": "bf16"`. Keep the HiSparse configuration.
+
+When setting `transfer_backend` for the HiSparse Host allocator in a
+`MultiConnector` configuration, put it in the `HiSparseConnector` child's
+`kv_connector_extra_config`. The default uses native ACL Host-memory registration.
+
+### Prefill and Decode Disaggregation
 
 For SFA serving with separate Prefill and Decode instances, pair `HiSparseConnector` with `MooncakeConnectorV2` on Decode.
 On both endpoints, set `transfer_backend` to `"memfabric"` in the Mooncake connector's
@@ -103,9 +124,8 @@ on both endpoints to push each layer from Prefill as it becomes ready, and use t
 AscendStore saves and restores Host Source and NPU Indexer pages. HiSparse
 manages the Host Source, Resident, and Hot buffers.
 
-Use the vLLM Core revision pinned by the matching vLLM Ascend build with
-Ascend HiSparse support. Keep the attention options above and pass the following
-JSON to `--kv-transfer-config`.
+Start with the command for your hardware above and replace its
+`--kv-transfer-config` value with the following JSON.
 
 ```json
 {
