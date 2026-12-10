@@ -38,11 +38,11 @@ def warmup_catlass_prefill(worker) -> None:
         raise ValueError("CATLASS prefill warmup currently supports eager GLM PCP producers with TP=DCP=1")
 
     import torch
-
     from vllm_ascend.attention.sfa_v1 import AscendSFAImpl
     from vllm_ascend.ops.cutlass.qsfa.updated.qsfa_group_wide import _run_quant_mode2
     from vllm_ascend.ops.cutlass.qsmla_csa_updated.glm_attention import attention
     from vllm_ascend.ops.cutlass.quant_lightning_indexer_v2.quant_lightning_indexer_v2_single import (
+        prepare_qli_v2_pcp_prefill,
         prepare_quant_lightning_indexer_v2_single,
     )
 
@@ -87,11 +87,14 @@ def warmup_catlass_prefill(worker) -> None:
                     kv_lengths = torch.empty((len(lengths),), dtype=torch.int32, device=device)
                     if fusion.fusion_ops_catlass_qli and indexer_cache is not None:
                         key, key_scale = indexer_cache
+                        q = torch.empty((rows, 32, 128), dtype=torch.float8_e4m3fn, device=device)
+                        w = torch.empty((rows, 32), dtype=torch.float32, device=device)
+                        sq = torch.empty((rows, 32, 2, 2), dtype=torch.float8_e8m0fnu, device=device)
                         prepare_quant_lightning_indexer_v2_single(
-                            torch.empty((rows, 32, 128), dtype=torch.float8_e4m3fn, device=device),
+                            q,
                             key,
-                            torch.empty((rows, 32), dtype=torch.float32, device=device),
-                            torch.empty((rows, 32, 2, 2), dtype=torch.float8_e8m0fnu, device=device),
+                            w,
+                            sq,
                             key_scale,
                             cu_seqlens_q=starts,
                             seqused_k=kv_lengths,
@@ -101,6 +104,11 @@ def warmup_catlass_prefill(worker) -> None:
                             mask_mode=3,
                             fp32_qk=True,
                         )
+                        # Compile the short-cache and long-cache specializations.
+                        for bound in dict.fromkeys((max(lengths), width * 128)):
+                            prepare_qli_v2_pcp_prefill(
+                                q, key, w, sq, key_scale, table, starts, kv_lengths, (offsets, bound)
+                            )
                     if fusion.fusion_ops_catlass_qsfa:
                         _run_quant_mode2(
                             query,
