@@ -228,7 +228,7 @@ def test_temporary_saves_finish_before_removal(monkeypatch):
     worker.m_store.batch_write_finish.side_effect = finish
     worker.m_store.store.remove_batch.return_value = [0]
 
-    worker.get_finished(set(), SimpleNamespace(preempted_req_ids=set()))
+    worker.get_finished(set(), SimpleNamespace(preempted_req_ids=set(), requests=[]))
 
     assert worker.m_store.mock_calls == [
         call.batch_write_finish(["temporary"], [0]),

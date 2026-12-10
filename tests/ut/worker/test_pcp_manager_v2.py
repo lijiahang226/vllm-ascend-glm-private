@@ -2201,6 +2201,7 @@ def test_draft_prefill_capture_accepts_draft_slot_mappings(dcp_size: int, num_re
     graph_manager = AutoRegressiveAclGraphManager.__new__(AutoRegressiveAclGraphManager)
     graph_manager.is_draft_model_prefill = True
     graph_manager.pcp_model_only = True
+    graph_manager.use_breakable_cg = False
     graph_manager.speculator = None
     graph_manager.max_num_reqs = 4
     graph_manager.vllm_config = vllm_config

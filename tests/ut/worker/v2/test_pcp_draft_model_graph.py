@@ -22,6 +22,7 @@ from vllm_ascend.worker.v2.spec_decode.target_dependent_ar.aclgraph import (
 def make_manager():
     manager = object.__new__(AutoRegressiveAclGraphManager)
     manager.pcp_model_only = True
+    manager.use_breakable_cg = False
     manager.model_replay_desc = None
     manager.model_graph_outputs = {}
     manager.is_draft_model_prefill = True

@@ -151,6 +151,18 @@ extern "C" {
       quant_mode, 1, false, true, 0, 0, false, false, 0, false, false,
       false, false, false, false);
 }
+
+[aicore] __attribute__((always_inline)) void qli_fix_fp32_pf(
+    uint64_t dst_addr, uint64_t src_addr, int32_t n, int32_t pitch,
+    int32_t m_offset, int32_t m_size, int32_t src_stride, int32_t sub_block) {
+  auto dst = reinterpret_cast<__ubuf__ float*>(dst_addr);
+  auto src = reinterpret_cast<__cc__ float*>(src_addr) + m_offset * 16;
+  constexpr uint64_t no_quant = 0;
+  copy_matrix_cc_to_ub(
+      dst, src, 0, n, m_size, pitch, src_stride, 0, sub_block != 0, 0, 0,
+      no_quant, 1, false, true, 0, 0, false, false, 0, false, false,
+      false, false, false, false);
+}
 }
 """
 
@@ -162,6 +174,19 @@ def _init_fix_pf() -> None: ...
 @tla.extern(source=_FIX_SOURCE_PF, name="qli_fix_bf16_pf")
 def _fix_to_aivs_pf(
     dst: tla.Pointer[tla.BFloat16, tla.AddressSpace.ub],
+    src: tla.Pointer[tla.Float32, tla.AddressSpace.l0c],
+    n: tla.Int32,
+    pitch: tla.Int32,
+    m_offset: tla.Int32,
+    m_size: tla.Int32,
+    src_stride: tla.Int32,
+    sub_block: tla.Int32,
+) -> None: ...
+
+
+@tla.extern(source=_FIX_SOURCE_PF, name="qli_fix_fp32_pf")
+def _fix_to_aivs_fp32_pf(
+    dst: tla.Pointer[tla.Float32, tla.AddressSpace.ub],
     src: tla.Pointer[tla.Float32, tla.AddressSpace.l0c],
     n: tla.Int32,
     pitch: tla.Int32,

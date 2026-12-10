@@ -1,0 +1,6 @@
+pr: 163
+entries:
+  - category: performance
+    text: GLM-5.4 eager PCP prefill prepares its shared CATLASS QLI scheduling metadata before the first indexer layer for eligible unsplit batches.
+  - category: performance
+    text: GLM-5.4 prefill uses the FP32 CATLASS QLI path for supported PCP layouts with live KV lengths, including at the draft graph attention break.
