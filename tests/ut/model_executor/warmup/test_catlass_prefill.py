@@ -49,9 +49,16 @@ def fake_torch(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "capacity, expected", [(8192, [8192]), (16384, [16384]), (131072, [16384, 131072]), (1048576, [16384, 131072])]
+    "width, max_model_len, expected",
+    [
+        (1024, 8192, [8192]),
+        (128, 1048576, [16384]),
+        (129, 16385, [16384, 16385]),
+        (1024, 131072, [16384, 16385]),
+        (8192, 1048576, [16384, 16385]),
+    ],
 )
-def test_qli_prepares_dynamic_runtime_entry_without_launch(monkeypatch, fake_torch, capacity, expected):
+def test_qli_prepares_dynamic_runtime_entry_without_launch(monkeypatch, fake_torch, width, max_model_len, expected):
     planner = Mock(return_value=Mock())
     prefix = "vllm_ascend.ops.cutlass.quant_lightning_indexer_v2"
     _module(
@@ -62,7 +69,7 @@ def test_qli_prepares_dynamic_runtime_entry_without_launch(monkeypatch, fake_tor
     )
     _module(monkeypatch, prefix + ".quant_lightning_indexer_v2_single", prepare_qli_v2_pcp_prefill=planner)
     key = SimpleNamespace(shape=(16, 128, 1, 128), device="npu:0")
-    assert warmup._warmup_qli((key, object()), 1024, capacity) is True
+    assert warmup._warmup_qli((key, object()), width, max_model_len) is True
     assert [call.args[-1] for call in planner.call_args_list] == [((0, 4), bound) for bound in expected]
     planner.return_value.assert_not_called()
 

@@ -53,9 +53,12 @@ def _warmup_qli(cache, width: int, max_model_len: int) -> bool:
     table = torch.empty((1, width), dtype=torch.int32, device=device)
     starts = torch.empty((2,), dtype=torch.int32, device=device)
     lengths = torch.empty((1,), dtype=torch.int32, device=device)
-    # These are the runtime's <=16K and >16K binaries. No request metadata is
-    # read or launched, and no general-path sequence plan is published.
-    for bound in sorted({min(capacity, CONTEXT_BUCKETS[0]), capacity}):
+    # The runtime caches one binary on either side of the short-context
+    # boundary. Use the smallest long-context bound to limit the temporary
+    # score workspace. Runtime calls bind a workspace sized for their own KV.
+    short_context = CONTEXT_BUCKETS[0]
+    bounds = (short_context, short_context + 1) if capacity > short_context else (capacity,)
+    for bound in bounds:
         prepared = prepare_qli_v2_pcp_prefill(
             query, key, weights, query_scale, key_scale, table, starts, lengths, ((0, rows), bound)
         )
