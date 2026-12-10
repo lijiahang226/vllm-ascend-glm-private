@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise import pool_worker
 
 

@@ -24,6 +24,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     MambaSpec,
 )
+
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import (
     get_attention_load_gate,
     reset_attention_load_gate,
@@ -122,9 +123,6 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         self._init_layerwise_config()
         self._step_prepare_executor: ThreadPoolExecutor | None = None
         self._step_prepare_future: Future[None] | None = None
-        self._enable_async_step_prepare = (
-            self.use_layerwise_transfer and self.kv_role == "kv_producer" and vllm_config.model_config.enforce_eager
-        )
 
     def _init_kv_transfer_config(self, vllm_config, extra_config, use_layerwise, kv_cache_config) -> None:
         backend_name = extra_config.get("backend", "mooncake").lower()
@@ -149,6 +147,9 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         self._snapshot_batch_id: str | None = None
         self._block_key_snapshots: dict[str, dict[int, dict[int, BlockKeySnapshot]]] = {}
         super()._init_kv_transfer_config(vllm_config, extra_config, use_layerwise, kv_cache_config)
+        self._enable_async_step_prepare = (
+            self.use_layerwise_transfer and self.kv_role == "kv_producer" and vllm_config.model_config.enforce_eager
+        )
         self.block_key_hybrid = self.use_block_key_layerwise and self.use_hybrid
         self._dspark_draft_layer_names = set(getattr(kv_cache_config, "dspark_draft_layer_names", ()))
         self.dflash_draft_layer_names = (
