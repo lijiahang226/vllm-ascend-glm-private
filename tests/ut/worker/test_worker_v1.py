@@ -12,6 +12,7 @@ from vllm.v1.kv_cache_interface import MambaSpec, MLAAttentionSpec
 
 from tests.ut.base import TestBase
 from tests.ut.kvpp_utils import make_layer_cache_configs
+from vllm_ascend.ascend_config import AscendWarmupConfig
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec, UniformTypeKVCacheSpecs
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_hardware_profile
@@ -1834,6 +1835,7 @@ class TestNPUWorker(TestBase):
         ):
             worker = NPUWorker()
             worker.model_runner = MagicMock()
+            worker.model_runner.ascend_config.ascend_warmup_config = AscendWarmupConfig()
             worker.vllm_config = MagicMock(attention_config=AttentionConfig())
             worker.model_config = MagicMock()
             worker.model_config.enforce_eager = True
@@ -1900,6 +1902,7 @@ class TestNPUWorker(TestBase):
         ):
             worker = NPUWorker()
             worker.model_runner = MagicMock()
+            worker.model_runner.ascend_config.ascend_warmup_config = AscendWarmupConfig()
             worker.vllm_config = MagicMock(attention_config=AttentionConfig())
             worker.model_config = MagicMock()
             worker.model_config.enforce_eager = False  # Enable graph capture
@@ -1957,6 +1960,7 @@ class TestNPUWorker(TestBase):
 
             worker = NPUWorker()
             worker.model_runner = MagicMock()
+            worker.model_runner.ascend_config.ascend_warmup_config = AscendWarmupConfig()
             worker.model_runner.model_memory_usage = model_memory
             worker.model_runner.capture_model.return_value = npugraph_memory
             worker.vllm_config = MagicMock(attention_config=AttentionConfig())
