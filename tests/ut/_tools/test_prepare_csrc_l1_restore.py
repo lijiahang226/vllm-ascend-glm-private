@@ -45,6 +45,28 @@ def _source_root(tmp_path: Path) -> Path:
     return source_root
 
 
+def test_tracked_hash_invalidates_deepgemm_patch_and_build_inputs(tmp_path: Path):
+    helper = _load_helper("prepare_csrc_l1_deepgemm")
+    source = _source_root(tmp_path)
+    git = ["git", "-c", f"safe.directory={source}", "-C", str(source)]
+    subprocess.run([*git, "init"], check=True, capture_output=True)
+    subprocess.run([*git, "add", "."], check=True, capture_output=True)
+    previous = helper._tracked_csrc_hash(source)
+    for name in (
+        "cmake/deepgemm/w8a8.patch",
+        "tools/deepgemm/build.py",
+        "tools/deepgemm/install_build_deps.sh",
+        "tools/deepgemm/requirements-build.txt",
+    ):
+        path = source / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("native build input\n", encoding="utf-8")
+        subprocess.run([*git, "add", name], check=True, capture_output=True)
+        current = helper._tracked_csrc_hash(source)
+        assert current != previous, f"Changing {name} must invalidate the cached native package"
+        previous = current
+
+
 def test_prepare_uses_engine_output_and_exports_environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     helper = _load_helper("prepare_csrc_l1_restore_valid")
     source_root = _source_root(tmp_path)
