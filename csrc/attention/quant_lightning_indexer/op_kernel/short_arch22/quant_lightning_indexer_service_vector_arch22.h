@@ -228,128 +228,6 @@ __aicore__ inline void QLIVector<QLIT>::InitBuffers(TPipe* pipe)
 }
 
 template <typename QLIT>
-__aicore__ inline void QLIVector<QLIT>::InitLDBuffers(TPipe* pipe)
-{
-    pipe->Reset();
-    pipe->InitBuffer(ldToBeMrgBuf_, BASE_TOPK_VALUE_IDX_SIZE * mrgListNum_ * sizeof(float));
-    pipe->InitBuffer(ldTmpBuf_, BASE_TOPK_VALUE_IDX_SIZE * mrgListNum_ * sizeof(float));
-    pipe->InitBuffer(ldOutValueBuf_, BASE_TOPK * sizeof(float));
-    pipe->InitBuffer(ldOutIdxBuf_, BASE_TOPK * sizeof(int32_t));
-}
-
-template <typename QLIT>
-__aicore__ inline void QLIVector<QLIT>::InitParams(const struct QLICommon::ConstInfo& constInfo,
-                                                   const QLITilingData* __restrict tilingData)
-{
-    this->constInfo_ = constInfo;
-    blockS2StartIdx_ = 0;
-    gSize_ = constInfo.gSize;
-    kSeqSize_ = constInfo.kSeqSize;
-    // define N2 para
-    qHeadNum_ = constInfo.qHeadNum;
-    kHeadNum_ = constInfo.kHeadNum;
-    // define MMBase para
-    s1BaseSize_ = constInfo.s1BaseSize; // 4
-    s2BaseSize_ = constInfo.s2BaseSize; // 2048
-    kCacheBlockSize_ = constInfo.kCacheBlockSize;
-    maxBlockNumPerBatch_ = constInfo.maxBlockNumPerBatch;
-    blockId_ = GetBlockIdx();
-}
-
-template <typename QLIT>
-__aicore__ inline void QLIVector<QLIT>::InitVecInputTensor(GlobalTensor<half> weightsGm, GlobalTensor<half> qScaleGm,
-                                                           GlobalTensor<half> kScaleGm,
-                                                           GlobalTensor<int32_t> indiceOutGm,
-                                                           GlobalTensor<int32_t> blockTableGm)
-{
-    this->weightsGm = weightsGm;
-    this->qScaleGm = qScaleGm;
-    this->kScaleGm = kScaleGm;
-    this->indiceOutGm = indiceOutGm;
-    this->blockTableGm = blockTableGm;
-}
-
-template <typename QLIT>
-__aicore__ inline void QLIVector<QLIT>::InitVecWorkspaceTensor(GlobalTensor<half> vec0OutGm,
-                                                               GlobalTensor<MM1_OUT_T> mm1ResGm,
-                                                               GlobalTensor<float> vec1ResGm,
-                                                               GlobalTensor<int64_t> vec1ParamGm)
-{
-    this->mm1ResGm = mm1ResGm;
-    this->vec1ResGm = vec1ResGm;
-    this->vec0OutGm = vec0OutGm;
-    this->vec1ParamGm = vec1ParamGm;
-}
-
-template <typename QLIT>
-__aicore__ inline void QLIVector<QLIT>::AllocEventID()
-{}
-
-template <typename QLIT>
-__aicore__ inline void QLIVector<QLIT>::FreeEventID()
-{}
-
-template <typename QLIT>
-__aicore__ inline void QLIVector<QLIT>::CleanInvalidOutput(int64_t invalidS1offset)
-{
-    // init -1 and copy to output
-    LocalTensor<float> valueULocal = outQueue_.AllocTensor<float>();
-    LocalTensor<int32_t> idxULocal1 = valueULocal.template ReinterpretCast<int32_t>();
-    Duplicate(idxULocal1, constInfo_.INVALID_IDX, constInfo_.sparseCount);
-    outQueue_.EnQue<float>(valueULocal);
-    valueULocal = outQueue_.DeQue<float>();
-    QLIShortServiceVec::CopyOut(indiceOutGm[invalidS1offset], idxULocal1, constInfo_.sparseCount);
-    outQueue_.FreeTensor(valueULocal);
-}
-
-template <typename QLIT>
-__aicore__ inline void QLIVector<QLIT>::ProcessVec0(const QLICommon::RunInfo& info)
-{
-    // 只需要一个v核做
-    if (blockId_ % 2 != 0) {
-        return;
-    }
-    int32_t cuBaseS1Idx = info.gS1Idx * s1BaseSize_;
-    // 计算输出w基地址偏移 偶数循环 -> 0 + aic_offset  奇数循环 -> 4*64 + aic_offset
-    int64_t vec0OutGmOffset = (info.loop % 2) * ((s1BaseSize_ * gSize_ * BLOCK_CUBE));
-    // 计算输入weight的地址偏移，qScale的地址偏移与weight相同
-    int64_t weightGmOffset = info.tensorWeightsOffset + cuBaseS1Idx * qHeadNum_;
-    // 当前需要计算的S1行数，处理尾块场景
-    int32_t cuS1ProcNum = cuBaseS1Idx + s1BaseSize_ > info.actS1Size ? info.actS1Size % s1BaseSize_ : s1BaseSize_;
-    int32_t cuProcEleNum = CeilAlign(cuS1ProcNum * gSize_, 32); // 32: UB对齐
-
-    LocalTensor<half> inWeightsUb = inQueue_.AllocTensor<half>();
-    LocalTensor<half> inQScaleUb = inWeightsUb[cuProcEleNum];
-    AscendC::DataCopyPadExtParams<half> padParams{false, 0, 0, 0};
-    AscendC::DataCopyExtParams copyInParams;
-    copyInParams.blockCount = 1;
-    copyInParams.blockLen = cuS1ProcNum * gSize_ * sizeof(half);
-    copyInParams.srcStride = 0;
-    copyInParams.dstStride = 0;
-    copyInParams.rsv = 0;
-    AscendC::DataCopyPad(inWeightsUb, weightsGm[weightGmOffset], copyInParams, padParams);
-    AscendC::DataCopyPad(inQScaleUb, qScaleGm[weightGmOffset], copyInParams, padParams);
-
-    inQueue_.EnQue<half>(inWeightsUb);
-    inWeightsUb = inQueue_.DeQue<half>();
-    AscendC::Mul(inWeightsUb, inWeightsUb, inQScaleUb, cuProcEleNum);
-    PipeBarrier<PIPE_V>();
-    LocalTensor<half> resUb = outQueue_.AllocTensor<half>();
-    AscendC::Brcb(resUb, inWeightsUb, static_cast<uint8_t>(cuProcEleNum / 8), {1, 8});
-    inQueue_.FreeTensor(inWeightsUb);
-
-    outQueue_.EnQue<half>(resUb);
-    resUb = outQueue_.DeQue<half>();
-    AscendC::DataCopyParams copyOutParams;
-    copyOutParams.blockCount = 1;
-    copyOutParams.blockLen = cuS1ProcNum * gSize_ * BLOCK_CUBE * sizeof(half);
-    copyOutParams.srcStride = 0;
-    copyOutParams.dstStride = 0;
-    AscendC::DataCopyPad(vec0OutGm[vec0OutGmOffset], resUb, copyOutParams);
-    outQueue_.FreeTensor(resUb);
-}
-
-template <typename QLIT>
 __aicore__ inline void QLIVector<QLIT>::ProcessVec1(const QLICommon::RunInfo& info)
 {
     int32_t cuBaseS1Idx = info.gS1Idx * s1BaseSize_;
@@ -727,5 +605,12 @@ __aicore__ inline void QLIVector<QLIT>::ProcessLD()
         SetWaitFlag<HardEvent::MTE3_V>(HardEvent::MTE3_V);
     }
 }
+
+#define QLI_VARIANT_SHORT
+#define QLI_VECTOR_OPS QLIShortServiceVec
+#include "../quant_lightning_indexer_vector_impl.h"
+#undef QLI_VECTOR_OPS
+#undef QLI_VARIANT_SHORT
+
 } // namespace QLIShortKernel
 #endif

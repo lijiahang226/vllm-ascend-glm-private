@@ -141,42 +141,6 @@ __aicore__ inline void QLIMatmul<QLIT>::InitParams(const ConstInfo& constInfo)
 }
 
 template <typename QLIT>
-__aicore__ inline void QLIMatmul<QLIT>::InitBuffers(TPipe* pipe)
-{
-    pipe->InitBuffer(bufQL1_, DOUBLE_BUF_NUM * S1G_BASIC_BLOCK_L1 * D_BASIC_BLOCK * sizeof(Q_T));
-    queryL1_ = bufQL1_.Get<Q_T>();
-    pipe->InitBuffer(bufKeyL1_, DOUBLE_BUF_NUM * S2_BASIC_BLOCK_L0 * D_BASIC_BLOCK * sizeof(K_T));
-    keyL1_ = bufKeyL1_.Get<K_T>();
-
-    pipe->InitBuffer(bufWeightL1_, DOUBLE_BUF_NUM * S1G_BASIC_BLOCK_L1 * BLOCK_CUBE * sizeof(half));
-    weightL1_ = bufWeightL1_.Get<half>();
-    pipe->InitBuffer(bufSL1_, DOUBLE_BUF_NUM * S2_BASIC_BLOCK_L0 * S1G_BASIC_BLOCK_L0 * sizeof(half));
-    sL1_ = bufSL1_.Get<half>();
-
-    pipe->InitBuffer(bufL0A_, 64 * 1024);
-    l0a_ = bufL0A_.Get<Q_T>();
-    pipe->InitBuffer(bufL0B_, 64 * 1024);
-    l0b_ = bufL0B_.Get<K_T>();
-
-    pipe->InitBuffer(bufL0C_, 128 * 1024);
-    cL0_ = bufL0C_.Get<int32_t>();
-}
-
-template <typename QLIT>
-__aicore__ inline void QLIMatmul<QLIT>::InitMm1GlobalTensor(const GlobalTensor<int32_t>& blkTableGm,
-                                                            const GlobalTensor<K_T>& keyGm,
-                                                            const GlobalTensor<Q_T>& queryGm,
-                                                            const GlobalTensor<float>& mm1ResGm,
-                                                            const GlobalTensor<half>& weightWorkspaceGm)
-{
-    blkTableGm_ = blkTableGm;
-    keyGm_ = keyGm;
-    queryGm_ = queryGm;
-    mm1ResGm_ = mm1ResGm;
-    weightGm_ = weightWorkspaceGm;
-}
-
-template <typename QLIT>
 __aicore__ inline void QLIMatmul<QLIT>::ProcessWs(uint64_t s1gL0RealSize, uint64_t s1gL1Offset, uint64_t sL1BufIdx,
                                                   const MmInfo& mmInfo, const QLICommon::RunInfo& runInfo)
 {
@@ -231,23 +195,6 @@ __aicore__ inline void QLIMatmul<QLIT>::ProcessQk(uint64_t s1gL0RealSize, uint64
     SetFlag<HardEvent::FIX_M>(FIX_M_EVENT + l0cBufIdx_ % DOUBLE_BUF_NUM);
     l0BufIdx_++;
     l0cBufIdx_++;
-}
-
-template <typename QLIT>
-__aicore__ inline void QLIMatmul<QLIT>::CalcMmInfo(MmInfo& mmInfo, uint64_t loopIdx, uint64_t s1L0LoopCnt,
-                                                   const MmInfo& lastMmInfo, const QLICommon::RunInfo& runInfo)
-{
-    mmInfo.s2L0LoopId = loopIdx / s1L0LoopCnt;
-    mmInfo.s1gL0LoopId = loopIdx % s1L0LoopCnt;
-
-    if (mmInfo.s1gL0LoopId == 0) {
-        mmInfo.s2GmOffset = mmInfo.s2L0LoopId * S2_BASIC_BLOCK_L0;
-        mmInfo.s2L0RealSize = mmInfo.s2GmOffset + S2_BASIC_BLOCK_L0 > runInfo.actualSingleProcessSInnerSize ?
-                                  runInfo.actualSingleProcessSInnerSize - mmInfo.s2GmOffset :
-                                  S2_BASIC_BLOCK_L0;
-    } else {
-        mmInfo.s2L0RealSize = lastMmInfo.s2L0RealSize;
-    }
 }
 
 template <typename QLIT>
@@ -337,59 +284,8 @@ __aicore__ inline void QLIMatmul<QLIT>::KeyNd2NzForPA(uint64_t s2L1RealSize, uin
     }
 }
 
-template <typename QLIT>
-__aicore__ inline void QLIMatmul<QLIT>::KeyNd2Nz(uint64_t s2L1RealSize, const MmInfo& mmInfo,
-                                                 const QLICommon::RunInfo& runInfo)
-{
-    uint64_t dStride = constInfo_.headDim;
-    if constexpr (K_LAYOUT_T == LI_LAYOUT::BSND || K_LAYOUT_T == LI_LAYOUT::TND) {
-        dStride = constInfo_.headDim * constInfo_.kHeadNum; // constInfo_.kHeadNum
-    }
-    Nd2NzParams nd2nzPara;
-    nd2nzPara.ndNum = 1;
-    nd2nzPara.nValue = s2L1RealSize; // 行数
-    nd2nzPara.dValue = constInfo_.headDim;
-    nd2nzPara.srcDValue = dStride;
-    nd2nzPara.dstNzC0Stride = CeilAlign(s2L1RealSize, (uint64_t)BLOCK_CUBE); // 对齐到16 单位block
-    nd2nzPara.dstNzNStride = 1;
-    nd2nzPara.srcNdMatrixStride = 0;
-    nd2nzPara.dstNzMatrixStride = 0;
-    // 默认一块buf最多放两份
-    DataCopy(keyL1_[(keyL1BufIdx_ % DOUBLE_BUF_NUM) * KEY_BUFFER_OFFSET],
-             keyGm_[runInfo.tensorKeyOffset + mmInfo.s2GmOffset * constInfo_.headDim], nd2nzPara);
-}
-
 // batch, s1, g, 1
-template <typename QLIT>
-__aicore__ inline void QLIMatmul<QLIT>::WeightDmaCopy(uint64_t s1gL1RealSize, const QLICommon::RunInfo& runInfo)
-{
-    DataCopyParams copyInParams;
-    copyInParams.blockCount = 1;
-    copyInParams.blockLen = s1gL1RealSize;
-    copyInParams.srcStride = 0;
-    copyInParams.dstStride = 0;
-    DataCopy(weightL1_[(qwL1Mte2BufIdx_ % DOUBLE_BUF_NUM) * WEIGHT_BUFFER_OFFSET],
-             weightGm_[runInfo.loop % DOUBLE_BUF_NUM * BLOCK_CUBE * constInfo_.mBaseSize], copyInParams);
-}
-
 // batch, s1, n2, g, d
-template <typename QLIT>
-__aicore__ inline void QLIMatmul<QLIT>::QueryNd2Nz(uint64_t s1gL1RealSize, const QLICommon::RunInfo& runInfo)
-{
-    Nd2NzParams nd2nzPara;
-    nd2nzPara.ndNum = 1;
-    nd2nzPara.nValue = s1gL1RealSize; // 行数
-    nd2nzPara.dValue = constInfo_.headDim;
-    nd2nzPara.srcDValue = constInfo_.headDim;
-    nd2nzPara.dstNzC0Stride = CeilAlign(s1gL1RealSize, (uint64_t)BLOCK_CUBE); // 对齐到16 单位block
-    nd2nzPara.dstNzNStride = 1;
-    nd2nzPara.srcNdMatrixStride = 0;
-    nd2nzPara.dstNzMatrixStride = 0;
-    // 默认一块buf最多放两份
-    DataCopy(queryL1_[(qwL1Mte2BufIdx_ % DOUBLE_BUF_NUM) * QUERY_BUFFER_OFFSET], queryGm_[runInfo.tensorQueryOffset],
-             nd2nzPara);
-}
-
 // s1g, d
 template <typename QLIT>
 __aicore__ inline void QLIMatmul<QLIT>::LoadQueryToL0a(uint64_t s1gL1Offset, uint64_t s1gL1RealSize,
@@ -551,66 +447,9 @@ __aicore__ inline void QLIMatmul<QLIT>::FixpSToL1(uint64_t s1gL0RealSize, uint64
              cL0_[(l0cBufIdx_ % DOUBLE_BUF_NUM) * L0C_BUFFER_OFFSET], params);
 }
 
-template <typename QLIT>
-__aicore__ inline void QLIMatmul<QLIT>::FixpResToGm(uint64_t s1L0RealCount, uint64_t s2L0RealSize, uint64_t s1GmOffset,
-                                                    uint64_t s2GmOffset, const QLICommon::RunInfo& runInfo)
-{
-    SetFlag<HardEvent::M_FIX>(M_FIX_EVENT);
-    WaitFlag<HardEvent::M_FIX>(M_FIX_EVENT);
+#define QLI_VARIANT_SHORT
+#include "../quant_lightning_indexer_cube_impl.h"
+#undef QLI_VARIANT_SHORT
 
-    AscendC::DataCopyCO12DstParams intriParams;
-    intriParams.mSize = 1;
-    intriParams.nSize = s2L0RealSize;
-    intriParams.dstStride = constInfo_.s2BaseSize;
-    intriParams.srcStride = 16;
-    // set mode according to dtype
-    intriParams.quantPre = QuantMode_t::NoQuant;
-    intriParams.nz2ndEn = true;
-    intriParams.reluPre = 0;
-    AscendC::SetFixpipeNz2ndFlag(s1L0RealCount, constInfo_.s1BaseSize * S2_BASIC_BLOCK_L0 / BLOCK_CUBE,
-                                 constInfo_.s2BaseSize);
-    AscendC::DataCopy(mm1ResGm_[(runInfo.loop % 2) * constInfo_.mBaseSize / constInfo_.gSize * constInfo_.s2BaseSize +
-                                s1GmOffset * intriParams.dstStride + s2GmOffset],
-                      cL0_.template ReinterpretCast<float>()[(l0cBufIdx_ % DOUBLE_BUF_NUM) * L0C_BUFFER_OFFSET],
-                      intriParams);
-}
-
-template <typename QLIT>
-__aicore__ inline void QLIMatmul<QLIT>::AllocEventID()
-{
-    SetFlag<HardEvent::MTE1_MTE2>(KEY_MTE1_MTE2_EVENT + 0);
-    SetFlag<HardEvent::MTE1_MTE2>(KEY_MTE1_MTE2_EVENT + 1);
-    SetFlag<HardEvent::MTE1_MTE2>(KEY_MTE1_MTE2_EVENT + 2);
-
-    SetFlag<HardEvent::MTE1_MTE2>(QW_MTE1_MTE2_EVENT + 0);
-    SetFlag<HardEvent::MTE1_MTE2>(QW_MTE1_MTE2_EVENT + 1);
-
-    SetFlag<HardEvent::M_MTE1>(M_MTE1_EVENT + 0);
-    SetFlag<HardEvent::M_MTE1>(M_MTE1_EVENT + 1);
-    SetFlag<HardEvent::M_MTE1>(M_MTE1_EVENT + 2);
-    SetFlag<HardEvent::M_MTE1>(M_MTE1_EVENT + 3);
-
-    SetFlag<HardEvent::FIX_M>(FIX_M_EVENT + 0);
-    SetFlag<HardEvent::FIX_M>(FIX_M_EVENT + 1);
-}
-
-template <typename QLIT>
-__aicore__ inline void QLIMatmul<QLIT>::FreeEventID()
-{
-    WaitFlag<HardEvent::MTE1_MTE2>(KEY_MTE1_MTE2_EVENT + 0);
-    WaitFlag<HardEvent::MTE1_MTE2>(KEY_MTE1_MTE2_EVENT + 1);
-    WaitFlag<HardEvent::MTE1_MTE2>(KEY_MTE1_MTE2_EVENT + 2);
-
-    WaitFlag<HardEvent::MTE1_MTE2>(QW_MTE1_MTE2_EVENT + 0);
-    WaitFlag<HardEvent::MTE1_MTE2>(QW_MTE1_MTE2_EVENT + 1);
-
-    WaitFlag<HardEvent::M_MTE1>(M_MTE1_EVENT + 0);
-    WaitFlag<HardEvent::M_MTE1>(M_MTE1_EVENT + 1);
-    WaitFlag<HardEvent::M_MTE1>(M_MTE1_EVENT + 2);
-    WaitFlag<HardEvent::M_MTE1>(M_MTE1_EVENT + 3);
-
-    WaitFlag<HardEvent::FIX_M>(FIX_M_EVENT + 0);
-    WaitFlag<HardEvent::FIX_M>(FIX_M_EVENT + 1);
-}
 } // namespace QLIShortKernel
 #endif
