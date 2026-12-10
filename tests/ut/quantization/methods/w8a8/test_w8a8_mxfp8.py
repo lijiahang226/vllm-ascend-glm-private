@@ -4,12 +4,6 @@ from unittest.mock import Mock, patch
 import torch
 import torch.nn as nn
 from vllm.model_executor.layers.linear import RowParallelLinear
-
-from tests.ut.base import TestBase
-from tests.ut.quantization.conftest_quantization import (
-    create_mock_vllm_config,
-    create_mxfp_moe_layer,
-)
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import build_mlp_compute_input
 from vllm_ascend.ops.fused_moe.dataclass.token_dispatcher import MoETokenDispatchOutput
 from vllm_ascend.ops.fused_moe.routed_experts import AscendRoutedExperts
@@ -21,6 +15,12 @@ from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import (
 from vllm_ascend.quantization.prepared_linear_input import PreparedLinearInput
 from vllm_ascend.utils import ASCEND_QUANTIZATION_METHOD
 from vllm_ascend.weight_switch import WeightSwitchConfig
+
+from tests.ut.base import TestBase
+from tests.ut.quantization.conftest_quantization import (
+    create_mock_vllm_config,
+    create_mxfp_moe_layer,
+)
 
 # The MXFP schemes gate on the MX weight format at construction; tests build
 # them on any machine by pinning a profile that reports MXFP8 support.
@@ -486,6 +486,12 @@ class TestAscendW8A8MXFP8MoEMethod(TestBase):
         self.addCleanup(mx_profile.stop)
         self.scheme = AscendW8A8MXFP8DynamicFusedMoEMethod()
         self.scheme.use_expert_weight_list = True
+        backend_config = patch(
+            "vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8.get_ascend_config",
+            return_value=SimpleNamespace(megamoe_backend="cann"),
+        )
+        backend_config.start()
+        self.addCleanup(backend_config.stop)
         nz_config = patch("vllm_ascend.utils.get_ascend_config", return_value=SimpleNamespace(weight_nz_mode=1))
         self.addCleanup(nz_config.stop)
         nz_config.start()
