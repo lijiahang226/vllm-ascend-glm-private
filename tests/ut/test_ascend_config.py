@@ -29,6 +29,9 @@ from unittest.mock import patch
 from vllm.config import DeviceConfig, KVTransferConfig
 from vllm.config import VllmConfig as _VllmConfig
 from vllm.config.compilation import CUDAGraphMode
+
+from tests.ut.base import TestBase
+from tests.ut.kvpp_utils import make_kvpp_config
 from vllm_ascend.ascend_config import (
     AscendCompilationConfig,
     AscendConfig,
@@ -54,9 +57,6 @@ from vllm_ascend.ascend_config import (
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.utils import clear_enable_sp, enable_sp, shared_expert_dp_enabled
-
-from tests.ut.base import TestBase
-from tests.ut.kvpp_utils import make_kvpp_config
 
 
 def test_shared_engram_config_schema():
@@ -2553,9 +2553,9 @@ class TestKVPPConfig(TestBase):
         from types import SimpleNamespace
 
         from vllm.config import CUDAGraphMode
-        from vllm_ascend.ascend_config import KVPPConfig
 
         from tests.ut.kvpp_utils import make_kvpp_config
+        from vllm_ascend.ascend_config import KVPPConfig
 
         for mode in CUDAGraphMode:
             with self.subTest(mode=mode):
@@ -2611,9 +2611,8 @@ class TestKVPPConfig(TestBase):
                     KVPPConfig.from_vllm_config(config).validate(config)
 
     def test_enable_switch_uses_tp_size(self):
-        from vllm_ascend.ascend_config import KVPPConfig
-
         from tests.ut.kvpp_utils import make_kvpp_config
+        from vllm_ascend.ascend_config import KVPPConfig
 
         for additional, tp, expected in (
             (None, 4, 1),
@@ -2633,10 +2632,9 @@ class TestKVPPConfig(TestBase):
             KVPPConfig.from_vllm_config(config)
 
     def test_supported_configuration_and_restrictions(self):
+        from tests.ut.kvpp_utils import make_kvpp_config
         from vllm_ascend.ascend_config import KVPPConfig
         from vllm_ascend.platform import _validate_parallel_config
-
-        from tests.ut.kvpp_utils import make_kvpp_config
 
         config = make_kvpp_config()
         KVPPConfig.from_vllm_config(config).validate(config)
