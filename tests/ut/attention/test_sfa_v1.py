@@ -744,6 +744,7 @@ class TestAscendSFAKPathFusion(TestBase):
             num_actual_tokens=num_tokens,
             catlass_qli_required=False,
             kv_gather_block_ids=None,
+            build_native_qli_inputs=None,
             cos=cos,
             sin=sin,
             slot_mapping=torch.arange(num_tokens, dtype=torch.int64).view(-1, 1),
