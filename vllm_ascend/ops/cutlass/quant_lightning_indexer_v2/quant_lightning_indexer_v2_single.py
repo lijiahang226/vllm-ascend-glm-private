@@ -7,6 +7,7 @@ from threading import Lock
 
 import catlass.tla as tla
 import torch
+
 from vllm_ascend.ops.cutlass.compiler import compile_with_cache_lock
 
 from .kernels.launch import bind_launch

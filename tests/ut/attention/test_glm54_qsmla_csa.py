@@ -7,6 +7,7 @@ from unittest.mock import Mock
 import numpy as np
 import pytest
 import torch
+
 from vllm_ascend.attention import glm54_qsmla_csa as csa
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.glm54_sparse_decode import is_unpadded_pcp_decode
@@ -290,6 +291,7 @@ def test_catlass_csa_decode_passes_live_lengths_from_each_bank(monkeypatch):
 @pytest.mark.parametrize("lse", [False, True])
 def test_catlass_csa_model_attention_fake_dispatch(lse):
     from torch.fx.experimental.proxy_tensor import make_fx
+
     from vllm_ascend.ops.cutlass.qsmla_csa_model_graph import attention
 
     q = torch.empty((4, 64, 576), dtype=torch.bfloat16)

@@ -8,6 +8,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 from vllm.config.compilation import CUDAGraphMode
+
 from vllm_ascend.ascend_config import AscendFusionConfig
 from vllm_ascend.attention import glm54_sparse_decode
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
@@ -509,6 +510,7 @@ def test_catlass_qli_strided_cache_dispatch(monkeypatch, pa128_graph, table_page
 
 def test_catlass_qsfa_model_attention_fake_dispatch():
     from torch.fx.experimental.proxy_tensor import make_fx
+
     from vllm_ascend.ops.cutlass.qsfa.model_attention import model_attention
 
     q = torch.empty((4, 64, 576), dtype=torch.bfloat16)
@@ -588,6 +590,7 @@ def test_hisparse_qsfa_gather_fuses_the_deferred_refill(monkeypatch, for_graph):
 
 def test_hisparse_gather_pass_replaces_refill_and_attention():
     from torch.fx import symbolic_trace
+
     from vllm_ascend.attention import glm54_sparse_decode as sparse
 
     unfused = symbolic_trace(sparse._hisparse_refill_then_qsfa)

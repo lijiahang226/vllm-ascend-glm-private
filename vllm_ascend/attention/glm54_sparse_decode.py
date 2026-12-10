@@ -12,6 +12,7 @@ from torch.fx.subgraph_rewriter import replace_pattern
 from vllm.config.compilation import CUDAGraphMode
 from vllm.forward_context import get_forward_context
 from vllm.logger import logger
+
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.utils import apply_prefill_as_decode_mask, has_requests_to_run_as_prefill
 from vllm_ascend.device.device_config import is_950
@@ -19,6 +20,7 @@ from vllm_ascend.hisparse.c8 import C8_ROW_BYTES, c8_storage_view
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+
     from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
     from vllm_ascend.ops.tilelang.qli import Indexer
     from vllm_ascend.ops.tilelang.qsfa import QSFA
