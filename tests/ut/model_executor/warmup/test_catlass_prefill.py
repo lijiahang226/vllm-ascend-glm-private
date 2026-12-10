@@ -24,16 +24,6 @@ def test_unselected_paths_do_not_require_model_or_attention_configuration():
     warmup.warmup_catlass_prefill(worker)
 
 
-def test_existing_jit_warmup_switch_disables_catlass():
-    worker = SimpleNamespace(
-        model_runner=SimpleNamespace(
-            ascend_config=SimpleNamespace(ascend_fusion_config=_fusion(fusion_ops_catlass_qli=True))
-        ),
-        vllm_config=SimpleNamespace(kernel_config=SimpleNamespace(enable_jit_warmup=False)),
-    )
-    warmup.warmup_catlass_prefill(worker)
-
-
 @pytest.mark.parametrize("max_rows", [1, 17, 32, 63, 257, 1023, 16384])
 def test_qsfa_preparation_uses_bounded_dispatch_representatives(max_rows):
     rows = warmup._qsfa_prefill_rows(32, max_rows)
@@ -104,7 +94,7 @@ def test_unsupported_deployments_skip_without_importing_catlass(monkeypatch, rol
 
 
 @pytest.mark.parametrize("kernel_width", [None, 128])
-def test_enabled_paths_prepare_bound_cache_once_before_idle_dummy(monkeypatch, fake_torch, kernel_width):
+def test_eager_paths_prepare_bound_cache_once_before_idle_dummy(monkeypatch, fake_torch, kernel_width):
     events = []
     _module(monkeypatch, "vllm_ascend.attention.glm54_sparse_decode", supports_glm54_sparse_decode=lambda *a, **k: True)
     impl = SimpleNamespace(uses_packed_sfa_main_cache=True, runtime_has_indexer=True, scale=0.5)
@@ -127,6 +117,8 @@ def test_enabled_paths_prepare_bound_cache_once_before_idle_dummy(monkeypatch, f
         model_runner=runner,
         model_config=SimpleNamespace(enforce_eager=True, max_model_len=131072),
         vllm_config=SimpleNamespace(
+            # vLLM disables registry warmup for eager serving by default.
+            kernel_config=SimpleNamespace(enable_jit_warmup=False),
             parallel_config=SimpleNamespace(prefill_context_parallel_size=8),
             kv_transfer_config=SimpleNamespace(kv_role="kv_producer"),
             compilation_config=SimpleNamespace(

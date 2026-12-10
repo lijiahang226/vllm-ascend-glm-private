@@ -198,8 +198,8 @@ Early NZ warmup runs during weight loading and joins before memory profiling.
 
 Eager GLM-5.4 PCP producers with TP=DCP=1 automatically prepare enabled
 CATLASS QLI/QSFA/CSA paths after cache allocation, before worker readiness.
-The existing `kernel_config.enable_jit_warmup` switch controls this preparation
-and defaults to `True`. No request-shape list is required. Remove the old
+CATLASS preparation follows the fusion flags even when eager mode disables JIT
+registry warmup. No request-shape list is required. Remove the old
 `ascend_warmup_config.catlass_prefill_warmup_shapes` key from launch configurations.
 
 QLI prepares the dynamic FP32 PCP prefill kernels for the reachable <=16K and

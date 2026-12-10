@@ -120,10 +120,9 @@ def warmup_catlass_prefill(worker) -> None:
     fusion = getattr(config, "ascend_fusion_config", None)
     if not any(getattr(fusion, name, False) is True for name in _FUSION_PATHS):
         return
-    kernel_config = getattr(worker.vllm_config, "kernel_config", None)
-    if getattr(kernel_config, "enable_jit_warmup", True) is False:
-        return
 
+    # vLLM can disable registry warmup in eager mode. Keep CATLASS startup
+    # preparation independent so eager PCP ranks warm the paths they use.
     from vllm_ascend.attention.glm54_sparse_decode import supports_glm54_sparse_decode
 
     parallel = worker.vllm_config.parallel_config
