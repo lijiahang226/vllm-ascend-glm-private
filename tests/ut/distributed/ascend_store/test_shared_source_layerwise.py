@@ -25,6 +25,10 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_conne
     AscendStoreConnector,
     create_kv_pool_worker,
 )
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes.gva import (
+    READ_LEASE_REUSE_MIN_REMAINING_S,
+    _LoadGroup,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_worker import LayerwiseKVPoolWorker
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import AscendConnectorMetadata, LoadSpec, ReqMeta
 
@@ -506,6 +510,68 @@ class TestMooncakeSharedSourceLayerwise(unittest.TestCase):
 
 
 class TestSharedSourceLayerwise(unittest.TestCase):
+    def test_save_metadata_batches_groups_and_deduplicates_public_pages(self):
+        worker, store, _ = make_shared_worker(self, bounded=True)
+        meta = metadata(worker)
+        first = meta.requests[0]
+        other = deepcopy(first)
+        other.req_id = "other"
+        meta.requests.append(other)
+        with (
+            patch.object(store, "batch_is_exist", wraps=store.batch_is_exist) as exists,
+            patch.object(store, "batch_alloc", wraps=store.batch_alloc) as alloc,
+        ):
+            worker.prepare_layerwise_step(meta)
+            exists.assert_called_once()
+            alloc.assert_called_once()
+        self.assertGreater(len(first.save_keys), 1)
+        self.assertEqual(set(first.save_keys), set(alloc.call_args.args[0]))
+        self.assertFalse(other.save_keys)
+
+    def test_retains_public_lease_but_resolves_new_tail_each_chunk(self):
+        worker, store, _ = make_shared_worker(self, bounded=True)
+        worker.layerwise_offload = True
+        plane = worker._data_plane
+        pages = ["public", "tail-1", "tail-2", "new"]
+        gvas = dict(zip(pages, store.batch_alloc(pages, [16] * len(pages)), strict=True))
+        store.published.update(pages)
+
+        def prepare(keys, *, last_chunk=False, terminal=False):
+            meta = metadata(worker, load=True)
+            request = meta.requests[0]
+            request.is_last_chunk = last_chunk
+            request.load_spec.layerwise_previous_step = True
+            group = _LoadGroup(np.zeros(len(keys), dtype=np.int64), list(range(len(keys))), keys, True, {})
+            public = dict.fromkeys(keys[:-1])
+            with patch.object(plane, "_plan_load_gvas_for_request", return_value=([group], public)):
+                plane._prepare_load_gvas([request])
+            self.assertEqual(request.partial_load_gva_per_group, [gvas[keys[-1]]])
+            np.testing.assert_array_equal(group.gvas[:-1], [gvas[key] for key in keys[:-1]])
+            worker.get_finished({request.req_id} if terminal else set(), meta)
+
+        prepare(["public", "tail-1"])
+        self.assertEqual(store.leases, {"public"})
+        with patch.object(store, "batch_get_key_info", wraps=store.batch_get_key_info) as info:
+            prepare(["public", "new", "tail-2"])
+        self.assertEqual([call.args[0] for call in info.call_args_list], [["new"], ["new"], ["tail-2"], ["tail-2"]])
+        self.assertEqual(store.leases, {"public", "new"})
+
+        # A page leaving the window is released. A lease with insufficient
+        # time left is resolved again before its address can be submitted.
+        expiration = plane._public_read_leases["public"][1]
+        with (
+            patch(
+                "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes.gva.time.monotonic",
+                return_value=expiration - READ_LEASE_REUSE_MIN_REMAINING_S + 1,
+            ),
+            patch.object(store, "batch_add_lease", wraps=store.batch_add_lease) as lease,
+        ):
+            prepare(["public", "tail-2"])
+        self.assertEqual([call.args[0] for call in lease.call_args_list], [["public"], ["tail-2"]])
+        self.assertEqual(store.leases, {"public"})
+        prepare(["public", "tail-2"], terminal=True)
+        self.assertFalse(store.leases)
+
     def test_sparse_groups_keep_model_layer_slots(self):
         worker, store, caches = make_shared_worker(self, bounded=True)
         self.assertIs(type(worker), LayerwiseKVPoolWorker)

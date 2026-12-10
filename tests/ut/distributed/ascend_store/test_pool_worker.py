@@ -4419,10 +4419,13 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
             [f"llama-7b@{group}@{value.hex()}@0" for value in values]
             for group, values in enumerate((hashes, hashes, hashes[1::2]))
         ]
-        self.assertEqual([call.args[0] for call in worker.m_store.batch_alloc.call_args_list], expected)
-        self.assertEqual(request.save_keys, [key for keys in expected for key in keys])
+        expected_keys = [key for keys in expected for key in keys]
+        worker.m_store.batch_alloc.assert_called_once()
+        self.assertEqual(worker.m_store.batch_alloc.call_args.args[0], expected_keys)
+        self.assertEqual(request.save_keys, expected_keys)
         self.assertEqual(
-            [gvas.tolist() for gvas in request.block_gvas_by_group_np], [[101, 102, 103, 104]] * 2 + [[101, 102]]
+            [gvas.tolist() for gvas in request.block_gvas_by_group_np],
+            [[101, 102, 103, 104], [105, 106, 107, 108], [109, 110]],
         )
 
     def test_save_hash_conversion_does_not_hash_skipped_prefix(self):
@@ -4454,7 +4457,7 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
         )
         request = self._make_hash_save_request([b"hash"], num_groups=2)
         expected = [worker._make_layerwise_full_key(group, b"hash".hex()) for group in range(2)]
-        worker.m_store.batch_alloc.return_value = [101]
+        worker.m_store.batch_alloc.return_value = [101, 102]
         worker._data_plane._alloc_gvas_for_save([request])
         self.assertEqual(request.save_keys, expected)
         self.assertEqual(expected, ["layout@0@pp1@68617368@3", "layout@1@pp1@68617368@7@pcp_size:4@pcp_rank:2"])
@@ -4478,9 +4481,9 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
                 )
                 self.assertEqual(requests[1].save_keys, ["llama-7b@second@0"])
                 self.assertEqual(requests[1].block_gvas_np.tolist(), [0, 101])
-        # Each step rechecks both requests and allocates their missing keys.
-        self.assertEqual(worker.m_store.batch_is_exist.call_count, 4)
-        self.assertEqual(worker.m_store.batch_alloc.call_count, 4)
+        # Each step rechecks and allocates missing keys in one batch.
+        self.assertEqual(worker.m_store.batch_is_exist.call_count, 2)
+        self.assertEqual(worker.m_store.batch_alloc.call_count, 2)
 
     def test_save_hash_conversion_preserves_masks_and_committed_prefix(self):
         worker = self._make_gva_worker()
@@ -4500,21 +4503,20 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
         self.assertEqual(request.save_keys, ["llama-7b@6833@0"])
         self.assertEqual(request.block_gvas_np.tolist(), [0, 0, 0, 103])
 
-    def test_save_hash_conversion_keeps_duplicate_key_allocation_order(self):
+    def test_save_hash_conversion_allocates_duplicate_keys_once_in_first_seen_order(self):
         worker = self._make_gva_worker()
         request = self._make_hash_save_request([b"h0", b"h1", bytes(bytearray(b"h0")), ""])
-        # Idempotent allocation returns the same GVA for the duplicate key.
-        worker.m_store.batch_alloc.return_value = [101, 102, 101, 103]
+        worker.m_store.batch_alloc.return_value = [101, 102, 103]
         with patch(
             "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes.gva.block_hash_to_str",
             wraps=block_hash_to_str,
         ) as convert:
             worker._data_plane._alloc_gvas_for_save([request])
         self.assertEqual(convert.call_count, 3)
-        expected = ["llama-7b@6830@0", "llama-7b@6831@0", "llama-7b@6830@0", "llama-7b@@0"]
+        expected = ["llama-7b@6830@0", "llama-7b@6831@0", "llama-7b@@0"]
         self.assertEqual(worker.m_store.batch_alloc.call_args.args[0], expected)
         self.assertEqual(request.save_keys, expected)
-        self.assertEqual(request.block_gvas_np.tolist(), [101, 102, 101, 103])
+        self.assertEqual(request.block_gvas_np.tolist(), [101, 102, 0, 103])
 
     def test_save_hash_conversion_rechecks_shared_prefix_commit_state(self):
         worker = self._make_gva_worker()
@@ -4528,17 +4530,19 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
             "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes.gva.block_hash_to_str",
             wraps=block_hash_to_str,
         ) as convert:
-            worker._data_plane._alloc_gvas_for_save(requests)
-        self.assertEqual(convert.call_count, 3)
+            for request in requests:
+                worker._data_plane._alloc_gvas_for_save([request])
+        self.assertEqual(convert.call_count, 4)
         self.assertEqual(worker.m_store.batch_is_exist.call_count, 2)
         self.assertEqual(requests[0].block_gvas_np.tolist(), [101, 102])
         self.assertEqual(requests[1].block_gvas_np.tolist(), [0, 103])
         self.assertEqual(requests[1].save_keys, ["llama-7b@7365636f6e64@0"])
 
-    def test_save_hash_conversion_allocation_failure_stops_remaining_requests(self):
+    def test_save_allocation_failure_stops_remaining_batches(self):
         for allocation in (None, [], [0, 102]):
             with self.subTest(allocation=allocation):
                 worker = self._make_gva_worker()
+                worker.layerwise_max_transfer_blocks = 2
                 requests = [
                     self._make_hash_save_request([b"h0", b"h1"], req_id="first"),
                     self._make_hash_save_request([b"other"], req_id="second"),
@@ -4549,7 +4553,7 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
                     wraps=block_hash_to_str,
                 ) as convert:
                     worker._data_plane._alloc_gvas_for_save(requests)
-                self.assertEqual(convert.call_count, 2)
+                self.assertEqual(convert.call_count, 3)
                 self.assertTrue(worker._save_disabled.is_set())
                 self.assertTrue(all(request.can_save is False and request.save_keys == [] for request in requests))
                 worker.m_store.batch_alloc.assert_called_once()
@@ -5393,7 +5397,7 @@ class TestKVPoolWorkerReachableMasks(unittest.TestCase):
 
     def test_alloc_gvas_shares_public_keys_but_keeps_private_snapshots(self):
         worker = self._make_worker()
-        worker.m_store.batch_alloc.side_effect = [[101, 102, 103, 104], [105], [106]]
+        worker.m_store.batch_alloc.return_value = [101, 102, 103, 104, 105, 106]
         requests = [
             self._make_request(req_id=req_id, target_token_len=66, block_ids=[10, 11, 12, 13, 14])
             for req_id in ("r1", "r2")
@@ -5402,10 +5406,12 @@ class TestKVPoolWorkerReachableMasks(unittest.TestCase):
         worker._data_plane._alloc_gvas_for_save(requests)
 
         first, second = requests
-        public, first_snapshot, second_snapshot = [call.args[0] for call in worker.m_store.batch_alloc.call_args_list]
+        worker.m_store.batch_alloc.assert_called_once()
+        keys = worker.m_store.batch_alloc.call_args.args[0]
+        public, first_snapshot, second_snapshot = keys[:4], keys[4], keys[5]
         self.assertEqual(public, [f"llama-7b@h{index}@0" for index in range(4)])
-        self.assertEqual(first.save_keys, public + first_snapshot)
-        self.assertEqual(second.save_keys, second_snapshot)
+        self.assertEqual(first.save_keys, public + [first_snapshot])
+        self.assertEqual(second.save_keys, [second_snapshot])
         self.assertNotEqual(first_snapshot, second_snapshot)
         self.assertEqual(first.partial_save_gva_per_group, [105])
         self.assertEqual(second.partial_save_gva_per_group, [106])

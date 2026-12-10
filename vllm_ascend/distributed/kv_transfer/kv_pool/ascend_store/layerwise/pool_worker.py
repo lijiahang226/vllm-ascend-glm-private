@@ -5,6 +5,7 @@ import threading
 import time
 from collections import defaultdict
 from collections.abc import Callable, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import suppress
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, cast
@@ -120,6 +121,8 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         self._dspark_prefix_keys: DSparkPrefixKeys | None = None
         self.dspark_prefix_cache: DSparkPrefixCache | None = None
         self._init_layerwise_config()
+        self._step_prepare_executor: ThreadPoolExecutor | None = None
+        self._step_prepare_future: Future[None] | None = None
 
     def _init_kv_transfer_config(self, vllm_config, extra_config, use_layerwise, kv_cache_config) -> None:
         backend_name = extra_config.get("backend", "mooncake").lower()
@@ -144,6 +147,9 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         self._snapshot_batch_id: str | None = None
         self._block_key_snapshots: dict[str, dict[int, dict[int, BlockKeySnapshot]]] = {}
         super()._init_kv_transfer_config(vllm_config, extra_config, use_layerwise, kv_cache_config)
+        self._enable_async_step_prepare = (
+            self.use_layerwise_transfer and self.kv_role == "kv_producer" and vllm_config.model_config.enforce_eager
+        )
         self.block_key_hybrid = self.use_block_key_layerwise and self.use_hybrid
         self._dspark_draft_layer_names = set(getattr(kv_cache_config, "dspark_draft_layer_names", ()))
         self.dflash_draft_layer_names = (
@@ -484,6 +490,11 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
     def shutdown(self) -> None:
         if self._closed:
             return
+        executor = getattr(self, "_step_prepare_executor", None)
+        if executor is not None:
+            executor.shutdown()
+            self._step_prepare_executor = None
+            self._step_prepare_future = None
         threads = [thread for thread in (self.kv_send_thread, self.kv_recv_thread) if thread is not None]
         for thread in threads:
             thread.stop()
@@ -491,14 +502,15 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             if thread.is_alive():
                 thread.join()
         try:
-            if self._step_load_keys:
+            plane = getattr(self, "_data_plane", None)
+            if isinstance(plane, GvaDataPlane):
+                plane.finish_read_leases([], set())
+                plane.finish_sessions()
+            elif self._step_load_keys:
                 result = self.m_store.batch_remove_lease(list(self._step_load_keys))
                 if result != 0:
                     logger.error("AscendStore shutdown lease cleanup returned %s", result)
                 self._step_load_keys.clear()
-            plane = getattr(self, "_data_plane", None)
-            if isinstance(plane, GvaDataPlane):
-                plane.finish_sessions()
         finally:
             self.m_store.close()
         self._closed = True
@@ -652,8 +664,10 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         return
 
     def get_finished(self, finished_req_ids: set[str], meta: AscendConnectorMetadata) -> tuple[set[str], set[str]]:
+        self._wait_for_step_preparation()
+        terminal = finished_req_ids | meta.preempted_req_ids
         if self._snapshot_keys or self._block_key_snapshots:
-            for req_id in finished_req_ids | meta.preempted_req_ids:
+            for req_id in terminal:
                 self._snapshot_keys.pop(req_id, None)
                 self._block_key_snapshots.pop(req_id, None)
         plane = getattr(self, "_data_plane", None)
@@ -662,13 +676,15 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                 self._drain_attention_transfers(full=True)
             if isinstance(plane, GvaDataPlane):
                 plane.finish_sessions(writes_complete=True)
-            if self._step_load_keys:
+            elif self._step_load_keys:
                 keys, self._step_load_keys = list(self._step_load_keys), set()
                 result = self.m_store.batch_remove_lease(keys)
                 if result != 0:
                     logger.error("AscendStore lease cleanup returned %s; backend TTL will reclaim leases", result)
+        if isinstance(plane, GvaDataPlane):
+            plane.finish_read_leases(meta.requests, terminal)
         if self.use_block_key_layerwise:
-            self._release_layerwise_requests_terminal(finished_req_ids | meta.preempted_req_ids)
+            self._release_layerwise_requests_terminal(terminal)
         return super().get_finished(finished_req_ids, meta)
 
     def _build_lookup_keys(
@@ -697,6 +713,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
     def prepare_layerwise_step(self, metadata: AscendConnectorMetadata) -> None:
         """Prepare per-step hook state when the runner binds metadata."""
         assert self.use_layerwise
+        self._wait_for_step_preparation()
         self._drain_deferred_last_save()
         # Record a deadline before the step allocates its write leases.
         if getattr(self, "_restore_sources_by_group", None):
@@ -725,7 +742,58 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         if self.kv_recv_thread is not None:
             self.kv_recv_thread.load_disabled.clear()
         self._snapshot_batch_id = metadata.snapshot_batch_id
-        self.process_layer_data(metadata.requests, store_masks=store_masks)
+        self._first_layer_prefetch_deferred = False
+        requests = metadata.requests
+        if (
+            not getattr(self, "_enable_async_step_prepare", False)
+            or not self.glm54_window_groups
+            or self.use_kvpp
+            or self._dflash_draft_start_layer is not None
+            or not requests
+        ):
+            self.process_layer_data(requests, store_masks=store_masks)
+            return
+        self._first_layer_can_run_before_prepare = self._first_layer_retains_kv(requests)
+        if self._step_prepare_executor is None:
+            self._step_prepare_executor = ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="ascendstore-prepare", initializer=self.m_store.set_device
+            )
+        self._step_prepare_future = self._step_prepare_executor.submit(
+            self.process_layer_data, requests, store_masks=store_masks
+        )
+
+    def _first_layer_retains_kv(self, requests: list[ReqMeta]) -> bool:
+        if self.num_layers < 2 or 0 in self.prefetch_layer_map:
+            return False
+        if any(
+            0 in consumers
+            for sources in getattr(self, "_restore_sources_by_group", {}).values()
+            for consumers in sources.values()
+        ):
+            return False
+        # A previous-step restore skips independent layers, but a new pool hit
+        # can populate the first layer even when that layer owns its cache.
+        independent_first_layer = self.layerwise_offload and not any(
+            0 in layers for layers in self._reused_layers_by_group.values()
+        )
+        return all(
+            request.load_spec is None
+            or not request.load_spec.can_load
+            or (independent_first_layer and request.load_spec.layerwise_previous_step)
+            for request in requests
+        )
+
+    def _wait_for_step_preparation(self) -> None:
+        future = getattr(self, "_step_prepare_future", None)
+        if future is None:
+            return
+        try:
+            future.result()
+        except Exception:
+            self._layer_load_aborted.set()
+            raise
+        finally:
+            self._step_prepare_future = None
 
     def _is_layerwise_save_leader(self) -> bool:
         """Exactly one rank per (pcp, dcp, head_or_tp) group saves/allocates.
@@ -1862,6 +1930,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                 compute_boundary = None
 
     def wait_for_layer_load_ready(self, layer_name: str) -> None:
+        self._wait_for_step_preparation()
         physical_layer = self._extract_physical_layer_index(layer_name)
         layer_id = self._global_to_local_layer.get(physical_layer)
         if layer_id is None:
@@ -1924,6 +1993,21 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             num_local = getattr(self, "layerwise_key_layers", 0) or num_local
         assert self.layer_load_finished_events is not None
         assert self.kv_recv_thread is not None
+        future = getattr(self, "_step_prepare_future", None)
+        if (
+            self.current_layer == 0
+            and future is not None
+            and self._first_layer_can_run_before_prepare
+            and not future.done()
+        ):
+            # Layer 0 owns its existing KV. Leave subsequent reads until its
+            # save hook, but honor any other connector's slot-release fence.
+            self.kv_recv_thread.raise_if_failed()
+            if self.external_slot_release_waiter is not None:
+                self.external_slot_release_waiter(self.current_layer)
+            self._first_layer_prefetch_deferred = True
+            return
+        self._wait_for_step_preparation()
         load_gate = reset_attention_load_gate()
         try:
             self.kv_recv_thread.raise_if_failed()
@@ -2007,6 +2091,14 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             num_local = self.num_layers
         if self.current_layer >= num_local:
             return
+        self._wait_for_step_preparation()
+        if getattr(self, "_first_layer_prefetch_deferred", False):
+            self._first_layer_prefetch_deferred = False
+            assert self.current_layer == 0 and not self.layer_load_tasks[0]
+            assert self.layer_load_finished_events is not None
+            get_attention_load_gate().record()
+            self._submit_ready_layer_loads()
+            self.layer_load_finished_events[0].clear()
         # Record KV readiness and submit this layer's PUT at the layer end.
         self._submit_layer_save(self.current_layer)
         if self.block_key_hybrid:

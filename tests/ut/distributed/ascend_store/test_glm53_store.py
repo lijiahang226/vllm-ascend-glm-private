@@ -502,6 +502,7 @@ class TestGLM53Store(unittest.TestCase):
             kv_send_thread=SimpleNamespace(request_queue=pending, raise_if_failed=MagicMock()),
         )
         worker.layerwise_backend = MagicMock()
+        worker._wait_for_step_preparation = MethodType(LayerwiseKVPoolWorker._wait_for_step_preparation, worker)
         worker._drain_attention_transfers = MethodType(LayerwiseKVPoolWorker._drain_attention_transfers, worker)
         worker._submit_layer_save = MethodType(LayerwiseKVPoolWorker._submit_layer_save, worker)
         worker._wait_for_final_layer_save = MethodType(LayerwiseKVPoolWorker._wait_for_final_layer_save, worker)
@@ -548,6 +549,7 @@ class TestGLM53Store(unittest.TestCase):
             ),
         )
         worker.layerwise_backend = MagicMock()
+        worker._wait_for_step_preparation = MethodType(LayerwiseKVPoolWorker._wait_for_step_preparation, worker)
         worker._drain_attention_transfers = MethodType(LayerwiseKVPoolWorker._drain_attention_transfers, worker)
         worker._submit_layer_save = MethodType(LayerwiseKVPoolWorker._submit_layer_save, worker)
         worker._wait_for_final_layer_save = MethodType(LayerwiseKVPoolWorker._wait_for_final_layer_save, worker)
