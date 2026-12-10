@@ -7,11 +7,11 @@ import torch
 from vllm.config import AttentionConfig, set_current_vllm_config
 from vllm.distributed.parallel_state import GroupCoordinator
 from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
+from vllm_ascend.ascend_config import init_ascend_config
+from vllm_ascend.attention.attention_v1 import AscendAttentionState
 
 from tests.ut.attention.utils import patch_distributed_groups
 from tests.ut.base import TestBase
-from vllm_ascend.ascend_config import init_ascend_config
-from vllm_ascend.attention.attention_v1 import AscendAttentionState
 
 if "torch_npu._inductor" not in sys.modules:
     sys.modules["torch_npu._inductor"] = MagicMock()
@@ -743,6 +743,7 @@ class TestAscendSFAKPathFusion(TestBase):
         indexer_metadata = SimpleNamespace(
             num_actual_tokens=num_tokens,
             catlass_qli_required=False,
+            build_native_qli_inputs=None,
             kv_gather_block_ids=None,
             cos=cos,
             sin=sin,
