@@ -1,0 +1,4 @@
+pr: 167
+entries:
+  - category: performance
+    text: GLM-5.4 CATLASS prefill warmup also prepares the dynamic FP32 PCP QLI variants, avoiding first-use compilation for covered shapes.
