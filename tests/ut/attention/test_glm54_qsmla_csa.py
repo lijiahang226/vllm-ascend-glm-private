@@ -7,7 +7,6 @@ from unittest.mock import Mock
 import numpy as np
 import pytest
 import torch
-
 from vllm_ascend.attention import glm54_qsmla_csa as csa
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.glm54_sparse_decode import is_unpadded_pcp_decode
@@ -130,28 +129,34 @@ def test_catlass_csa_pcp_prefill_keeps_separate_causal_ends_and_excludes_padding
     assert csa.get_catlass_csa_batch(common, 50, speculative=True, pcp=True) is None
 
 
-@pytest.mark.parametrize("offsets", [(0, 400, 792), (0, 400, 800)])
-@pytest.mark.parametrize("partitioned", [False, True])
-def test_catlass_qli_pcp_prefill_routes_only_live_rows(monkeypatch, offsets, partitioned):
-    plan_module = ModuleType("quant_lightning_indexer_v2_single")
+@pytest.mark.parametrize("offsets", [(0, 400, 792), (0, 399, 792), (0, 400, 800)])
+@pytest.mark.parametrize("exact", [False, True])
+def test_catlass_qli_pcp_prefill_routes_only_live_rows(monkeypatch, offsets, exact):
+    module_name = "vllm_ascend.ops.cutlass.quant_lightning_indexer_v2.quant_lightning_indexer_v2_single"
+    plan_module = ModuleType(module_name)
     plan = Mock(return_value={("plan",): object()})
     plan_module.prepare_qli_v2_paged_prefill_plan = plan
-    monkeypatch.setitem(
-        sys.modules,
-        "vllm_ascend.ops.cutlass.quant_lightning_indexer_v2.quant_lightning_indexer_v2_single",
-        plan_module,
-    )
+    monkeypatch.setitem(sys.modules, module_name, plan_module)
     starts = torch.tensor(offsets, dtype=torch.int32)
-    lengths = torch.tensor([400, 420], dtype=torch.int32)
-    table = torch.zeros((2, 4), dtype=torch.int32)
+    lengths = torch.tensor([480, 6392], dtype=torch.int32)
+    table = torch.zeros((2, 51), dtype=torch.int32)
     common = SimpleNamespace(
         causal=True,
-        pcp_context=SimpleNamespace(global_batch=SimpleNamespace(is_dummy=False, is_prefilling_np=np.array([True]))),
+        pcp_context=SimpleNamespace(
+            global_batch=SimpleNamespace(
+                is_dummy=False,
+                is_prefilling_np=np.array([True]),
+                num_reqs=1,
+                seq_lens_cpu_upper_bound=torch.tensor([6500]),
+            ),
+        ),
         pcp_cache_group_idx=0,
         num_reqs=2,
         num_actual_tokens=792,
         num_input_tokens=800,
         query_start_loc_cpu=torch.tensor(offsets),
+        seq_lens_cpu=torch.tensor([480, 6392]),
+        seq_lens_cpu_is_exact=exact,
     )
     metadata = SimpleNamespace(
         uses_pcp_sharded_layout=True,
@@ -160,8 +165,8 @@ def test_catlass_qli_pcp_prefill_routes_only_live_rows(monkeypatch, offsets, par
         use_catlass_qli=False,
         catlass_qli_pcp_prefill=False,
         catlass_qli_pa128_graph=False,
+        catlass_qli_prefill_layout=None,
         catlass_qli_prefill_plans=None,
-        catlass_qli_prefill_layout=(offsets, 420) if partitioned else None,
         query_start_loc=starts,
         actual_seq_lengths_key=lengths,
         block_table=table,
@@ -182,12 +187,16 @@ def test_catlass_qli_pcp_prefill_routes_only_live_rows(monkeypatch, offsets, par
     result = AscendSFAIndexerMetadataBuilder.build(builder, 0, common)
     assert result.use_catlass_qli == result.catlass_qli_pcp_prefill == (offsets[-1] == 792)
     assert result.catlass_qli_fp32_qk
-    if offsets[-1] == 792 and not partitioned:
+    has_live_rows = offsets[-1] == 792
+    aligned = has_live_rows and offsets[1] % 4 == 0
+    bound = 6392 if exact else 6500
+    assert result.catlass_qli_prefill_layout == ((offsets, bound) if aligned else None)
+    if has_live_rows and not aligned:
         plan.assert_called_once_with(starts, lengths, table, total_q=792, page_size=128, topk=2048)
         assert result.catlass_qli_prefill_plans[((starts, lengths), None)] is plan.return_value
     else:
         plan.assert_not_called()
-        assert result.catlass_qli_prefill_plans == ({} if offsets[-1] == 792 else None)
+        assert result.catlass_qli_prefill_plans == ({} if has_live_rows else None)
     assert not result.catlass_qli_pa128_graph
     assert builder._build.call_args.kwargs["require_catlass_qli"]
 
@@ -281,7 +290,6 @@ def test_catlass_csa_decode_passes_live_lengths_from_each_bank(monkeypatch):
 @pytest.mark.parametrize("lse", [False, True])
 def test_catlass_csa_model_attention_fake_dispatch(lse):
     from torch.fx.experimental.proxy_tensor import make_fx
-
     from vllm_ascend.ops.cutlass.qsmla_csa_model_graph import attention
 
     q = torch.empty((4, 64, 576), dtype=torch.bfloat16)

@@ -12,7 +12,6 @@ from torch.fx.subgraph_rewriter import replace_pattern
 from vllm.config.compilation import CUDAGraphMode
 from vllm.forward_context import get_forward_context
 from vllm.logger import logger
-
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.utils import apply_prefill_as_decode_mask, has_requests_to_run_as_prefill
 from vllm_ascend.device.device_config import is_950
@@ -20,7 +19,6 @@ from vllm_ascend.hisparse.c8 import C8_ROW_BYTES, c8_storage_view
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
-
     from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
     from vllm_ascend.ops.tilelang.qli import Indexer
     from vllm_ascend.ops.tilelang.qsfa import QSFA
@@ -297,6 +295,21 @@ def _is_eager_npu(query: torch.Tensor) -> bool:
     )
 
 
+def _can_run_dynamic_qli_prefill(query: torch.Tensor) -> bool:
+    if _is_eager_npu(query):
+        return True
+    if not _is_npu(query):
+        return False
+    context = get_forward_context()
+    # PCP draft attention runs outside stream capture at the PIECEWISE break.
+    # Its startup-warmed dynamic kernel reads the current lengths and pages.
+    return (
+        context.cudagraph_runtime_mode == CUDAGraphMode.PIECEWISE
+        and context.additional_kwargs.get("is_draft_model_prefill", False)
+        and not torch.npu.is_current_stream_capturing()
+    )
+
+
 def qsfa_enabled(metadata):
     return getattr(metadata, "catlass_qsfa_query_offsets", None) is not None or (
         getattr(metadata, "catlass_qsfa_required", False) is not True
@@ -564,6 +577,7 @@ def try_catlass_qli(
     graph_pages = CATLASS_QLI_MAX_CONTEXT_TOKENS // PAGE_SIZE
     long_eager_decode = (
         not pa128_graph_decode
+        and not fp32_qk
         and host_lengths is not None
         and topk == TOPK
         and _is_long_catlass_qli_decode(*host_lengths)
@@ -636,7 +650,7 @@ def try_catlass_qli(
             logger.info_once("CATLASS QLI captured PA128 with live KV lengths (batch=%d, rows=%d)", batch, rows)
         return indices
 
-    if host_lengths is not None and not fp32_qk and topk == TOPK and _is_eager_npu(query):
+    if host_lengths is not None and topk == TOPK and _is_eager_npu(query):
         from vllm_ascend.ops.cutlass.quant_lightning_indexer_v2.kernels.pa128 import host_variant
 
         query_lengths, key_lengths = host_lengths
@@ -645,7 +659,7 @@ def try_catlass_qli(
             batch == len(query_lengths)
             and rows == sum(query_lengths)
             and table.shape[1] >= pages
-            and host_variant(query_lengths, key_lengths) is not None
+            and (fp32_qk or host_variant(query_lengths, key_lengths) is not None)
         ):
             from vllm_ascend.ops.cutlass.quant_lightning_indexer_v2.quant_lightning_indexer_v2_single import (
                 quant_lightning_indexer_v2_single,
@@ -665,6 +679,7 @@ def try_catlass_qli(
                 topk=topk,
                 quant_mode=3,
                 mask_mode=3,
+                fp32_qk=fp32_qk,
             )
             return indices.contiguous()
 
@@ -708,6 +723,18 @@ def try_catlass_qli(
             prepared_plans=prepared_plans,
         )
         return indices.contiguous()
+
+    if fp32_qk and topk == TOPK and prefill_layout is not None and _can_run_dynamic_qli_prefill(query):
+        from vllm_ascend.ops.cutlass.quant_lightning_indexer_v2.quant_lightning_indexer_v2_single import (
+            prepare_qli_v2_pcp_prefill,
+        )
+
+        prepared = prepare_qli_v2_pcp_prefill(
+            query, key, weights, query_scale, key_scale, table.contiguous(), query_start_loc, lengths, prefill_layout
+        )
+        if prepared is not None:
+            indices, _ = prepared()
+            return indices.contiguous()
 
     if prefill_layout is not None:
         offsets, key_length_bound = prefill_layout

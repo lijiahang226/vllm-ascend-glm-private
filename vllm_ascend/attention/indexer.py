@@ -32,7 +32,6 @@ from vllm.v1.attention.ops.pcp import _gather_prefill_cache_inputs  # type: igno
 from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.utils import CpuGpuBuffer
 from vllm.v1.worker.utils import select_common_block_size
-
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.context_parallel.common_cp import (
     build_pcp_ordered_slot_mapping,
@@ -1967,6 +1966,21 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
             ):
                 metadata.use_catlass_qli = True
                 metadata.catlass_qli_pcp_prefill = True
+                if self.vllm_config.model_config.enforce_eager and metadata.catlass_qli_fp32_qk:
+                    from vllm_ascend.ops.cutlass.quant_lightning_indexer_v2.kernels.pa128 import (
+                        supports_fp32_prefill_layout,
+                    )
+
+                    # The global end bounds both mirrored span ends. An
+                    # optimistic host length is never used in the causal mask.
+                    global_batch = pcp_context.global_batch
+                    if common_attn_metadata.seq_lens_cpu_is_exact:
+                        bound = int(common_attn_metadata.seq_lens_cpu[: common_attn_metadata.num_reqs].max())
+                    else:
+                        bound = int(global_batch.seq_lens_cpu_upper_bound[: global_batch.num_reqs].max())
+                    host_offsets = tuple(offsets.tolist())
+                    if supports_fp32_prefill_layout(host_offsets, bound):
+                        metadata.catlass_qli_prefill_layout = (host_offsets, bound)
         if metadata.catlass_qli_pcp_prefill and self.vllm_config.model_config.enforce_eager:
             # The layers in this cache group share the metadata for this forward.
             metadata.catlass_qli_prefill_plans = {}

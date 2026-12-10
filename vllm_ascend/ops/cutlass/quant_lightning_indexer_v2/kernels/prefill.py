@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import catlass.tla as tla
 
+from .pa128 import FP32_PREFILL_TILE_ROWS
 from .pa128.score_common import (
     MX_SCALE_GROUP_NUM,
     WEIGHT_ROW_OFFSETS,
+    _fix_to_aivs_fp32_pf,
 )
 from .pa128.score_common import (
     _fix_to_aivs_pf as _fix_to_aivs,
@@ -20,10 +22,11 @@ CHUNK = 128  # 一次向量处理的元素数
 N_BINS = 256  # 8-bit 直方图 bin 数
 SIMT_THREADS = 256
 MAX_SHARE = 8
+PREFILL_TILE_ROWS = 8
 
 
 # =========================================================================
-# S1: QK + per-head ReLU 加权 BF16 归约
+# S1: QK + per-head ReLU and weighted reduction
 # =========================================================================
 @tla.jit
 def _store_score_row(scores, row, acc, zero, mask):
@@ -87,6 +90,48 @@ def _reduce_score_page(raw, weights, score_full, raw_pitch, query_heads, tile_ro
             _store_score_row(score_full, 2, acc2, zero, mask)
         if tla.const_expr(tile_rows >= 8):
             _store_score_row(score_full, 3, acc3, zero, mask)
+
+
+@tla.jit
+def _reduce_score_page_fp32(raw, weights, score_full, raw_pitch, query_heads, tile_rows):
+    lanes = tla.make_layout(tla.make_shape(128), tla.make_stride(1))
+    scalar = tla.make_layout(tla.make_shape(1), tla.make_stride(1))
+    with tla.vec.func(mode="simd"):
+        split = tla.params.NormalLoadParams(load_dist=tla.params.LoadDist.DIST_DINTLV_B32)
+        broadcast = tla.params.NormalLoadParams(load_dist=tla.params.LoadDist.DIST_BRC_B32)
+        cast_even = tla.params.CastParams(
+            reg_slot=tla.params.RegSlot.ZERO,
+            sat_mode=tla.params.SatMode.SAT,
+            round_mode=tla.params.RoundMode.CAST_RINT,
+        )
+        cast_odd = tla.params.CastParams(
+            reg_slot=tla.params.RegSlot.ONE,
+            sat_mode=tla.params.SatMode.SAT,
+            round_mode=tla.params.RoundMode.CAST_RINT,
+        )
+        lane = tla.arange(0, dtype=tla.Int16)
+        even_lanes = tla.cmp(tla.bitwise_and(lane, tla.full(1, tla.Int16)), 0, "eq")
+        mask_f32, _ = tla.update_mask(64, tla.Float32)
+        mask_bf16, _ = tla.update_mask(128, tla.BFloat16)
+        zero_bf16 = tla.full(0.0, tla.BFloat16)
+        for row in tla.range_constexpr(0, tile_rows // 2, 1):
+            row_qk = raw + row * query_heads * raw_pitch
+            row_weights = weights + row * query_heads
+            first_weight = tla.make_tensor(row_weights, scalar).load(params=broadcast)
+            even, odd = tla.make_tensor(row_qk, lanes).load(params=split)
+            acc_even = tla.mul(even, first_weight)
+            acc_odd = tla.mul(odd, first_weight)
+            for head in tla.range(1, query_heads, 1):
+                weight = tla.make_tensor(row_weights + head, scalar).load(params=broadcast)
+                even, odd = tla.make_tensor(row_qk + head * raw_pitch, lanes).load(params=split)
+                acc_even = tla.arch.mul_inplace_add(acc_even, even, weight)
+                acc_odd = tla.arch.mul_inplace_add(acc_odd, odd, weight)
+            score = tla.where(
+                even_lanes,
+                acc_even.to(tla.BFloat16, cast_even, mask_f32),
+                acc_odd.to(tla.BFloat16, cast_odd, mask_f32),
+            )
+            _store_score_row(score_full, row, score, zero_bf16, mask_bf16)
 
 
 BLOCK_CHUNKS = 32
@@ -787,6 +832,7 @@ def _prefill_body(
     dynamic_lengths: tla.Constexpr[bool],
     q_prefix=None,
     cache_16k: tla.Constexpr[bool] = False,
+    fp32_qk: tla.Constexpr[bool] = False,
 ) -> None:
     dtype_a = q.ptr.dtype
     dtype_b = k.ptr.dtype
@@ -816,9 +862,9 @@ def _prefill_body(
         tla.allocate(tile_m * page_size, tla.Float32, tla.AddressSpace.l0c, 1024),
         tla.allocate(tile_m * page_size, tla.Float32, tla.AddressSpace.l0c, 1024),
     )
-    # FIXP and Vector access different 256-byte halves of each 512-byte
-    # UB row while producing and consuming adjacent 128-key pages.
-    raw_ub = tla.allocate(tile_m // 2 * raw_pitch + page_size, tla.BFloat16, tla.AddressSpace.ub, 512)
+    # FIXP and Vector use separate halves of each UB row for adjacent pages.
+    qk_dtype = tla.Float32 if fp32_qk else tla.BFloat16
+    raw_ub = tla.allocate(tile_m // 2 * raw_pitch + page_size, qk_dtype, tla.AddressSpace.ub, 512)
     raw_slots = (raw_ub, raw_ub + page_size)
     score_slots = (
         tla.allocate(
@@ -838,7 +884,8 @@ def _prefill_body(
 
     # Separate the rows' broadcast addresses across UB banks.
     weight_ub_size = WEIGHT_ROW_OFFSETS[-1] + 128
-    w_bf16_ub = tla.allocate(weight_ub_size, tla.BFloat16, tla.AddressSpace.ub, 256)
+    if tla.const_expr(not fp32_qk):
+        w_bf16_ub = tla.allocate(weight_ub_size, tla.BFloat16, tla.AddressSpace.ub, 256)
 
     # --- Intra-core buffer ownership ---------------------------------------
     mutex_l1q = tla.mutex(resource="qli_l1q", id=0)
@@ -882,11 +929,16 @@ def _prefill_body(
     else:
         tiles_q = batch_count * tiles_per_batch
     blocks = tla.arch.block_num()
-    page_groups = blocks // tiles_q
-    if page_groups < 1:
+    if tla.const_expr(dynamic_lengths):
+        # Each worker's score ring is private. An exact row TopK requires all
+        # visible pages for the tile to be produced by the same worker.
         page_groups = 1
-    if page_groups > pages:
-        page_groups = pages
+    else:
+        page_groups = blocks // tiles_q
+        if page_groups < 1:
+            page_groups = 1
+        if page_groups > pages:
+            page_groups = pages
     task_count = tiles_q * page_groups
 
     with tla.cube():
@@ -982,12 +1034,18 @@ def _prefill_body(
                     # Each AIV starts as soon as its own copy completes.
                     mutex_l0c.lock(pipe=tla.pipes.FIX)
                     tla.cross_core_wait_flag(free_flags[slot], tla.pipes.FIX, aiv_id=0)
-                    _fix_to_aivs(raw_slots[slot], l0_cs[slot], page_size, raw_pitch, 0, first_m, first_m + second_m, 0)
+                    if tla.const_expr(fp32_qk):
+                        _fix_to_aivs_fp32_pf(raw_slots[slot], l0_cs[slot], page_size, raw_pitch, 0, first_m, tile_m, 0)
+                    else:
+                        _fix_to_aivs(raw_slots[slot], l0_cs[slot], page_size, raw_pitch, 0, first_m, tile_m, 0)
                     tla.cross_core_set_flag(ready_flags[slot], tla.pipes.FIX, aiv_id=0)
                     tla.cross_core_wait_flag(free_flags[slot], tla.pipes.FIX, aiv_id=1)
-                    _fix_to_aivs(
-                        raw_slots[slot], l0_cs[slot], page_size, raw_pitch, first_m, second_m, first_m + second_m, 1
-                    )
+                    if tla.const_expr(fp32_qk):
+                        _fix_to_aivs_fp32_pf(
+                            raw_slots[slot], l0_cs[slot], page_size, raw_pitch, first_m, second_m, tile_m, 1
+                        )
+                    else:
+                        _fix_to_aivs(raw_slots[slot], l0_cs[slot], page_size, raw_pitch, first_m, second_m, tile_m, 1)
                     mutex_l0c.unlock(pipe=tla.pipes.FIX)
                     tla.cross_core_set_flag(ready_flags[slot], tla.pipes.FIX, aiv_id=1)
         tla.pipe_barrier(tla.pipes.ALL)
@@ -1041,25 +1099,26 @@ def _prefill_body(
             mutex_w.lock(pipe=tla.pipes.MTE2)
             tla.copy(w_ub_t, gm_w)
             mutex_w.unlock(pipe=tla.pipes.MTE2)
-            w_flat = tla.make_tensor(
-                w_ub,
-                tla.make_layout(tla.make_shape(tile_rows * query_heads), tla.make_stride(1)),
-            )
             mutex_w.lock(pipe=tla.pipes.VECTOR)
-            with tla.vec.func(mode="simd"):
-                cast_rint = tla.params.CastParams(
-                    reg_slot=tla.params.RegSlot.ZERO,
-                    sat_mode=tla.params.SatMode.SAT,
-                    round_mode=tla.params.RoundMode.CAST_RINT,
+            if tla.const_expr(not fp32_qk):
+                w_flat = tla.make_tensor(
+                    w_ub,
+                    tla.make_layout(tla.make_shape(tile_rows * query_heads), tla.make_stride(1)),
                 )
-                pack = tla.params.NormalStoreParams(store_dist=tla.params.StoreDist.DIST_PACK_B32)
-                mask_f, _ = tla.update_mask(64, tla.Float32)
-                mask_b, _ = tla.update_mask(128, tla.BFloat16)
-                weights_64 = tla.make_layout(tla.make_shape(64), tla.make_stride(1))
-                for row in tla.range_constexpr(0, tile_rows // 2, 1):
-                    source = tla.make_tensor(w_flat.ptr + row * query_heads, weights_64)
-                    dest = tla.make_tensor(w_bf16_ub + WEIGHT_ROW_OFFSETS[row], weights_64)
-                    dest.store(source.load().to(tla.BFloat16, cast_rint, mask_f), pack, mask=mask_b)
+                with tla.vec.func(mode="simd"):
+                    cast_rint = tla.params.CastParams(
+                        reg_slot=tla.params.RegSlot.ZERO,
+                        sat_mode=tla.params.SatMode.SAT,
+                        round_mode=tla.params.RoundMode.CAST_RINT,
+                    )
+                    pack = tla.params.NormalStoreParams(store_dist=tla.params.StoreDist.DIST_PACK_B32)
+                    mask_f, _ = tla.update_mask(64, tla.Float32)
+                    mask_b, _ = tla.update_mask(128, tla.BFloat16)
+                    weights_64 = tla.make_layout(tla.make_shape(64), tla.make_stride(1))
+                    for row in tla.range_constexpr(0, tile_rows // 2, 1):
+                        source = tla.make_tensor(w_flat.ptr + row * query_heads, weights_64)
+                        dest = tla.make_tensor(w_bf16_ub + WEIGHT_ROW_OFFSETS[row], weights_64)
+                        dest.store(source.load().to(tla.BFloat16, cast_rint, mask_f), pack, mask=mask_b)
             page_n = page_end - page_begin
             pair_n = (page_n + 1) // 2
             for pair_i in tla.range(0, pair_n, 1):
@@ -1078,14 +1137,10 @@ def _prefill_body(
                             tla.make_stride(page_size, 1),
                         ),
                     )
-                    _reduce_score_page(
-                        raw_slots[slot],
-                        w_bf16_ub,
-                        score_full,
-                        raw_pitch,
-                        query_heads,
-                        tile_rows,
-                    )
+                    if tla.const_expr(fp32_qk):
+                        _reduce_score_page_fp32(raw_slots[slot], w_ub, score_full, raw_pitch, query_heads, tile_rows)
+                    else:
+                        _reduce_score_page(raw_slots[slot], w_bf16_ub, score_full, raw_pitch, query_heads, tile_rows)
                     mutex_score.unlock(pipe=tla.pipes.VECTOR)
                     tla.cross_core_set_flag(free_flags[slot], tla.pipes.VECTOR, aiv_id=0)
                     tla.cross_core_set_flag(free_flags[slot], tla.pipes.VECTOR, aiv_id=1)
@@ -1158,8 +1213,12 @@ def qli_v2_prefill_main(
     out_val: tla.Tensor,
     q_prefix: tla.Tensor,
     cache_16k: tla.Constexpr[bool] = False,
+    fp32_qk: tla.Constexpr[bool] = False,
 ):
     batches = block_table.origin_shape[0]
+    # With half as many query rows the FP32 ping-pong QK buffer has the
+    # same UB footprint as the BF16 specialization.
+    tile_rows = FP32_PREFILL_TILE_ROWS if fp32_qk else PREFILL_TILE_ROWS
     _prefill_body(
         q,
         k,
@@ -1173,13 +1232,14 @@ def qli_v2_prefill_main(
         out_idx,
         out_val,
         128,
-        8,
+        tile_rows,
         32,
         128,
-        8,
+        tile_rows,
         batches,
         scores.origin_shape[1],
         True,
         q_prefix,
         cache_16k,
+        fp32_qk,
     )
