@@ -156,4 +156,7 @@ jobs:
 
       - name: Run CPU unit tests
         working-directory: vllm-ascend
-        run: .github/workflows/scripts/run_selected_tests.sh cpu 0 without-device tests/ut
+        run: |
+          # Keep test file logs off the persistent runner home filesystem.
+          test_home="$(mktemp -d "$RUNNER_TEMP/ascend-cpu-home.XXXXXX")"
+          HOME="$test_home" .github/workflows/scripts/run_selected_tests.sh cpu 0 without-device tests/ut
