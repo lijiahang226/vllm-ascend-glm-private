@@ -45,7 +45,7 @@ The following table lists additional configuration options available in vLLM Asc
 | `ascend_fusion_config.fusion_ops_catlass_qli` | bool | `False` | Use the CATLASS QLI V2 kernel for GLM-5.4 decode on Ascend 950 with TP1 and DCP1, including PCP. Requires `ascend-catlass-dsl==2.2.1`, `--attention-config.indexer-kv-dtype mxfp8` and 128-token indexer pages. Supports unpadded eager decode and full decode graph capture. The selection phases run in order on the current NPU stream with device-resident lengths and page tables. Prefill and mixed batches use the CANN MXFP8 QLI V2 path. |
 | `ascend_fusion_config.fusion_ops_tilelang_qsfa` | bool | `False` | Enable TileLang QSFA for GLM-5.4 Pass1 eager decode on Ascend 950 with TP1, PCP1 and DCP1. Requires BF16 queries, FP8 KV cache (`--kv-cache-dtype fp8`), 128-token pages, and 1–50 requests each with six query tokens and up to 131,072 KV tokens. Other batches use the existing SFA backend. |
 | `ascend_fusion_config.fusion_ops_tilelang_qli` | bool | `False` | Enable TileLang QLI for GLM-5.4 eager decode on Ascend 950 with TP1, PCP1 and DCP1. Requires an FP8 indexer cache (`--attention-config.indexer-kv-dtype fp8`), 128-token pages, and 1–64 requests each with five query tokens and the same exact KV length of 16,384 or 921,600. Other batches use the existing indexer backend. |
-| `ascend_warmup_config`              | dict | `{}`    | Configuration options for early and cache-dependent startup warmup                                     |
+| `ascend_warmup_config`              | dict | `{}`    | Configuration options for startup warmup that overlaps weight loading                                     |
 | `sparse_kv_offload_config` | dict | `{}` (offload disabled) | Sparse Decode KV offload. Enable only on D; 950 DT&950PR products are not supported. See [Mooncake V2 with SFA KV Offload](../feature_guide/mooncake_sfa_v2.md#sparse-kv-offload-settings) for the Mooncake configuration and parameter defaults. |
 | `eplb_config`                       | dict | `{}`    | Ascend extensions for upstream EPLB. See [Expert Parallelism Load Balancer](../feature_guide/expert_parallelism_load_balancer.md). |
 | `scheduler_config`                  | dict | `{}`    | Configuration options for Ascend scheduler extensions, including balance scheduling, recompute scheduling, DyntraLB, ShortRequestFirst, and dynamic chunked pipeline parallel. |
@@ -188,24 +188,33 @@ Design / ops (analysis branch): `docs/source/developer_guide/Design_Documents/ru
 **ascend_warmup_config**
 
 Early NZ warmup runs during weight loading and joins before memory profiling.
-CATLASS prefill preparation runs after cache allocation, before worker readiness,
-independently of `compile_sizes`, graph capture, and `kernel_config.enable_jit_warmup`.
 
 | Name | Type | Default | Description |
 | ---- | ---- | ------- | ----------- |
 | `enable_early_kernel_warmup` | bool | `False` | Deprecated no-op; Triton preparation uses the JIT warmup registry. |
 | `enable_early_nz_warmup` | bool | `False` | Pay the one-time lazy initialization of the first NZ format cast while weights load. Independent of the quantization scheme. |
-| `catlass_prefill_warmup_shapes` | list[list[int]] | `[]` | Opt-in preparation of the eager GLM PCP producer QLI/QSFA/CSA path (TP=DCP=1), followed by the existing idle dummy run on every rank. Each inner list contains rank-local query lengths; PCP mirrored spans are separate entries. Uses bound cache shapes and page-table capacities. |
 
-For example, `"ascend_warmup_config":{"catlass_prefill_warmup_shapes":[[1024,1024]]}`
-prepares a batch with two 1024-row local spans. Configure the shapes actually
-used by the deployment. This prepares only enabled CATLASS fusion paths; it
-does not establish that arbitrary later request shapes avoid specialization.
-QLI's executable key still depends on query count, cache shape and table
-capacity. Prefill preparation compiles executables without publishing a
-sequence metadata plan. The subsequent runner dummy run also prepares the
-small decode-shaped path used by idle DP peers, with KV transfer disabled
-and the runner's existing dummy metadata and MTP handling.
+**Automatic CATLASS prefill preparation**
+
+Eager GLM-5.4 PCP producers with TP=DCP=1 automatically prepare enabled
+CATLASS QLI/QSFA/CSA paths after cache allocation, before worker readiness.
+The existing `kernel_config.enable_jit_warmup` switch controls this preparation
+and defaults to `True`. No request-shape list is required. Remove the old
+`ascend_warmup_config.catlass_prefill_warmup_shapes` key from launch configurations.
+
+QLI prepares the dynamic FP32 PCP prefill kernels for the reachable <=16K and
+>16K KV variants using the bound cache and page-table capacity. QSFA prepares
+representatives at its dispatch boundaries; CSA uses dynamic extents within
+its causal, no-LSE specialization. Preparation does not launch these kernels
+or publish synthetic sequence metadata. It then runs the existing idle dummy
+path on every rank, including the runner's MTP handling, with KV transfer
+disabled, and synchronizes before readiness.
+
+This does not guarantee zero compilation for every subsequent request.
+Unaligned or otherwise unsupported QLI layouts use the general fallback,
+which still specializes on tensor shape. Model operators such as MLA Prolog
+can also require variants beyond the small idle dummy path. Other models,
+consumer roles, non-PCP and non-eager deployments retain their existing startup.
 
 **eplb_config**
 

@@ -1,27 +1,129 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Prepare live-prefill CATLASS executables before a worker becomes ready.
+"""Prepare enabled eager PCP CATLASS paths before worker readiness."""
 
-This opt-in path uses the bound cache shapes and the runtime launch planners
-for compile-only prefill preparation, then executes the runner's existing
-idle dummy path on every rank before the service becomes ready.
-"""
-
-from itertools import accumulate
 from time import perf_counter
 
 from vllm.logger import logger
 
+_FUSION_PATHS = ("fusion_ops_catlass_qli", "fusion_ops_catlass_qsfa", "fusion_ops_catlass_qsmla_csa")
+
+
+def _qsfa_prefill_rows(cores: int, max_rows: int) -> tuple[int, ...]:
+    # qsfa_group_wide chooses constexprs at one/two/three waves, at the
+    # 2/3 and 3/4 two-wave occupancy boundaries, and at a 1024-row span.
+    # qsfa_page_group also selects its grouped resolver at 256 aligned rows.
+    # Extents are dynamic within each resulting executable specialization.
+    grouped_resolver_rows = 256
+    streaming_span_rows = 1024
+    boundaries = (
+        cores,
+        2 * (2 * cores // 3),
+        2 * (3 * cores // 4),
+        2 * cores,
+        grouped_resolver_rows,
+        streaming_span_rows,
+    )
+    rows = {1}
+    for boundary in boundaries:
+        rows.update((boundary - 1, boundary, boundary + 1))
+    return tuple(sorted(row for row in rows if 0 < row <= max_rows))
+
+
+def _warmup_qli(cache, width: int, max_model_len: int) -> bool:
+    import torch
+
+    from vllm_ascend.ops.cutlass.quant_lightning_indexer_v2.kernels.pa128 import (
+        CONTEXT_BUCKETS,
+        FP32_PREFILL_TILE_ROWS,
+    )
+    from vllm_ascend.ops.cutlass.quant_lightning_indexer_v2.quant_lightning_indexer_v2_single import (
+        prepare_qli_v2_pcp_prefill,
+    )
+
+    key, key_scale = cache
+    page_size = key.shape[1]
+    capacity = min(width * page_size, max_model_len, CONTEXT_BUCKETS[-1])
+    rows = FP32_PREFILL_TILE_ROWS
+    if capacity < rows:
+        return False
+    device = key.device
+    query = torch.empty((rows, 32, 128), dtype=torch.float8_e4m3fn, device=device)
+    weights = torch.empty((rows, 32), dtype=torch.float32, device=device)
+    query_scale = torch.empty((rows, 32, 2, 2), dtype=torch.float8_e8m0fnu, device=device)
+    table = torch.empty((1, width), dtype=torch.int32, device=device)
+    starts = torch.empty((2,), dtype=torch.int32, device=device)
+    lengths = torch.empty((1,), dtype=torch.int32, device=device)
+    # These are the runtime's <=16K and >16K binaries. No request metadata is
+    # read or launched, and no general-path sequence plan is published.
+    for bound in sorted({min(capacity, CONTEXT_BUCKETS[0]), capacity}):
+        prepared = prepare_qli_v2_pcp_prefill(
+            query, key, weights, query_scale, key_scale, table, starts, lengths, ((0, rows), bound)
+        )
+        if prepared is None:
+            # Runtime keeps unsupported cache layouts on its existing fallback.
+            return False
+    return True
+
+
+def _warmup_attention(cache, width: int, scale: float, max_rows: int, fusion) -> None:
+    import torch
+
+    device = cache.device
+    table = torch.empty((1, width), dtype=torch.int32, device=device)
+    starts = torch.empty((2,), dtype=torch.int32, device=device)
+    lengths = torch.empty((1,), dtype=torch.int32, device=device)
+    if fusion.fusion_ops_catlass_qsfa:
+        from vllm_ascend.ops.cutlass.qsfa.updated.qsfa_group_wide import _run_quant_mode2
+        from vllm_ascend.ops.cutlass.qsfa.updated.qsfa_phys64 import _cube_cores
+
+        for rows in _qsfa_prefill_rows(_cube_cores(device), max_rows):
+            _run_quant_mode2(
+                torch.empty((rows, 64, 576), dtype=torch.bfloat16, device=device),
+                cache,
+                torch.empty((rows, 2048), dtype=torch.int32, device=device),
+                table,
+                starts,
+                None,
+                lengths,
+                None,
+                None,
+                scale,
+                3,
+                False,
+                False,
+                query_offsets_cpu=(0, rows),
+                compile_only=True,
+            )
+    if fusion.fusion_ops_catlass_qsmla_csa:
+        from vllm_ascend.ops.cutlass.qsmla_csa_updated.glm_attention import attention
+
+        # TP=DCP=1 PCP uses causal, no-LSE CSA. Its resolver and attention
+        # executables have dynamic extents; one row prepares their options.
+        attention(
+            torch.empty((1, 64, 576), dtype=torch.bfloat16, device=device),
+            cache,
+            cache,
+            table,
+            table,
+            torch.empty((1, 2048), dtype=torch.int32, device=device),
+            lengths,
+            lengths,
+            (0, 1),
+            scale=scale,
+            compile_only=True,
+        )
+
 
 def warmup_catlass_prefill(worker) -> None:
     runner = worker.model_runner
-    config = runner.ascend_config
-    shapes = config.ascend_warmup_config.catlass_prefill_warmup_shapes
-    if not shapes:
+    config = getattr(runner, "ascend_config", None)
+    fusion = getattr(config, "ascend_fusion_config", None)
+    if not any(getattr(fusion, name, False) is True for name in _FUSION_PATHS):
+        return
+    kernel_config = getattr(worker.vllm_config, "kernel_config", None)
+    if getattr(kernel_config, "enable_jit_warmup", True) is False:
         return
 
-    # These planners implement the GLM PCP producer path. Other attention
-    # layouts must supply their own warmup registration rather than borrowing
-    # a specialization with different numerical/metadata semantics.
     from vllm_ascend.attention.glm54_sparse_decode import supports_glm54_sparse_decode
 
     parallel = worker.vllm_config.parallel_config
@@ -33,18 +135,12 @@ def warmup_catlass_prefill(worker) -> None:
         and transfer.kv_role == "kv_producer"
         and worker.model_config.enforce_eager
     ):
-        raise ValueError("CATLASS prefill warmup currently supports eager GLM PCP producers with TP=DCP=1")
+        return
 
     import torch
 
     from vllm_ascend.attention.sfa_v1 import AscendSFAImpl
-    from vllm_ascend.ops.cutlass.qsfa.updated.qsfa_group_wide import _run_quant_mode2
-    from vllm_ascend.ops.cutlass.qsmla_csa_updated.glm_attention import attention
-    from vllm_ascend.ops.cutlass.quant_lightning_indexer_v2.quant_lightning_indexer_v2_single import (
-        prepare_quant_lightning_indexer_v2_single,
-    )
 
-    fusion = config.ascend_fusion_config
     layers = worker.vllm_config.compilation_config.static_forward_context
     seen = set()
     warmed = 0
@@ -56,104 +152,49 @@ def warmup_catlass_prefill(worker) -> None:
             if group.kernel_block_table is not None:
                 width = group.kernel_block_table.shape[-1]
             for name in group.layer_names:
-                layer = layers[name]
-                impl = getattr(layer, "impl", None)
+                impl = getattr(layers[name], "impl", None)
                 if not isinstance(impl, AscendSFAImpl) or not impl.uses_packed_sfa_main_cache:
                     continue
-                cache = layer.kv_cache[0]
+                cache = layers[name].kv_cache[0]
                 if tuple(cache.shape[1:]) != (128, 1, 656) or cache.dtype != torch.float8_e4m3fn:
-                    raise ValueError(f"Unsupported CATLASS warmup cache at {name}: {cache.shape}, {cache.dtype}")
+                    continue
                 indexer_cache = impl.indexer.k_cache.kv_cache if impl.runtime_has_indexer else None
+                if (
+                    not (fusion.fusion_ops_catlass_qsfa or fusion.fusion_ops_catlass_qsmla_csa)
+                    and indexer_cache is None
+                ):
+                    continue
                 signature = (
+                    cache.device,
                     tuple(cache.shape),
                     width,
                     None if indexer_cache is None else tuple(indexer_cache[0].shape),
                 )
                 if signature in seen:
                     continue
+                prepared = False
+                if fusion.fusion_ops_catlass_qli and indexer_cache is not None:
+                    prepared = _warmup_qli(indexer_cache, width, worker.model_config.max_model_len)
+                if fusion.fusion_ops_catlass_qsfa or fusion.fusion_ops_catlass_qsmla_csa:
+                    _warmup_attention(cache, width, impl.scale, runner.max_num_tokens, fusion)
+                    prepared = True
+                if not prepared:
+                    continue
                 seen.add(signature)
-                for lengths in shapes:
-                    rows = sum(lengths)
-                    if rows > runner.max_num_tokens:
-                        raise ValueError("CATLASS warmup shape exceeds the runner token buffer")
-                    offsets = (0, *accumulate(lengths))
-                    device = cache.device
-                    query = torch.empty((rows, 64, 576), dtype=torch.bfloat16, device=device)
-                    indices = torch.empty((rows, 2048), dtype=torch.int32, device=device)
-                    table = torch.empty((len(lengths), width), dtype=torch.int32, device=device)
-                    starts = torch.empty((len(lengths) + 1,), dtype=torch.int32, device=device)
-                    kv_lengths = torch.empty((len(lengths),), dtype=torch.int32, device=device)
-                    if fusion.fusion_ops_catlass_qli and indexer_cache is not None:
-                        key, key_scale = indexer_cache
-                        prepare_quant_lightning_indexer_v2_single(
-                            torch.empty((rows, 32, 128), dtype=torch.float8_e4m3fn, device=device),
-                            key,
-                            torch.empty((rows, 32), dtype=torch.float32, device=device),
-                            torch.empty((rows, 32, 2, 2), dtype=torch.float8_e8m0fnu, device=device),
-                            key_scale,
-                            cu_seqlens_q=starts,
-                            seqused_k=kv_lengths,
-                            block_table=table,
-                            topk=2048,
-                            quant_mode=3,
-                            mask_mode=3,
-                            fp32_qk=True,
-                        )
-                    if fusion.fusion_ops_catlass_qsfa:
-                        _run_quant_mode2(
-                            query,
-                            cache,
-                            indices,
-                            table,
-                            starts,
-                            None,
-                            kv_lengths,
-                            None,
-                            None,
-                            impl.scale,
-                            3,
-                            False,
-                            False,
-                            query_offsets_cpu=offsets,
-                            compile_only=True,
-                        )
-                    if fusion.fusion_ops_catlass_qsmla_csa:
-                        attention(
-                            query,
-                            cache,
-                            cache,
-                            table,
-                            table,
-                            indices,
-                            kv_lengths,
-                            kv_lengths,
-                            offsets,
-                            scale=impl.scale,
-                            compile_only=True,
-                        )
-                    warmed += 1
-                    logger.info(
-                        "CATLASS prefill prepared: layer=%s query_lengths=%s table_width=%d cache=%s",
-                        name,
-                        lengths,
-                        width,
-                        tuple(cache.shape),
-                    )
+                warmed += 1
+                logger.info(
+                    "CATLASS prefill prepared: layer=%s table_width=%d cache=%s", name, width, tuple(cache.shape)
+                )
     if not warmed:
-        raise ValueError("CATLASS prefill warmup found no compatible bound attention cache")
+        return
 
-    # EP spans the DP workers. A DP rank without a request executes this small
-    # decode-shaped path while its peers prefill. Its CATLASS specializations
-    # (including MLA Prolog) differ from the prefill shapes above; compiling
-    # them on demand makes peers wait inside their first MoE collective.
-    # Reuse the same runner API as execute_dummy_batch: it disables the KV
-    # connector and builds dummy attention metadata, including MTP execution.
+    # EP spans DP workers. Reuse execute_dummy_batch's runner API on every
+    # rank so idle peers prepare their small decode path, including MTP,
+    # before requests arrive. The runner disables KV transfer for dummy runs.
     from vllm.config import set_current_vllm_config
 
     logger.info("CATLASS idle dummy warmup starting: tokens=%d", runner.decode_query_len)
     with set_current_vllm_config(worker.vllm_config):
         runner._dummy_run(runner.decode_query_len, uniform_decode=True, skip_gdn_state_update=True)
     torch.npu.synchronize()
-    logger.info(
-        "CATLASS prefill warmup completed: %d shape/cache combinations in %.3fs", warmed, perf_counter() - start
-    )
+    logger.info("CATLASS prefill warmup completed: %d cache layouts in %.3fs", warmed, perf_counter() - start)

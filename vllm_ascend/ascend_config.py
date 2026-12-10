@@ -268,7 +268,7 @@ class StairConfig:
 
 @config
 class AscendWarmupConfig:
-    """Configuration for early and cache-dependent startup warmup.
+    """Configuration for startup warmup that overlaps weight loading.
 
     The early warmup threads are joined at the end of ``load_model``, before
     memory profiling, so they never touch the KV cache budget.
@@ -280,17 +280,6 @@ class AscendWarmupConfig:
     # additional_config JSON keeps parsing.
     enable_early_kernel_warmup: bool = False
     enable_early_nz_warmup: bool = False
-
-    # Rank-local query lengths for each prefill batch to prepare. An empty
-    # list preserves lazy CATLASS compilation. PCP mirrored spans count as
-    # separate entries, e.g. [[1024, 1024]] for one 16K/PCP8 chunk.
-    catlass_prefill_warmup_shapes: list[list[int]] = dataclasses.field(default_factory=list)
-
-    @model_validator(mode="after")
-    def _validate_catlass_prefill_warmup_shapes(self) -> AscendWarmupConfig:
-        if any(not shape or any(length <= 0 for length in shape) for shape in self.catlass_prefill_warmup_shapes):
-            raise ValueError("catlass_prefill_warmup_shapes must contain nonempty lists of positive query lengths")
-        return self
 
 
 def validate_expert_placement_path(path: Any, field_name: str = "eplb_config.expert_placement_path") -> str:

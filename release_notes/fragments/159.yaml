@@ -1,0 +1,4 @@
+pr: 159
+entries:
+  - category: performance
+    text: Eager GLM-5.4 PCP producers with TP=DCP=1 now prepare enabled CATLASS prefill variants and idle DP paths before readiness without a request-shape list. Remove ascend_warmup_config.catlass_prefill_warmup_shapes from launch configurations; the existing kernel_config.enable_jit_warmup switch controls preparation. General QLI fallback shapes and other model operators may still compile on first use.
