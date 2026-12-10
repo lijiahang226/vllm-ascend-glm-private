@@ -2045,6 +2045,25 @@ class TestTopLevelSwitchTypeValidation(TestBase):
 
     @_clean_up
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    def test_enable_custom_int8_qli_additional_config(self, mock_fix):
+        for additional_config, enabled in (
+            ({}, True),
+            ({"enable_custom_int8_qli": True}, True),
+            ({"enable_custom_int8_qli": False}, False),
+            ({"enable_custom_int8_qli": "false"}, False),
+        ):
+            with self.subTest(additional_config=additional_config):
+                vc = VllmConfig()
+                vc.additional_config = additional_config
+                self.assertIs(init_ascend_config(vc).enable_custom_int8_qli, enabled)
+
+        vc = VllmConfig()
+        vc.additional_config = {"enable_custom_int8_qli": 2}
+        with self.assertRaisesRegex(ValueError, "enable_custom_int8_qli"):
+            init_ascend_config(vc)
+
+    @_clean_up
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
     def test_a_family_additional_config_gets_typed_validation(self, mock_fix):
         vc = VllmConfig()
         vc.additional_config = {

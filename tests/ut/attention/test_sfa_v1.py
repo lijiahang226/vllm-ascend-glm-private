@@ -515,6 +515,11 @@ class TestAscendSFACacheComposition(TestBase):
         self.assertIs(called[7], block_table)
         native.assert_not_called()
 
+        selected = BaseDeviceAdaptor.indexer_select_post_process(*args, use_glm54_qli=False)
+        self.assertIs(selected, native.return_value)
+        self.assertIs(native.call_args.kwargs["key"], key)
+        self.assertEqual(native.call_args.kwargs["sparse_count"], 2048)
+
         selected = BaseDeviceAdaptor.indexer_select_post_process(*args, topk=1024, use_glm54_qli=True)
         self.assertIs(selected, native.return_value)
         self.assertEqual(native.call_args.kwargs["sparse_count"], 1024)
@@ -770,6 +775,7 @@ class TestAscendSFAKPathFusion(TestBase):
         indexer.n_head = n_head
         indexer.wq_b = MagicMock(return_value=(torch.randn(num_tokens, n_head * head_dim), None))
         indexer.use_torch_npu_lightning_indexer = False
+        indexer.use_glm54_qli = False
         indexer.k_cache = SimpleNamespace(kv_cache=torch.zeros(2, 16, 1, 128))
         indexer.use_pcp = False
         indexer._use_fused_cache_store = False

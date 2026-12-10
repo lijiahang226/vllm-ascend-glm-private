@@ -518,11 +518,12 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         vllm_indexer.topk_indices_buffer = None  # delete topk_indices_buffer
 
         vllm_config = get_current_vllm_config()
+        ascend_config = get_ascend_config()
         model_config = vllm_config.model_config
         text_config = getattr(model_config, "hf_text_config", None)
         quantization_prefix = indexer_checkpoint_prefix(self.k_cache.prefix, text_config)
 
-        self.enable_sparse_li_c8 = get_ascend_config().is_sparse_li_c8_layer(quantization_prefix)
+        self.enable_sparse_li_c8 = ascend_config.is_sparse_li_c8_layer(quantization_prefix)
         if self.enable_sparse_li_c8:
             self.c8_k_cache_dtype = kv_cache_dtype_str_to_dtype(
                 vllm_config.attention_config.indexer_kv_dtype,
@@ -534,7 +535,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
                 self.c8_k_scale_cache_dtype = torch.float16
 
         self.enable_sparse_li_mxfp8 = vllm_config.attention_config.indexer_kv_dtype == "mxfp8"
-        self.enable_sparse_li_c4 = get_ascend_config().is_sparse_li_c4_layer(quantization_prefix)
+        self.enable_sparse_li_c4 = ascend_config.is_sparse_li_c4_layer(quantization_prefix)
         if self.enable_sparse_li_c4:
             self.c4_k_cache_dtype, self.c4_k_scale_cache_dtype = torch.uint8, torch.float8_e8m0fnu
             self.c4_k_op_dtype = torch_npu.float4_e2m1fn_x2
@@ -561,6 +562,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
             glm_loop
             and self.enable_sparse_li_c8
             and self.c8_k_cache_dtype == torch.int8
+            and ascend_config.enable_custom_int8_qli
             and get_current_hardware_profile().supports(HardwareCapability.NATIVE_INT8_SPARSE)
             and enable_custom_op()
             and hasattr(torch.ops._C_ascend, "glm54_quant_lightning_indexer")
