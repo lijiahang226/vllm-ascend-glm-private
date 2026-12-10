@@ -9,15 +9,15 @@ from vllm.config import CacheConfig, ModelConfig, ParallelConfig, ProfilerConfig
 from vllm.config.attention import AttentionConfig
 from vllm.sequence import IntermediateTensors
 from vllm.v1.kv_cache_interface import MambaSpec, MLAAttentionSpec
+
+from tests.ut.base import TestBase
+from tests.ut.kvpp_utils import make_layer_cache_configs
 from vllm_ascend.ascend_config import AscendWarmupConfig
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec, UniformTypeKVCacheSpecs
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_hardware_profile
 from vllm_ascend.distributed.eplb.eplb_state import AscendEplbState
 from vllm_ascend.utils import vllm_version_is
-
-from tests.ut.base import TestBase
-from tests.ut.kvpp_utils import make_layer_cache_configs
 
 init_cached_hf_modules_path = "vllm.utils.import_utils.init_cached_hf_modules"
 kw_module = importlib.import_module("vllm_ascend.model_executor.warmup.kernel_warmup")
@@ -132,6 +132,7 @@ class TestNPUWorker(TestBase):
 
     def test_engram_group_initialization_preserves_target_config(self):
         from vllm.config import get_current_vllm_config, set_current_vllm_config
+
         from vllm_ascend.worker.worker import NPUWorker
 
         for pcp_size, has_engram, fails in ((1, True, False), (2, False, False), (2, True, False), (2, True, True)):
@@ -1190,6 +1191,7 @@ class TestNPUWorker(TestBase):
 
     def test_explicit_kv_cache_memory_applies_sparse_offload_constraints(self):
         from vllm.config import get_current_vllm_config
+
         from vllm_ascend.worker.worker import NPUWorker
 
         worker = NPUWorker.__new__(NPUWorker)
@@ -1532,6 +1534,7 @@ class TestNPUWorker(TestBase):
     def test_execute_model_first_rank(self):
         """Test execute_model method - first rank case"""
         from vllm.v1.outputs import ModelRunnerOutput
+
         from vllm_ascend.worker.worker import NPUWorker
 
         # Create worker mock
@@ -1574,6 +1577,7 @@ class TestNPUWorker(TestBase):
     def test_execute_model_calls_profiler_step_when_enabled(self):
         """Test execute_model steps the profiler before model execution."""
         from vllm.v1.outputs import ModelRunnerOutput
+
         from vllm_ascend.worker.worker import NPUWorker
 
         call_order = []
@@ -1685,6 +1689,7 @@ class TestNPUWorker(TestBase):
     def test_execute_model_external_launcher(self):
         """Test execute_model method - external_launcher mode"""
         from vllm.v1.outputs import ModelRunnerOutput
+
         from vllm_ascend.worker.worker import NPUWorker
 
         # Create worker mock
@@ -2455,9 +2460,8 @@ class TestNPUWorkerWeightUpdate(TestBase):
 
 class TestKVPPWorkerBudget(TestBase):
     def test_complete_spec_and_logical_planner_budget(self):
-        from vllm_ascend.worker import worker as worker_module
-
         from tests.ut.kvpp_utils import layer_name, make_kvpp_config, make_kvpp_specs
+        from vllm_ascend.worker import worker as worker_module
 
         specs = make_kvpp_specs()
         worker = worker_module.NPUWorker.__new__(worker_module.NPUWorker)
@@ -2488,9 +2492,8 @@ class TestKVPPWorkerBudget(TestBase):
         self.assertEqual(worker.available_kv_cache_memory_bytes, 1176)
 
     def test_allocation_plan_uses_pcp_tp_kvpp_rank(self):
-        from vllm_ascend.worker import worker as worker_module
-
         from tests.ut.kvpp_utils import layer_name, make_kvpp_config, make_kvpp_specs
+        from vllm_ascend.worker import worker as worker_module
 
         specs = make_kvpp_specs()
         worker = worker_module.NPUWorker.__new__(worker_module.NPUWorker)
