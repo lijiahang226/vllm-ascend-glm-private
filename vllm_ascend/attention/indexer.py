@@ -91,6 +91,7 @@ from vllm_ascend.ops.triton.sfa_indexer_store import store_indexer_key_scale
 from vllm_ascend.quantization.methods.kv_cache.turboquant import TURBOQUANT_CACHE_DTYPE
 from vllm_ascend.utils import (
     _round_up,
+    enable_custom_op,
     enable_sfa_dcp_replicated_indexer,
     enable_sfa_dcp_sharded_indexer,
     is_pd_decode_recompute_scheduler_enabled,
@@ -556,6 +557,14 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         self._sort_native_topk = glm_loop and self.enable_sparse_li_mxfp8 and envs_vllm.VLLM_BATCH_INVARIANT
         self.is_rope_neox_style = not glm_loop and model_type != "glm_moe_dsa"
         self.use_torch_npu_lightning_indexer = glm_loop or model_type in ("glm_moe_dsa", "kimi_k31")
+        self.use_glm54_qli = (
+            glm_loop
+            and self.enable_sparse_li_c8
+            and self.c8_k_cache_dtype == torch.int8
+            and get_current_hardware_profile().supports(HardwareCapability.NATIVE_INT8_SPARSE)
+            and enable_custom_op()
+            and hasattr(torch.ops._C_ascend, "glm54_quant_lightning_indexer")
+        )
 
         # Cache-write gathers for parallel layouts: PCP all-gathers every
         # non-replicated token across the CP group. Base layout is a no-op.
@@ -1453,6 +1462,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
             topk=self.topk_tokens,
             enable_sparse_li_mxfp8=self.enable_sparse_li_mxfp8,
             fp32_ranking=self._sort_native_topk and self.topk_tokens == 2048,
+            use_glm54_qli=self.use_glm54_qli,
         )
         if self._sort_native_topk:
             # Match the logical traversal order used by the GPU Batch Invariant

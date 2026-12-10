@@ -44,6 +44,7 @@
 #include "attention/sparse_flash_mla_vllm/sparse_flash_mla_vllm_torch_adpt.h"
 #include "attention/mixed_quant_sparse_flash_mla_a3/torch_adpt.h"
 #include "attention/kv_compress_epilog_v2/kv_compress_epilog_v2_torch_adpt.h"
+#include "attention/quant_lightning_indexer/quant_lightning_indexer_torch_adpt.h"
 #include "attention/quant_lightning_indexer_v2/quant_lightning_indexer_v2_torch_adpt.h"
 #include "attention/kv_quant_sparse_flash_attention_vllm/kv_quant_sparse_flash_attention_vllm_torch_adpt.h"
 #include "attention/fused_sparse_attention_overlap/fused_sparse_attention_overlap_torch_adpt.h"
@@ -3429,6 +3430,12 @@ TORCH_LIBRARY_EXPAND(CONCAT(_C, _ascend), ops)
         ") -> (Tensor(a!), Tensor(b!), Tensor(c!))"
         );
     ops.impl("compressor_metadata_out", torch::kPrivateUse1, &vllm_ascend::compressor_metadata_out);
+
+    ops.def(
+        "glm54_quant_lightning_indexer(Tensor query, Tensor key, Tensor weights, "
+        "Tensor query_scale, Tensor key_scale, Tensor actual_seq_lengths_query, "
+        "Tensor actual_seq_lengths_key, Tensor block_table) -> Tensor");
+    ops.impl("glm54_quant_lightning_indexer", torch::kPrivateUse1, &vllm_ascend::glm54_quant_lightning_indexer);
 
     ops.def(
         "npu_quant_lightning_indexer_v2("

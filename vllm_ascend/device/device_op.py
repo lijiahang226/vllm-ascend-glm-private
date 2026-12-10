@@ -589,6 +589,7 @@ class BaseDeviceAdaptor:
         topk: int = 2048,
         enable_sparse_li_mxfp8: bool = False,
         fp32_ranking: bool = False,
+        use_glm54_qli: bool = False,
     ) -> torch.Tensor:
         indexer_cache_idx = indexer_k_cache_idx
         if enable_sparse_li_c4:
@@ -600,12 +601,35 @@ class BaseDeviceAdaptor:
             assert q_li_scale is not None
             assert q_li_shape_ori is not None
             weights = weights.to(torch.float16)
+            query = q_li.view(q_li_shape_ori)
+            key = kv_cache[indexer_cache_idx]
+            query_scale = q_li_scale.view(q_li_shape_ori[:-1])
+            key_scale = kv_cache[indexer_scale_cache_idx].squeeze(2)
+            if (
+                use_glm54_qli
+                and topk == 2048
+                and query.shape[1:] == (32, 128)
+                and key.shape[1:] == (128, 1, 128)
+                and actual_seq_lengths_query is not None
+                and actual_seq_lengths_key is not None
+                and attn_metadata.block_table is not None
+            ):
+                return torch.ops._C_ascend.glm54_quant_lightning_indexer(
+                    query,
+                    key,
+                    weights,
+                    query_scale,
+                    key_scale,
+                    actual_seq_lengths_query,
+                    actual_seq_lengths_key,
+                    attn_metadata.block_table,
+                )
             topk_indices = torch_npu.npu_quant_lightning_indexer(
-                query=q_li.view(q_li_shape_ori),
-                key=kv_cache[indexer_cache_idx],
+                query=query,
+                key=key,
                 weights=weights,
-                query_dequant_scale=q_li_scale.view(q_li_shape_ori[:-1]),
-                key_dequant_scale=kv_cache[indexer_scale_cache_idx].squeeze(2),  # B S N D -> B S D
+                query_dequant_scale=query_scale,
+                key_dequant_scale=key_scale,
                 actual_seq_lengths_query=actual_seq_lengths_query,
                 actual_seq_lengths_key=actual_seq_lengths_key,
                 block_table=attn_metadata.block_table,
@@ -1915,6 +1939,7 @@ class A5DeviceAdaptor(BaseDeviceAdaptor):
         topk: int = 2048,
         enable_sparse_li_mxfp8: bool = False,
         fp32_ranking: bool = False,
+        use_glm54_qli: bool = False,
     ) -> torch.Tensor:
         indexer_cache_idx = indexer_k_cache_idx
         indexer_scale_cache_idx = indexer_scale_cache_idx
