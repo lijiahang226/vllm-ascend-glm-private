@@ -1058,6 +1058,7 @@ class AscendSFAImpl(MLAAttentionImpl):
     has_kv_reuse_cache: bool = False
     kv_reuse_prolog_weight_uk: torch.Tensor | None = None
     position_rope: tuple[torch.Tensor, torch.Tensor] | None = None
+    _catlass_mla_prolog_prepared: Any = None
 
     def __init__(
         self,
@@ -1302,6 +1303,7 @@ class AscendSFAImpl(MLAAttentionImpl):
         return dense.T.contiguous().to(weight.device)
 
     def process_weights_after_loading(self, act_dtype: torch.dtype):
+        self._catlass_mla_prolog_prepared = None
         kv_b_proj_weight = self._kv_b_proj_for_absorption(act_dtype)
         assert kv_b_proj_weight.shape == (
             self.kv_lora_rank,
@@ -2075,12 +2077,23 @@ class AscendSFAImpl(MLAAttentionImpl):
         if (
             qt is AscendW8A8MXFP8DynamicLinearMethod
             and use_c8
+            and self.c8_cache_dtype == torch.float8_e4m3fn
             and self.use_rope
             and self.sfa_qsfa_tile_size == 128
             and self.sfa_qsfa_k_nope_clip_alpha is None
         ):
+            enable_catlass_prolog = get_ascend_config().ascend_fusion_config.fusion_ops_catlass_mla_prolog
             catlass_output = try_glm54_mla_prolog(
-                self.vllm_config, token_x, sin, cos, cache_index, kv_cache_nope, common, branch
+                self.vllm_config,
+                token_x,
+                sin,
+                cos,
+                slot_mapping.view(-1) if slot_mapping.dtype == torch.int32 else cache_index,
+                kv_cache_nope,
+                common,
+                branch,
+                enabled=True if enable_catlass_prolog else None,
+                owner=self,
             )
         if catlass_output is None:
             ql_nope, q_pe, _, q_c, q_c_scale = self._prolog_v3_op(
