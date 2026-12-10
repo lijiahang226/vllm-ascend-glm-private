@@ -11,6 +11,7 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+
 from vllm_ascend.ascend_config import ExpertOffloadConfig
 from vllm_ascend.distributed.expert_transfer.expert_offload_manager import (
     ExpertOffloadManager,
