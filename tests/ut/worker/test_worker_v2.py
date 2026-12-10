@@ -8,11 +8,12 @@ from vllm.config import AttentionConfig, CUDAGraphMode, KVTransferConfig
 from vllm.sequence import IntermediateTensors
 from vllm.v1.kv_cache_interface import MambaSpec, MLAAttentionSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
+from vllm_ascend.ascend_config import AscendWarmupConfig
+from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec
+from vllm_ascend.utils import vllm_version_is
 
 from tests.ut.base import TestBase
 from tests.ut.kvpp_utils import make_layer_cache_configs
-from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec
-from vllm_ascend.utils import vllm_version_is
 
 
 @pytest.mark.parametrize("enforce_eager", [False, True])
@@ -31,6 +32,7 @@ def test_triton_warmup_follows_dummy_runs_before_capture(enforce_eager):
         model_config=SimpleNamespace(enforce_eager=enforce_eager, seed=0),
         cache_config=SimpleNamespace(kv_cache_memory_bytes=1),
         model_runner=SimpleNamespace(
+            ascend_config=SimpleNamespace(ascend_warmup_config=AscendWarmupConfig()),
             _dummy_run=lambda size: events.append(("dummy", size)),
             capture_model=lambda: events.append(("capture",)),
         ),
@@ -82,7 +84,6 @@ class TestNPUWorkerV2(TestBase):
     def test_worker_imports_planning_helpers_from_supported_lane(self):
         from vllm.v1.core import kv_cache_planning as planning
         from vllm.v1.core.kv_cache_config_builder import get_kv_cache_config_builder
-
         from vllm_ascend.worker import worker
 
         self.assertIs(worker.get_kv_cache_config_builder, get_kv_cache_config_builder)
@@ -293,7 +294,6 @@ class TestNPUWorkerV2(TestBase):
     def test_execute_model_pooling_uses_pool_output(self, mock_get_pp_group, mock_get_ascend_config):
         """MRV2 pooling must finish in execute_model instead of sampling logits."""
         from vllm.v1.outputs import ModelRunnerOutput
-
         from vllm_ascend.worker.worker import NPUWorker
 
         mock_ascend_config = MagicMock()

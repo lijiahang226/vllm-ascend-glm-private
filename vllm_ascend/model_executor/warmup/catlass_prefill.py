@@ -9,9 +9,7 @@ idle dummy path on every rank before the service becomes ready.
 from itertools import accumulate
 from time import perf_counter
 
-from vllm.logger import init_logger
-
-logger = init_logger(__name__)
+from vllm.logger import logger
 
 
 def warmup_catlass_prefill(worker) -> None:
@@ -38,6 +36,7 @@ def warmup_catlass_prefill(worker) -> None:
         raise ValueError("CATLASS prefill warmup currently supports eager GLM PCP producers with TP=DCP=1")
 
     import torch
+
     from vllm_ascend.attention.sfa_v1 import AscendSFAImpl
     from vllm_ascend.ops.cutlass.qsfa.updated.qsfa_group_wide import _run_quant_mode2
     from vllm_ascend.ops.cutlass.qsmla_csa_updated.glm_attention import attention
