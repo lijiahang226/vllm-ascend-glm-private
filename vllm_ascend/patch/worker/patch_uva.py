@@ -17,7 +17,9 @@
 # This file is a part of the vllm-ascend project.
 #
 import os
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from importlib.metadata import version
 from typing import cast
 
@@ -25,6 +27,18 @@ import numpy as np
 import torch
 import vllm.v1.worker.gpu.buffer_utils
 from vllm.logger import logger
+from vllm.utils.torch_utils import async_tensor_h2d
+
+_ASYNC_PAGEABLE_UVA_COPIES = ContextVar("async_pageable_uva_copies", default=False)
+
+
+@contextmanager
+def async_pageable_uva_copies() -> Iterator[None]:
+    token = _ASYNC_PAGEABLE_UVA_COPIES.set(True)
+    try:
+        yield
+    finally:
+        _ASYNC_PAGEABLE_UVA_COPIES.reset(token)
 
 
 def check_triton_ascend_version_valid() -> bool:
@@ -202,14 +216,21 @@ class UvaBufferWrapper:
             else MonitoredNumPyArray(self._np, self._mark_cpu_modified, self._mark_prefix_modified)
         )
 
+    def _copy_contiguous_rows(self, start: int, end: int) -> None:
+        source = _int64_storage(self._cpu[start:end])
+        target = _int64_storage(self._uva[start:end])
+        if not self._pin_memory and _ASYNC_PAGEABLE_UVA_COPIES.get():
+            # A pinned snapshot permits reuse of the pageable mirror after submission.
+            async_tensor_h2d(source, out=target)
+        else:
+            target.copy_(source, non_blocking=self._pin_memory)
+
     def _sync_dirty_rows(self) -> None:
         if self._use_real_uva:
             return
         prefix_end = self._dirty_prefix_end
         if prefix_end:
-            _int64_storage(self._uva[:prefix_end]).copy_(
-                _int64_storage(self._cpu[:prefix_end]), non_blocking=self._pin_memory
-            )
+            self._copy_contiguous_rows(0, prefix_end)
         # Sparse writes can precede or follow a prefix write. Only copy rows
         # outside the prefix, and retire both markers after successful enqueue.
         dirty_rows = sorted(row for row in self._modified_indices if row >= prefix_end)
@@ -217,11 +238,7 @@ class UvaBufferWrapper:
             n_dirty = len(dirty_rows)
             start_row = dirty_rows[0]
             if dirty_rows[-1] - start_row == n_dirty - 1:
-                # Individual row marks can cover any contiguous range.
-                # Slice copy_ preserves the pinned source for async DMA.
-                _int64_storage(self._uva[start_row : start_row + n_dirty]).copy_(
-                    _int64_storage(self._cpu[start_row : start_row + n_dirty]), non_blocking=self._pin_memory
-                )
+                self._copy_contiguous_rows(start_row, start_row + n_dirty)
             else:
                 # Sparse modification pattern — fall back to indexed copy.
                 # Explicitly re-pin the CPU source so that non_blocking is
