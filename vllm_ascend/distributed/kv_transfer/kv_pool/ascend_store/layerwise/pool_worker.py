@@ -57,6 +57,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.kv_trans
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
     LayerwiseCacheConfig,
+    get_layerwise_cache_indices,
     get_layerwise_kv_cache_specs,
     get_layerwise_reuse_layout,
     has_shared_kv_sources,
@@ -129,6 +130,12 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         self.use_layerwise_transfer = self.layerwise_data_plane == "gva"
         self.layerwise_max_transfer_blocks = int(extra_config.get("layerwise_max_transfer_blocks", 0))
         self.has_shared_kv = has_shared_kv_sources(vllm_config)
+        self._execution_index_by_cache_name: dict[str, int] = {}
+        checkpoint_layers = getattr(self.hf_config, "loop_physical_num_hidden_layers", None)
+        if checkpoint_layers is not None and kv_cache_config is not None:
+            self._execution_index_by_cache_name = get_layerwise_cache_indices(
+                get_layerwise_kv_cache_specs(kv_cache_config), self.total_layers, checkpoint_layers
+            )
         # Limit early submission to eager forward with independent KV sources.
         self._enable_early_tail_save = (
             use_layerwise
@@ -176,6 +183,12 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         # resolves worker helpers at call time, so post-init flag adjustments
         # in tests keep affecting it.
         self._data_plane = make_data_plane(self)
+
+    def _extract_physical_layer_index(self, layer_name: str) -> int:
+        layer = getattr(self, "_execution_index_by_cache_name", {}).get(layer_name)
+        if layer is not None:
+            return layer
+        return super()._extract_physical_layer_index(layer_name)
 
     def _compute_use_hybrid(self, vllm_config, kv_cache_groups) -> bool:
         return super()._compute_use_hybrid(vllm_config, kv_cache_groups) or (
