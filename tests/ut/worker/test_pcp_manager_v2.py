@@ -35,7 +35,6 @@ from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.pcp_manager import PCPManager
 from vllm.v1.worker.utils import AttentionGroup
-
 from vllm_ascend.models.deepseek_v41.engram import model_state as engram_state
 from vllm_ascend.models.glm5next.kda import Glm5NextGDNHostMetadataBuilder
 from vllm_ascend.platform import _setup_worker_and_scheduler
@@ -2201,6 +2200,7 @@ def test_draft_prefill_capture_accepts_draft_slot_mappings(dcp_size: int, num_re
     graph_manager = AutoRegressiveAclGraphManager.__new__(AutoRegressiveAclGraphManager)
     graph_manager.is_draft_model_prefill = True
     graph_manager.pcp_model_only = True
+    graph_manager.use_breakable_cg = False
     graph_manager.speculator = None
     graph_manager.max_num_reqs = 4
     graph_manager.vllm_config = vllm_config

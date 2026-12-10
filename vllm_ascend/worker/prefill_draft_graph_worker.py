@@ -6,14 +6,12 @@ from copy import copy
 
 import torch
 from vllm.config.compilation import CUDAGraphMode
-from vllm.logger import init_logger
+from vllm.logger import logger
 from vllm.utils.torch_utils import set_random_seed
 from vllm.v1.worker.worker_base import CompilationTimes
 
 from vllm_ascend.worker.v2.utils import communicator_switch, torch_cuda_wrapper
 from vllm_ascend.worker.worker import NPUWorker
-
-logger = init_logger(__name__)
 
 
 class PrefillDraftGraphWorker(NPUWorker):
