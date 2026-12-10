@@ -165,6 +165,7 @@ def run_resolver(
     attention_block_stride=0,
     attention_output=False,
     resident_null_block=0,
+    refill_outputs=None,
 ):
     device = torch.device("npu", torch.npu.current_device())
     tensors = [t.npu() for t in (logical_cpu, hot_table_cpu, requests_cpu, states_cpu, source_cpu, resident_cpu)]
@@ -174,7 +175,7 @@ def run_resolver(
     rows, topk = logical.shape
     errors = torch.zeros((rows, 8), dtype=torch.int32, device=device)
     output = torch.empty_like(logical)
-    resolved = torch.empty_like(logical)
+    resolved, first_refs = (torch.empty_like(logical), None) if refill_outputs is None else refill_outputs
     counts = torch.empty(rows, dtype=torch.int32, device=device)
     sh = torch.full_like(output, -9)
     sd = torch.full_like(output, -9)
@@ -205,7 +206,7 @@ def run_resolver(
         sh,
         sd,
         sc,
-        None,
+        first_refs,
         stats,
         host_rows,
         block,
@@ -215,6 +216,7 @@ def run_resolver(
         attention_block_stride,
         union_rows,
         attention_capacity,
+        emit_refill_indices=refill_outputs is not None,
     )
     torch.npu.synchronize()
     return (output, counts, sh, sd, sc, dgi, lru, stats), attention
@@ -1126,3 +1128,120 @@ def test_hisparse_resolve_residency_union_overflow_preserves_state(capture, comp
         torch.npu.synchronize()
         if graph is not None:
             graph.reset()
+
+
+@_a5_only
+@pytest.mark.e2e_coverage(
+    arch="",
+    feature="",
+    parallel="",
+    deploy="",
+    hardware="A5",
+    quantization="",
+    graph_mode="eager",
+)
+def test_hisparse_resolver_emits_compact_refill_indices():
+    logical = torch.tensor([[-1, 5, 0, 0], [0, 3, -1, 4], [-1, -1, -1, -1]], dtype=torch.int32)
+    plan_ids = torch.empty_like(logical, device="npu")
+    first_refs = torch.empty_like(plan_ids, dtype=torch.uint8)
+
+    (_, _, source, _, counts, *_), attention = run_resolver(
+        logical,
+        torch.tensor([[1, 2]], dtype=torch.int32),
+        torch.tensor([0, 0, -1], dtype=torch.int32),
+        torch.tensor([0], dtype=torch.int32),
+        torch.tensor([[1, 2]], dtype=torch.int32),
+        torch.tensor([[0, 12]], dtype=torch.int32),
+        torch.full((1, 8), -1, dtype=torch.int32),
+        torch.arange(8, dtype=torch.int16)[None, :],
+        block=4,
+        union_rows=8,
+        attention_capacity=64,
+        refill_outputs=(plan_ids, first_refs),
+    )
+
+    assert counts.tolist() == [2, 0, 0]
+    assert source[0, :2].tolist() == [4, 7]
+    assert attention.tolist() == [[49, 4, 4, -1], [4, 5, 48, -1], [-1, -1, -1, -1]]
+    assert plan_ids.tolist() == [[-1, 0, 0, -1], [0, 1, -1, -1], [-1, -1, -1, -1]]
+    assert first_refs.tolist() == [[0, 1, 0, 0], [0, 1, 0, 0], [0, 0, 0, 0]]
+
+
+@_a5_only
+@pytest.mark.parametrize("capture", [False, True])
+def test_hisparse_resolver_outputs_packed_refill(capture):
+    if capture and not _NPU_GRAPH:
+        pytest.skip("requires Ascend NPU graph capture")
+    logical = torch.tensor([[3, 6, 7, -1], [6, 3, -1, -1], [5, 4, 3, 2]], dtype=torch.int32, device="npu")
+    requests = torch.zeros(3, dtype=torch.int32, device="npu")
+    valid_rows = torch.tensor([2], dtype=torch.int32, device="npu")
+    table = torch.ones((1, 1), dtype=torch.int32, device="npu")
+    initial_tags = torch.tensor([[3, -1, -1, -1, -1, -1, -1, -1]], dtype=torch.int32, device="npu")
+    initial_order = torch.arange(8, dtype=torch.int32, device="npu").to(torch.int16)[None]
+    tags, order = initial_tags.clone(), initial_order.clone()
+    out, resolved, attention, swap_host, swap_device = (torch.empty_like(logical) for _ in range(5))
+    errors = torch.empty((3, 8), dtype=torch.int32, device="npu")
+    counts = torch.empty_like(requests)
+    swap_counts = torch.empty_like(requests)
+    packed = torch.empty(3 * logical.numel() + logical.size(0), dtype=torch.int32, device="npu")
+
+    def resolve():
+        _resolve_op()(
+            logical,
+            table,
+            requests,
+            None,
+            None,
+            None,
+            valid_rows,
+            tags,
+            order,
+            out,
+            resolved,
+            errors,
+            attention,
+            counts,
+            swap_host,
+            swap_device,
+            swap_counts,
+            packed,
+            None,
+            8,
+            8,
+            8,
+            8,
+            0,
+            8,
+            8,
+            16,
+            emit_packed_refill=True,
+        )
+
+    if capture:
+        resolve()  # Initialize ACLNN outside capture.
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph):
+            resolve()
+        launch = graph.replay
+    else:
+        launch = resolve
+
+    tags.copy_(initial_tags)
+    order.copy_(initial_order)
+    launch()
+    data = packed.cpu()
+    source, target = data[12:24].view(3, 4), data[24:36].view(3, 4)
+    assert source.tolist() == [[6, 7, 0, -1], [6, 0, -1, -1], [-1, -1, -1, -1]]
+    assert data[36:].tolist() == [2, 1, 0]
+    rows = attention.cpu()
+    assert target.tolist() == [
+        [rows[0, 1].item(), rows[0, 2].item(), rows[0, 0].item(), -1],
+        [-1, rows[1, 1].item(), -1, -1],
+        [-1, -1, -1, -1],
+    ]
+    assert swap_counts.cpu().tolist() == [2, 0, 0]
+
+    launch()
+    data = packed.cpu()
+    assert data[36:].tolist() == [0, 0, 0]
+    torch.testing.assert_close(data[24:36].view(3, 4), attention.cpu())

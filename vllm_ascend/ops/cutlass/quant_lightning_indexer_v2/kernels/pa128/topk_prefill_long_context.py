@@ -1,4 +1,4 @@
-"""Catlass DSL topk prefill 900k for GLM QLI on Ascend 950."""
+"""Catlass DSL long-context TopK prefill for GLM QLI on Ascend 950."""
 
 from __future__ import annotations
 

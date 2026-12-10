@@ -9,6 +9,7 @@ replay. Workspaces are owned by the bound cache operations.
 from __future__ import annotations
 
 import math
+from contextlib import contextmanager
 
 import torch
 from vllm.triton_utils import triton
@@ -57,9 +58,15 @@ class ResolverWorkspace:
         if not 0 < self.max_topk <= hot_size:
             raise ValueError("HiSparse resolver TopK capacity must be positive and fit the Hot cache")
         self.native = _load_resolver()
+        resolver = getattr(self.native, "hisparse_resolve_residency", None)
+        schema = getattr(getattr(resolver, "default", None), "_schema", None)
+        self.supports_packed_refill = schema is not None and any(
+            arg.name == "emit_packed_refill" for arg in schema.arguments
+        )
         self.native.hisparse_resolver_validate_scratch(hot_size, max_union_rows)
-        # One resolved Host row per selected token, not per Hot-cache slot.
+        # Invocation scratch for translated Host rows and copy entries.
         self.first_refs = torch.empty(max_rows * self.max_topk, dtype=torch.int32, device=device)
+        self.packed_refill: torch.Tensor | None = None
         self.errors = torch.zeros((max_rows, 8), dtype=torch.int32, device=device)
 
 
@@ -131,6 +138,8 @@ class HiSparseNPUOps:
         self.attention_capacity = attention_capacity
         self.attention_block_stride = attention_block_stride
         self.attention_lengths = attention_lengths
+        self._deferred_compact_refills = None
+        self._packed_refill_workspace: torch.Tensor | None = None
 
     def hisparse_resolve_residency(
         self,
@@ -251,6 +260,10 @@ class HiSparseNPUOps:
             raise ValueError("All three compact HiSparse swap outputs are required together")
         self._resolve(workspace, locals())
 
+    @property
+    def supports_fused_refill(self) -> bool:
+        return self.workspace is not None and self.workspace.supports_packed_refill
+
     def _resolve(self, workspace: ResolverWorkspace, arguments) -> None:
         """Dispatch live tensors to the native request-union resolver.
 
@@ -259,6 +272,7 @@ class HiSparseNPUOps:
         """
         rows, topk = arguments["global_indices"].shape
         resolved = workspace.first_refs[: rows * topk].view(rows, topk)
+        packed = self._packed_refill_workspace if arguments["swap_counts"] is not None else None
         workspace.native.hisparse_resolve_residency(
             arguments["global_indices"],
             arguments["hot_block_table"],
@@ -277,7 +291,7 @@ class HiSparseNPUOps:
             arguments["swap_host_physical_rows"],
             arguments["swap_device_physical_rows"],
             arguments["swap_counts"],
-            None,
+            packed,
             arguments["stats"],
             arguments["host_cache"].shape[0],
             arguments["hot_cache"].shape[1],
@@ -287,12 +301,42 @@ class HiSparseNPUOps:
             arguments["attention_block_stride"] if self.attention_block_stride is None else self.attention_block_stride,
             arguments["max_union_rows"],
             self.attention_capacity,
+            **({"emit_packed_refill": True} if packed is not None else {}),
         )
+
+    @contextmanager
+    def defer_compact_refill(self, logical: torch.Tensor):
+        """Let the current layer consume packed input after Core's copy-stream wait."""
+        assert self._deferred_compact_refills is None and self.supports_fused_refill
+        rows, topk = logical.shape
+        size = rows * topk
+        workspace = self.workspace
+        assert workspace is not None
+        # Core resolves on the group leader. Followers reuse the same plan for
+        # their own KV cache, in the same order as the original shared indices.
+        if workspace.packed_refill is None:
+            capacity = workspace.max_rows * (3 * workspace.max_topk + 1)
+            workspace.packed_refill = torch.empty(capacity, dtype=torch.int32, device=logical.device)
+        packed = workspace.packed_refill[: 3 * size + rows]
+        source = packed[size : 2 * size].view(rows, topk)
+        target = packed[2 * size : 3 * size].view(rows, topk)
+        plans = []
+        self._deferred_compact_refills = plans
+        self._packed_refill_workspace = packed
+        try:
+            yield plans, (source, target, packed[3 * size :])
+        finally:
+            self._deferred_compact_refills = None
+            self._packed_refill_workspace = None
 
     def hisparse_gather_compact(
         self, host_cache, hot_cache, miss_global_indices, miss_hot_indices, miss_counts
     ) -> None:
-        self._gather(host_cache, hot_cache, miss_global_indices, miss_hot_indices, miss_counts, None, None, None, 0)
+        plan = (host_cache, hot_cache, miss_global_indices, miss_hot_indices, miss_counts)
+        if self._deferred_compact_refills is not None:
+            self._deferred_compact_refills.append(plan)
+            return
+        self._gather(*plan, None, None, None, 0)
 
     def hisparse_gather_plan(
         self,

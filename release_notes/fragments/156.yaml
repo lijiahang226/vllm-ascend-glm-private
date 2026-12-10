@@ -1,0 +1,4 @@
+pr: 156
+entries:
+  - category: performance
+    text: GLM-5.4 on Ascend 950 uses the updated CATLASS QLI kernels for prefill and PA128 decode. Decode graphs support live KV lengths and strided HiSparse cache pages, and FP32 prefill supports a 16,384-token batch limit.

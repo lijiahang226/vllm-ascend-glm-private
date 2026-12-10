@@ -38,6 +38,7 @@ constexpr size_t kHotTableStrideAttr = 11;
 constexpr size_t kAttentionStrideAttr = 12;
 constexpr size_t kCountsStrideAttr = 13;
 constexpr size_t kByteMissMaskAttr = 14;
+constexpr size_t kEmitRefillIndicesAttr = 15;
 
 ge::graphStatus TileResolve(gert::TilingContext* context,
                             HisparseResolveResidencyTilingData& tiling) {
@@ -152,8 +153,9 @@ ge::graphStatus TileResolve(gert::TilingContext* context,
     const auto* attentionStride = attrs->GetInt(kAttentionStrideAttr);
     const auto* countsStride = attrs->GetInt(kCountsStrideAttr);
     const auto* byteMissMask = attrs->GetInt(kByteMissMaskAttr);
+    const auto* emitRefillIndices = attrs->GetInt(kEmitRefillIndicesAttr);
     OP_CHECK_IF(logicalStride == nullptr || hotTableStride == nullptr || attentionStride == nullptr ||
-                    countsStride == nullptr || byteMissMask == nullptr,
+                    countsStride == nullptr || byteMissMask == nullptr || emitRefillIndices == nullptr,
                 OP_LOGE(context->GetNodeName(), "required attributes are missing."),
                 return ge::GRAPH_FAILED);
     OP_CHECK_IF(*logicalStride <= 0 || *hotTableStride <= 0 ||
@@ -192,14 +194,24 @@ ge::graphStatus TileResolve(gert::TilingContext* context,
 
     const uint64_t hashSize = arch22 ? resolver_arch22_hash_capacity(hot, *unionRows, ubBudget)
                                      : resolver_hash_capacity(hot, *unionRows, ubBudget);
-    const uint32_t ubBytes = static_cast<uint32_t>(arch22 ? resolver_arch22_scratch_bytes(hot, hashSize)
-                                                          : resolver_scratch_bytes(hot, hashSize));
+    uint64_t ubBytes = arch22 ? resolver_arch22_scratch_bytes(hot, hashSize)
+                              : resolver_scratch_bytes(hot, hashSize);
+    if (*emitRefillIndices) {
+        OP_CHECK_IF(arch22 || !hasSwapCounts || rows * topk > INT32_MAX,
+                    OP_LOGE(context->GetNodeName(), "refill indices require A5 and an int32 compact swap table."),
+                    return ge::GRAPH_FAILED);
+        const uint64_t refillBytes = resolver_scratch_bytes(topk, topk);
+        if (refillBytes > ubBytes) ubBytes = refillBytes;
+        OP_CHECK_IF(ubBytes > ubBudget,
+                    OP_LOGE(context->GetNodeName(), "refill metadata exceeds the SIMT local memory budget."),
+                    return ge::GRAPH_FAILED);
+    }
     if (!arch22) {
         // Only the SIMT kernel declares dynamic local memory; the arch22
         // kernel allocates its scratch through TPipe instead.
         OP_CHECK_IF(context->SetLocalMemorySize(ubBytes) != ge::GRAPH_SUCCESS,
                     OP_LOGE(context->GetNodeName(),
-                            "failed to declare SIMT local memory of %u bytes.", ubBytes),
+                            "failed to declare SIMT local memory of %u bytes.", static_cast<unsigned>(ubBytes)),
                     return ge::GRAPH_FAILED);
     }
     tiling.set_rows(rows);
@@ -229,6 +241,7 @@ ge::graphStatus TileResolve(gert::TilingContext* context,
     tiling.set_attentionStride(*attentionStride);
     tiling.set_countsStride(*countsStride);
     tiling.set_byteMissMask(*byteMissMask);
+    tiling.set_emitRefillIndices(*emitRefillIndices);
 
     tiling.SaveToBuffer(rawTiling->GetData(), rawTiling->GetCapacity());
     rawTiling->SetDataSize(tiling.GetDataSize());

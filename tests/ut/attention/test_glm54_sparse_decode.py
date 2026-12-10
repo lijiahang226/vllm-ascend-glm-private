@@ -360,26 +360,31 @@ def test_catlass_qli_device_dispatch_preserves_qk_precision(monkeypatch, page_si
 
 
 @pytest.mark.parametrize(
-    "external_graph,table_pages,context,eligible",
+    "pa128_graph,table_pages,context,eligible",
     [
         (True, 2, 253, True),
-        (False, 2, 253, False),
+        (False, 2, 253, True),
         (True, 8192, 253, True),
         (True, 8193, 253, False),
-        (False, 8192, 900000, False),
+        (False, 8192, 900000, True),
         (False, 8196, 1048576, True),
         (False, 8196, 1048577, False),
     ],
 )
-def test_catlass_qli_strided_cache_dispatch(monkeypatch, external_graph, table_pages, context, eligible):
+def test_catlass_qli_strided_cache_dispatch(monkeypatch, pa128_graph, table_pages, context, eligible):
     monkeypatch.setattr(glm54_sparse_decode, "_is_npu", lambda _: True)
-    monkeypatch.setattr(glm54_sparse_decode, "_is_eager_npu", lambda _: not external_graph)
+    monkeypatch.setattr(glm54_sparse_decode, "_is_eager_npu", lambda _: not pa128_graph)
     prefix = "vllm_ascend.ops.cutlass.quant_lightning_indexer_v2"
     kernel_name = f"{prefix}.quant_lightning_indexer_v2_single"
     kernel = ModuleType(kernel_name)
     indices = torch.empty((6, 1, 2048), dtype=torch.int32)
-    kernel.quant_lightning_indexer_v2_external = Mock(return_value=(indices, None))
+    kernel.quant_lightning_indexer_v2_single = Mock(return_value=(indices, None))
     monkeypatch.setitem(sys.modules, kernel_name, kernel)
+    operator_name = f"{prefix}.kernels.pa128.operator"
+    operator = ModuleType(operator_name)
+    operator.run_graph_decode = Mock(return_value=indices)
+    monkeypatch.setitem(sys.modules, operator_name, operator)
+    monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: pa128_graph)
 
     raw = torch.empty((2, 16896), dtype=torch.uint8)
     key = raw[:, :16384].view(torch.float8_e4m3fn).unflatten(1, (128, 1, 128))
@@ -410,16 +415,25 @@ def test_catlass_qli_strided_cache_dispatch(monkeypatch, external_graph, table_p
         lengths,
         2048,
         host_lengths=host_lengths,
-        external_graph_decode=external_graph,
+        pa128_graph_decode=pa128_graph,
     )
     if not eligible:
         assert result is None
-        kernel.quant_lightning_indexer_v2_external.assert_not_called()
+        operator.run_graph_decode.assert_not_called()
+        kernel.quant_lightning_indexer_v2_single.assert_not_called()
+    elif pa128_graph:
+        assert result is indices
+        args, _ = operator.run_graph_decode.call_args
+        assert args[1] is key and args[4] is scale and args[6] is lengths
+        assert args[5].shape[1] == table_pages
+        kernel.quant_lightning_indexer_v2_single.assert_not_called()
     else:
         assert result is indices
-        args, _ = kernel.quant_lightning_indexer_v2_external.call_args
+        args, kwargs = kernel.quant_lightning_indexer_v2_single.call_args
         assert args[1] is key and args[4] is scale
-        assert args[5].shape[1] == min(table_pages, 8192)
+        assert kwargs["block_table"].shape[1] == (context + 127) // 128
+        assert kwargs["query_lengths"] == (6,) and kwargs["key_lengths"] == (context,)
+        operator.run_graph_decode.assert_not_called()
 
 
 def test_catlass_qsfa_model_attention_fake_dispatch():
@@ -439,7 +453,8 @@ def test_catlass_qsfa_model_attention_fake_dispatch():
     assert node.meta["val"].dtype == torch.bfloat16
 
 
-def test_hisparse_qsfa_gather_reuses_resolved_slots_without_refill(monkeypatch):
+@pytest.mark.parametrize("for_graph", [False, True])
+def test_hisparse_qsfa_gather_fuses_the_deferred_refill(monkeypatch, for_graph):
     from vllm_ascend.attention.glm54_sparse_decode import try_hisparse_qsfa_gather
 
     module_name = "vllm_ascend.ops.cutlass.qsfa_gather_kernel"
@@ -447,29 +462,70 @@ def test_hisparse_qsfa_gather_reuses_resolved_slots_without_refill(monkeypatch):
     result = torch.empty((2, 8, 512), dtype=torch.bfloat16)
     module.run_full_miss_fused = Mock(return_value=result)
     monkeypatch.setitem(sys.modules, module_name, module)
-    monkeypatch.setattr(glm54_sparse_decode, "_is_eager_npu", lambda query: True)
+    monkeypatch.setattr(glm54_sparse_decode, "_is_eager_npu", lambda query: not for_graph)
+    monkeypatch.setattr(glm54_sparse_decode, "_is_npu", lambda query: True)
     slab = torch.empty((2, 2, 128, 656), dtype=torch.float8_e4m3fn)
     hot = slab[:, 1]
     physical = torch.full((2, 2048), -1, dtype=torch.int32)
-    physical[:, 0] = 256  # Two queries read the same row after Core's one refill.
-    counts = torch.zeros(4, dtype=torch.int32)
-    address_of = Mock(return_value=1234)
-    runtime = SimpleNamespace(
-        host_cache=torch.empty((1024, 656), dtype=torch.uint8),
-        cache_ops=SimpleNamespace(host_mapping=SimpleNamespace(address_of=address_of)),
-    )
+    physical[:, 0] = 256  # Two queries read one cold row.
+    host = torch.empty((512, 656), dtype=torch.float8_e4m3fn)
+    source = torch.full_like(physical, -1)
+    destination = torch.full_like(physical, -1)
+    source[0, 0] = 71
+    destination[0, 0] = 128
+    plan = host, hot, source, destination, torch.tensor([1, 0], dtype=torch.int32)
+    host_mapping = Mock()
+    host_mapping.address_of.return_value = 12345
+    packed_source = torch.full_like(physical, -1)
+    packed_source[:, 0] = 71
+    packed_target = torch.full_like(physical, -1)
+    packed_target[0, 0] = 256
+    packed_counts = torch.tensor([1, 1], dtype=torch.int32)
+    ops = Mock(host_mapping=host_mapping)
+    native_attention = Mock()
     query = torch.empty((2, 8, 512), dtype=torch.bfloat16)
     rope = torch.empty((2, 8, 64), dtype=torch.bfloat16)
 
-    assert try_hisparse_qsfa_gather(query, rope, hot, physical, runtime, counts, 0.0625) is result
+    assert (
+        try_hisparse_qsfa_gather(
+            query,
+            rope,
+            hot,
+            physical,
+            plan,
+            ops,
+            native_attention,
+            None,
+            0.0625,
+            refill_inputs=(packed_source, packed_target, packed_counts),
+            for_graph=for_graph,
+        )
+        is result
+    )
 
+    ops.hisparse_gather_compact.assert_not_called()
+    native_attention.assert_not_called()
     args, kwargs = module.run_full_miss_fused.call_args
+    assert args[1:3] == (12345, 512)
+    host_mapping.address_of.assert_called_once_with(host)
+    assert kwargs["fast_launch"] is not for_graph
     assert args[3].shape == (3, 128, 1, 656)
     assert args[3].is_contiguous() and args[3].data_ptr() == hot.data_ptr()
-    assert args[4] is physical and args[5] is physical
-    live_counts = kwargs["miss_counts"]
-    assert live_counts.shape == (2,) and live_counts.is_contiguous()
-    assert live_counts.data_ptr() == counts.data_ptr()
-    assert live_counts.untyped_storage().nbytes() == 4 * counts.element_size()
-    assert not counts.any()
-    address_of.assert_called_once_with(runtime.host_cache)
+    assert args[4][:, 0].tolist() == [71, 71]
+    assert args[5][:, 0].tolist() == [256, -1]
+    assert kwargs["miss_counts"].tolist() == [1, 1]
+
+
+def test_hisparse_gather_pass_replaces_refill_and_attention():
+    from torch.fx import symbolic_trace
+
+    from vllm_ascend.attention import glm54_sparse_decode as sparse
+
+    unfused = symbolic_trace(sparse._hisparse_refill_then_qsfa)
+    targets = [node.target for node in unfused.graph.nodes if node.op == "call_function"]
+    assert targets == [sparse._refill_hisparse_cache, sparse._native_hisparse_qsfa]
+
+    compiled = sparse.compile_hisparse_gather_qsfa()
+    targets = [node.target for node in compiled.graph.nodes if node.op == "call_function"]
+    assert targets == [sparse._run_hisparse_gather_qsfa]
+    assert sparse.compile_hisparse_gather_qsfa() is compiled

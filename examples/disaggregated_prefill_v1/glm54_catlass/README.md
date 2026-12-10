@@ -19,11 +19,11 @@ was 94.00% on 10 scored short prompts and 86.67% on 9 scored long prompts.
 The maximum absolute common-token logprob difference was 4.0139 and
 the formal GLM Verifier verdict was FAIL.
 
-Decode uses the external QLI for uniform six-token
-`FULL_DECODE_ONLY` captures on Ascend 950DT. For a batch of one, the
-`qli_scores` kernel computes scores and selects Top-2048 in the same launch.
-Larger captured batches launch the score and selection kernels separately.
-Warm up the external QLI on the capture stream before recording the graph.
+Decode uses the PA128 QLI score and TopK kernels for uniform six-token
+FULL_DECODE_ONLY captures on Ascend 950DT. Replay reads live KV lengths
+and page tables from device tensors. Warm up PA128 on the capture stream
+before recording the graph. Eager decode with known host lengths can use
+the PA128 host-length dispatcher.
 
 ## Runtime setup
 

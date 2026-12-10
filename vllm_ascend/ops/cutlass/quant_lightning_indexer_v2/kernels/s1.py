@@ -74,7 +74,6 @@ S1_HAS_BF16_FMA = hasattr(tla.arch, "mul_inplace_add")
 # is the original fully-unrolled one-chain-at-a-time fallback for toolchains
 # whose VF stack cannot hold the wider schedule.
 S1_EPI_MODE = "dyn6"
-# The BF16 hand-off is the default. Prefill can keep the FP32 QK and head sums.
 S1_RAW_ELEM_BYTES = 2
 
 
@@ -101,7 +100,7 @@ S1_ARENA_KEY_OFFSET = S1_ARENA_RAW_OFFSET + S1_ARENA_RAW_BYTES
 S1_ARENA_W_F32_OFFSET = S1_ARENA_KEY_OFFSET + S1_ARENA_KEY_BYTES
 S1_ARENA_W_BF_OFFSET = S1_ARENA_W_F32_OFFSET + S1_ARENA_W_F32_BYTES
 S1_ARENA_BYTES = S1_ARENA_W_BF_OFFSET + S1_ARENA_W_BF_BYTES
-S1_ARENA_FP32_EXTRA_BYTES = _align_up(S1_MICRO_M * S1_TILE_K * 4, S1_ARENA_ALIGN) - S1_ARENA_RAW_BYTES
+S1_ARENA_FP32_EXTRA_BYTES = S1_ARENA_RAW_BYTES
 
 
 def s1_arena_bytes(fp32_qk: bool) -> int:
@@ -193,6 +192,7 @@ def qli_v2_s1_6q256_arena_body(
     local_topk: tla.Constexpr[bool],
     data_stride: tla.Constexpr[int],
     implicit_pa: tla.Constexpr[bool] = False,
+    quant_mode: tla.Constexpr[int] = 3,
     fp32_qk: tla.Constexpr[bool] = False,
 ) -> None:
     dtype_a = q.ptr.dtype
@@ -232,10 +232,14 @@ def qli_v2_s1_6q256_arena_body(
     # UB receives the 96x256 tile.  The BF16 hand-off and the UInt16 key
     # staging tile share the same width, so keys are stored in place.
     extra_raw_bytes = S1_ARENA_FP32_EXTRA_BYTES if fp32_qk else 0
-    raw_dtype = tla.Float32 if fp32_qk else tla.BFloat16
-    elem_bytes = 4 if fp32_qk else S1_RAW_ELEM_BYTES
+    raw_elem_bytes = 4 if fp32_qk else S1_RAW_ELEM_BYTES
+    weight_elem_bytes = 4 if fp32_qk else 2
     weight_offset = S1_ARENA_W_F32_OFFSET if fp32_qk else S1_ARENA_W_BF_OFFSET
-    raw_f32 = tla.recast_ptr(arena + S1_ARENA_RAW_OFFSET, dtype=raw_dtype)
+    weight_base = weight_offset + extra_raw_bytes
+    raw_f32 = tla.recast_ptr(
+        arena + S1_ARENA_RAW_OFFSET,
+        dtype=tla.Float32 if fp32_qk else tla.BFloat16,
+    )
     key_ub_ptr = tla.recast_ptr(arena + S1_ARENA_KEY_OFFSET + extra_raw_bytes, dtype=tla.UInt16)
     w_f32_ub = tla.recast_ptr(arena + S1_ARENA_W_F32_OFFSET + extra_raw_bytes, dtype=tla.Float32)
     w_bf_ub = tla.recast_ptr(arena + S1_ARENA_W_BF_OFFSET + extra_raw_bytes, dtype=tla.BFloat16)
@@ -632,8 +636,8 @@ def qli_v2_s1_6q256_arena_body(
         # keep a static 128-lane load extent.
         raw_row0 = tla.make_tensor(
             tla.recast_ptr(
-                arena + S1_ARENA_RAW_OFFSET + 0 * S1_QUERY_HEADS * S1_TILE_K * elem_bytes,
-                dtype=raw_dtype,
+                arena + S1_ARENA_RAW_OFFSET + 0 * S1_QUERY_HEADS * S1_TILE_K * raw_elem_bytes,
+                dtype=(tla.Float32 if fp32_qk else tla.BFloat16),
             ),
             tla.make_layout(
                 tla.make_shape(S1_QUERY_HEADS, tile_k),
@@ -643,8 +647,8 @@ def qli_v2_s1_6q256_arena_body(
         )
         raw_row1 = tla.make_tensor(
             tla.recast_ptr(
-                arena + S1_ARENA_RAW_OFFSET + 1 * S1_QUERY_HEADS * S1_TILE_K * elem_bytes,
-                dtype=raw_dtype,
+                arena + S1_ARENA_RAW_OFFSET + 1 * S1_QUERY_HEADS * S1_TILE_K * raw_elem_bytes,
+                dtype=(tla.Float32 if fp32_qk else tla.BFloat16),
             ),
             tla.make_layout(
                 tla.make_shape(S1_QUERY_HEADS, tile_k),
@@ -654,8 +658,8 @@ def qli_v2_s1_6q256_arena_body(
         )
         raw_row2 = tla.make_tensor(
             tla.recast_ptr(
-                arena + S1_ARENA_RAW_OFFSET + 2 * S1_QUERY_HEADS * S1_TILE_K * elem_bytes,
-                dtype=raw_dtype,
+                arena + S1_ARENA_RAW_OFFSET + 2 * S1_QUERY_HEADS * S1_TILE_K * raw_elem_bytes,
+                dtype=(tla.Float32 if fp32_qk else tla.BFloat16),
             ),
             tla.make_layout(
                 tla.make_shape(S1_QUERY_HEADS, tile_k),
@@ -665,8 +669,8 @@ def qli_v2_s1_6q256_arena_body(
         )
         w_row0 = tla.make_tensor(
             tla.recast_ptr(
-                arena + weight_offset + extra_raw_bytes + 0 * S1_QUERY_HEADS * elem_bytes,
-                dtype=raw_dtype,
+                arena + weight_base + 0 * S1_QUERY_HEADS * weight_elem_bytes,
+                dtype=(tla.Float32 if fp32_qk else tla.BFloat16),
             ),
             tla.make_layout(
                 tla.make_shape(S1_QUERY_HEADS),
@@ -676,8 +680,8 @@ def qli_v2_s1_6q256_arena_body(
         )
         w_row1 = tla.make_tensor(
             tla.recast_ptr(
-                arena + weight_offset + extra_raw_bytes + 1 * S1_QUERY_HEADS * elem_bytes,
-                dtype=raw_dtype,
+                arena + weight_base + 1 * S1_QUERY_HEADS * weight_elem_bytes,
+                dtype=(tla.Float32 if fp32_qk else tla.BFloat16),
             ),
             tla.make_layout(
                 tla.make_shape(S1_QUERY_HEADS),
@@ -687,8 +691,8 @@ def qli_v2_s1_6q256_arena_body(
         )
         w_row2 = tla.make_tensor(
             tla.recast_ptr(
-                arena + weight_offset + extra_raw_bytes + 2 * S1_QUERY_HEADS * elem_bytes,
-                dtype=raw_dtype,
+                arena + weight_base + 2 * S1_QUERY_HEADS * weight_elem_bytes,
+                dtype=(tla.Float32 if fp32_qk else tla.BFloat16),
             ),
             tla.make_layout(
                 tla.make_shape(S1_QUERY_HEADS),
@@ -823,7 +827,7 @@ def qli_v2_s1_6q256_arena_body(
                         tla.make_stride(1),
                     ),
                 )
-                tla.params.NormalLoadParams(load_dist=tla.params.LoadDist.DIST_BRC_B16)
+                _w_brc = tla.params.NormalLoadParams(load_dist=tla.params.LoadDist.DIST_BRC_B16)
 
                 for tile in tla.range(tile_begin, tile_end, 1):
                     if sub == 0:
@@ -1444,6 +1448,7 @@ def qli_v2_s1_6q256_arena_kernel(
     tile_rows: tla.Constexpr[int],
     worker_count: tla.Constexpr[int],
     data_stride: tla.Constexpr[int],
+    quant_mode: tla.Constexpr[int],
 ) -> None:
     """Thin C1V2 wrapper: allocate the UB arena and run the S1 body once."""
     arena = tla.allocate(S1_ARENA_BYTES, tla.UInt8, tla.AddressSpace.ub, S1_ARENA_ALIGN)
@@ -1487,6 +1492,7 @@ def qli_v2_s1_6q256_arena_kernel(
         False,
         False,
         data_stride,
+        quant_mode,
     )
 
 
@@ -1580,8 +1586,10 @@ def compile_qli_v2_s1_6q256_arena(
     """Compile one static strict-S1 arena plan (UInt16 key output)."""
     if quant_mode is None:
         quant_mode = 3 if q.shape[-1] == 128 else 5
-    if int(quant_mode) != 3:
-        raise ValueError("the S1 arena body now implements MXFP8 quant_mode=3 only")
+    if int(quant_mode) not in (1, 3):
+        raise ValueError("the S1 arena body supports FP8 quant_mode=1 and MXFP8 quant_mode=3")
+    if int(quant_mode) == 1:
+        raise ValueError("FP8 quant_mode=1 requires the PA128/topk=2048 role pipeline")
     worker_count, _ = _check_strict_launch(control, worker_count, None)
     _assert_s1_arena()
     layout_k, page_size = _layout_and_page(_as_uint8(k), layout_k, page_size)
@@ -1599,7 +1607,7 @@ def compile_qli_v2_s1_6q256_arena(
         page_size=page_size,
         quant_mode=quant_mode,
     )
-    data_stride = 128 if int(quant_mode) == 3 else 64
+    data_stride = 128 if int(quant_mode) in (1, 3) else 64
     return compile_with_cache_lock(
         qli_v2_s1_6q256_arena_kernel,
         *views,
@@ -1611,6 +1619,7 @@ def compile_qli_v2_s1_6q256_arena(
         6,
         worker_count,
         data_stride,
+        quant_mode,
         options="--npu-arch 3510",
     )
 

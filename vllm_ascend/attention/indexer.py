@@ -51,9 +51,9 @@ from vllm_ascend.attention.context_parallel.sfa_dcp_utils import (
 )
 from vllm_ascend.attention.context_parallel.sharded_indexer import use_local_topk_output
 from vllm_ascend.attention.glm54_sparse_decode import (
-    CATLASS_QLI_EXTERNAL_DECODE_QUERY_LEN,
-    CATLASS_QLI_EXTERNAL_MAX_BATCH,
     CATLASS_QLI_MAX_CONTEXT_TOKENS,
+    CATLASS_QLI_PA128_DECODE_QUERY_LEN,
+    CATLASS_QLI_PA128_GRAPH_MAX_BATCH,
     PAGE_SIZE,
     TOPK,
     get_catlass_dcp_query_offsets,
@@ -297,7 +297,7 @@ class AscendSFAIndexerMetadata:
     catlass_qli_required: bool = False
     catlass_qli_host_lengths: tuple[tuple[int, ...], tuple[int, ...]] | None = None
     catlass_qli_prefill_layout: tuple[tuple[int, ...], int] | None = None
-    catlass_qli_external_graph: bool = False
+    catlass_qli_pa128_graph: bool = False
     catlass_qli_pcp_prefill: bool = False
     catlass_qli_fp32_qk: bool = False
     tilelang_qli_kv_length: int | None = None
@@ -1279,7 +1279,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
                 raise RuntimeError("CATLASS QLI is required for GLM-5.4 with this attention configuration")
             return topk_selector(q_li, weights, self, indexer_metadata, q_li_scale)
         if self.enable_sparse_li_mxfp8 and (
-            indexer_metadata.catlass_qli_external_graph
+            indexer_metadata.catlass_qli_pa128_graph
             or indexer_metadata.use_catlass_qli
             or indexer_metadata.catlass_qli_host_lengths is not None
         ):
@@ -1314,7 +1314,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
                 self.topk_tokens,
                 host_lengths=indexer_metadata.catlass_qli_host_lengths,
                 prefill_layout=indexer_metadata.catlass_qli_prefill_layout,
-                external_graph_decode=indexer_metadata.catlass_qli_external_graph and self.topk_tokens == TOPK,
+                pa128_graph_decode=indexer_metadata.catlass_qli_pa128_graph and self.topk_tokens == TOPK,
                 allow_device_fallback=indexer_metadata.use_catlass_qli,
                 fp32_qk=indexer_metadata.catlass_qli_fp32_qk,
                 prefill_plan_cache=indexer_metadata.catlass_qli_prefill_plans,
@@ -1330,7 +1330,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
                             q_li_shape_ori[0],
                         )
                         indices = F.pad(indices, (0, 0, 0, 0, 0, pad_rows), value=-1)
-                elif require_catlass and q_li_shape_ori[0] == 1 and not indexer_metadata.catlass_qli_external_graph:
+                elif require_catlass and q_li_shape_ori[0] == 1 and not indexer_metadata.catlass_qli_pa128_graph:
                     logger.info_once("CATLASS QLI D target single-token selected quant_lightning_indexer_v2_single")
                 if self._sharded_dcp is False and get_dcp_group().world_size > 1:
                     logger.info_once("CATLASS QLI executed with the replicated DCP indexer")
@@ -1550,14 +1550,14 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
             and self.kernel_block_size == PAGE_SIZE
             and supports_glm54_sparse_decode(vllm_config, allow_pcp=True)
         )
-        self._use_catlass_qli_external_graph = (
+        self._use_catlass_qli_pa128_graph = (
             self._use_catlass_qli
             and supports_glm54_sparse_decode(vllm_config)
             and kv_transfer_config is not None
             and kv_transfer_config.kv_role == "kv_consumer"
             and vllm_config.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
             and self.kernel_block_size == PAGE_SIZE
-            and max_decode_query_len(vllm_config) == CATLASS_QLI_EXTERNAL_DECODE_QUERY_LEN
+            and max_decode_query_len(vllm_config) == CATLASS_QLI_PA128_DECODE_QUERY_LEN
             and speculative_config is not None
             and not getattr(speculative_config, "enable_adaptive_verification", False)
         )
@@ -1994,19 +1994,19 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
         metadata = super().build_for_cudagraph_capture(common_attn_metadata)
         batch = common_attn_metadata.num_reqs
         starts = common_attn_metadata.query_start_loc_cpu[: batch + 1]
-        span = CATLASS_QLI_EXTERNAL_DECODE_QUERY_LEN
+        span = CATLASS_QLI_PA128_DECODE_QUERY_LEN
         pages = min(metadata.block_table.shape[1], self._catlass_qli_graph_pages)
         if (
-            self._use_catlass_qli_external_graph
+            self._use_catlass_qli_pa128_graph
             and common_attn_metadata.causal is True
-            and 1 <= batch <= CATLASS_QLI_EXTERNAL_MAX_BATCH
+            and 1 <= batch <= CATLASS_QLI_PA128_GRAPH_MAX_BATCH
             and common_attn_metadata.num_input_tokens == batch * span
             and common_attn_metadata.num_actual_tokens == batch * span
             and starts.numel() == batch + 1
             and bool((starts.diff() == span).all())
             and 0 < pages * PAGE_SIZE <= CATLASS_QLI_MAX_CONTEXT_TOKENS
         ):
-            metadata.catlass_qli_external_graph = True
+            metadata.catlass_qli_pa128_graph = True
             # The Core manager can append columns beyond the model's logical limit.
             metadata.block_table = metadata.block_table[:, :pages]
         metadata.catlass_qli_required = self._require_catlass_d_attention or self._use_catlass_dcp

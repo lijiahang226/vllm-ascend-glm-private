@@ -34,14 +34,29 @@ def qli_scores(
     head_dim: tla.Constexpr[int],
     tile_rows: tla.Constexpr[int],
     batch_count: tla.Constexpr[int],
+    key_page_stride: tla.Constexpr[int] = 0,
+    scale_page_stride: tla.Constexpr[int] = 0,
 ) -> None:
     dtype_a = q.ptr.dtype
     dtype_b = k.ptr.dtype
 
     tile_m = tile_rows * query_heads
     raw_pitch = 2 * page_size
+    _pages = block_table.origin_shape[1]
     max_blocks = scores.origin_shape[1]
     sk_cols = (head_dim // MX_SCALE_GROUP_NUM + 1) // 2 * 2
+    if tla.const_expr(key_page_stride != 0):
+        k_page_layout = tla.make_layout(
+            tla.make_shape(head_dim, page_size),
+            tla.make_stride(1, head_dim),
+            layoutTag=tla.arch.ColumnMajor,
+        )
+        sk_page_layout = tla.make_layout(
+            tla.make_shape((2, sk_cols // 2), (1, page_size)),
+            tla.make_stride((1, 2), (1, sk_cols)),
+            origin_shape=tla.make_shape(sk_cols, page_size),
+            layoutTag=tla.arch.ColMajorMxScaleB,
+        )
 
     # --- On-chip buffers ---------------------------------------------------
     l1_q = tla.allocate(tile_m * head_dim, dtype_a, tla.AddressSpace.l1, 512)
@@ -172,16 +187,21 @@ def qli_scores(
                     l0_k = l0_ks[slot]
                     mutex_l0k = mutex_l0ks[slot]
                     physical_page = block_table[batch, cube_page]
-                    gm_k = tla.tile_view(
-                        k,
-                        tla.make_shape(head_dim, page_size),
-                        tla.make_coord(0, physical_page),
-                    )
-                    gm_sk = tla.tile_view(
-                        sk,
-                        tla.make_shape(sk_cols, page_size),
-                        tla.make_coord(0, physical_page),
-                    )
+                    if tla.const_expr(key_page_stride != 0):
+                        page = physical_page.to(tla.Int64)
+                        gm_k = tla.make_tensor(k.ptr + page * tla.Int64(key_page_stride), k_page_layout)
+                        gm_sk = tla.make_tensor(sk.ptr + page * tla.Int64(scale_page_stride), sk_page_layout)
+                    else:
+                        gm_k = tla.tile_view(
+                            k,
+                            tla.make_shape(head_dim, page_size),
+                            tla.make_coord(0, physical_page),
+                        )
+                        gm_sk = tla.tile_view(
+                            sk,
+                            tla.make_shape(sk_cols, page_size),
+                            tla.make_coord(0, physical_page),
+                        )
                     l1_k_t = tla.make_tensor_like(l1_k, gm_k, tla.arch.nZ)
                     l1_sk_t = tla.make_tensor_like(l1_sk, gm_sk, tla.arch.nNMxScale)
                     mutex_l1k.lock(pipe=tla.pipes.MTE2)

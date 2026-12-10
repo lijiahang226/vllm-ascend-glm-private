@@ -13,6 +13,7 @@ from .score_common import (
 
 MX_SCALE_GROUP_NUM = 32
 
+
 # ---- TopK 常量（全部与 max_k 无关） ---------------------------------------
 CHUNK = 128  # 一次向量处理的元素数
 N_BINS = 256  # 8-bit 直方图 bin 数

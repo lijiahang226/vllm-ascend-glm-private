@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from importlib import import_module
-from itertools import accumulate
 from threading import Lock
 
 import catlass.tla as tla
@@ -14,7 +13,7 @@ import torch_npu  # noqa: F401
 from vllm_ascend.ops.cutlass.compiler import compile_with_cache_lock
 
 from ..launch import bind_launch
-from . import CONTEXT_BUCKETS, host_variant
+from . import CONTEXT_BUCKETS
 from .topk_radix import MAX_SHARE, N_BINS
 
 HEADS = 32
@@ -30,6 +29,7 @@ _COMPILE_LOCK = Lock()
 def clear_cache():
     with _COMPILE_LOCK:
         _ARTIFACTS.clear()
+        _GRAPH_DECODE_KERNELS.clear()
 
 
 @dataclass
@@ -54,7 +54,7 @@ def _view(tensor):
 
 def _views(inp, lengths):
     rows = inp["w"].size(0)
-    physical_keys = inp["k"].size(0)
+    physical_keys = inp.get("physical_keys", inp["k"].size(0))
     dtype = tla.Float8E4M3FN
 
     def packed(name, tag, shape, dtype):
@@ -62,9 +62,19 @@ def _views(inp, lengths):
 
     return (
         packed("q", tla.arch.RowMajor, (rows * HEADS, DIM), dtype),
-        packed("k", tla.arch.ColumnMajor, (DIM, physical_keys), dtype),
+        packed(
+            "k",
+            tla.arch.RowMajor if inp.get("key_page_stride", 0) else tla.arch.ColumnMajor,
+            inp["k"].shape if inp.get("key_page_stride", 0) else (DIM, physical_keys),
+            dtype,
+        ),
         packed("sq", tla.arch.RowMajorMxScaleA, (rows * HEADS, 4), tla.Float8E8M0),
-        packed("sk", tla.arch.ColMajorMxScaleB, (4, physical_keys), tla.Float8E8M0),
+        packed(
+            "sk",
+            tla.arch.RowMajor if inp.get("key_page_stride", 0) else tla.arch.ColMajorMxScaleB,
+            inp["sk"].shape if inp.get("key_page_stride", 0) else (4, physical_keys),
+            tla.Float8E8M0,
+        ),
         _view(inp["w"]).mark_layout_dynamic(),
         _view(inp["table"]).mark_layout_dynamic(),
         _view(lengths),
@@ -128,6 +138,8 @@ def _bind_pipeline(inp, s1, key_lengths, visible, output):
     uneven = AIC % batch != 0 if batch < AIC else batch % AIC != 0
     tile = 6 if s1 == 6 else 8
     shape = (PAGE, 6 if s1 == 6 else None, HEADS, DIM, tile, None)
+    key_page_stride = inp.get("key_page_stride", 0)
+    scale_page_stride = inp.get("scale_page_stride", 0)
     prefetch = long_context and batch >= 2 and s1 == 6
     plan = s1 == 6 and ragged
     partial = torch.empty((AIC, 2 * MAX_SHARE * N_BINS), dtype=torch.int32, device=device)
@@ -135,7 +147,7 @@ def _bind_pipeline(inp, s1, key_lengths, visible, output):
         _partition_pages(key_lengths, device) if plan else torch.tensor(key_lengths, dtype=torch.int32, device=device)
     )
 
-    if s1 == 6 and not ragged:
+    if s1 == 6 and not ragged and not key_page_stride:
         if not long_context and batch <= 2:
             offsets = torch.zeros(rows, dtype=torch.int32, device=device)
             candidates = torch.empty((rows, MAX_SHARE * (3 * TOPK + 8)), dtype=torch.int32, device=device)
@@ -151,7 +163,8 @@ def _bind_pipeline(inp, s1, key_lengths, visible, output):
         score += "_ragged" if plan else "_balanced" if uneven else ""
         topk = "topk_decode_long_context" if long_context and batch >= 5 else "topk_radix"
 
-    score_launch = _bind(_kernel(score, "qli_scores"), _views(inp, lengths), shape, AIC, device)
+    score_config = (*shape, key_page_stride, scale_page_stride) if key_page_stride else shape
+    score_launch = _bind(_kernel(score, "qli_scores"), _views(inp, lengths), score_config, AIC, device)
     aiv = 48 if rows < 48 else 64
     candidate_shape = (rows, MAX_SHARE * (3 * TOPK + 8)) if aiv >= 2 * rows else (1, 8)
     candidates = torch.empty(candidate_shape, dtype=torch.int32, device=device)
@@ -171,31 +184,66 @@ def _bind_pipeline(inp, s1, key_lengths, visible, output):
     return score_launch, topk_launch
 
 
-def prepare(q, k, sq, sk, weights, block_table, *, query_lengths, key_lengths):
+def prepare(
+    q,
+    k,
+    sq,
+    sk,
+    weights,
+    block_table,
+    *,
+    query_lengths,
+    key_lengths,
+    key_page_stride=0,
+    scale_page_stride=0,
+    physical_pages=None,
+):
     """Prepare a QLI call over packed requests using host-known sequence lengths.
 
-    Q/K are packed E4M3FN bytes. Scales are raw E8M0 bytes. The prepared call returns int32 indices and
-    BF16 scores in two reusable [total_query_tokens, 2048] output tensors.
+    Q/K are packed E4M3FN bytes. Scales are raw E8M0 bytes. Decode accepts a
+    physical page stride for K and its scales. The prepared call returns int32
+    indices and BF16 scores in two reusable [total_query_tokens, 2048] tensors.
     """
     queries, keys = tuple(query_lengths), tuple(key_lengths)
     batch = len(queries)
-    variant = host_variant(queries, keys)
-    if variant is None:
-        raise ValueError("unsupported PA128 host query and KV lengths")
-    context = max(keys)
+    context = max(keys, default=0)
+    if len(keys) != batch or not 1 <= batch <= 100 or not 0 < context <= CONTEXT_BUCKETS[-1]:
+        raise ValueError(f"expected B=1..100 and maximum KV length in [1, {CONTEXT_BUCKETS[-1]}]")
+    s1 = queries[0]
+    if any(n != s1 for n in queries) or (s1 != 6 and (s1 < 256 or s1 % 8 != 0 or context <= 131072)):
+        raise ValueError("expected pure 6-token decode or equal-length split prefill with KV above 131072")
+    if any(k_len < q_len for q_len, k_len in zip(queries, keys)):
+        raise ValueError("each KV length must cover its query length")
+    strided_pages = bool(key_page_stride or scale_page_stride)
+    if strided_pages:
+        if (
+            s1 != 6
+            or not key_page_stride
+            or not scale_page_stride
+            or not physical_pages
+            or key_page_stride < PAGE * DIM
+            or scale_page_stride < PAGE * 4
+        ):
+            raise ValueError("strided K pages require six-token decode and page-sized K/scale strides")
     width = q.size(1) if q.ndim == 2 else 0
     # The page table can contain padding beyond the longest active request.
     pages = int(block_table.size(1)) if block_table.ndim == 2 else 0
     min_pages = (context + PAGE - 1) // PAGE
     if pages < min_pages:
         raise ValueError("block_table must cover ceil(max(key_lengths)/128) pages")
-    rows = sum(queries)
-    physical_keys = k.size(0) if k.ndim == 2 else 0
+    rows = batch * s1
+    physical_keys = physical_pages * PAGE if strided_pages else (k.size(0) if k.ndim == 2 else 0)
+    if strided_pages:
+        expected_k_shape = ((physical_pages - 1) * key_page_stride + PAGE * DIM,)
+        expected_sk_shape = ((physical_pages - 1) * scale_page_stride + PAGE * 4,)
+    else:
+        expected_k_shape = (physical_keys, width)
+        expected_sk_shape = (physical_keys, 4)
     expected = (
         (q, (rows * HEADS, width), torch.uint8),
-        (k, (physical_keys, width), torch.uint8),
+        (k, expected_k_shape, torch.uint8),
         (sq, (rows * HEADS, 4), torch.uint8),
-        (sk, (physical_keys, 4), torch.uint8),
+        (sk, expected_sk_shape, torch.uint8),
         (weights, (rows, HEADS), torch.float32),
         (block_table, (batch, pages), torch.int32),
     )
@@ -208,32 +256,129 @@ def prepare(q, k, sq, sk, weights, block_table, *, query_lengths, key_lengths):
         for t, shape, dtype in expected
     ):
         raise ValueError("incompatible shape, dtype, device or strides for packed QLI inputs")
+    # Score rows address logical keys independently of padded PA tables.
     score_cols = score_columns(context)
+    scores = torch.empty((rows, score_cols), dtype=torch.bfloat16, device=q.device)
     outputs = (
         torch.empty((rows, TOPK), dtype=torch.int32, device=q.device),
         torch.empty((rows, TOPK), dtype=torch.bfloat16, device=q.device),
     )
-    inp = dict(q=q, k=k, sq=sq, sk=sk, w=weights, table=block_table)
-    # Bound the full score matrix for the split path as in the upstream dispatch.
-    split_prefill = context > 131072 and len(set(queries)) == 1 and rows * score_cols <= 16384 * 262144
-    if variant == "decode" or split_prefill:
-        inp["scores"] = torch.empty((rows, score_cols), dtype=torch.bfloat16, device=q.device)
-        visible = visible_lengths(queries, keys).to(q.device)
-        launches = _bind_pipeline(inp, queries[0], keys, visible, outputs)
-    else:
-        launches = (_bind_main_prefill(inp, queries, keys, outputs),)
+    visible = visible_lengths(queries, keys).to(q.device)
+    inp = dict(
+        q=q,
+        k=k,
+        sq=sq,
+        sk=sk,
+        w=weights,
+        table=block_table,
+        scores=scores,
+        physical_keys=physical_keys,
+        key_page_stride=key_page_stride,
+        scale_page_stride=scale_page_stride,
+    )
+    launches = _bind_pipeline(inp, s1, keys, visible, outputs)
     return Prepared(launches, *outputs)
 
 
-def _bind_main_prefill(inp, queries, keys, output):
-    from ..prefill import qli_v2_prefill_main
+_GRAPH_DECODE_KERNELS: dict[tuple, tuple] = {}
+_GRAPH_QUERY_TOKENS = 6
+_GRAPH_MAX_BATCH = 100
 
-    device = inp["q"].device
-    context = max(keys)
-    cache_16k = context <= 16384
-    score_cols = 16384 if cache_16k else (context + 32767) // 32768 * 32768
-    inp["scores"] = torch.empty((AIC * 8, score_cols), dtype=torch.bfloat16, device=device)
-    lengths = torch.tensor(keys, dtype=torch.int32, device=device)
-    q_prefix = torch.tensor(tuple(accumulate(queries, initial=0)), dtype=torch.int32, device=device)
-    views = (*_views(inp, lengths), *(_view(t) for t in (*output, q_prefix)))
-    return _bind(qli_v2_prefill_main, views, (cache_16k,), AIC, device)
+
+def run_graph_decode(q, k, weights, sq, sk, block_table, key_lengths):
+    """Run PA128 with the live length and page-table tensors bound to replay."""
+    batch, pages = block_table.shape
+    rows = batch * _GRAPH_QUERY_TOKENS
+    device = q.device
+    if (
+        not 1 <= batch <= _GRAPH_MAX_BATCH
+        or not 1 <= pages <= CONTEXT_BUCKETS[-1] // PAGE
+        or q.shape != (rows, HEADS, DIM)
+        or not k.shape[0]
+        or key_lengths.shape != (batch,)
+        or key_lengths.dtype != torch.int32
+        or any(t.device != device for t in (k, weights, sq, sk, block_table, key_lengths))
+    ):
+        raise ValueError("invalid uniform six-query inputs for PA128 QLI graph decode")
+
+    physical_pages = k.shape[0]
+    k_bytes = k.view(torch.uint8).squeeze(2)
+    sk_bytes = sk.view(torch.uint8).reshape(physical_pages, PAGE, 4)
+    strided = not k_bytes.is_contiguous() or not sk_bytes.is_contiguous()
+    key_stride, scale_stride = (k_bytes.stride(0), sk_bytes.stride(0)) if strided else (0, 0)
+    if strided:
+        k_rows = k_bytes.as_strided(((physical_pages - 1) * key_stride + PAGE * DIM,), (1,))
+        sk_rows = sk_bytes.as_strided(((physical_pages - 1) * scale_stride + PAGE * 4,), (1,))
+    else:
+        k_rows = k_bytes.view(-1, DIM)
+        sk_rows = sk_bytes.view(-1, 4)
+
+    stream = torch.npu.current_stream(device)
+    cache_key = (stream, batch, pages, physical_pages, key_stride, scale_stride)
+    kernels = _GRAPH_DECODE_KERNELS.get(cache_key)
+    if kernels is None and torch.npu.is_current_stream_capturing():
+        raise RuntimeError("PA128 QLI graph decode must be warmed on its capture stream")
+
+    max_k = pages * PAGE
+    scores = torch.empty((rows, max_k), dtype=torch.bfloat16, device=device)
+    indices = torch.empty((rows, TOPK), dtype=torch.int32, device=device)
+    values = torch.empty((rows, TOPK), dtype=torch.bfloat16, device=device)
+    partial = torch.empty((AIC, 2 * MAX_SHARE * N_BINS), dtype=torch.int32, device=device)
+    aiv = 48 if rows < 48 else 64
+    candidate_shape = (rows, MAX_SHARE * (3 * TOPK + 8)) if aiv >= 2 * rows else (1, 8)
+    candidates = torch.empty(candidate_shape, dtype=torch.int32, device=device)
+    if kernels is None:
+        causal_offsets = torch.arange(_GRAPH_QUERY_TOKENS - 1, -1, -1, dtype=torch.int32, device=device)
+        block_offsets = torch.zeros(rows, dtype=torch.int32, device=device)
+    else:
+        score, topk, score_blocks, causal_offsets, block_offsets = kernels
+    visible = (key_lengths[:, None] - causal_offsets).clamp_min_(0).view(rows)
+    inputs = dict(
+        q=q.view(torch.uint8).reshape(rows * HEADS, DIM),
+        k=k_rows,
+        sq=sq.view(torch.uint8).reshape(rows * HEADS, 4),
+        sk=sk_rows,
+        w=weights,
+        table=block_table,
+        scores=scores,
+        physical_keys=physical_pages * PAGE,
+        key_page_stride=key_stride,
+        scale_page_stride=scale_stride,
+    )
+    score_views = _views(inputs, key_lengths)
+    topk_views = (
+        _view(scores).mark_layout_dynamic(),
+        *(_view(t) for t in (visible, block_offsets, partial, candidates, indices, values)),
+    )
+    if kernels is None:
+        from .score_decode import qli_scores
+        from .topk_radix import FILTER_MIN_KEYS, qli_topk
+
+        score = compile_with_cache_lock(
+            qli_scores,
+            *score_views,
+            PAGE,
+            _GRAPH_QUERY_TOKENS,
+            HEADS,
+            DIM,
+            _GRAPH_QUERY_TOKENS,
+            batch,
+            key_stride,
+            scale_stride,
+            options=OPTION,
+        )
+        topk = compile_with_cache_lock(
+            qli_topk,
+            *topk_views,
+            rows,
+            max_k,
+            TOPK,
+            FILTER_MIN_KEYS,
+            options=OPTION,
+        )
+        score_blocks = int(torch.npu.get_device_properties(device).cube_core_num)
+    score(*score_views, block_num=score_blocks, stream=stream.npu_stream)
+    topk(*topk_views, block_num=aiv, stream=stream.npu_stream)
+    if kernels is None:
+        _GRAPH_DECODE_KERNELS[cache_key] = (score, topk, score_blocks, causal_offsets, block_offsets)
+    return indices.unsqueeze(1)

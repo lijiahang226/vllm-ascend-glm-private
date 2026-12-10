@@ -46,7 +46,7 @@ from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendAtt
 from vllm_ascend.attention.context_parallel.common_cp import CPKVScope
 from vllm_ascend.attention.dsa_v1 import AscendDSABackend
 from vllm_ascend.attention.glm54_sparse_decode import (
-    CATLASS_QLI_EXTERNAL_DECODE_QUERY_LEN,
+    CATLASS_QLI_PA128_DECODE_QUERY_LEN,
     supports_glm54_sparse_decode,
 )
 from vllm_ascend.attention.indexer import AscendSFAIndexerBackend, AscendSFAIndexerMetadata
@@ -560,7 +560,7 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
                 ):
                     graph_draft = (
                         cudagraph_runtime_mode == CUDAGraphMode.FULL
-                        and num_tokens == self.num_speculative_steps + 1 == CATLASS_QLI_EXTERNAL_DECODE_QUERY_LEN
+                        and num_tokens == self.num_speculative_steps + 1 == CATLASS_QLI_PA128_DECODE_QUERY_LEN
                     )
                     eager_draft = (
                         cudagraph_runtime_mode == CUDAGraphMode.NONE and num_tokens == 1 and not self._eplb_dummy_run

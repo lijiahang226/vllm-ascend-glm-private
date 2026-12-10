@@ -600,8 +600,6 @@ def qli_topk(
     filter_min_keys: tla.Constexpr[int] = FILTER_MIN_KEYS,
     enable_candidate_filter: tla.Constexpr[bool] = True,
     dense_decode: tla.Constexpr[bool] = False,
-    decode_query_len: tla.Constexpr[int] = 0,
-    short_kv_max: tla.Constexpr[int] = 0,
 ) -> None:
     """Select the exact TopK set and write (-1, -inf) in unused slots."""
     layout_block = tla.make_layout(tla.make_shape(BLOCK_ELEMS), tla.make_stride(1))
@@ -661,22 +659,12 @@ def qli_topk(
         if share > 1:
             # Spare AIVs have one empty task and join both cross-core barriers.
             end = start + 1
-        if tla.const_expr(short_kv_max > 0 and rows == decode_query_len):
-            if visible[decode_query_len - 1] <= short_kv_max:
-                end = start
         for task in tla.range(start, end, blocks // share):
             row = task
             active = row < query_rows
             if not active:
                 row = 0
             vis = visible[row]
-            if tla.const_expr(short_kv_max > 0 and rows != decode_query_len):
-                # Short requests already have their results. Their lanes still
-                # join the barriers when the other requests use split Top-K.
-                last_row = (row // decode_query_len + 1) * decode_query_len - 1
-                active = active and visible[last_row] > short_kv_max
-                if not active:
-                    vis = 0
             offset = offsets[row]
             want = tla.Int32(topk)
             if want > vis:
@@ -689,8 +677,7 @@ def qli_topk(
 
             scores_row = tla.make_tensor(scores.ptr + row.to(tla.Int64) * tla.Int64(max_k), layout_row)
             if max_k <= topk or (share == 1 and vis <= topk):
-                if active:
-                    _write_visible_prefix(scores_row, out_idx, out_val, idx_t, val_t, row, vis, offset, max_k, topk)
+                _write_visible_prefix(scores_row, out_idx, out_val, idx_t, val_t, row, vis, offset, max_k, topk)
             else:
                 part_ptr = rpart.ptr + row * 2 * MAX_SHARE * N_BINS
                 high_part = tla.make_tensor(part_ptr, layout_parts)
@@ -741,8 +728,7 @@ def qli_topk(
                 if tla.const_expr(cache_row):
                     cache_layout = tla.make_layout(tla.make_shape(max_k), tla.make_stride(1))
                     cache = tla.make_tensor(cache_ptr, cache_layout)
-                    if active:
-                        tla.copy(cache, scores_row)
+                    tla.copy(cache, scores_row)
                     tla.pipe_barrier(tla.pipes.ALL)
                 else:
                     cache = scores_row
