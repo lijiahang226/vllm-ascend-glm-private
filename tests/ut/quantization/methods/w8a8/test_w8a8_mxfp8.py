@@ -486,6 +486,12 @@ class TestAscendW8A8MXFP8MoEMethod(TestBase):
         self.addCleanup(mx_profile.stop)
         self.scheme = AscendW8A8MXFP8DynamicFusedMoEMethod()
         self.scheme.use_expert_weight_list = True
+        backend_config = patch(
+            "vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8.get_ascend_config",
+            return_value=SimpleNamespace(megamoe_backend="cann"),
+        )
+        backend_config.start()
+        self.addCleanup(backend_config.stop)
         nz_config = patch("vllm_ascend.utils.get_ascend_config", return_value=SimpleNamespace(weight_nz_mode=1))
         self.addCleanup(nz_config.stop)
         nz_config.start()

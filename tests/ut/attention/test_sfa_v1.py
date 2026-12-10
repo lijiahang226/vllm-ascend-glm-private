@@ -743,6 +743,7 @@ class TestAscendSFAKPathFusion(TestBase):
         indexer_metadata = SimpleNamespace(
             num_actual_tokens=num_tokens,
             catlass_qli_required=False,
+            build_native_qli_inputs=None,
             kv_gather_block_ids=None,
             cos=cos,
             sin=sin,
