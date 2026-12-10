@@ -2434,7 +2434,7 @@ class TestTopLevelSwitchTypeValidation(TestBase):
             architectures=[],
             enforce_eager=True,
         )
-        vc.kv_transfer_config = SimpleNamespace(is_kv_consumer=True)
+        vc.kv_transfer_config = KVTransferConfig(kv_connector="MooncakeConnectorV1", kv_role="kv_consumer")
         vc.additional_config = {"enable_kv_nz": "true"}
 
         config = init_ascend_config(vc)
