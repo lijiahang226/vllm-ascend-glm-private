@@ -1,0 +1,6 @@
+pr: 166
+entries:
+  - category: bugfix
+    text: >-
+      Fixed initialization of shared Indexers in GLM-5.4 layers after the loop.
+    model: GLM-5.4
