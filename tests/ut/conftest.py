@@ -27,8 +27,11 @@ run on CPU via mocks.
 """
 
 import importlib.util
+import logging
+import os
 import subprocess
 import sys
+import tempfile
 import types
 from unittest.mock import MagicMock
 
@@ -352,3 +355,28 @@ def _mock_ascend_store_deps(request):
         patch(f"{_pfx}.layerwise.metadata.AttentionLoadGate", type("AttentionLoadGate", (), {})),
     ):
         yield
+
+
+def pytest_configure(config):
+    # Each pytest process cleans up its own default logs, including xdist workers.
+    from vllm_ascend import logger as ascend_logger
+
+    log_directory = tempfile.TemporaryDirectory(prefix="vllm_ascend-ut-")
+    original_log_directory = ascend_logger._LOG_DIR
+    ascend_logger._LOG_DIR = log_directory.name
+
+    def restore_log_directory():
+        ascend_logger._LOG_DIR = original_log_directory
+        handler = ascend_logger._file_handler
+        if (
+            isinstance(handler, ascend_logger.RotatingAscendFileHandler)
+            and os.path.dirname(handler.baseFilename) == log_directory.name
+        ):
+            for logger_name in ("vllm", "vllm_ascend"):
+                logging.getLogger(logger_name).removeHandler(handler)
+            handler.close()
+            ascend_logger._file_handler = None
+            ascend_logger._file_logging_configured = False
+        log_directory.cleanup()
+
+    config.add_cleanup(restore_log_directory)
