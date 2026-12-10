@@ -1,0 +1,7 @@
+pr: 171
+entries:
+  - category: performance
+    text: >-
+      A3 HiSparse distributes residency resolution across multiple vector cores for eligible decode workloads,
+      improving core utilization at low concurrency.
+    hardware: [A3]
