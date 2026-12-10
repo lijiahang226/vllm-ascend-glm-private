@@ -878,6 +878,7 @@ def test_glm5_next_single_cacheable_group_ignores_private_tail_block_size() -> N
 
 
 def test_deepseek_v4_groups_use_logical_sizes_and_full_attention_manager() -> None:
+    register_all_kvcache_specs(None)
     c128_spec = MLAAttentionSpec(
         block_size=128 * 128,
         num_kv_heads=1,
