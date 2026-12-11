@@ -58,9 +58,13 @@ def qsfa_translate_groups(
             _signal_pipe(s2v)
 
 
+def uses_grouped_translation(rows, q_span):
+    return q_span > 0 and q_span % _GROUP == 0 and rows >= 256
+
+
 def resolve(indices, table, cu, lengths, q_span, pages, causal, *, compile_only=False):
     rows = indices.shape[0]
-    if q_span <= 0 or q_span % _GROUP or rows < 256:
+    if not uses_grouped_translation(rows, q_span):
         return resolve_single(indices, table, cu, lengths, q_span, pages, causal, compile_only=compile_only)
     out = torch.empty_like(indices)
     scalars = tuple(map(tla.Int32, (rows, q_span, table.shape[1], pages)))

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
 from importlib.metadata import PackageNotFoundError, version
 from typing import TYPE_CHECKING
@@ -36,6 +36,7 @@ CSA_RECORD_BYTES = 656
 class CatlassCsaBatch:
     query_offsets: tuple[int, ...]
     kv_lengths: tuple[int, ...] | None
+    device_kv_lengths: torch.Tensor | None = field(default=None, compare=False, repr=False)
 
 
 def get_catlass_csa_batch(
@@ -78,7 +79,14 @@ def get_catlass_csa_batch(
         )
     ):
         return None
-    return CatlassCsaBatch(offsets, lengths)
+    device_kv_lengths = None
+    if pcp_prefill_offsets is not None and _is_npu(metadata.seq_lens):
+        # Use the validated rank-local causal ends. Upload them before the
+        # forward so all CSA layers can reuse them without a stream sync.
+        device_kv_lengths = torch.tensor(lengths, dtype=torch.int32, device="cpu", pin_memory=True).to(
+            metadata.seq_lens.device, non_blocking=True
+        )
+    return CatlassCsaBatch(offsets, lengths, device_kv_lengths)
 
 
 def get_catlass_csa_decode_batch(
@@ -223,7 +231,10 @@ def try_catlass_csa(
         from vllm_ascend.ops.cutlass.qsmla_csa_updated.glm_attention import attention
 
         if not dcp:
-            ori_lengths = cmp_lengths = torch.tensor(batch.kv_lengths, dtype=torch.int32, device=device)
+            shared_lengths = batch.device_kv_lengths
+            if shared_lengths is None:
+                shared_lengths = torch.tensor(batch.kv_lengths, dtype=torch.int32, device=device)
+            ori_lengths = cmp_lengths = shared_lengths
         output, lse = attention(
             pack_catlass_query(q_latent, q_rope),
             banks[0],

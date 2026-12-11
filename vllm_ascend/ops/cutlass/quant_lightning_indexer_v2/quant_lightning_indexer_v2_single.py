@@ -7,7 +7,6 @@ from threading import Lock
 
 import catlass.tla as tla
 import torch
-
 from vllm_ascend.ops.cutlass.compiler import compile_with_cache_lock
 
 from .kernels.launch import bind_launch
@@ -28,8 +27,9 @@ from .kernels.metadata import (
     bind_qli_v2_metadata_plan,
     run_qli_v2_metadata_plan,
 )
+from .kernels.pa128 import FP32_PREFILL_TILE_ROWS, supports_fp32_prefill_layout
 from .kernels.pa128 import operator as pa128
-from .kernels.prefill import qli_v2_prefill_main
+from .kernels.prefill import PREFILL_TILE_ROWS, qli_v2_prefill_main
 from .kernels.s1 import (
     S1_EPI_MODE,
     S1_HAS_BF16_FMA,
@@ -85,13 +85,53 @@ def _align256(value: int) -> int:
 _MAIN_CACHE: dict[tuple, object] = {}
 _PREFILL_CACHE: dict[tuple, object] = {}
 _PREFILL_COMPILE_LOCK = Lock()
-_PREFILL_LAUNCH_CACHE: dict[tuple, object] = {}
 _META_CACHE: dict[tuple, object] = {}
 _WORKSPACE_CACHE: dict[tuple, tuple] = {}
 _LAUNCH_CACHE: dict[tuple, tuple] = {}
 _PA128_LAUNCH_CACHE: dict[tuple, object] = {}
 _COMPILE_CACHE_LIMIT = 32
 _WORKSPACE_CACHE_LIMIT = 8
+
+
+def _prepared_plan_key(
+    batch, total_q, capacity, workers, topk, device, stream, layout_k, mask_mode, cmp_ratio, total_k
+):
+    meta_key = (batch, total_q, capacity, int(workers), int(topk), device, stream)
+    return meta_key, layout_k, int(mask_mode), int(cmp_ratio), total_k
+
+
+def prepare_qli_v2_paged_prefill_plan(
+    query_start_loc: torch.Tensor,
+    key_lengths: torch.Tensor,
+    block_table: torch.Tensor,
+    *,
+    total_q: int,
+    page_size: int,
+    topk: int,
+    workers: int = 32,
+) -> dict[tuple, QliV2MetadataPlan]:
+    """Enqueue the unsplit causal prefill plan before the first layer needs Q/K."""
+    device = query_start_loc.device
+    if device.type != "npu" or torch.npu.is_current_stream_capturing():
+        return {}
+    batch, pages = block_table.shape
+    if not pages or query_start_loc.shape != (batch + 1,) or key_lengths.shape != (batch,):
+        return {}
+    capacity = pages * page_size
+    query_start_loc = query_start_loc.to(torch.int32).contiguous()
+    key_lengths = key_lengths.to(torch.int32).contiguous()
+    # Get the raw handle after queuing casts so the CATLASS launch follows them.
+    stream = torch.npu.current_stream(device).npu_stream
+    key = _prepared_plan_key(batch, total_q, capacity, workers, topk, device, stream, "PA_BBND", 3, 1, None)
+    plan = alloc_qli_v2_metadata_plan(batch, total_q, capacity, workers=workers, topk=topk, device=device)
+    run_qli_v2_metadata_plan(
+        plan,
+        cu_seqlens_q=query_start_loc,
+        seqused_k=key_lengths,
+        mask_mode=3,
+        stream=stream,
+    )
+    return {key: plan}
 
 
 def _cache_put(cache: dict, key: tuple, value, limit: int) -> None:
@@ -436,7 +476,7 @@ def quant_lightning_indexer_v2_single(
         offsets = None
         has_offset = False
 
-    if not fp32_qk and (query_lengths is not None or key_lengths is not None or assume_uniform_lengths):
+    if query_lengths is not None or key_lengths is not None or assume_uniform_lengths:
         fast_options = dict(
             _auto_query_lengths=query_lengths,
             _auto_key_lengths=key_lengths,
@@ -458,7 +498,7 @@ def quant_lightning_indexer_v2_single(
             max_seqlen_k=max_seqlen_k,
             stream=requested_stream,
         )
-        plan = _host_length_plan(q, k, w, descale_q, descale_k, fast_options)
+        plan = _host_length_plan(q, k, w, descale_q, descale_k, fast_options, fp32_qk=fp32_qk)
         if plan is not None:
             queries, keys = plan
             table = block_table[: len(queries)]
@@ -468,31 +508,48 @@ def quant_lightning_indexer_v2_single(
             # after scoring. Bound the full score matrix for this split path.
             split_prefill = (
                 prefill
+                and not fp32_qk
                 and max_k > 131072
                 and len(set(queries)) == 1
                 and total_q * pa128.score_columns(max_k) <= 16384 * 262144
             )
-            prepare = _prepare_main_prefill if prefill and not split_prefill else _prepare_pa128
-            launch = prepare(
-                q,
-                k,
-                w,
-                descale_q,
-                descale_k,
-                table,
-                queries,
-                keys,
-                return_value=return_value,
-                cache_launch=False,
-            )
+            if prefill and not split_prefill:
+                launch = _prepare_main_prefill(
+                    q,
+                    k,
+                    w,
+                    descale_q,
+                    descale_k,
+                    table,
+                    queries,
+                    keys,
+                    max_key_length=max_k,
+                    return_value=return_value,
+                    fp32_qk=fp32_qk,
+                )
+            else:
+                launch = _prepare_pa128(
+                    q,
+                    k,
+                    w,
+                    descale_q,
+                    descale_k,
+                    table,
+                    queries,
+                    keys,
+                    return_value=return_value,
+                    cache_launch=False,
+                )
             return launch if _prepare_only else launch()
 
     capturing = q.device.type == "npu" and torch.npu.is_current_stream_capturing()
     if capturing or _prepare_only:
         prepared_plans = None
-    meta_key = (batch, total_q, capacity, int(workers), int(topk), q.device, stream)
     total_k = int(k.shape[0]) if layout_k == "TND" else None
-    prepared_key = (meta_key, layout_k, int(mask_mode), int(cmp_ratio), total_k)
+    prepared_key = _prepared_plan_key(
+        batch, total_q, capacity, workers, topk, q.device, stream, layout_k, mask_mode, cmp_ratio, total_k
+    )
+    meta_key = prepared_key[0]
     if prepared_plans is None:
         meta_plan = None if capturing or _prepare_only else _META_CACHE.get(meta_key)
     else:
@@ -825,7 +882,6 @@ def clear_qli_v2_single_caches() -> None:
     _MAIN_CACHE.clear()
     with _PREFILL_COMPILE_LOCK:
         _PREFILL_CACHE.clear()
-    _PREFILL_LAUNCH_CACHE.clear()
     pa128.clear_cache()
     _META_CACHE.clear()
     _WORKSPACE_CACHE.clear()
@@ -833,7 +889,7 @@ def clear_qli_v2_single_caches() -> None:
     _PA128_LAUNCH_CACHE.clear()
 
 
-def _host_length_plan(q, k, w, sq, sk, options):
+def _host_length_plan(q, k, w, sq, sk, options, *, fp32_qk):
     if (
         options["quant_mode"] != 3
         or options["topk"] != 2048
@@ -864,14 +920,18 @@ def _host_length_plan(q, k, w, sq, sk, options):
         keys = _host_lengths("key_lengths", keys)
     if not queries or len(queries) != len(keys) or len(queries) > 100:
         return None
-    if any(n != 6 and (n < 256 or n % 8 != 0) for n in queries):
+    if fp32_qk:
+        if any(n < FP32_PREFILL_TILE_ROWS or n % FP32_PREFILL_TILE_ROWS != 0 for n in queries):
+            return None
+    elif any(n != 6 and (n < 256 or n % PREFILL_TILE_ROWS != 0) for n in queries):
         return None
     if any(kv < qv for qv, kv in zip(queries, keys)) or sum(queries) != q.shape[0]:
         return None
     max_k = max(keys)
     decode_count = queries.count(6)
     if decode_count == 0:
-        if not 16384 <= max_k <= pa128.CONTEXT_BUCKETS[-1]:
+        min_k = 1 if fp32_qk else pa128.CONTEXT_BUCKETS[0]
+        if not min_k <= max_k <= pa128.CONTEXT_BUCKETS[-1]:
             return None
     elif decode_count == len(queries):
         if len(queries) > 20 or max_k > pa128.CONTEXT_BUCKETS[-1]:
@@ -887,31 +947,57 @@ def _host_length_plan(q, k, w, sq, sk, options):
     return queries, keys
 
 
-def _prepare_main_prefill(q, k, w, sq, sk, table, queries, keys, *, return_value, cache_launch):
+def prepare_qli_v2_pcp_prefill(q, k, w, sq, sk, table, starts, lengths, layout, *, return_value=False):
+    """Prepare aligned PCP spans using a host KV bound and live device lengths.
+
+    The host offsets prove tile alignment in local span order. The device
+    offsets and lengths must describe that same layout on the current stream.
+    """
+    offsets, max_key_length = layout
+    batch = len(offsets) - 1
+    if (
+        not supports_fp32_prefill_layout(offsets, max_key_length)
+        or offsets[-1] != q.shape[0]
+        or not _valid_pa128_inputs(q, k, w, sq, sk, table)
+        or table.shape[0] != batch
+        or table.shape[1] * 128 < max_key_length
+        or starts.shape != (batch + 1,)
+        or lengths.shape != (batch,)
+        or any(t.device != q.device or t.dtype != torch.int32 or not t.is_contiguous() for t in (starts, lengths))
+    ):
+        return None
+    # Keep the original table stride and bound the score ring independently.
+    return _prepare_main_prefill(
+        q,
+        k,
+        w,
+        sq,
+        sk,
+        table,
+        None,
+        lengths,
+        max_key_length=max_key_length,
+        return_value=return_value,
+        fp32_qk=True,
+        q_prefix=starts,
+    )
+
+
+def _prepare_main_prefill(
+    q, k, w, sq, sk, table, queries, keys, *, max_key_length, return_value, fp32_qk, q_prefix=None, compile_only=False
+):
     rows = q.shape[0]
     device = q.device
     if torch.npu.current_device() != device.index:
         raise ValueError("prepare QLI on the current NPU device")
-    stream = torch.npu.current_stream(device).npu_stream
-    launch_key = None
-    if cache_launch:
-        launch_key = (
-            queries,
-            keys,
-            str(device),
-            stream,
-            return_value,
-            *map(_tensor_cache_key, (q, k, w, sq, sk, table)),
-        )
-        launch = _PREFILL_LAUNCH_CACHE.get(launch_key)
-        if launch is not None:
-            return launch
     # Whole DMA blocks can be read safely at the logical row tail.
-    cache_16k = max(keys) <= 16384
-    score_cols = 16384 if cache_16k else (max(keys) + 32767) // 32768 * 32768
-    scores = torch.empty((32 * 8, score_cols), dtype=torch.bfloat16, device=device)
-    lengths = torch.tensor(keys, dtype=torch.int32, device=device)
-    q_prefix = torch.tensor(tuple(accumulate(queries, initial=0)), dtype=torch.int32, device=device)
+    cache_16k = max_key_length <= pa128.CONTEXT_BUCKETS[0]
+    score_cols = pa128.CONTEXT_BUCKETS[0] if cache_16k else (max_key_length + 32767) // 32768 * 32768
+    tile_rows = FP32_PREFILL_TILE_ROWS if fp32_qk else PREFILL_TILE_ROWS
+    scores = torch.empty((32 * tile_rows, score_cols), dtype=torch.bfloat16, device=device)
+    lengths = keys if isinstance(keys, torch.Tensor) else torch.tensor(keys, dtype=torch.int32, device=device)
+    if q_prefix is None:
+        q_prefix = torch.tensor(tuple(accumulate(queries, initial=0)), dtype=torch.int32, device=device)
     indices = torch.empty((rows, 2048), dtype=torch.int32, device=device)
     values = torch.empty((rows, 2048), dtype=torch.bfloat16, device=device)
     key_rows = k.shape[0] * 128
@@ -924,17 +1010,62 @@ def _prepare_main_prefill(q, k, w, sq, sk, table, queries, keys, *, return_value
     )
     # All tensor descriptors are dynamic. The same MXFP8/PA128 binary is
     # valid for different query prefixes, KV extents and workspace strides.
-    cache_key = (str(device), cache_16k)
+    cache_key = (str(device), cache_16k, fp32_qk)
     with _PREFILL_COMPILE_LOCK:
         artifact = _PREFILL_CACHE.get(cache_key)
         if artifact is None:
-            artifact = compile_with_cache_lock(qli_v2_prefill_main, *views, cache_16k, options="--npu-arch 3510")
+            artifact = compile_with_cache_lock(
+                qli_v2_prefill_main, *views, cache_16k, fp32_qk, options="--npu-arch 3510"
+            )
             _cache_put(_PREFILL_CACHE, cache_key, artifact, _COMPILE_CACHE_LIMIT)
+    if compile_only:
+        return None
+    stream = torch.npu.current_stream(device).npu_stream
     launch = bind_launch(artifact, views, block_num=32, stream=stream)
     output = (indices.unsqueeze(1), values.unsqueeze(1) if return_value else values.reshape(-1)[:0])
-    prepared = _PreparedSingle(device, stream, None, (launch,), output)
-    if launch_key is not None:
-        _cache_put(_PREFILL_LAUNCH_CACHE, launch_key, prepared, _WORKSPACE_CACHE_LIMIT)
+    return _PreparedSingle(device, stream, None, (launch,), output)
+
+
+def precompile_qli_v2_pcp_prefill(key, key_scale, capacity: int) -> int:
+    """Fill the live qli_v2_prefill_main cache without launching or binding to a request."""
+    device = key.device
+    short_limit = pa128.CONTEXT_BUCKETS[0]
+    prepared = 0
+    # Both the precision-preserving PCP path and the host-length path can
+    # dispatch this kernel. The tile is an ABI representative, not a batch size.
+    for fp32_qk, rows, short_bound in (
+        (True, FP32_PREFILL_TILE_ROWS, FP32_PREFILL_TILE_ROWS),
+        (False, PREFILL_TILE_ROWS, short_limit),
+    ):
+        q = torch.empty((rows, 32, 128), dtype=key.dtype, device=device)
+        w = torch.empty((rows, 32), dtype=torch.float32, device=device)
+        sq = torch.empty((rows, 32, 2, 2), dtype=key_scale.dtype, device=device)
+        starts = torch.empty((2,), dtype=torch.int32, device=device)
+        lengths = torch.empty((1,), dtype=torch.int32, device=device)
+        for bound in (short_bound, short_limit + 1):
+            if bound > capacity:
+                break
+            if (str(device), bound <= short_limit, fp32_qk) in _PREFILL_CACHE:
+                continue
+            table = torch.empty((1, (bound + 127) // 128), dtype=torch.int32, device=device)
+            if not _valid_pa128_inputs(q, key, w, sq, key_scale, table):
+                break
+            _prepare_main_prefill(
+                q,
+                key,
+                w,
+                sq,
+                key_scale,
+                table,
+                None,
+                lengths,
+                max_key_length=bound,
+                return_value=False,
+                fp32_qk=fp32_qk,
+                q_prefix=starts,
+                compile_only=True,
+            )
+            prepared += 1
     return prepared
 
 

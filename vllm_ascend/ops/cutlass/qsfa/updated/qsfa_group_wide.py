@@ -6,6 +6,8 @@
 
 """950DT mode-2 prefill with a variable-length prefix and a streamed full-TopK tail."""
 
+from itertools import accumulate
+
 import catlass.tla as tla
 import torch
 
@@ -1241,6 +1243,162 @@ def online_attention_kernel(
     )
 
 
+def _plan_mode2(
+    rows,
+    batch,
+    q_span,
+    width,
+    pool_pages,
+    addressable_pages,
+    cores,
+    *,
+    causal=True,
+    has_topk=False,
+    has_sinks=False,
+    want_lse=False,
+    packed_causal_topk=False,
+    has_destination=False,
+    context_policy=False,
+    resident_prefill=False,
+):
+    blocks = min(cores, rows)
+    waves = (rows + blocks - 1) // blocks
+    packed_lengths = (
+        packed_causal_topk
+        and causal
+        and not has_topk
+        and (rows >= 1024 or width * _MODE2_PAGE_SIZE < _MODE2_TOPK)
+        and width * _MODE2_PAGE_SIZE < (q_span or rows) + _MODE2_TOPK
+        and width <= 80
+    )
+    stream_queries = not has_topk and not packed_lengths and waves >= 2
+    # Start dequantization sooner on lightly occupied single waves.
+    split_startup = (waves == 1 and rows < cores) or (packed_lengths and batch == 1)
+    # Two waves reuse cached KV. Longer streams bypass L2 for the sparse gathers.
+    bypass_kv_cache = stream_queries and waves >= 3
+    if stream_queries:
+        # Use the fewest cores that can finish in the same number of waves.
+        blocks = (rows + waves - 1) // waves
+    # Shorten the initial decode for single waves with the full TOPK.
+    # Two waves benefit from predicated casts while the Cube grid has spare capacity.
+    full_topk_single_wave = not has_topk and waves == 1
+    light_two_wave = stream_queries and waves == 2 and 4 * blocks <= 3 * cores
+    masked_cast = full_topk_single_wave or light_two_wave or (packed_lengths and batch == 1)
+    mixed_kv_cache = stream_queries and waves == 2 and not light_two_wave
+    # Moving address arithmetic to Vector helps when the sparse read is
+    # latency-bound. A fuller grid benefits more from the shorter resolver.
+    pair_descriptors = (
+        not has_topk
+        and (packed_lengths or split_startup or (light_two_wave and 3 * blocks <= 2 * cores))
+        and addressable_pages * _MODE2_PAGE_SIZE * (_MODE2_RECORD_BYTES // 16) <= (1 << 31)
+    )
+    # All bytes of the invalid descriptor are 0xff. The record pack can
+    # test its highest byte directly when live physical rows stay below it.
+    decoded = (
+        width <= 16
+        and batch <= 20
+        and pool_pages <= batch * width
+        and q_span > 0
+        and packed_lengths
+        and not resident_prefill
+        and packed_causal_topk
+        and causal
+        and not has_topk
+        and not has_sinks
+        and not want_lse
+    )
+    if decoded:
+        pair_descriptors = False
+    descriptor_mask = (
+        not pair_descriptors and (packed_lengths or mixed_kv_cache or bypass_kv_cache)
+    ) and addressable_pages * _MODE2_PAGE_SIZE <= 0xFF000000
+    resident_decode = (
+        not has_destination
+        and q_span == 6
+        and (width - 1) * _MODE2_PAGE_SIZE + 1 >= _MODE2_TOPK + q_span - 1
+        and packed_causal_topk
+        and causal
+        and not has_topk
+        and not has_sinks
+        and not want_lse
+    )
+    constants = (
+        causal,
+        has_sinks,
+        has_topk or packed_lengths,
+        want_lse,
+        stream_queries,
+        waves == 1,
+        bypass_kv_cache,
+        packed_lengths or (stream_queries and (waves <= 2 or (q_span or rows) >= 1024)),
+        split_startup,
+        masked_cast,
+        mixed_kv_cache,
+        pair_descriptors,
+        descriptor_mask,
+        packed_lengths,
+        context_policy,
+    )
+    kernel = sparse_flash_mla_quant_mode2_kernel if resident_prefill or resident_decode else online_attention_kernel
+    if decoded:
+        constants += (True,)
+    return blocks, packed_lengths, decoded, kernel, constants
+
+
+def _prefill_warmup_plans(max_rows, max_spans, width, pages, cores):
+    from .qsfa_page_group import uses_grouped_translation
+
+    plans = {}
+
+    def add(rows, spans, span):
+        _, _, _, kernel, constants = _plan_mode2(rows, spans, span, width, pages, pages, cores)
+        signature = (id(kernel), constants, uses_grouped_translation(rows, span))
+        current = plans.get(signature)
+        if current is None or rows < current[0]:
+            plans[signature] = (rows, spans, span)
+
+    # A regular batch has equal spans. An irregular batch sets q_span to zero
+    # in the live planner, so one two-span layout covers each such row count.
+    for spans in range(1, min(max_spans, max_rows) + 1):
+        for span in range(1, max_rows // spans + 1):
+            add(spans * span, spans, span)
+    if max_spans >= 2:
+        for rows in range(3, max_rows + 1):
+            add(rows, 2, 0)
+    return plans
+
+
+def precompile_glm54_qsfa(kv, width, max_rows, max_spans, scale):
+    """Prepare the resolver and attention executables reachable by GLM PCP prefill."""
+    device = kv.device
+    plans = _prefill_warmup_plans(max_rows, max_spans, width, kv.shape[0], _cube_cores(device))
+    for rows, spans, span in plans.values():
+        lengths = (span,) * spans if span else (1, rows - 1)
+        query = torch.empty((rows, Q_ROWS, _MODE2_QUERY_DIM), dtype=torch.bfloat16, device=device)
+        indices = torch.empty((rows, _MODE2_TOPK), dtype=torch.int32, device=device)
+        table = torch.empty((spans, width), dtype=torch.int32, device=device)
+        starts = torch.empty((spans + 1,), dtype=torch.int32, device=device)
+        kv_lengths = torch.empty((spans,), dtype=torch.int32, device=device)
+        _run_quant_mode2(
+            query,
+            kv,
+            indices,
+            table,
+            starts,
+            None,
+            kv_lengths,
+            None,
+            None,
+            scale,
+            3,
+            False,
+            False,
+            query_offsets_cpu=(0, *accumulate(lengths)),
+            compile_only=True,
+        )
+    return len(plans)
+
+
 def _run_quant_mode2(
     q,
     kv,
@@ -1373,57 +1531,23 @@ def _run_quant_mode2(
     dummy = _dummy(device, torch.float32) if sinks is None or not want_lse else None
     addressable_pages = kv.shape[0] if aligned is None else aligned.shape[0]
     cores = _cube_cores(device)
-    blocks = min(cores, rows)
-    waves = (rows + blocks - 1) // blocks
-    packed_lengths = (
-        packed_causal_topk
-        and mask == 3
-        and topk is None
-        and (rows >= 1024 or width * _MODE2_PAGE_SIZE < _MODE2_TOPK)
-        and width * _MODE2_PAGE_SIZE < (q_span or rows) + _MODE2_TOPK
-        and width <= 80
+    blocks, packed_lengths, decoded, kernel, constants = _plan_mode2(
+        rows,
+        batch,
+        q_span,
+        width,
+        kv.shape[0],
+        addressable_pages,
+        cores,
+        causal=mask == 3,
+        has_topk=topk is not None,
+        has_sinks=sinks is not None,
+        want_lse=bool(want_lse),
+        packed_causal_topk=packed_causal_topk,
+        has_destination=destination is not None,
+        context_policy=context_policy,
+        resident_prefill=resident_prefill,
     )
-    stream_queries = topk is None and not packed_lengths and waves >= 2
-    # Start dequantization sooner on lightly occupied single waves.
-    split_startup = (waves == 1 and rows < cores) or (packed_lengths and batch == 1)
-    # Two waves reuse cached KV. Longer streams bypass L2 for the sparse gathers.
-    bypass_kv_cache = stream_queries and waves >= 3
-    if stream_queries:
-        # Use the fewest cores that can finish in the same number of waves.
-        blocks = (rows + waves - 1) // waves
-    # Shorten the initial decode for single waves with the full TOPK.
-    # Two waves benefit from predicated casts while the Cube grid has spare capacity.
-    full_topk_single_wave = topk is None and waves == 1
-    light_two_wave = stream_queries and waves == 2 and 4 * blocks <= 3 * cores
-    masked_cast = full_topk_single_wave or light_two_wave or (packed_lengths and batch == 1)
-    mixed_kv_cache = stream_queries and waves == 2 and not light_two_wave
-    # Moving address arithmetic to Vector helps when the sparse read is
-    # latency-bound. A fuller grid benefits more from the shorter resolver.
-    pair_descriptors = (
-        topk is None
-        and (packed_lengths or split_startup or (light_two_wave and 3 * blocks <= 2 * cores))
-        and addressable_pages * _MODE2_PAGE_SIZE * (_MODE2_RECORD_BYTES // 16) <= (1 << 31)
-    )
-    # All bytes of the invalid descriptor are 0xff. The record pack can
-    # test its highest byte directly when live physical rows stay below it.
-    decoded = (
-        width <= 16
-        and batch <= 20
-        and kv.shape[0] <= batch * width
-        and q_span > 0
-        and packed_lengths
-        and not resident_prefill
-        and packed_causal_topk
-        and mask == 3
-        and topk is None
-        and sinks is None
-        and not want_lse
-    )
-    if decoded:
-        pair_descriptors = False
-    descriptor_mask = (
-        not pair_descriptors and (packed_lengths or mixed_kv_cache or bypass_kv_cache)
-    ) and addressable_pages * _MODE2_PAGE_SIZE <= 0xFF000000
     if decoded:
         from .qsfa_short_pool import prepare
 
@@ -1457,36 +1581,6 @@ def _run_quant_mode2(
         tla.Int32(addressable_pages),
         tla.Int32(width),
     )
-    resident_decode = (
-        destination is None
-        and q_span == 6
-        and (width - 1) * _MODE2_PAGE_SIZE + 1 >= _MODE2_TOPK + q_span - 1
-        and packed_causal_topk
-        and mask == 3
-        and topk is None
-        and sinks is None
-        and not want_lse
-    )
-    constants = (
-        mask == 3,
-        sinks is not None,
-        topk is not None or packed_lengths,
-        bool(want_lse),
-        stream_queries,
-        waves == 1,
-        bypass_kv_cache,
-        packed_lengths or (stream_queries and (waves <= 2 or (q_span or rows) >= 1024)),
-        split_startup,
-        masked_cast,
-        mixed_kv_cache,
-        pair_descriptors,
-        descriptor_mask,
-        packed_lengths,
-        context_policy,
-    )
-    kernel = sparse_flash_mla_quant_mode2_kernel if resident_prefill or resident_decode else online_attention_kernel
-    if decoded:
-        constants += (True,)
     key = (id(kernel), str(device), constants)
     executor, args = launch_args(
         _EXECUTOR_CACHE,

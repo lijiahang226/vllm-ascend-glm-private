@@ -111,7 +111,7 @@ def test_catlass_csa_pcp_prefill_does_not_assume_suffix_queries():
     assert csa.get_catlass_csa_batch(common, 1, speculative=False) == csa.CatlassCsaBatch((0, 2), (8,))
 
 
-def test_catlass_csa_pcp_prefill_keeps_separate_causal_ends_and_excludes_padding():
+def test_catlass_csa_pcp_prefill_keeps_separate_causal_ends_and_excludes_padding(monkeypatch):
     common = SimpleNamespace(
         causal=True,
         attn_state=AscendAttentionState.ChunkedPrefill,
@@ -119,6 +119,7 @@ def test_catlass_csa_pcp_prefill_keeps_separate_causal_ends_and_excludes_padding
         num_reqs=2,
         num_actual_tokens=792,
         num_input_tokens=800,
+        seq_lens=torch.tensor([400, 6393]),
         seq_lens_cpu=torch.tensor([400, 6392]),
         seq_lens_cpu_upper_bound=torch.tensor([400, 6392]),
         seq_lens_cpu_is_exact=False,
@@ -129,17 +130,40 @@ def test_catlass_csa_pcp_prefill_keeps_separate_causal_ends_and_excludes_padding
     assert csa.get_catlass_csa_batch(common, 49, speculative=True, pcp=True, allow_pcp_prefill=True) is None
     assert csa.get_catlass_csa_batch(common, 50, speculative=True, pcp=True) is None
 
+    # The device buffer may differ from the causal ends verified by CSA.
+    device = SimpleNamespace(type="npu")
+    common.seq_lens = SimpleNamespace(device=device)
+    pinned = Mock()
+    make_pinned = Mock(return_value=pinned)
+    with monkeypatch.context() as patch:
+        patch.setattr(csa.torch, "tensor", make_pinned)
+        prepared = csa.get_catlass_csa_batch(common, 50, speculative=True, pcp=True, allow_pcp_prefill=True)
+    make_pinned.assert_called_once_with((400, 6392), dtype=torch.int32, device="cpu", pin_memory=True)
+    pinned.to.assert_called_once_with(device, non_blocking=True)
+    assert prepared == plan
+    assert prepared.device_kv_lengths is pinned.to.return_value
+
 
 @pytest.mark.parametrize("offsets", [(0, 400, 792), (0, 400, 800)])
-def test_catlass_qli_pcp_prefill_routes_only_live_rows(offsets):
+@pytest.mark.parametrize("exact", [False, True])
+def test_catlass_qli_pcp_prefill_routes_only_live_rows(offsets, exact):
     common = SimpleNamespace(
         causal=True,
-        pcp_context=SimpleNamespace(global_batch=SimpleNamespace(is_dummy=False, is_prefilling_np=np.array([True]))),
+        pcp_context=SimpleNamespace(
+            global_batch=SimpleNamespace(
+                is_dummy=False,
+                is_prefilling_np=np.array([True]),
+                num_reqs=1,
+                seq_lens_cpu_upper_bound=torch.tensor([6500]),
+            ),
+        ),
         pcp_cache_group_idx=0,
         num_reqs=2,
         num_actual_tokens=792,
         num_input_tokens=800,
         query_start_loc_cpu=torch.tensor(offsets),
+        seq_lens_cpu=torch.tensor([480, 6392]),
+        seq_lens_cpu_is_exact=exact,
     )
     metadata = SimpleNamespace(
         uses_pcp_sharded_layout=True,
@@ -148,6 +172,7 @@ def test_catlass_qli_pcp_prefill_routes_only_live_rows(offsets):
         use_catlass_qli=False,
         catlass_qli_pcp_prefill=False,
         catlass_qli_pa128_graph=False,
+        catlass_qli_prefill_layout=None,
         catlass_qli_prefill_plans=None,
     )
     builder = SimpleNamespace(
@@ -164,11 +189,14 @@ def test_catlass_qli_pcp_prefill_routes_only_live_rows(offsets):
     assert result.use_catlass_qli == result.catlass_qli_pcp_prefill == (offsets[-1] == 792)
     assert result.catlass_qli_fp32_qk
     assert result.catlass_qli_prefill_plans == ({} if offsets[-1] == 792 else None)
+    bound = 6392 if exact else 6500
+    assert result.catlass_qli_prefill_layout == ((offsets, bound) if offsets[-1] == 792 else None)
     assert not result.catlass_qli_pa128_graph
     assert builder._build.call_args.kwargs["require_catlass_qli"]
 
 
-def test_catlass_csa_uses_separate_banks_and_logical_indices(monkeypatch):
+@pytest.mark.parametrize("prepare_lengths", [False, True])
+def test_catlass_csa_uses_separate_banks_and_logical_indices(monkeypatch, prepare_lengths):
     q = torch.ones((2, 64, 512), dtype=torch.bfloat16)
     rope = torch.full((2, 64, 64), 2, dtype=torch.bfloat16)
     main_cache = (torch.empty((3, 128, 1, 656), dtype=torch.float8_e4m3fn),)
@@ -176,17 +204,19 @@ def test_catlass_csa_uses_separate_banks_and_logical_indices(monkeypatch):
     main_table = torch.tensor([[2, 0]], dtype=torch.int32)
     window_table = torch.tensor([[0, 1]], dtype=torch.int32)
     indices = torch.arange(4096, dtype=torch.int32).view(2, 1, 2048)
+    lengths = torch.tensor([138], dtype=torch.int32)
+    prepared = lengths if prepare_lengths else None
     main = SimpleNamespace(
         block_size=128,
         block_table=main_table,
-        seq_lens=torch.tensor([138], dtype=torch.int32),
-        catlass_csa_batch=csa.CatlassCsaBatch((0, 2), (138,)),
+        seq_lens=torch.tensor([137], dtype=torch.int32),
+        catlass_csa_batch=csa.CatlassCsaBatch((0, 2), (138,), prepared),
     )
     window = SimpleNamespace(
         block_size=128,
         block_table=window_table,
         seq_lens=main.seq_lens,
-        catlass_csa_batch=main.catlass_csa_batch,
+        catlass_csa_batch=csa.CatlassCsaBatch((0, 2), (138,)),
     )
     run = Mock(return_value=(q, None))
     monkeypatch.setattr(csa, "_is_eager_npu", lambda _: True)
@@ -199,7 +229,9 @@ def test_catlass_csa_uses_separate_banks_and_logical_indices(monkeypatch):
     torch.testing.assert_close(combined, torch.cat((q, rope), dim=-1))
     assert ori is window_cache[0] and ori_table is window_table
     assert cmp is main_cache[0] and cmp_table is main_table
-    torch.testing.assert_close(ori_lengths, torch.tensor([138], dtype=torch.int32))
+    torch.testing.assert_close(ori_lengths, lengths)
+    if prepare_lengths:
+        assert ori_lengths is prepared
     assert cmp_lengths is ori_lengths
     torch.testing.assert_close(topk, indices.view(2, 2048))
     assert offsets == (0, 2)

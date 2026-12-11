@@ -898,6 +898,7 @@ class AscendSFAMetadataBuilder(MLACommonMetadataBuilder[AscendSFAMetadata]):
         catlass_csa_batch = None
         if (
             getattr(self, "_use_catlass_csa", False)
+            and not self._use_catlass_dcp
             and draft_index is None
             and (not strict_single_token or single_token_offsets is not None)
         ):

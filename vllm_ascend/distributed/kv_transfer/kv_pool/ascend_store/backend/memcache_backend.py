@@ -7,6 +7,7 @@ import time
 from copy import copy
 from enum import Enum
 from typing import Any
+from uuid import uuid4
 
 import torch
 from vllm.config import ParallelConfig
@@ -24,8 +25,12 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base impor
     parse_qos_from_extra_config,
     require_aligned_batch_results,
 )
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.layerwise_keys import LayerwiseKeyBuilder
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.layerwise_keys import (
+    LayerwiseKeyBuilder,
+    with_mtp_layer_order_namespace,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import (
+    DEVICE_BUFFER_ALIGNMENT,
     BufferDescriptor,
     MemoryLocation,
     buffer_arrays,
@@ -37,6 +42,10 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
 
 _MEMCACHE_PROTOCOL_KEY = "ock.mmc.local_service.protocol"
 _PCP_DCP_KEY_NAMESPACE = "memcache-cp-v2"
+MEMCACHE_LAYERWISE_G2L = 1
+_G2L_WARMUP_TRANSFER_BYTES = 4 * 1024
+_G2L_WARMUP_TRANSFER_COUNT = 128
+_G2L_WARMUP_LEASE_TTL_MS = 30_000
 
 
 def _cp_layout_namespace(vllm_config: Any, kv_cache_config: Any, block_sizes: list[int]) -> str:
@@ -266,6 +275,7 @@ class MemcacheBackend(Backend):
             if separate_dcp_shards or corrected_state_spans
             else ""
         )
+        namespace = with_mtp_layer_order_namespace(vllm_config, namespace)
 
         def make_key(group: int, block_hash: str, head: int, stage: int) -> str:
             return make_full_key(model_name, group, block_hash, head, num_groups, stage, pp_size)
@@ -302,6 +312,7 @@ class MemcacheBackend(Backend):
 
         self.store: Any | None = None
         self._store_initialized = False
+        self._g2l_warmup_buffer: torch.Tensor | None = None
         self._store_init_lock = threading.Lock()
         self._pending_buffers: tuple[list[int], list[int], bool] | None = None
         self._checked_buffer_sizes: dict[int, int] = {}
@@ -316,6 +327,7 @@ class MemcacheBackend(Backend):
             self.store = None
             self._store_initialized = False
             self._checked_buffer_sizes.clear()
+            self._g2l_warmup_buffer = None
 
     def ensure_initialized(self):
         if self._store_initialized:
@@ -394,6 +406,60 @@ class MemcacheBackend(Backend):
 
     def set_device(self):
         torch.npu.set_device(self.device_id)
+
+    def warmup_layerwise_g2l(self) -> None:
+        """Warm the native copy path on the long-lived layerwise receive thread."""
+        store = self.store
+        assert store is not None
+        started = time.monotonic()
+        count = _G2L_WARMUP_TRANSFER_COUNT
+        transfer_size = _G2L_WARMUP_TRANSFER_BYTES
+        payload_size = count * transfer_size
+        alignment = DEVICE_BUFFER_ALIGNMENT
+        raw = torch.empty(2 * alignment - 1, dtype=torch.uint8, device=f"npu:{self.device_id}")
+        scratch = raw.narrow(0, (-raw.data_ptr()) % alignment, alignment)
+        ptr = scratch.data_ptr()
+        scratch[:payload_size].fill_(1)
+        # MemCache reads the raw pointer from its own stream.
+        torch.npu.current_stream().synchronize()
+        result = store.register_buffer(ptr, alignment)
+        if result != 0:
+            raise RuntimeError(f"MemCache warmup buffer registration failed: {result}")
+        try:
+            keys = [f"layerwise-warmup/{uuid4().hex}"]
+            gvas = self.batch_alloc(keys, [payload_size], _G2L_WARMUP_LEASE_TTL_MS)
+            if not gvas or len(gvas) != 1 or not 0 < gvas[0] < (1 << 64) - 1:
+                raise RuntimeError("MemCache could not allocate a G2L warmup object")
+            try:
+                # Exercise the batched native transfer using disjoint ranges of a
+                # single private write-leased object and one registered buffer.
+                offsets = range(0, payload_size, transfer_size)
+                segments = [gvas[0] + offset for offset in offsets]
+                sizes = [transfer_size] * count
+                src = [ptr + offset for offset in offsets]
+                # Spread destinations so the read cannot fold into a single contiguous copy.
+                dst = [ptr + payload_size + 2 * offset for offset in offsets]
+                result = store.batch_copy(segments, src, sizes, MmcDirect.COPY_L2G.value)
+                if result != 0:
+                    raise RuntimeError(f"MemCache warmup L2G copy failed: {result}")
+                result = store.batch_copy(segments, dst, sizes, MmcDirect.COPY_G2L.value, flag=MEMCACHE_LAYERWISE_G2L)
+                if result != 0:
+                    raise RuntimeError(f"MemCache warmup G2L copy failed: {result}")
+            finally:
+                # Abort the write lease even on success. The object must never
+                # become readable through prefix lookup.
+                if self.batch_write_finish(keys, [-1]) != [0]:
+                    raise RuntimeError("MemCache could not discard the G2L warmup object")
+        finally:
+            try:
+                result = store.unregister_buffer(ptr, alignment)
+                if result != 0:
+                    raise RuntimeError(f"MemCache warmup buffer unregistration failed: {result}")
+            except Exception:
+                # Keep the allocation live until store.close() drops its registration.
+                self._g2l_warmup_buffer = scratch
+                raise
+        logger.info("MemCache layerwise G2L warmup completed in %.1f ms", (time.monotonic() - started) * 1000)
 
     strict_get_results = True
 

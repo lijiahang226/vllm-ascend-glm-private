@@ -17,6 +17,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base impor
     Backend,
     require_aligned_batch_results,
 )
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.memcache_backend import MEMCACHE_LAYERWISE_G2L
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.session_tracker import (
     LayerwiseSessionTracker,
 )
@@ -31,7 +32,6 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import ChunkedTokenDatabase, ReqMeta
 
-MEMCACHE_LAYERWISE_G2L = 1
 _KVPOOL_RANGE_DEBUG_PREFIX = "[KVPOOL_RANGE_DEBUG]"
 
 
@@ -841,6 +841,7 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
         invalid_block_ids_lock: threading.Lock | None = None,
         load_abort_event: threading.Event | None = None,
         load_session_lock: threading.Lock | None = None,
+        warmup_g2l: Callable[[], None] | None = None,
     ):
         super().__init__(
             m_store,
@@ -861,6 +862,7 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
         self._invalid_block_ids_lock = invalid_block_ids_lock or threading.Lock()
         self._load_abort_event = load_abort_event or threading.Event()
         self._load_session_lock = load_session_lock or threading.Lock()
+        self._warmup_g2l = warmup_g2l
         self._active_load_indices: set[int] | None = None
         self._group_load_indices: dict[int, tuple[SharedBlockData, set[int] | None]] = {}
         self.group_builders: list[LayerBatchBuilder] | None = group_builders
@@ -873,6 +875,17 @@ class KVCacheStoreLayerRecvingThread(KVTransferThread):
                 num_layers,
                 group_id=0,
             )
+
+    def _initialize_for_transfer(self) -> bool:
+        self._set_os_thread_name()
+        self.m_store.set_device()
+        if self._warmup_g2l is not None:
+            try:
+                self._warmup_g2l()
+            except Exception:
+                logger.exception("MemCache layerwise G2L warmup failed")
+        self.ready_event.set()
+        return True
 
     def build_shared_data(self, task: LayerTransferTask) -> SharedBlockData | None:
         """Pre-compute block rows shared by every layer in the task."""

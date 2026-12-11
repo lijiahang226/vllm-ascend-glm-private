@@ -359,6 +359,53 @@ def test_catlass_qli_device_dispatch_preserves_qk_precision(monkeypatch, page_si
     assert kwargs["fp32_qk"] is fp32_qk
 
 
+@pytest.mark.parametrize("dynamic_supported", [False, True])
+def test_catlass_qli_fp32_prefill_uses_local_pcp_layout(monkeypatch, dynamic_supported):
+    monkeypatch.setattr(glm54_sparse_decode, "_is_npu", lambda _: True)
+    monkeypatch.setattr(glm54_sparse_decode, "_is_eager_npu", lambda _: True)
+    module_name = "vllm_ascend.ops.cutlass.quant_lightning_indexer_v2.quant_lightning_indexer_v2_single"
+    kernel = ModuleType(module_name)
+    indices = torch.empty((12, 1, 2048), dtype=torch.int32)
+    launch = Mock(return_value=(indices, None))
+    kernel.prepare_qli_v2_pcp_prefill = Mock(return_value=launch if dynamic_supported else None)
+    kernel.quant_lightning_indexer_v2_single = Mock(return_value=(indices, None))
+    monkeypatch.setitem(sys.modules, module_name, kernel)
+
+    query = torch.empty((12, 32, 128), dtype=torch.float8_e4m3fn)
+    query_scale = torch.empty((12, 32, 2, 2), dtype=torch.float8_e8m0fnu)
+    weights = torch.empty((12, 32), dtype=torch.float32)
+    key = torch.empty((5, 128, 1, 128), dtype=torch.float8_e4m3fn)
+    key_scale = torch.empty((5, 128, 1, 2, 2), dtype=torch.float8_e8m0fnu)
+    table = torch.zeros((2, 5), dtype=torch.int32)
+    starts = torch.tensor([0, 8, 12], dtype=torch.int32)
+    lengths = torch.tensor([137, 459], dtype=torch.int32)
+    layout = ((0, 8, 12), 512)
+    result = glm54_sparse_decode.try_catlass_qli(
+        query,
+        query_scale,
+        weights,
+        key,
+        key_scale,
+        table,
+        starts,
+        lengths,
+        2048,
+        prefill_layout=layout,
+        fp32_qk=True,
+    )
+
+    assert result is indices
+    args, _ = kernel.prepare_qli_v2_pcp_prefill.call_args
+    assert args[5] is table and args[6] is starts and args[7] is lengths and args[8] == layout
+    if dynamic_supported:
+        launch.assert_called_once()
+        kernel.quant_lightning_indexer_v2_single.assert_not_called()
+    else:
+        _, kwargs = kernel.quant_lightning_indexer_v2_single.call_args
+        assert kwargs["fp32_qk"]
+        assert kwargs["cu_seqlens_q"] is starts and kwargs["seqused_k"] is lengths
+
+
 @pytest.mark.parametrize(
     "pa128_graph,table_pages,context,eligible",
     [

@@ -1967,9 +1967,42 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
             ):
                 metadata.use_catlass_qli = True
                 metadata.catlass_qli_pcp_prefill = True
+                if self.vllm_config.model_config.enforce_eager and metadata.catlass_qli_fp32_qk:
+                    from vllm_ascend.ops.cutlass.quant_lightning_indexer_v2.kernels.pa128 import (
+                        supports_fp32_prefill_layout,
+                    )
+
+                    # The global end bounds both mirrored span ends. An
+                    # optimistic host length is never used in the causal mask.
+                    global_batch = pcp_context.global_batch
+                    if common_attn_metadata.seq_lens_cpu_is_exact:
+                        bound = int(common_attn_metadata.seq_lens_cpu[: common_attn_metadata.num_reqs].max())
+                    else:
+                        bound = int(global_batch.seq_lens_cpu_upper_bound[: global_batch.num_reqs].max())
+                    host_offsets = tuple(offsets.tolist())
+                    if supports_fp32_prefill_layout(host_offsets, bound):
+                        metadata.catlass_qli_prefill_layout = (host_offsets, bound)
         if metadata.catlass_qli_pcp_prefill and self.vllm_config.model_config.enforce_eager:
             # The layers in this cache group share the metadata for this forward.
             metadata.catlass_qli_prefill_plans = {}
+            if self._use_catlass_qli_pcp_prefill and metadata.catlass_qli_prefill_layout is None:
+                from vllm_ascend.ops.cutlass.quant_lightning_indexer_v2.quant_lightning_indexer_v2_single import (
+                    prepare_qli_v2_paged_prefill_plan,
+                )
+
+                starts = metadata.query_start_loc
+                lengths = metadata.actual_seq_lengths_key
+                assert starts is not None and lengths is not None
+                # The plan reads only this chunk's sequence metadata. Submit it
+                # on the model stream while the previous chunk can still be running.
+                metadata.catlass_qli_prefill_plans[((starts, lengths), None)] = prepare_qli_v2_paged_prefill_plan(
+                    starts,
+                    lengths,
+                    metadata.block_table,
+                    total_q=metadata.num_actual_tokens,
+                    page_size=metadata.block_size,
+                    topk=self.vllm_config.model_config.hf_text_config.index_topk,
+                )
         if getattr(self, "_use_tilelang_qli", False):
             metadata.tilelang_qli_kv_length = get_fixed_qli_length(common_attn_metadata)
         return metadata

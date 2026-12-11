@@ -2,6 +2,7 @@
 
 from collections.abc import Mapping
 
+import torch
 from torch import nn
 from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
 from vllm.model_executor.models.glm4_1v import Glm4vDummyInputsBuilder, Glm4vForConditionalGeneration
@@ -15,6 +16,7 @@ from vllm_ascend.models.glm5next.multimodal import (
     Glm5NextVisionTransformer,
 )
 from vllm_ascend.models.glm54.model import check_cycle_gate_weights
+from vllm_ascend.ops.vocab_parallel_embedding import AscendVocabParallelEmbedding, VocabParallelMode
 
 
 class Glm54ProcessingInfo(Glm5NextProcessingInfo):
@@ -101,6 +103,25 @@ class Glm54ForConditionalGeneration(Glm4vForConditionalGeneration, MixtureOfExpe
         self.language_model.validate_gate_weights_on_load = False
         self.make_empty_intermediate_tensors = self.language_model.make_empty_intermediate_tensors
         self.set_moe_parameters()
+
+    def set_embedding_num_tokens_padded(self, num_tokens_padded: int) -> None:
+        # MRV2 prepares embeddings on this wrapper before entering ForwardContext.
+        self.language_model.model.embed_tokens.set_embedding_num_tokens_padded(num_tokens_padded)
+
+    @torch.inference_mode()
+    def warm_up_pcp_embedding(self, num_tokens: int, device: torch.device) -> None:
+        embedding = self.language_model.model.embed_tokens
+        if (
+            not isinstance(embedding, AscendVocabParallelEmbedding)
+            or embedding.parallel_mode != VocabParallelMode.PCP_X_TP
+        ):
+            return
+        input_ids = torch.zeros(num_tokens, dtype=torch.int32, device=device)
+        embedding.set_embedding_num_tokens_padded(num_tokens)
+        try:
+            embedding(input_ids)
+        finally:
+            embedding.set_embedding_num_tokens_padded(None)
 
     def load_weights(self, weights):
         loaded = super().load_weights(weights)

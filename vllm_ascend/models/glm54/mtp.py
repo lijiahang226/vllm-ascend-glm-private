@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 
+from contextlib import contextmanager, nullcontext
 from copy import copy
 
 from vllm.config import set_current_vllm_config
 from vllm.model_executor.model_loader.utils import configure_quant_config
 from vllm.model_executor.models.utils import WeightsMapper, get_draft_quant_config
 from vllm.platforms import current_platform
-
 from vllm_ascend.models.deepseek_mtp import AscendDeepSeekMTP
 from vllm_ascend.models.glm54.loop import interleaved_rope, register_mrope
 from vllm_ascend.models.glm54.model import map_glm54_checkpoint_weight
@@ -39,14 +39,29 @@ class Glm54MTP(AscendDeepSeekMTP):
             layer.mtp_block.self_attn.mla_attn.mla_attn.impl for layer in self.model.layers.values()
         ]
 
+    @contextmanager
+    def position_rope_context(self, positions, dtype):
+        if self.rope_frequency is None:
+            yield
+            return
+
+        previous = [impl.position_rope for impl in self.attention_impls]
+        rope = interleaved_rope(positions, self.rope_frequency, self.rope_axes, dtype)
+        for impl in self.attention_impls:
+            impl.position_rope = rope
+        try:
+            yield
+        finally:
+            for impl, original in zip(self.attention_impls, previous):
+                impl.position_rope = original
+
     def forward(
         self, input_ids, positions, hidden_states, intermediate_tensors=None, inputs_embeds=None, spec_step_idx=0
     ):
-        if self.rope_frequency is not None:
-            rope = interleaved_rope(positions, self.rope_frequency, self.rope_axes, hidden_states.dtype)
-            for impl in self.attention_impls:
-                impl.position_rope = rope
-        try:
+        # During piecewise replay the attention break runs without re-entering
+        # model.forward, so the graph manager also uses this context.
+        rope_staged = all(impl.position_rope is not None for impl in self.attention_impls)
+        with nullcontext() if rope_staged else self.position_rope_context(positions, hidden_states.dtype):
             return super().forward(
                 input_ids,
                 positions[0] if positions.ndim == 2 else positions,
@@ -55,9 +70,6 @@ class Glm54MTP(AscendDeepSeekMTP):
                 inputs_embeds,
                 spec_step_idx,
             )
-        finally:
-            for impl in self.attention_impls:
-                impl.position_rope = None
 
     def load_weights(self, weights):
         def draft_weights():

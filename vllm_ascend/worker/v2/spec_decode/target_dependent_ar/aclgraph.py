@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -20,7 +21,6 @@ from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.model_states.interface import ModelState
 from vllm.v1.worker.gpu.spec_decode.autoregressive.cudagraph_utils import SpeculatorCudaGraphManager
 from vllm.v1.worker.utils import AttentionGroup, get_uniform_decode_token_count
-
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType, select_moe_comm_method
 from vllm_ascend.compilation.acl_graph import (
     set_draft_graph_params,
@@ -145,6 +145,46 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
             else:
                 set_draft_graph_params(self.capture_sizes)
 
+    def dispatch(
+        self,
+        num_reqs: int,
+        num_tokens: int,
+        uniform_token_count: int | None,
+        num_active_loras: int,
+        max_query_len: int | None = None,
+        num_ubatches: int = 1,
+    ) -> BatchExecutionDescriptor:
+        desc = super().dispatch(
+            num_reqs, num_tokens, uniform_token_count, num_active_loras, max_query_len, num_ubatches
+        )
+        if self.pcp_model_only and desc.cg_mode == CUDAGraphMode.PIECEWISE and desc.num_tokens != num_tokens:
+            # PCP's rank-major restoration indices use the actual local stride.
+            # Padding just the draft forward changes that stride.
+            return replace(desc, cg_mode=CUDAGraphMode.NONE, num_tokens=num_tokens, num_reqs=num_reqs)
+        return desc
+
+    def run_pw_graph(self, model, model_inputs):
+        if not self.pcp_model_only or not self.use_breakable_cg:
+            return super().run_pw_graph(model, model_inputs)
+        position_rope_context = getattr(model, "position_rope_context", None)
+        if position_rope_context is None:
+            return super().run_pw_graph(model, model_inputs)
+        # MLA runs at an eager break and must see this iteration's MRoPE as
+        # well as its live block tables and prefix lengths.
+        assert self.breakable_cg_runner is not None
+        key = get_forward_context().batch_descriptor
+        entry = self.breakable_cg_runner.entries.get(key)
+        replay = entry is not None and entry.capture is not None
+        _EXTRA_CTX.is_draft_model = True
+        _EXTRA_CTX.is_draft_model_prefill = True
+        with position_rope_context(model_inputs["positions"], model_inputs["hidden_states"].dtype):
+            if not replay:
+                return super().run_pw_graph(model, model_inputs)
+            with torch.profiler.record_function(f"pcp_draft_prefill_graph_replay_tokens={key.num_tokens}"):
+                output = super().run_pw_graph(model, model_inputs)
+        logger.info_once("PCP MTP prefill PIECEWISE graph replay: local_tokens=%d", key.num_tokens)
+        return output
+
     def capture(
         self,
         forward_fn: Callable,
@@ -168,7 +208,11 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
 
             def create_forward_fn(desc: BatchExecutionDescriptor, warmup: bool):
                 num_tokens = desc.num_tokens
-                num_reqs = desc.num_reqs or min(num_tokens, self.max_num_reqs)
+                pcp_piecewise = (
+                    self.pcp_model_only and self.use_breakable_cg and desc.cg_mode == CUDAGraphMode.PIECEWISE
+                )
+                num_reqs = 1 if pcp_piecewise else desc.num_reqs or min(num_tokens, self.max_num_reqs)
+                max_query_len = num_tokens if pcp_piecewise else desc.max_query_len or desc.uniform_token_count
                 num_tokens_across_dp = (
                     torch.full((self.dp_size,), num_tokens, dtype=torch.int32, device="cpu")
                     if self.dp_size > 1
@@ -186,11 +230,11 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
                     # vLLM #58275 makes mixed FULL graphs capture prefill kernels
                     # by bounding the dummy query length to the capture
                     # descriptor.
-                    max_query_len=desc.max_query_len or desc.uniform_token_count,
+                    max_query_len=max_query_len,
                     pcp_manager=pcp_manager,
                 )
                 if self.is_draft_model_prefill:
-                    if self.pcp_model_only and desc.cg_mode == CUDAGraphMode.FULL:
+                    if self.pcp_model_only and (pcp_piecewise or desc.cg_mode == CUDAGraphMode.FULL):
                         assert pcp_manager is not None
                         # Ascend stages PCP rows in the speculator's buffers.
                         # Keep that staging and its restoration state outside
@@ -200,7 +244,7 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
                             num_reqs,
                             num_tokens,
                             draft_buffers,
-                            max_query_len=desc.max_query_len or desc.uniform_token_count,
+                            max_query_len=max_query_len,
                         )
                         graph_inputs = (
                             draft_buffers,
@@ -214,7 +258,7 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
                                 outputs = self.speculator._run_model(
                                     num_tokens, attn_metadata, slot_mappings, num_tokens_across_dp, cg_mode
                                 )
-                                if not warmup:
+                                if not warmup and cg_mode == CUDAGraphMode.FULL:
                                     # Upstream's speculator graph manager only
                                     # replays; retain the model outputs ourselves.
                                     self.model_graph_outputs[desc] = outputs

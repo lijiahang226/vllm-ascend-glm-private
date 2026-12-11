@@ -421,7 +421,7 @@ class TestGVALayerTransferFailures(unittest.TestCase):
 
 
 class TestGVALayerReceivingTaskOwnership(unittest.TestCase):
-    def _make_thread(self, external_slot_release_waiter=None, save_failure_checker=None):
+    def _make_thread(self, external_slot_release_waiter=None, save_failure_checker=None, warmup_g2l=None):
         # Plain mock store: the layerwise threads are backend-agnostic.
         # `.store` is attached explicitly to pin batch_copy's return value.
         store = MagicMock()
@@ -453,8 +453,32 @@ class TestGVALayerReceivingTaskOwnership(unittest.TestCase):
             group_builders=[builder],
             external_slot_release_waiter=external_slot_release_waiter,
             save_failure_checker=save_failure_checker,
+            warmup_g2l=warmup_g2l,
         )
         return thread, load_finished, save_finished, sync_events
+
+    def test_g2l_warmup_runs_on_receiver_before_ready(self):
+        for warmup_fails in (False, True):
+            with self.subTest(warmup_fails=warmup_fails):
+                calls = []
+
+                def warmup(calls=calls, warmup_fails=warmup_fails):
+                    receiver = threading.current_thread()
+                    calls.append((receiver, receiver.ready_event.is_set()))
+                    if warmup_fails:
+                        raise RuntimeError("warmup failed")
+
+                thread, _, _, _ = self._make_thread(warmup_g2l=warmup)
+                thread.start()
+                try:
+                    self.assertTrue(thread.ready_event.wait(5))
+                    self.assertEqual(calls, [(thread, False)])
+                    thread.m_store.set_device.assert_called_once_with()
+                    thread.raise_if_failed()
+                finally:
+                    thread.stop()
+                    thread.join(5)
+                self.assertFalse(thread.is_alive())
 
     def test_gva_load_failure_policy(self):
         for hybrid in (False, True):

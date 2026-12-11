@@ -1788,6 +1788,50 @@ class TestMemcacheBackendMethods(unittest.TestCase):
             backend._checked_buffer_sizes = {}
             return backend
 
+    def test_layerwise_warmup_releases_private_object_after_copy(self):
+        for read_result in (0, -1):
+            with self.subTest(read_result=read_result):
+                backend = self._make_backend()
+                store = backend.store
+                store.register_buffer.return_value = 0
+                store.unregister_buffer.return_value = 0
+                store.batch_alloc.return_value = [0x80000000]
+                store.batch_copy.side_effect = [0, read_result]
+                store.batch_write_finish.return_value = [0]
+                torch = memcache_module.torch
+                alignment = memcache_module.DEVICE_BUFFER_ALIGNMENT
+                scratch = torch.empty(2 * alignment - 1, dtype=torch.uint8)
+                with (
+                    patch.object(torch, "empty", return_value=scratch),
+                    patch.object(torch.npu, "current_stream"),
+                ):
+                    if read_result:
+                        with self.assertRaisesRegex(RuntimeError, "warmup G2L copy failed"):
+                            backend.warmup_layerwise_g2l()
+                    else:
+                        backend.warmup_layerwise_g2l()
+
+                _, (ptr, registered_size), _ = store.mock_calls[0]
+                keys, [payload_size], media, ttl_ms = store.batch_alloc.call_args.args
+                segments, src, sizes, _ = store.batch_copy.call_args_list[0].args
+                dst = [ptr + payload_size + 2 * (addr - ptr) for addr in src]
+                self.assertEqual(ptr % alignment, 0)
+                self.assertEqual(sum(sizes), payload_size)
+                self.assertGreater(len(segments), 1)
+                self.assertEqual(src[0], ptr)
+                self.assertLessEqual(dst[-1] + sizes[-1], ptr + registered_size)
+                self.assertEqual(
+                    store.mock_calls,
+                    [
+                        call.register_buffer(ptr, alignment),
+                        call.batch_alloc(keys, [payload_size], media, ttl_ms),
+                        call.batch_copy(segments, src, sizes, 0),
+                        call.batch_copy(segments, dst, sizes, 1, flag=1),
+                        call.batch_write_finish(keys, [-1]),
+                        call.unregister_buffer(ptr, alignment),
+                    ],
+                )
+
     def test_load_uses_only_sdk_key_info(self):
         b = self._make_backend()
         keys = ["rewarmed", "ssd-only", "missing"]

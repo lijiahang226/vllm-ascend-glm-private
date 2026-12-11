@@ -2,14 +2,20 @@
 from types import SimpleNamespace
 
 import pytest
-
 from vllm_ascend.ascend_config import AscendWarmupConfig
 from vllm_ascend.model_executor.warmup.catlass_prefill import warmup_catlass_prefill
 
 
 def test_default_does_not_require_an_attention_backend():
     worker = SimpleNamespace(
-        model_runner=SimpleNamespace(ascend_config=SimpleNamespace(ascend_warmup_config=AscendWarmupConfig()))
+        model_runner=SimpleNamespace(
+            ascend_config=SimpleNamespace(
+                ascend_warmup_config=AscendWarmupConfig(),
+                ascend_fusion_config=SimpleNamespace(
+                    fusion_ops_catlass_qli=False, fusion_ops_catlass_qsfa=False, fusion_ops_catlass_qsmla_csa=False
+                ),
+            )
+        )
     )
     # In particular this must work with enable_jit_warmup=False, without
     # examining model/cache/parallel configuration or importing CATLASS.

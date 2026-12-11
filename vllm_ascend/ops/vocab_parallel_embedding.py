@@ -298,11 +298,11 @@ class AscendVocabParallelEmbedding(VocabParallelEmbedding):
 
         self.update_param_tp_status()
 
-    def set_embedding_num_tokens_padded(self, num_tokens_padded: int) -> None:
-        """Publish the padded batch length for lookup outside model forward."""
+    def set_embedding_num_tokens_padded(self, num_tokens_padded: int | None) -> None:
+        """Publish or clear the padded batch length for lookup outside model forward."""
         # Empty batches still use a nonzero collective size; output rows are
         # cropped to the caller's actual input length after communication.
-        self._embedding_num_tokens_padded = max(1, num_tokens_padded)
+        self._embedding_num_tokens_padded = None if num_tokens_padded is None else max(1, num_tokens_padded)
 
     def _mask_input_for_vocab_range(
         self,
