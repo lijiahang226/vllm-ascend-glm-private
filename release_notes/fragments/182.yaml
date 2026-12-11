@@ -1,0 +1,9 @@
+pr: 182
+entries:
+  - category: bugfix
+    text: >-
+      Fixed repeated long prompts missing the local prefix cache in GLM-5.4
+      HiSparse disaggregated serving, avoiding unnecessary full-prefix transfers
+      and restore pauses. Upgrade both prefill and decode peers to use the fix.
+    model: glm-5.4
+    hardware: [A3]
