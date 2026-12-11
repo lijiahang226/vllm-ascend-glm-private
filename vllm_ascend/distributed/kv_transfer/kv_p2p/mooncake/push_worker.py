@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
 """Layerwise Push: proxy-provided destinations, P WRITE pool and D DONE listener."""
 
+import math
 import queue
 import threading
 import time
@@ -559,10 +560,18 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
         remote_index = pp.layer_names.index(layer_name)
         spec = self.kv_cache_specs[self.layer_name_to_spec_index[layer_name]]
         final = available >= meta.num_prompt_tokens
+        is_swa = getattr(spec, "sliding_window", None) is not None
+        remote_page_size = pp.layer_block_sizes[remote_index]
+        remote_alignment = math.lcm(*pp.layer_block_sizes) if pp.layer_block_sizes else remote_page_size
+        # When D has a coarser hybrid alignment (e.g. HiSparse expanded indexer
+        # pages), D allocates SWA blocks back to the latest alignment boundary.
+        # Push them chunk-by-chunk as P computes them, before P's SWA manager
+        # retires earlier chunks.
+        swa_alignment_expanded = is_swa and remote_alignment > remote_page_size
         final_only = (
             isinstance(spec, MambaSpec)
             or is_circular_kv_cache_spec(spec)
-            or getattr(spec, "sliding_window", None) is not None
+            or (is_swa and not swa_alignment_expanded)
         )
         if final_only and not final:
             return None
@@ -612,6 +621,11 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
             if final_only:
                 # Window tables retain logical positions, including null slots.
                 start = max(start, end - getattr(spec, "num_retained_tokens", spec.sliding_window - 1) - 1)
+            swa_required_start = (
+                end - getattr(spec, "num_retained_tokens", spec.sliding_window - 1) - 1
+                if swa_alignment_expanded
+                else 0
+            )
             first, last = start // block_size, (end + block_size - 1) // block_size
             local_ids, remote_ids = [], []
             for index in range(first, last):
@@ -634,7 +648,10 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                     raise ValueError("Push block tables do not cover the ready token range")
                 local_block = local_blocks[local_kernel_index // local_scale]
                 remote_block = remote_blocks[remote_kernel_index // remote_scale]
-                if final_only and remote_block == 0:
+                if (final_only or swa_alignment_expanded) and remote_block == 0:
+                    continue
+                if swa_alignment_expanded and local_block == 0 and (index + 1) * block_size <= swa_required_start:
+                    # Alignment-only prefix blocks may not be resident on a P-warm hit.
                     continue
                 if local_block == 0 or remote_block == 0:
                     raise ValueError("Required Push block is not resident")

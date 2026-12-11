@@ -9,6 +9,7 @@ pool accounting, and materialization live here, so the planning module itself
 no longer needs a monkey patch for these decisions.
 """
 
+import math
 from collections import defaultdict
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field, fields, replace
@@ -38,6 +39,7 @@ from vllm_ascend.core.kv_cache_compat import (
     FullAttentionSpec,
     KVCacheGroupSpec,
     LegacyMambaSpec,
+    SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
     get_group_layer_layouts,
     legacy_group_view,
@@ -363,6 +365,7 @@ def _adapt_hisparse_groups(vllm_config, groups, specs):
                 layout = UniformTypeKVCacheSpecs.from_specs(layers)
                 assert layout is not None
                 groups[i] = replace(group, kv_cache_spec=layout)
+    groups = _retain_hisparse_window_alignment_blocks(vllm_config, groups)
     if not is_glm54_model(vllm_config):
         return groups
 
@@ -388,6 +391,91 @@ def _adapt_hisparse_groups(vllm_config, groups, specs):
             else:
                 result.append(replace(group, layer_names=names))
     return result
+
+
+def _retain_hisparse_window_alignment_blocks(vllm_config, groups):
+    """Retain SWA blocks back to the nearest hybrid cache-hit alignment boundary on PD decode.
+
+    When HiSparse expands the indexer group's logical block size (e.g. 1792 tokens),
+    hybrid prefix-cache lookup requires SWA groups (e.g. 128-token blocks) to have
+    cached blocks at ``alignment``-token boundaries. During remote prefill, vLLM's
+    ``SlidingWindowManager`` skips everything before ``sliding_window - 1 +
+    extra_retained_tokens``, leaving those boundary positions as ``null_block`` and
+    collapsing local D-side prefix-cache hits to 0%. Extending ``extra_retained_tokens``
+    on PD consumers keeps the latest reachable alignment boundary allocated, transferred,
+    and cacheable without modifying vLLM core.
+    """
+    cache_config = getattr(vllm_config, "cache_config", None)
+    if not getattr(cache_config, "enable_prefix_caching", False):
+        return groups
+    transfer_config = getattr(vllm_config, "kv_transfer_config", None)
+    if not getattr(transfer_config, "is_kv_consumer", False):
+        return groups
+
+    cacheable_block_sizes = []
+    for group in groups:
+        if isinstance(group, KVCacheGroupSpec):
+            spec = group.kv_cache_spec
+            if getattr(spec, "prefix_cacheable", True):
+                cacheable_block_sizes.append(spec.block_size)
+        elif getattr(group, "prefix_cacheable", True):
+            cacheable_block_sizes.append(group.block_size)
+    if not cacheable_block_sizes:
+        return groups
+    alignment = math.lcm(*cacheable_block_sizes)
+
+    spec_config = getattr(vllm_config, "speculative_config", None)
+    use_eagle_fn = getattr(spec_config, "use_eagle_block_drop", None)
+    use_eagle = bool(use_eagle_fn()) if callable(use_eagle_fn) else False
+
+    updated = list(groups)
+    for i, group in enumerate(updated):
+        layouts = get_group_layer_layouts(group)
+        if not layouts:
+            continue
+        if not isinstance(group, KVCacheGroupSpec):
+            manager_config = getattr(group, "manager_config", None)
+            params = getattr(manager_config, "params", None)
+            if not (hasattr(params, "sliding_window") and hasattr(params, "extra_retained_tokens")):
+                continue
+            if alignment <= group.block_size:
+                continue
+            required_extra = alignment + (group.block_size if use_eagle else 0)
+            if params.extra_retained_tokens >= required_extra:
+                continue
+            new_manager_config = replace(
+                manager_config,
+                params=replace(params, extra_retained_tokens=required_extra),
+            )
+            new_layouts = {
+                name: replace(spec, extra_retained_tokens=required_extra)
+                if hasattr(spec, "extra_retained_tokens") and spec.extra_retained_tokens < required_extra
+                else spec
+                for name, spec in layouts.items()
+            }
+            updated[i] = replace(group, kv_cache_specs=new_layouts, manager_config=new_manager_config)
+            continue
+
+        if not all(isinstance(spec, SlidingWindowSpec) for spec in layouts.values()):
+            continue
+        new_layouts = {}
+        changed = False
+        for name, spec in layouts.items():
+            if alignment > spec.block_size:
+                required_extra = alignment + (spec.block_size if use_eagle else 0)
+                if spec.extra_retained_tokens < required_extra:
+                    spec = replace(spec, extra_retained_tokens=required_extra)
+                    changed = True
+            new_layouts[name] = spec
+        if not changed:
+            continue
+        if isinstance(group.kv_cache_spec, UniformTypeKVCacheSpecs):
+            layout = UniformTypeKVCacheSpecs.from_specs(new_layouts)
+            assert layout is not None
+            updated[i] = replace(group, kv_cache_spec=layout)
+        else:
+            updated[i] = replace(group, kv_cache_spec=next(iter(new_layouts.values())))
+    return updated
 
 
 def _apply_hisparse_ascendstore_admission(vllm_config, groups):
