@@ -36,7 +36,7 @@
 #        (224 -> 112 blocks per request) while it only keeps the block one
 #        MLA layer set smaller.
 #   How: Merge the split hot and resident groups back into one group per role.
-#        Gated by VLLM_ASCEND_HISPARSE_MERGE_GROUPS (default off).
+#        Applied unconditionally.
 #   Related PR: none upstream; pairs with the indexer page alignment change.
 #   Future plan: Remove when the layout packs groups by reservation cost.
 # --------------------------------

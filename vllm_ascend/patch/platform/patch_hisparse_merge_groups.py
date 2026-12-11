@@ -22,12 +22,10 @@ host group, one indexer group, one resident group, one hot group and the loop
 window groups. The block size then follows the merged payload, which the page
 padding keeps aligned to a single MLA page.
 
-Gated by ``VLLM_ASCEND_HISPARSE_MERGE_GROUPS`` (default off).
+Applied unconditionally, like the indexer page alignment it pairs with.
 """
 
 from __future__ import annotations
-
-import os
 
 from vllm.logger import logger
 from vllm.v1.hisparse import layout as _layout
@@ -37,13 +35,8 @@ from vllm.v1.kv_cache_interface import (
     UniformTypeKVCacheSpecs,
 )
 
-_ENV_ENABLE = "VLLM_ASCEND_HISPARSE_MERGE_GROUPS"
-
 _orig_lay_out_hisparse_groups = _layout._lay_out_hisparse_groups
 
-
-def _enabled() -> bool:
-    return os.getenv(_ENV_ENABLE, "0").strip().lower() in ("1", "true", "on", "yes")
 
 
 def _role_of(group: KVCacheGroupSpec, resident_suffix: str, hot_suffix: str) -> str | None:
@@ -112,10 +105,7 @@ def _lay_out_hisparse_groups(vllm_config, groups):  # type: ignore[no-untyped-de
 
 
 def _install() -> None:
-    if not _enabled():
-        return
     _layout._lay_out_hisparse_groups = _lay_out_hisparse_groups
-    logger.info("HiSparse group merging enabled.")
 
 
 _install()
