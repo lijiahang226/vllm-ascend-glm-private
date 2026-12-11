@@ -569,9 +569,7 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
         # retires earlier chunks.
         swa_alignment_expanded = is_swa and remote_alignment > remote_page_size
         final_only = (
-            isinstance(spec, MambaSpec)
-            or is_circular_kv_cache_spec(spec)
-            or (is_swa and not swa_alignment_expanded)
+            isinstance(spec, MambaSpec) or is_circular_kv_cache_spec(spec) or (is_swa and not swa_alignment_expanded)
         )
         if final_only and not final:
             return None
@@ -622,9 +620,7 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                 # Window tables retain logical positions, including null slots.
                 start = max(start, end - getattr(spec, "num_retained_tokens", spec.sliding_window - 1) - 1)
             swa_required_start = (
-                end - getattr(spec, "num_retained_tokens", spec.sliding_window - 1) - 1
-                if swa_alignment_expanded
-                else 0
+                end - getattr(spec, "num_retained_tokens", spec.sliding_window - 1) - 1 if swa_alignment_expanded else 0
             )
             first, last = start // block_size, (end + block_size - 1) // block_size
             local_ids, remote_ids = [], []

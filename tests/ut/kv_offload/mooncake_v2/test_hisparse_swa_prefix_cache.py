@@ -7,7 +7,6 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
-import torch
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_utils import BlockHash
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
@@ -25,7 +24,6 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     MooncakeTransferMetadataGroups,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.push_worker import RemoteReqInfo, SendReqInfo
-
 from vllm_ascend.utils import vllm_version_is
 
 from .helpers import make_sliding_spec
@@ -221,7 +219,9 @@ def _make_push_worker_for_swa(local_blocks, remote_blocks, remote_indexer_block_
                 indexer_replication_sizes=[0, 0],
                 dcp_sharded=[False, False],
                 metadata_by_pcp_rank={
-                    0: MooncakePCPTransferMetadata({0: MooncakeTPTransferMetadata(1, [0], [[1000], [2000]], "127.0.0.1", 9002)})
+                    0: MooncakePCPTransferMetadata(
+                        {0: MooncakeTPTransferMetadata(1, [0], [[1000], [2000]], "127.0.0.1", 9002)}
+                    )
                 },
             )
         },
