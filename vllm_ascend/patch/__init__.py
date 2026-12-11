@@ -26,9 +26,22 @@
 # Once a new patch is added in vllm-ascend, please add the patch description into this file as well.
 # ----------------------------------------------------------------------------------
 
-# What's Patched and how it works:
+# * platform/patch_hisparse_merge_groups.py:
+#   Target: vllm.v1.hisparse.layout._lay_out_hisparse_groups.
+#   Why: The HMA device pool prices one block size and packs MLA layers into
+#        groups under the indexer group's page budget, so GLM-5.4 splits the
+#        hot/resident layer sets (77 + 1 with indexer page padding). Every
+#        HiSparseHotSpec group reserves cdiv(device_buffer_size, block_size)
+#        blocks per request, so the extra group costs a full reservation
+#        (224 -> 112 blocks per request) while it only keeps the block one
+#        MLA layer set smaller.
+#   How: Merge the split hot and resident groups back into one group per role.
+#        Gated by VLLM_ASCEND_HISPARSE_MERGE_GROUPS (default off).
+#   Related PR: none upstream; pairs with the indexer page alignment change.
+#   Future plan: Remove when the layout packs groups by reservation cost.
 # --------------------------------
-# * platform/patch_dp_supervisor.py:
+# What's Patched and how it works:
+# --------------------------------# * platform/patch_dp_supervisor.py:
 #   Target: vllm.entrypoints.launchers.dp_supervisor._build_device_ids.
 #   Why: Multi-port external load balancing assigns too few devices to each
 #        local DP rank when prefill context parallelism is enabled.
