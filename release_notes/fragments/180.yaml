@@ -1,0 +1,8 @@
+pr: 180
+entries:
+  - category: feature
+    text: >-
+      The default NPUWorker captures single-step MTP draft ACL graphs for
+      disaggregated GLM-5.4 prefill with PCP when the target uses --enforce-eager
+      and the speculative configuration explicitly sets enforce_eager to false.
+      The target continues to run eagerly.

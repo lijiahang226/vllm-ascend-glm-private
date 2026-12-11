@@ -1125,11 +1125,13 @@ class NPUWorker(GPUWorker):
 
         kernel_warmup(self)
 
+        npugraph_memory_bytes = 0
         kv_transfer_config = self.vllm_config.kv_transfer_config
+        speculative_config = self.vllm_config.speculative_config
         if (
             kv_transfer_config is not None
             and kv_transfer_config.kv_role == "kv_producer"
-            and self.vllm_config.speculative_config is not None
+            and speculative_config is not None
             and self.parallel_config.prefill_context_parallel_size > 1
             and getattr(self.model_runner, "pcp_manager", None) is not None
         ):
@@ -1141,7 +1143,17 @@ class NPUWorker(GPUWorker):
             if pcp_group.rank_in_group == 0:
                 logger.info("PCP draft-token broadcast warmup completed (%d ranks)", pcp_group.world_size)
 
-        npugraph_memory_bytes = 0
+            # Custom workers can provide their own capture after super() returns.
+            if (
+                type(self) is NPUWorker
+                and self.model_config.enforce_eager
+                and speculative_config.enforce_eager is False
+                and speculative_config.method in ("mtp", "deepseek_mtp")
+                and speculative_config.num_speculative_tokens == 1
+                and is_glm54_model(self.vllm_config)
+            ):
+                npugraph_memory_bytes = self._capture_prefill_draft_graph()
+
         if not self.model_config.enforce_eager:
             npugraph_memory_bytes = self.model_runner.capture_model()
 
@@ -1221,6 +1233,72 @@ class NPUWorker(GPUWorker):
                 0.0,
             ),
         )
+
+    @torch.inference_mode()
+    def _capture_prefill_draft_graph(self) -> int:
+        from vllm_ascend.worker.v2.utils import communicator_switch, torch_cuda_wrapper
+
+        runner = self.model_runner
+        speculator = runner.speculator
+        assert speculator is not None and speculator.pcp_manager is not None
+        local_tokens, remainder = divmod(
+            runner.scheduler_config.max_num_batched_tokens, speculator.pcp_manager.pcp_world_size
+        )
+        if remainder or local_tokens == 0:
+            raise ValueError("MTP draft graph capture requires a prefill chunk evenly divisible by the PCP size")
+
+        # The graph managers read a private compilation config for the draft.
+        original_config = speculator.vllm_config
+        draft_config = copy.copy(original_config)
+        compilation = copy.copy(original_config.compilation_config)
+        draft_config.compilation_config = compilation
+        compilation.cudagraph_mode = CUDAGraphMode.FULL_AND_PIECEWISE
+        compilation.use_breakable_cudagraph = True
+        max_reqs = runner.max_num_reqs
+        compilation.decode_cudagraph_capture_request_sizes = [
+            1 << power for power in range((max_reqs - 1).bit_length())
+        ] + [max_reqs]
+        compilation.prefill_cudagraph_capture_token_sizes = [local_tokens]
+        # Each request contributes the target token and one speculative token.
+        compilation.max_cudagraph_capture_size = 2 * max_reqs
+        compilation.max_decode_cudagraph_capture_tokens = 2 * max_reqs
+        compilation.cudagraph_num_of_warmups = 1
+
+        torch.npu.empty_cache()
+        free_before = torch.npu.mem_get_info()[0]
+        speculator.vllm_config = draft_config
+        try:
+            with torch_cuda_wrapper(), communicator_switch(), runner.draft_context():
+                # The eager target leaves the draft's graph update stream unset.
+                speculator.update_stream = torch.npu.Stream()
+                speculator.init_cudagraph_manager(compilation.cudagraph_mode)
+                speculator.capture()
+        finally:
+            speculator.vllm_config = original_config
+
+        manager = speculator.prefill_cudagraph_manager
+        full_sizes = manager.captured_token_counts()
+        piecewise_runner = manager.breakable_cg_runner
+        if not full_sizes or piecewise_runner is None:
+            raise RuntimeError("MTP draft capture did not produce full and piecewise ACL graphs")
+
+        # Attention must run eagerly between the captured prefill segments.
+        chunk_capture = next(
+            (entry.capture for key, entry in piecewise_runner.entries.items() if key.num_tokens == local_tokens),
+            None,
+        )
+        if chunk_capture is None or chunk_capture.num_graphs < 2 or chunk_capture.num_eager_breaks < 1:
+            raise RuntimeError(f"MTP draft capture lacks an eager attention break for {local_tokens} local tokens")
+
+        torch.npu.empty_cache()
+        if self.local_rank == 0:
+            logger.info(
+                "P MTP ACL capture complete: target=eager, draft full sizes=%s, prefill local_tokens=%d, %s",
+                full_sizes,
+                local_tokens,
+                chunk_capture,
+            )
+        return max(0, free_before - torch.npu.mem_get_info()[0])
 
     def _warm_up_atb(self):
         x = torch.rand((2, 4), dtype=torch.float16).npu()
