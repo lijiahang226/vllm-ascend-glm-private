@@ -30,6 +30,7 @@ from vllm_ascend.core.kv_cache_compat import get_group_layout, register_all_kvca
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.hisparse.layout import aligned_hisparse_allocation_config
 from vllm_ascend.hisparse.binding import prepare_hisparse_cache_views
+from vllm_ascend.hisparse.prefix_cache import install_prefix_cache_adapters
 from vllm_ascend.utils import vllm_version_is
 
 BLOCK_SIZE = 16
@@ -280,6 +281,32 @@ def test_scheduler_cache_manager_admits_partial_import(pool_connector, host_bloc
         assert resident[0].is_null and not resident[1].is_null
     else:
         assert result is None
+
+
+def test_partial_import_restores_only_the_uncached_suffix():
+    assert install_prefix_cache_adapters()
+    config, cache = _cache_configs(host_blocks=64, device_blocks=80, max_model_blocks=12)
+    manager = _cache_manager(config, cache)
+    coordinator = get_hisparse_coordinator(manager)
+    request = Request("partial-restore", list(range(10 * BLOCK_SIZE)), SamplingParams(max_tokens=1), None)
+    end = 9 * BLOCK_SIZE + 1
+    assert (
+        manager.allocate_slots(
+            request,
+            0,
+            num_external_computed_tokens=end,
+            delay_cache_blocks=True,
+        )
+        is not None
+    )
+    coordinator.commit_computed_blocks(request.request_id, 6)
+    coordinator.complete_host_import(request.request_id, end)
+    command = coordinator.build_offload_command()
+    assert command is not None
+    host = coordinator.host_manager
+    assert host is not None
+    expected = {block.block_id for block in host.req_to_blocks[request.request_id][6:10]}
+    assert {transfer.host_block_id for transfer in command.page_transfers if transfer.restore} == expected
 
 
 def test_failed_resident_import_releases_reservation_and_can_retry_with_another_request():

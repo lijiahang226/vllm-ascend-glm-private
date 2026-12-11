@@ -142,7 +142,12 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         if self.layerwise_offload and request_tuple is not None:
             # Verifier rows have no corresponding input KV or state to snapshot.
             request_tracker.token_len = min(request_tracker.token_len, len(request_tuple[0].all_token_ids))
-        return super()._build_req_meta(request_tracker, block_hashes, load_spec, prompt_token_ids, skip_save)
+        metadata = super()._build_req_meta(request_tracker, block_hashes, load_spec, prompt_token_ids, skip_save)
+        if metadata is not None and request_tuple is not None:
+            params = request_tuple[0].kv_transfer_params or {}
+            if params.get("do_remote_decode"):
+                metadata.prefix_cache_checkpoint_tokens = params.get("prefix_cache_checkpoint_tokens", 0)
+        return metadata
 
     def get_running_target_token_len(self, request: Request, num_new_tokens: int) -> int:
         target_token_len = request.num_computed_tokens + num_new_tokens
@@ -184,6 +189,14 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         prompt_token_len = self._max_pool_prefix_tokens(num_prompt_tokens)
         if max_cache_hit_length is not None:
             prompt_token_len = min(prompt_token_len, max_cache_hit_length)
+        params = request.kv_transfer_params or {}
+        checkpoint = params.get("prefix_cache_checkpoint_tokens", 0)
+        if checkpoint and params.get("do_remote_decode"):
+            # The producer stores this replay Window as well as its current
+            # tail. Pool lookup must confirm it before adopting displaced KV.
+            prompt_token_len = min(prompt_token_len, checkpoint)
+            if num_computed_tokens >= prompt_token_len:
+                return None
         if self.use_block_key_layerwise:
             if self.layerwise_offload and getattr(request, "skip_reading_external_kv", False):
                 return None

@@ -68,6 +68,7 @@ class _ReceiveState:
     expected_ranks: set[WorkerRank] = field(default_factory=set)
     finished_ranks: set[WorkerRank] = field(default_factory=set)
     failed: bool = False
+    prefix_cache_checkpoint_tokens: int = 0
 
 
 class MooncakeDecodeListenerThread(threading.Thread):
@@ -345,7 +346,11 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                     or recv_request.request_id in self._reqs_recv_state
                 ):
                     continue
-                self._reqs_recv_state[recv_request.request_id] = _ReceiveState(request_id, time.monotonic())
+                self._reqs_recv_state[recv_request.request_id] = _ReceiveState(
+                    request_id,
+                    time.monotonic(),
+                    prefix_cache_checkpoint_tokens=recv_request.prefix_cache_checkpoint_tokens,
+                )
                 if recv_request.do_virtual:
                     self._pending_completions.pop(recv_request.request_id, None)
                     self._result_queue.put(("virtual", recv_request.request_id, None))
@@ -405,6 +410,7 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                 kind="done",
                 status="error" if error else "ok",
                 producer_sizes=[self.pp_size, self.pcp_size, self.tp_size],
+                prefix_cache_checkpoint_tokens=params.get("prefix_cache_checkpoint_tokens", 0),
             )
             if error:
                 message["error"] = error
@@ -432,6 +438,7 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
             block_ids=request.remote_block_ids,
             num_computed_tokens=request.remote_num_computed_tokens,
             num_external_tokens=request.remote_num_external_tokens,
+            prefix_cache_checkpoint_tokens=request.prefix_cache_checkpoint_tokens,
         )
         key = (request.remote_engine_id, path)
         future = self._remote_metadata.get(key)
@@ -614,7 +621,12 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                 start = max(start, end - getattr(spec, "num_retained_tokens", spec.sliding_window - 1) - 1)
             first, last = start // block_size, (end + block_size - 1) // block_size
             local_ids, remote_ids = [], []
-            for index in range(first, last):
+            indices = set(range(first, last))
+            checkpoint = params.get("prefix_cache_checkpoint_tokens", 0)
+            if getattr(spec, "sliding_window", None) is not None and checkpoint > params["num_computed_tokens"]:
+                reach = getattr(spec, "num_retained_tokens", spec.sliding_window - 1)
+                indices.update(range(max(0, (checkpoint - reach) // block_size), checkpoint // block_size))
+            for index in sorted(indices):
                 local_kernel_index = remote_kernel_index = index
                 # Intersect both peers' ownership within this layer's ready
                 # range. Their interleaves and logical page sizes may differ.
@@ -1040,6 +1052,10 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                     }
                 source = tuple(payload["producer_rank"])
                 state.failed |= payload["status"] == "error"
+                if state.prefix_cache_checkpoint_tokens and (
+                    payload.get("prefix_cache_checkpoint_tokens") != state.prefix_cache_checkpoint_tokens
+                ):
+                    state.failed = True
                 if source in state.finished_ranks:
                     continue
                 state.finished_ranks.add(source)

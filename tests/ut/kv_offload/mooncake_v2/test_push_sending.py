@@ -345,6 +345,34 @@ def test_swa_is_final_chunk_only_and_pcp_replicated(worker):
     assert worker.engine.batch_transfer_sync_write.call_args.args[1:] == ([1064], [10352], [32])
 
 
+@pytest.mark.parametrize("computed,expected_pages", [(0, [2, 4, 5]), (12, [4, 5])])
+def test_swa_push_carries_missing_prefix_checkpoint(worker, computed, expected_pages):
+    spec = Mock(spec=push_worker.SlidingWindowSpec)
+    spec.sliding_window = 4
+    spec.num_retained_tokens = 3
+    spec.is_circular = False
+    worker.kv_cache_specs = [spec]
+    params = target_params()
+    params.update(
+        remote_block_ids=[[10, 11, 12, 13, 14, 15]],
+        remote_num_computed_tokens=computed,
+        remote_num_external_tokens=21 - computed,
+        prefix_cache_checkpoint_tokens=12,
+    )
+    meta = MooncakeConnectorMetadata()
+    meta.add_new_push_send_req("p-request", ([1, 2, 3, 4, 5, 6],), 21, 12, 9, params)
+    worker.start_load_kv(meta)
+    worker.wait_for_save()
+    drive(worker, lambda: worker._send_done.called)
+    sources, destinations, sizes = worker.engine.batch_transfer_sync_write.call_args.args[1:]
+    assert sum(sizes) == 32 * len(expected_pages)
+    assert {
+        (source + offset, destination + offset)
+        for source, destination, size in zip(sources, destinations, sizes)
+        for offset in range(0, size, 32)
+    } == {(1000 + (index + 1) * 32, 10000 + (index + 10) * 32) for index in expected_pages}
+
+
 def test_tp_head_slices_and_replicas(worker):
     assert worker._get_transfer_partition("model.layers.0.attn", remote_metadata(tp_size=2, heads=1), (0, 0, 1)) == (
         1,

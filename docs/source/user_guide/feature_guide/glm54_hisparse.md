@@ -23,10 +23,34 @@ model accuracy support.
 
 For decode graphs, replace `--enforce-eager` with
 `--compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}'`.
-The existing MTP configuration is also available. Pipeline, prefill-context
-and decode-context parallel sizes must remain one. External KV transfer,
-prefill/decode disaggregation and connector composition are not supported
-by this GLM-5.4 path.
+The existing MTP configuration is also available. The local example above
+uses pipeline, prefill-context and decode-context parallel sizes of one.
+Disaggregated serving requires the MemFabric host-import path and the
+Mooncake layerwise Push connector on both endpoints.
+
+## Prefix reuse in layerwise P/D
+
+The checkpoint and incremental-restore adapters are supplied by vLLM Ascend;
+no vLLM source modifications are required. They are installed in each Push
+scheduler process before requests are admitted.
+
+HiSparse can retain a larger Indexer page while keeping Window pages at the
+attention kernel's page size. Layerwise Push retains and transfers the Window
+checkpoint needed at the decoder's aligned prefix-reuse boundary, in addition
+to the current Window tail. This permits repeated prompts to reuse their
+aligned prefix after decoding has advanced beyond the prompt's Window.
+
+Both endpoints must run the checkpoint-capable implementation. A decoder
+rejects a completion that does not confirm the requested checkpoint. Locally
+cached Host pages remain reusable without proactively restoring their entire
+history to NPU; the newly imported suffix and required active tail are restored.
+Normal cache capacity and eviction still determine how long a prefix remains
+available.
+The producer publishes its retained checkpoint with the normal cacheable
+range, including with sparse local retention. When producer layerwise
+offload is enabled, its pool also stores this extra Window checkpoint.
+Local prefix adoption remains bounded by a confirmed pool hit at that
+endpoint, so displaced layer buffers are restored before they are read.
 
 ## Cache ownership and attention
 

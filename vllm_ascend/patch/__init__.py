@@ -27,6 +27,20 @@
 # ----------------------------------------------------------------------------------
 
 # What's Patched and how it works:
+# * vllm_ascend/hisparse/prefix_cache.py (Mooncake Push scheduler initialization):
+#   Targets: SlidingWindowManager checkpoint lifetime and admission;
+#            KVCacheManager prefix lookup/allocation; HiSparseCoordinator import.
+#   Why: Heterogeneous pages require a Window checkpoint at the coarse reusable
+#        prefix boundary, which normal P/D tail transfer does not preserve.
+#   How: Install once per Push EngineCore process, before request admission.
+#        Requests without connector checkpoint metadata keep native Window
+#        behavior. Existing cached Host history is excluded from import restore.
+#        No vLLM source edit or new user-facing configuration is required.
+#   Related PR: No upstream connector replay-window extension point is available.
+#   Performance: Retain and transmit one replay Window; restore new suffix pages
+#                instead of proactively restoring the whole cached Host prefix.
+#   Future plan: Remove once Core provides connector-populated Window checkpoints
+#                and excludes already cached pages from import promotion.
 # --------------------------------
 # * platform/patch_dp_supervisor.py:
 #   Target: vllm.entrypoints.launchers.dp_supervisor._build_device_ids.

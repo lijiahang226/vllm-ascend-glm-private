@@ -12,6 +12,7 @@ from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.utils import BlockIds
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorHandshakeMetadata
 from vllm.utils.network_utils import make_zmq_path
+from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.request import RequestStatus
 
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_scheduler import (
@@ -24,6 +25,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
     MooncakeTransferMetadataGroups,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import MooncakeMetaserverClient
+from vllm_ascend.hisparse.prefix_cache import install_prefix_cache_adapters
 
 if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
@@ -54,6 +56,7 @@ class MooncakePushConnectorScheduler(MooncakeBaseConnectorScheduler):
     """Publish D allocations through the layerwise proxy; track P sends."""
 
     def __init__(self, vllm_config: VllmConfig, engine_id: str, kv_cache_config: "KVCacheConfig") -> None:
+        install_prefix_cache_adapters()
         super().__init__(vllm_config, engine_id, kv_cache_config)
         self._metadata_thread: MooncakePushMetadataThread | None = None
         self._reqs_pending_recv: dict[str, tuple[Request, BlockIds, int]] = {}
@@ -76,6 +79,30 @@ class MooncakePushConnectorScheduler(MooncakeBaseConnectorScheduler):
                     self._metadata_thread.shutdown()
                 finally:
                     self._metadata_thread = None
+
+    def on_new_request(self, request: "Request") -> None:
+        super().on_new_request(request)
+        params = request.kv_transfer_params
+        if (
+            self.kv_transfer_config.is_kv_consumer
+            and self.vllm_config.cache_config.enable_prefix_caching
+            and getattr(self.kv_cache_config, "hisparse_host_num_blocks", 0)
+            and hasattr(SlidingWindowManager, "set_prefix_cache_checkpoint")
+            and any(getattr(group, "sliding_window_reach", 0) for group in self.kv_cache_groups)
+            and params is not None
+            and params.get("do_remote_prefill")
+        ):
+            # Older supported vLLM releases do not expose this checkpoint API.
+            from vllm.v1.core.kv_cache_utils import resolve_kv_cache_block_sizes
+            from vllm.v1.kv_cache_interface import get_reusable_prefix_length
+
+            alignment, hash_size = resolve_kv_cache_block_sizes(self.kv_cache_config, self.vllm_config)
+            if alignment > hash_size:
+                params["prefix_cache_checkpoint_tokens"] = get_reusable_prefix_length(
+                    request.num_prompt_tokens,
+                    num_hash_lookahead_tokens=self.vllm_config.num_hash_lookahead_tokens,
+                    alignment_tokens=alignment,
+                )
 
     def update_state_after_alloc(self, request: "Request", blocks: "KVCacheBlocks", num_external_tokens: int) -> None:
         """Track P source allocations or queue D receives for worker metadata."""
@@ -125,6 +152,7 @@ class MooncakePushConnectorScheduler(MooncakeBaseConnectorScheduler):
                 remote_dcp_size=self.dcp_size,
                 remote_num_computed_tokens=params["num_computed_tokens"],
                 remote_num_external_tokens=num_external_tokens,
+                prefix_cache_checkpoint_tokens=params.get("prefix_cache_checkpoint_tokens", 0),
                 remote_worker_addresses=self._remote_worker_addresses,
             )
             assert self.metaserver_client is not None

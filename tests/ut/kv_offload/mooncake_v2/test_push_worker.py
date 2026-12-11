@@ -142,6 +142,17 @@ def test_completion_before_or_after_allocation_and_duplicates(worker, early):
     assert not worker._reqs_recv_state
 
 
+@pytest.mark.parametrize("confirmed", [0, 12])
+def test_checkpoint_receive_requires_explicit_producer_confirmation(worker, confirmed):
+    meta = MooncakeConnectorMetadata()
+    meta.add_new_push_req("d-request", ([1, 2],), 32, {"num_computed_tokens": 0, "prefix_cache_checkpoint_tokens": 12})
+    worker.start_load_kv(meta)
+    send(worker, completion(prefix_cache_checkpoint_tokens=confirmed))
+    result = finish(worker)
+    assert result.finished_recving == {"d-request"}
+    assert result.failed_recving == (set() if confirmed == 12 else {"d-request"})
+
+
 def test_all_sources_required_and_error_is_reported(worker):
     worker.start_load_kv(metadata())
     first = dict(completion(), producer_sizes=[1, 1, 2], status="error")
