@@ -346,6 +346,70 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         return super()._get_pool_bytes_per_block(vllm_config, native_groups)
 
 
+def _least_divisor_at_least(whole: int, floor: int) -> int:
+    """Smallest divisor of ``whole`` that is still >= ``floor``."""
+    best = whole
+    divisor = 1
+    while divisor * divisor <= whole:
+        if whole % divisor == 0:
+            for candidate in (divisor, whole // divisor):
+                if floor <= candidate < best:
+                    best = candidate
+        divisor += 1
+    return best
+
+
+def _align_indexer_page_to_mla(groups, specs):
+    """Pad the SFA indexer page to a divisor of the MLA page.
+
+    The HiSparse HMA device pool prices every block with the largest group
+    payload rounded up to the lcm of the cache specs' block stride alignments,
+    which are their page sizes. An indexer page that shares no factor with the
+    MLA page (e.g. 16,640 B vs 83,968 B) makes that lcm 5,457,920 B, and the
+    hot/resident layer split -- bounded by the indexer group's total page bytes
+    -- then packs 62 layers per group and leaves the remainder and the loop
+    window group mostly PAD.
+
+    Padding the indexer page up to the least divisor of the MLA page that still
+    holds its rows collapses that lcm to a single MLA page, so the split follows
+    the payload. The extra bytes are page-local tail padding: the stored row
+    layout (index keys plus scales) is untouched.
+    """
+    from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
+
+    mla_pages = {
+        spec.page_size_bytes
+        for spec in specs.values()
+        if isinstance(spec, MLAAttentionSpec) and not isinstance(spec, AscendSFAIndexerCacheSpec)
+    }
+    mla_page = max(mla_pages, default=0)
+
+    for index, group in enumerate(groups):
+        if group.role is not KVCacheGroupRole.HISPARSE_INDEXER:
+            continue
+        layers = {}
+        changed = False
+        for name in group.layer_names:
+            spec = specs[name]
+            raw = spec.page_size_bytes
+            padded = _least_divisor_at_least(mla_page, raw) if mla_page > 0 else raw
+            if padded > raw:
+                spec = replace(spec, page_size_padded=padded)
+                specs[name] = spec
+                changed = True
+            layers[name] = spec
+        if not changed:
+            continue
+        layout = UniformTypeKVCacheSpecs.from_specs(layers)
+        assert layout is not None
+        if isinstance(group, KVCacheGroupSpec):
+            groups[index] = replace(group, kv_cache_spec=layout)
+        else:
+            # Legacy group view: it carries the per-layer specs instead.
+            groups[index] = replace(group, kv_cache_specs=layers, block_size=group.block_size)
+    return groups
+
+
 def _adapt_hisparse_groups(vllm_config, groups, specs):
     from vllm_ascend.hisparse.binding import use_expanded_hisparse_indexer
 
@@ -363,6 +427,7 @@ def _adapt_hisparse_groups(vllm_config, groups, specs):
                 layout = UniformTypeKVCacheSpecs.from_specs(layers)
                 assert layout is not None
                 groups[i] = replace(group, kv_cache_spec=layout)
+    groups = _align_indexer_page_to_mla(groups, specs)
     if not is_glm54_model(vllm_config):
         return groups
 

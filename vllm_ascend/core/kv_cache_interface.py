@@ -410,6 +410,11 @@ class AscendSFAIndexerCacheSpec(MLAAttentionSpec):
 
     @property
     def page_size_bytes(self) -> int:
+        # Honour an alignment padding chosen by the cache config builder; the
+        # stored row layout stays the unpadded one.
+        padded = self.page_size_padded
+        if padded is not None:
+            return padded
         return self.real_page_size_bytes
 
     @property
