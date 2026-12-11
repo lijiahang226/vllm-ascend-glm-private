@@ -29,15 +29,13 @@ from __future__ import annotations
 
 import os
 
-from vllm.logger import init_logger
+from vllm.logger import logger
 from vllm.v1.hisparse import layout as _layout
 from vllm.v1.kv_cache_interface import (
     KVCacheGroupRole,
     KVCacheGroupSpec,
     UniformTypeKVCacheSpecs,
 )
-
-logger = init_logger(__name__)
 
 _ENV_ENABLE = "VLLM_ASCEND_HISPARSE_MERGE_GROUPS"
 
