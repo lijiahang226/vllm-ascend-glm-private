@@ -100,6 +100,18 @@ inline void resolve_residency(
     }
     // Keep the OPP attribute layout stable. Mode 2 writes packed Gather-QSFA inputs.
     const int64_t refill_output_mode = emit_packed_refill ? 2 : 0;
+    const bool arch22 = is_arch22_soc();
+    const bool may_alloc_coop_workspace =
+        hot_block_size == 128 && source_block_size == 128 && resident_block_size == 128 &&
+        topk >= 512 && (topk % 512 == 0) &&
+        dgi.size(1) >= 512 && (dgi.size(1) % 512 == 0) &&
+        source.has_value() && resident.has_value() &&
+        attention.has_value() && swap_host.has_value() && !miss_mask.has_value() &&
+        resident_null_block >= 0 && resident_null_block < 16777216;
+    if (arch22 && (stats_t.defined() || may_alloc_coop_workspace)) {
+        // Submit queued side-stream waits before EXEC_NPU_CMD or arch22 stats reduction allocates graph temporaries.
+        c10_npu::getCurrentNPUStream().stream();
+    }
     EXEC_NPU_CMD(
         aclnnHisparseResolveResidency,
         logical, hot_table,
@@ -117,9 +129,7 @@ inline void resolve_residency(
         swap_host_t, swap_device_t,
         swap_counts_t, miss_mask_t,
         stats_t);
-    if (stats_t.defined() && is_arch22_soc()) {
-        // Submit queued side-stream waits before allocating graph temporaries.
-        c10_npu::getCurrentNPUStream().stream();
+    if (stats_t.defined() && arch22) {
         // arch22 DMA atomics cannot carry between the words of an INT64 counter.
         // Reduce per-request counts on the same stream, including during replay.
         stats_t.add_(errors.slice(1, 1, 3).sum(at::IntArrayRef{0}, false, at::kLong));
