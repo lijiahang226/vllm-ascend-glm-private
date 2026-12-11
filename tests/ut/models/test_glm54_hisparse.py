@@ -179,7 +179,7 @@ def test_fp8_decode_reuses_resolved_history_and_merges_banks(monkeypatch):
     )
     assert native.call_args.args[2] is history
     assert native.call_args.args[3] is slots
-    assert native.call_args.kwargs == {"indices_are_mapped": True, "return_lse": True}
+    assert native.call_args.kwargs == {"indices_are_mapped": True, "logical_indices_cache": None, "return_lse": True}
     assert swa.call_args.kwargs["block_table"] is table
     assert swa.call_args.args[4][0, 0].tolist() == list(range(1, 129))
     assert swa.call_args.args[4][1, 0].tolist() == [-1] * 128

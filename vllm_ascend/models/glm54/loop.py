@@ -815,7 +815,7 @@ class LoopKVCache(AscendMLAAttention):
                         raise RuntimeError("GLM-5.4 Loop2 requires Loop1's physical decode rows")
                     physical_cache, slots = impl._loop_decode_kv
                     impl._loop_decode_kv = None
-                    mapped = impl.hisparse_cache.runtime.cache_ops.attention_capacity > 0
+                    mapped = impl.hisparse_cache.runtime.cache_ops.attention_indices_are_physical
                     physical_selection = (slots[: min(num_tokens, metadata.num_decode_tokens)], mapped)
                 latent_output = two_bank_mla_hisparse(
                     q_latent,
@@ -834,6 +834,7 @@ class LoopKVCache(AscendMLAAttention):
                     metadata=metadata,
                     physical_selection=physical_selection,
                     physical_cache=physical_cache,
+                    qsmla_cache=impl.hisparse_cache.runtime.hot.cache if int8_hisparse else None,
                     prefer_resident_prefill=not int8_hisparse,
                 )
                 if int8_hisparse:

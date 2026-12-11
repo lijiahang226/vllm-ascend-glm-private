@@ -133,6 +133,7 @@ def test_hisparse_fp8_loop_uses_resolved_history_and_its_own_window(
     impl._loop_decode_kv = (history, retained) if actual_tokens else None
     impl.hisparse_cache = Mock()
     impl.hisparse_cache.runtime.cache_ops.attention_capacity = 256
+    impl.hisparse_cache.runtime.cache_ops.attention_indices_are_physical = True
     impl._stage_prefill_topk = Mock(return_value=(history, retained))
     q_latent = torch.ones(2, 1, 512, dtype=torch.bfloat16)
     q_rope = torch.zeros(2, 1, 64, dtype=torch.bfloat16)
@@ -314,11 +315,17 @@ def test_hisparse_fp8_loop_uses_resolved_history_and_its_own_window(
 
 
 @pytest.mark.parametrize(
-    ("use_gather", "supports_packed_refill", "fused_result"),
-    [(False, True, False), (True, False, False), (True, True, False), (True, True, True)],
+    ("use_gather", "supports_packed_refill", "fused_result", "logical_indices"),
+    [
+        (False, True, False, False),
+        (True, False, False, False),
+        (True, True, False, False),
+        (True, True, True, False),
+        (True, True, False, True),
+    ],
 )
 def test_hisparse_loop1_retains_exact_decode_view_and_indices(
-    monkeypatch, use_gather, supports_packed_refill, fused_result
+    monkeypatch, use_gather, supports_packed_refill, fused_result, logical_indices
 ):
     from vllm_ascend.hisparse.cache_ops import HiSparseNPUOps
 
@@ -332,8 +339,10 @@ def test_hisparse_loop1_retains_exact_decode_view_and_indices(
     workspace = SimpleNamespace(
         supports_packed_refill=supports_packed_refill, packed_refill=None, max_rows=1, max_topk=2
     )
-    expect_fusion = use_gather and supports_packed_refill
-    ops = HiSparseNPUOps(Mock(), workspace, attention_capacity=int(use_gather))
+    expect_fusion = use_gather and supports_packed_refill and not logical_indices
+    ops = HiSparseNPUOps(
+        Mock(), workspace, attention_capacity=int(use_gather), logical_attention_capacity=int(logical_indices)
+    )
     ops._gather = Mock()
     plan = (Mock(), Mock(), Mock(), Mock(), Mock())
 
@@ -350,7 +359,7 @@ def test_hisparse_loop1_retains_exact_decode_view_and_indices(
         source_block_table=torch.tensor([[0]]),
         prefetch_decode_group=True,
         swap_in=Mock(side_effect=swap_in),
-        runtime=SimpleNamespace(cache_ops=ops),
+        runtime=SimpleNamespace(cache_ops=ops, hot=SimpleNamespace(cache=cache)),
     )
     query = torch.ones(1, 1, 2)
     impl._attention_physical = Mock(return_value=query)
@@ -392,6 +401,10 @@ def test_hisparse_loop1_retains_exact_decode_view_and_indices(
     assert impl._attention_physical.call_count == int(not fused_result)
     assert ops._gather.call_count == int(not fused_result)
     assert impl.hisparse_cache.prefetch_decode_group
+    if not fused_result:
+        kwargs = impl._attention_physical.call_args.kwargs
+        assert kwargs["indices_are_mapped"] is (use_gather and not logical_indices)
+        assert kwargs["logical_indices_cache"] is (cache if logical_indices else None)
 
     impl.hisparse_cache.swap_in.assert_called_once()
     retained_cache, retained_indices = impl._loop_decode_kv

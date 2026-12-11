@@ -2,9 +2,12 @@
 
 import torch
 import torch.nn.functional as F
+from vllm.forward_context import get_forward_context
+from vllm.logger import logger
 
 from vllm_ascend.hisparse.c8 import compact_c8_indices
 from vllm_ascend.models.glm54.attention import _merge_banks
+from vllm_ascend.models.glm54.qsmla import PAGE_SIZE, try_a3_qsmla_hisparse_decode
 
 
 def two_bank_mla_hisparse(
@@ -25,6 +28,7 @@ def two_bank_mla_hisparse(
     metadata,
     physical_selection,
     physical_cache=None,
+    qsmla_cache=None,
     prefer_resident_prefill=False,
 ):
     """Read Main through its existing HiSparse owner and Window through HMA.
@@ -36,6 +40,39 @@ def two_bank_mla_hisparse(
     from vllm_ascend.device.device_op import DeviceOperator
 
     tokens = q_latent.shape[0]
+    decode = min(metadata.num_decode_tokens, tokens)
+    if decode:
+        if physical_selection is None or physical_selection[0].shape[0] != decode:
+            raise RuntimeError("Loop decode requires its first-pass HiSparse physical selection")
+        indices, mapped = physical_selection
+        if physical_cache is None:
+            physical_cache = sfa_impl.index_group.physical_kv_cache(sfa_impl.index_group_index)
+        if (
+            decode == tokens
+            and not metadata.num_prefills
+            and not metadata.uses_pcp_sharded_layout
+            and q_latent.device.type == "npu"
+            and physical_cache.dtype == torch.int8
+            and window == quant_block_size == PAGE_SIZE
+            and local_block_table is not None
+        ):
+            workspace = get_forward_context().additional_kwargs.setdefault("hisparse_qsmla", {})
+            output = try_a3_qsmla_hisparse_decode(
+                q_latent,
+                q_rope,
+                physical_cache if qsmla_cache is None else qsmla_cache,
+                indices,
+                query_start_loc,
+                scale,
+                indices_are_mapped=mapped,
+                workspace=workspace,
+                window_cache=local_cache[0],
+                window_table=local_block_table,
+                window_lengths=seq_lens,
+            )
+            if output is not None:
+                logger.info_once("GLM-5.4 HiSparse Decode is using fused A3 INT8 QSMLA for main and window attention")
+                return output
     if prefer_resident_prefill or metadata.uses_pcp_sharded_layout:
         rows = torch.arange(tokens, device=q_latent.device)
         requests = metadata.req_id_per_token[:tokens]
@@ -68,14 +105,8 @@ def two_bank_mla_hisparse(
         return_lse=True,
         packed_query=torch.cat((q_latent, q_rope), dim=-1),
     )
-    decode = min(metadata.num_decode_tokens, tokens)
     results = []
     if decode:
-        if physical_selection is None or physical_selection[0].shape[0] != decode:
-            raise RuntimeError("Loop decode requires its first-pass HiSparse physical selection")
-        indices, mapped = physical_selection
-        if physical_cache is None:
-            physical_cache = sfa_impl.index_group.physical_kv_cache(sfa_impl.index_group_index)
         results.append(
             sfa_impl._c8_physical_attention(
                 q_latent[:decode],
@@ -83,6 +114,7 @@ def two_bank_mla_hisparse(
                 physical_cache,
                 indices,
                 indices_are_mapped=mapped,
+                logical_indices_cache=qsmla_cache,
                 return_lse=True,
             )
         )

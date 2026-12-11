@@ -132,14 +132,20 @@ class HiSparseNPUOps:
         attention_capacity: int = 0,
         attention_block_stride: int | None = None,
         attention_lengths: tuple[torch.Tensor, torch.Tensor] | None = None,
+        logical_attention_capacity: int = 0,
     ) -> None:
         self.host_mapping = host_mapping
         self.workspace = workspace
         self.attention_capacity = attention_capacity
         self.attention_block_stride = attention_block_stride
         self.attention_lengths = attention_lengths
+        self.logical_attention_capacity = logical_attention_capacity
         self._deferred_compact_refills = None
         self._packed_refill_workspace: torch.Tensor | None = None
+
+    @property
+    def attention_indices_are_physical(self) -> bool:
+        return self.attention_capacity > 0 and self.logical_attention_capacity == 0
 
     def hisparse_resolve_residency(
         self,
@@ -272,6 +278,12 @@ class HiSparseNPUOps:
         """
         rows, topk = arguments["global_indices"].shape
         resolved = workspace.first_refs[: rows * topk].view(rows, topk)
+        attention_stride = self.attention_block_stride
+        if attention_stride is None:
+            attention_stride = arguments["attention_block_stride"]
+        if self.logical_attention_capacity:
+            # The resolver still compacts the output and plans swaps.
+            attention_stride = arguments["hot_cache"].shape[1]
         packed = self._packed_refill_workspace if arguments["swap_counts"] is not None else None
         workspace.native.hisparse_resolve_residency(
             arguments["global_indices"],
@@ -298,9 +310,9 @@ class HiSparseNPUOps:
             arguments["source_block_size"],
             arguments["resident_block_size"],
             0,
-            arguments["attention_block_stride"] if self.attention_block_stride is None else self.attention_block_stride,
+            attention_stride,
             arguments["max_union_rows"],
-            self.attention_capacity,
+            self.logical_attention_capacity or self.attention_capacity,
             **({"emit_packed_refill": True} if packed is not None else {}),
         )
 

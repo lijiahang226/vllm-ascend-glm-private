@@ -1025,7 +1025,7 @@ def test_prefill_mask_is_reused_without_mutating_layer_topk(
     impl.hisparse_cache = NS(
         source_block_table=metadata.block_table,
         swap_in=lambda *args, **kwargs: None,
-        runtime=NS(cache_ops=NS(attention_capacity=0)),
+        runtime=NS(cache_ops=hisparse_ops.HiSparseNPUOps(None)),
     )
 
     def resident_prefill(query, query_rope, logical, *args):
