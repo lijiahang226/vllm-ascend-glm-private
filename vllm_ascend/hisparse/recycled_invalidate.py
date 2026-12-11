@@ -11,7 +11,6 @@ from vllm.triton_utils import triton
 from vllm.utils.torch_utils import async_tensor_h2d
 
 from vllm_ascend.ops.triton.hisparse import _invalidate_recycled_groups
-from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type
 
 _BLOCK_BUCKET = 8
 _TILE = 256
@@ -46,7 +45,6 @@ class RecycledGroupInvalidator:
         kernel_config = getattr(worker.vllm_config, "kernel_config", None)
         if (
             not getattr(kernel_config, "enable_jit_warmup", True)
-            or get_ascend_device_type() != AscendDeviceType.A5
             or worker.backend.is_current_stream_capturing()
             or worker.kernel_block_size <= 0
             or not worker.leader_runtimes

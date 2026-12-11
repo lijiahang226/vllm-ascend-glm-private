@@ -9,7 +9,6 @@ import pytest
 import torch
 
 from vllm_ascend.hisparse import recycled_invalidate as recycled
-from vllm_ascend.utils import AscendDeviceType
 
 
 def _tensor(device, *, address, shape, dtype):
@@ -41,7 +40,6 @@ def binding(monkeypatch):
     sentinel = _tensor(device, address=0x2000000, shape=(1,), dtype=torch.int64)
     upload = Mock(return_value=sentinel)
     launch = Mock()
-    monkeypatch.setattr(recycled, "get_ascend_device_type", lambda: AscendDeviceType.A5)
     monkeypatch.setattr(recycled, "get_tensor_model_parallel_rank", lambda: 0)
     monkeypatch.setattr(recycled.torch.accelerator, "current_stream", lambda: stream)
     monkeypatch.setattr(recycled, "async_tensor_h2d", upload)
@@ -64,15 +62,11 @@ def test_warmup_uses_negative_state_without_invalidating_live_rows(binding):
     assert binding.worker._pending_invalid_block_ids == [9, 1, 9]
 
 
-@pytest.mark.parametrize(
-    "reason", ["disabled", "other-device", "capture", "zero-block", "no-groups", "wrong-dtype", "overlap"]
-)
-def test_ineligible_warmup_keeps_upstream_path(binding, monkeypatch, reason):
+@pytest.mark.parametrize("reason", ["disabled", "capture", "zero-block", "no-groups", "wrong-dtype", "overlap"])
+def test_ineligible_warmup_keeps_upstream_path(binding, reason):
     worker = binding.worker
     if reason == "disabled":
         worker.vllm_config.kernel_config.enable_jit_warmup = False
-    elif reason == "other-device":
-        monkeypatch.setattr(recycled, "get_ascend_device_type", lambda: AscendDeviceType.A2)
     elif reason == "capture":
         worker.backend.is_current_stream_capturing.return_value = True
     elif reason == "zero-block":

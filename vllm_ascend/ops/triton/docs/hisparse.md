@@ -175,7 +175,7 @@ the maximum INT64 sentinel. Sorting is performed by the Python wrapper.
 - Resident gather follows Core's negative-ID-to-row-zero convention; it is not
   a skip convention. IDs above the source capacity leave staging unchanged.
   Source and destination must have matching row byte widths and separate storage.
-- Recycled invalidation supports the bound tables and stream on 950PR&950DT Products only. Its
+- Recycled invalidation supports the bound tables and stream on any supported product. Its
   initialization launch uses state `-1`, so no payload/tag memory is modified.
   Unsupported geometry, changed owners/stream, capture or disabled warmup retain
   the upstream worker path. Recycled block lists are deduplicated and split into
