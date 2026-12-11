@@ -23,8 +23,8 @@ from .layerwise_cache_layout import (
     SpecReuseRules,
     cache_view_alignment,
     get_cache_views,
+    get_layerwise_cache_indices,
     get_layerwise_kv_cache_specs,
-    get_physical_layer_index,
 )
 
 CACHE_REUSE_POLICIES = MappingProxyType(
@@ -120,10 +120,11 @@ class LayerwiseCachePlanner:
             for group_id, group in enumerate(config.kv_cache_groups)
             for entry_name in group.layer_names
         }
-        self.total_layers = vllm_config.model_config.get_total_num_hidden_layers()
-        self.layer_id_by_entry = {
-            entry_name: get_physical_layer_index(entry_name, self.total_layers) for entry_name in self.spec_by_entry
-        }
+        model_config = vllm_config.model_config
+        self.total_layers = model_config.get_total_num_hidden_layers()
+        text_config = getattr(model_config, "hf_text_config", None)
+        checkpoint_layers = getattr(text_config, "loop_physical_num_hidden_layers", None)
+        self.layer_id_by_entry = get_layerwise_cache_indices(self.spec_by_entry, self.total_layers, checkpoint_layers)
         self.draft_names = {
             name
             for name, spec in self.spec_by_entry.items()

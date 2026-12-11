@@ -14,7 +14,11 @@ from vllm_ascend.core.kv_cache_compat import (
     KVCacheGroupSpec,
     LegacyMambaSpec,
 )
-from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSlidingWindowMLASpec
+from vllm_ascend.core.kv_cache_interface import (
+    AscendMLAAttentionSpec,
+    AscendSFAIndexerCacheSpec,
+    AscendSlidingWindowMLASpec,
+)
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_planner import (
     LayerwiseCachePlanner,
     get_layerwise_offload_config,
@@ -25,6 +29,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwis
     allocate_cache_backing,
     apply_layerwise_kv_cache_plan,
     get_cache_views,
+    get_layerwise_cache_indices,
     get_layerwise_reuse_layout,
     get_physical_layer_index,
 )
@@ -210,6 +215,31 @@ def test_physical_layer_index_supports_mtp_names(
     expected,
 ):
     assert get_physical_layer_index(layer_name, 4) == expected
+
+
+def test_glm_loop_mtp_cache_ownership_sets_execution_order():
+    target = "language_model.model.layers.78.self_attn.attn"
+    target_indexer = "language_model.model.layers.78.self_attn.indexer.k_cache"
+    draft = "model.layers.78.self_attn.attn"
+    draft_indexer = "model.layers.78.self_attn.indexer.k_cache"
+    next_draft = "model.layers.79.self_attn.attn"
+    indexer_spec = AscendSFAIndexerCacheSpec(block_size=2, num_kv_heads=1, head_size=8, dtype=torch.int8)
+    specs = {
+        target: SimpleNamespace(is_draft=False),
+        target_indexer: indexer_spec,
+        draft: SimpleNamespace(is_draft=True),
+        draft_indexer: indexer_spec,
+        next_draft: SimpleNamespace(is_draft=True),
+    }
+
+    assert get_layerwise_cache_indices(specs, 106, 78) == {
+        target: 78,
+        target_indexer: 78,
+        draft: 106,
+        draft_indexer: 106,
+        next_draft: 107,
+    }
+    assert get_layerwise_cache_indices(specs, 106, None)[draft_indexer] == 78
 
 
 def test_pp_stage_uses_global_independent_layers():

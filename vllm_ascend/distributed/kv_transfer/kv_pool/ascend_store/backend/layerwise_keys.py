@@ -5,6 +5,20 @@
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from typing import Any
+
+
+def with_mtp_layer_order_namespace(vllm_config: Any, namespace: str) -> str:
+    """Keep stores written with the old GLM loop draft ordering out of hit checks."""
+    model_config = getattr(vllm_config, "model_config", None)
+    hf_config = getattr(model_config, "hf_text_config", None)
+    speculative_config = getattr(vllm_config, "speculative_config", None)
+    if getattr(hf_config, "loop_physical_num_hidden_layers", None) is None:
+        return namespace
+    if getattr(speculative_config, "method", None) != "mtp":
+        return namespace
+    version = "glm-loop-mtp-layer-order-v3"
+    return f"{namespace}:{version}" if namespace else version
 
 
 @dataclass(frozen=True)

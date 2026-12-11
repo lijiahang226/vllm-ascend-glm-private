@@ -40,6 +40,7 @@ from vllm_ascend.hisparse import cache_ops
 from vllm_ascend.hisparse.binding import PA_BLOCK_ALIGNMENT
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES, c8_storage_view
 from vllm_ascend.hisparse.pcp import hisparse_write_target, prepare_pcp_query_metadata, prepare_pcp_query_states
+from vllm_ascend.models.glm54.qsmla import try_a3_qsmla_hisparse_decode
 from vllm_ascend.ops.triton.hisparse import _TRITON_SCATTER_MIN_REPRESENTATIVES, scatter_min_representatives
 
 # Bound the temporary D2D packing workspace independently of prefill length.
@@ -542,7 +543,16 @@ class AscendHiSparseImpl(AscendSFAImpl):
         return
 
     def _c8_physical_attention(
-        self, query, query_rope, cache, indices, *, indices_are_mapped=False, lengths=None, return_lse=False
+        self,
+        query,
+        query_rope,
+        cache,
+        indices,
+        *,
+        indices_are_mapped=False,
+        logical_indices_cache=None,
+        lengths=None,
+        return_lse=False,
     ):
         """Adapt native packed rows to the existing quantized SFA operation.
 
@@ -570,11 +580,15 @@ class AscendHiSparseImpl(AscendSFAImpl):
             raise ValueError("HiSparse C8 lengths must be int32 scalar tensors")
         if not math.isfinite(scale) or scale <= 0:
             raise ValueError("HiSparse C8 attention scale must be finite and positive")
-        mapped = (
-            indices
-            if indices_are_mapped
-            else compact_c8_indices(map_c8_physical_indices(indices, block, stride_rows, capacity))
-        )
+        if indices_are_mapped:
+            mapped = indices
+        elif logical_indices_cache is not None:
+            # The resolver already compacted virtual rows. Use the original HMA
+            # geometry to map them into SFA's dense physical KV view.
+            _, block, stride_rows, capacity = c8_storage_view(logical_indices_cache)
+            mapped = map_c8_physical_indices(indices, block, stride_rows, capacity)
+        else:
+            mapped = compact_c8_indices(map_c8_physical_indices(indices, block, stride_rows, capacity))
         packed_query = torch.cat((query, query_rope), dim=-1)
         if lengths is None:
             query_ends.fill_(rows)
@@ -613,6 +627,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
         physical_topk,
         *,
         indices_are_mapped=False,
+        logical_indices_cache=None,
         lengths=None,
     ):
         if self.enable_sparse_sfa_c8:
@@ -622,6 +637,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
                 packed_cache,
                 physical_topk,
                 indices_are_mapped=indices_are_mapped,
+                logical_indices_cache=logical_indices_cache,
                 lengths=lengths,
             )
         from vllm_ascend.hisparse.cache_ops import pack_attention_rows
@@ -797,7 +813,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
             assert metadata.prefill_valid_token_mask is not None
             logical = torch.where(metadata.prefill_valid_token_mask[: logical.shape[0]], logical, -1)
         # Decode's resolver already masks graph padding from this same device
-        # scalar. Keep that validation at the producer of physical indices.
+        # scalar. Keep that validation at the producer of attention indices.
         self.index_group.set_logical_topk_ready(self.index_group_index)
         outputs = []
         num_decode = metadata.num_decode_tokens
@@ -808,7 +824,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
             # The generic index-group resident shortcut uses the CUDA sparse
             # index converter when a batch also contains prefill tokens.
             ops = cache.runtime.cache_ops
-            mapped = ops.attention_capacity > 0
+            mapped = ops.attention_indices_are_physical
             fused_refill = (
                 mapped
                 and not metadata.num_prefills
@@ -829,19 +845,19 @@ class AscendHiSparseImpl(AscendSFAImpl):
                 cache.prefetch_decode_group = False
                 try:
                     with ops.defer_compact_refill(swap_args["logical_topk_indices"]) as (refill_plans, refill_inputs):
-                        physical = cache.swap_in(request_ids, **swap_args)
+                        decode_indices = cache.swap_in(request_ids, **swap_args)
                 finally:
                     cache.prefetch_decode_group = prefetch
             else:
-                physical = cache.swap_in(request_ids, **swap_args)
+                decode_indices = cache.swap_in(request_ids, **swap_args)
             decode_cache = self.index_group.physical_kv_cache(self.index_group_index)
             if self.on_hisparse_decode_selected is not None:
-                self.on_hisparse_decode_selected(physical, cache.runtime.cache_ops.attention_capacity > 0)
+                self.on_hisparse_decode_selected(decode_indices, mapped)
             if self.has_kv_reuse_cache and self.on_hisparse_decode_selected is None:
-                self._loop_decode_kv = (decode_cache, physical)
+                self._loop_decode_kv = (decode_cache, decode_indices)
             lengths = None
             if self.enable_sparse_sfa_c8:
-                query_lengths, key_length = cache.runtime.cache_ops.attention_lengths
+                query_lengths, key_length = ops.attention_lengths
                 lengths = query_lengths[num_decode : num_decode + 1], key_length
             decoded = None
             if refill_plans:
@@ -850,7 +866,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
                     ql_nope[:num_decode],
                     q_pe[:num_decode] if q_pe is not None else None,
                     decode_cache,
-                    physical,
+                    decode_indices,
                     refill_plan,
                     ops,
                     self._attention_physical,
@@ -867,6 +883,27 @@ class AscendHiSparseImpl(AscendSFAImpl):
             if (
                 decoded is None
                 and lengths is not None
+                and not metadata.num_prefills
+                and ql_nope.device.type == "npu"
+                and decode_cache.dtype == torch.int8
+                and not metadata.uses_pcp_sharded_layout
+            ):
+                workspace = get_forward_context().additional_kwargs.setdefault("hisparse_qsmla", {})
+                decoded = try_a3_qsmla_hisparse_decode(
+                    ql_nope[:num_decode],
+                    q_pe[:num_decode] if q_pe is not None else None,
+                    cache.runtime.hot.cache,
+                    decode_indices,
+                    metadata.query_start_loc,
+                    self.scale,
+                    indices_are_mapped=mapped,
+                    workspace=workspace,
+                )
+                if decoded is not None:
+                    logger.info_once("HiSparse Decode is using A3 INT8 QSMLA for sparse attention")
+            if (
+                decoded is None
+                and lengths is not None
                 and mapped
                 and not metadata.num_prefills
                 and decode_cache.dtype == torch.float8_e4m3fn
@@ -876,7 +913,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
                     ql_nope[:num_decode],
                     q_pe[:num_decode] if q_pe is not None else None,
                     decode_cache.unsqueeze(2),
-                    physical.unsqueeze(1),
+                    decode_indices.unsqueeze(1),
                     None,
                     key_length,
                     self.scale,
@@ -887,8 +924,9 @@ class AscendHiSparseImpl(AscendSFAImpl):
                     ql_nope[:num_decode],
                     q_pe[:num_decode] if q_pe is not None else None,
                     decode_cache,
-                    physical,
+                    decode_indices,
                     indices_are_mapped=mapped,
+                    logical_indices_cache=cache.runtime.hot.cache if ops.logical_attention_capacity else None,
                     lengths=lengths,
                 )
             outputs.append(decoded)

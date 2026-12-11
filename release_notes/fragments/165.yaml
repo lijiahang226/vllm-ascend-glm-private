@@ -1,0 +1,7 @@
+pr: 165
+entries:
+  - category: bugfix
+    text: >-
+      Fixed layerwise KV cache reuse for GLM-5.4 loop MTP with Mooncake and Memcache.
+      Entries saved with the previous layer order will be rebuilt as requests repopulate the cache.
+    model: GLM-5.4

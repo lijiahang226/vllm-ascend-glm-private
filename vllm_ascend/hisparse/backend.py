@@ -155,20 +155,33 @@ class AscendHiSparseBackend(HiSparseBackend):
         attention_capacity = 0
         attention_block_stride = None
         attention_lengths = None
+        logical_attention_capacity = 0
         if runtime.kv_dtype in (torch.int8, torch.float8_e4m3fn):
             from vllm_ascend.hisparse.c8 import c8_storage_view
 
-            # The resolver consumes virtual page rows. Attention consumes dense
-            # addresses relative to its own layer view, including any HMA gaps.
-            # Qualify the bound geometry once, without adding replay-time work.
-            view, block, attention_block_stride, _ = c8_storage_view(runtime.hot.cache)
+            # Qualify the layout once at bind time. A compact QSMLA page
+            # table can consume logical rows directly across HMA gaps.
+            hot_cache = runtime.hot.cache
+            view, block, attention_block_stride, logical_capacity = c8_storage_view(hot_cache)
             attention_view, _, _, _ = c8_storage_view(runtime.hot.attention_cache)
             attention_capacity = view.shape[0]
             if block != runtime.hot.block_size or attention_capacity > attention_view.shape[0]:
                 raise ValueError("HiSparse C8 resolver and Attention views have incompatible geometry")
+            if runtime.kv_dtype == torch.int8 and runtime.device.type == "npu":
+                from vllm_ascend.models.glm54.qsmla import MAX_TABLE_WIDTH, PAGE_SIZE, a3_qsmla_available
+
+                if (
+                    block == PAGE_SIZE
+                    and attention_block_stride > block
+                    and attention_block_stride % block == 0
+                    and hot_cache.shape[0] <= MAX_TABLE_WIDTH
+                    and a3_qsmla_available()
+                ):
+                    logical_attention_capacity = logical_capacity
             if runtime is not group.leader and (
                 attention_capacity != group.leader.cache_ops.attention_capacity
                 or attention_block_stride != group.leader.cache_ops.attention_block_stride
+                or logical_attention_capacity != group.leader.cache_ops.logical_attention_capacity
             ):
                 raise ValueError("Shared HiSparse C8 indices require matching per-layer page geometry")
             # Decode query shapes are bounded by the resolver workspace. These
@@ -184,6 +197,7 @@ class AscendHiSparseBackend(HiSparseBackend):
             attention_capacity=attention_capacity,
             attention_block_stride=attention_block_stride,
             attention_lengths=attention_lengths,
+            logical_attention_capacity=logical_attention_capacity,
         )
         if prepared is not None:
             del runtime._ascend_profiled_cache_ops
