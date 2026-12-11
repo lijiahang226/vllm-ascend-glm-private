@@ -10,6 +10,12 @@ from vllm_ascend.attention.indexer import QLIMetadataBuffers, QLIMetadataConfig
 from vllm_ascend.device.device_op import A5DeviceAdaptor, DeviceOperator
 
 
+def _mx_quant(shape):
+    tensor = torch.randn(shape, dtype=torch.bfloat16, device="npu")
+    data, scales = torch_npu.npu_dynamic_mx_quant(tensor.view(-1, 128), dst_type=torch.float8_e4m3fn)
+    return data.view(shape), scales.view(torch.float8_e8m0fnu).view(*shape[:-1], 2, 2)
+
+
 @pytest.mark.parametrize("query_len", [1, 8])
 @pytest.mark.parametrize("quant_mode", [1, 5])
 @pytest.mark.parametrize("full_graph", [False, True])
@@ -119,13 +125,8 @@ def test_catlass_qli_graph_replays_with_fresh_lengths_and_pages(initial_length):
     rows, topk = 6, 2048
     pages = initial_length // 128 + 1
 
-    def mx_quant(shape):
-        tensor = torch.randn(shape, dtype=torch.bfloat16, device="npu")
-        data, scales = torch_npu.npu_dynamic_mx_quant(tensor.view(-1, 128), dst_type=torch.float8_e4m3fn)
-        return data.view(shape), scales.view(torch.float8_e8m0fnu).view(*shape[:-1], 2, 2)
-
-    query, query_scale = mx_quant((rows, 32, 128))
-    key, key_scale = mx_quant((pages, 128, 1, 128))
+    query, query_scale = _mx_quant((rows, 32, 128))
+    key, key_scale = _mx_quant((pages, 128, 1, 128))
     weights = torch.rand(rows, 32, dtype=torch.float32, device="npu")
     table = torch.arange(pages, dtype=torch.int32, device="npu").view(1, -1)
     offsets = torch.tensor([0, rows], dtype=torch.int32, device="npu")
@@ -161,3 +162,62 @@ def test_catlass_qli_graph_replays_with_fresh_lengths_and_pages(initial_length):
                     torch.testing.assert_close(
                         selected[selected >= 0].sort().values, torch.arange(visible, dtype=torch.int32)
                     )
+
+
+@pytest.mark.parametrize("batches", [(1, 2), (11, 12)])
+@torch.inference_mode()
+def test_catlass_pa128_replays_across_batch_sizes(batches):
+    if DeviceOperator is not A5DeviceAdaptor:
+        pytest.skip("requires Ascend 950")
+    pytest.importorskip("catlass.tla")
+    torch.npu.set_device(0)
+    torch.manual_seed(17)
+    pages, topk = 32, 2048
+    rows = 6 * max(batches)
+    query, query_scale = _mx_quant((rows, 32, 128))
+    key, key_scale = _mx_quant((pages, 128, 1, 128))
+    weights = torch.rand(rows, 32, dtype=torch.float32, device="npu")
+    table = torch.arange(pages, dtype=torch.int32, device="npu").repeat(max(batches), 1)
+    lengths = torch.full((max(batches),), 3968, dtype=torch.int32, device="npu")
+    stream = torch.npu.Stream()
+    graphs = {batch: torch.npu.NPUGraph() for batch in batches}
+    outputs = {}
+
+    def select(batch):
+        count = 6 * batch
+        result = try_catlass_qli(
+            query[:count],
+            query_scale[:count],
+            weights[:count],
+            key,
+            key_scale,
+            table[:batch],
+            None,
+            lengths[:batch],
+            topk,
+            pa128_graph_decode=True,
+            allow_device_fallback=False,
+        )
+        assert result is not None
+        return result
+
+    with torch.npu.stream(stream):
+        stream.wait_stream(torch.npu.default_stream())
+        for batch in batches:
+            select(batch)
+    stream.synchronize()
+    with torch.npu.stream(stream):
+        for batch in batches:
+            with torch.npu.graph(graphs[batch], stream=stream):
+                outputs[batch] = select(batch)
+        for length in (3968, 253, 4096):
+            lengths.fill_(length)
+            table.copy_(table.flip(1))
+            for batch in reversed(batches):
+                graphs[batch].replay()
+                actual = outputs[batch].cpu()
+                assert actual.shape == (6 * batch, 1, topk)
+                torch.testing.assert_close(actual, select(batch).cpu(), rtol=0, atol=0)
+                if length < topk:
+                    visible = (length - 5 + torch.arange(6)).repeat(batch).view(-1, 1, 1)
+                    assert torch.equal((actual >= 0).sum(-1, keepdim=True), visible)
