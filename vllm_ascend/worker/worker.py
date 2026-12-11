@@ -1125,6 +1125,22 @@ class NPUWorker(GPUWorker):
 
         kernel_warmup(self)
 
+        kv_transfer_config = self.vllm_config.kv_transfer_config
+        if (
+            kv_transfer_config is not None
+            and kv_transfer_config.kv_role == "kv_producer"
+            and self.vllm_config.speculative_config is not None
+            and self.parallel_config.prefill_context_parallel_size > 1
+            and getattr(self.model_runner, "pcp_manager", None) is not None
+        ):
+            # Initialize the draft-token broadcast path on every PCP rank before serving.
+            pcp_group = get_pcp_group()
+            draft_token = torch.zeros((1,), dtype=torch.int64, device=self.device)
+            pcp_group.broadcast(draft_token, src=0)
+            torch.npu.synchronize(self.device)
+            if pcp_group.rank_in_group == 0:
+                logger.info("PCP draft-token broadcast warmup completed (%d ranks)", pcp_group.world_size)
+
         npugraph_memory_bytes = 0
         if not self.model_config.enforce_eager:
             npugraph_memory_bytes = self.model_runner.capture_model()
