@@ -1868,6 +1868,44 @@ class TestNPUWorker(TestBase):
             mock_warm_up_atb.assert_called_once()
             mock_kernel_warmup.assert_called_once_with(worker)
 
+    def test_compile_or_warm_up_model_captures_explicit_glm54_prefill_draft(self):
+        from vllm_ascend.worker import worker as worker_module
+
+        worker = worker_module.NPUWorker.__new__(worker_module.NPUWorker)
+        worker.model_config = SimpleNamespace(
+            enforce_eager=True, seed=0, hf_text_config=SimpleNamespace(model_type="glm_loop_text")
+        )
+        worker.parallel_config = SimpleNamespace(prefill_context_parallel_size=8)
+        worker.cache_config = SimpleNamespace(kv_cache_memory_bytes=1024)
+        worker.model_runner = MagicMock()
+        worker.device = torch.device("cpu")
+        speculative_config = SimpleNamespace(method="mtp", num_speculative_tokens=1)
+        worker.vllm_config = SimpleNamespace(
+            model_config=worker.model_config,
+            compilation_config=SimpleNamespace(compile_sizes=[], compilation_time=0.0),
+            kv_transfer_config=SimpleNamespace(kv_role="kv_producer"),
+            speculative_config=speculative_config,
+        )
+        pcp_group = MagicMock(rank_in_group=0, world_size=8)
+        with (
+            patch.object(kw_module, "kernel_warmup"),
+            patch.object(worker_module, "get_pcp_group", return_value=pcp_group),
+            patch.object(
+                worker_module, "get_current_hardware_profile", return_value=SimpleNamespace(supports=lambda _: False)
+            ),
+            patch.object(worker_module, "get_ascend_config", return_value=SimpleNamespace(enable_cpu_binding=False)),
+            patch.object(torch.npu, "synchronize"),
+            patch.object(worker_module, "set_random_seed"),
+            patch.object(worker, "_capture_prefill_draft_graph", return_value=0) as capture,
+        ):
+            for enforce_eager in (None, True, False):
+                with self.subTest(draft_enforce_eager=enforce_eager):
+                    speculative_config.enforce_eager = enforce_eager
+                    worker.compile_or_warm_up_model()
+                    self.assertEqual(capture.call_count, int(enforce_eager is False))
+                    worker.model_runner.capture_model.assert_not_called()
+            self.assertEqual(pcp_group.broadcast.call_count, 3)
+
     @patch("vllm_ascend.worker.worker.set_random_seed")
     @patch("vllm_ascend.worker.worker.get_current_hardware_profile")
     @patch("vllm_ascend.worker.worker.CUDAGraphMode")
