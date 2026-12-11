@@ -82,16 +82,20 @@ def _views(inp, lengths):
     )
 
 
-def _bind(kernel, views, config, blocks, device, extra=()):
-    # Dynamic tensor descriptors and runtime batch counts keep B and the
-    # actual Q/K lengths out of the artifact key.
-    views = tuple(view.mark_layout_dynamic() for view in views)
+def _get_dynamic_artifact(kernel, views, config, device, extra=()):
+    """Cache a kernel specialized by compile-time options for dynamic views."""
     cache_key = (id(kernel), device, config, extra)
     with _COMPILE_LOCK:
         artifact = _ARTIFACTS.get(cache_key)
         if artifact is None:
             artifact = compile_with_cache_lock(kernel, *views, *config, *extra, options=OPTION)
             _ARTIFACTS[cache_key] = artifact
+    return artifact
+
+
+def _bind(kernel, views, config, blocks, device, extra=()):
+    views = tuple(view.mark_layout_dynamic() for view in views)
+    artifact = _get_dynamic_artifact(kernel, views, config, device, extra)
     return bind_launch(artifact, views, block_num=blocks, stream=torch.npu.current_stream(device).npu_stream)
 
 
@@ -345,36 +349,28 @@ def run_graph_decode(q, k, weights, sq, sk, block_table, key_lengths):
         key_page_stride=key_stride,
         scale_page_stride=scale_stride,
     )
-    score_views = _views(inputs, key_lengths)
-    topk_views = (
-        _view(scores).mark_layout_dynamic(),
-        *(_view(t) for t in (visible, block_offsets, partial, candidates, indices, values)),
+    score_views = tuple(view.mark_layout_dynamic() for view in _views(inputs, key_lengths))
+    topk_views = tuple(
+        _view(tensor).mark_layout_dynamic()
+        for tensor in (scores, visible, block_offsets, partial, candidates, indices, values)
     )
     if kernels is None:
         from .score_decode import qli_scores
         from .topk_radix import FILTER_MIN_KEYS, qli_topk
 
-        score = compile_with_cache_lock(
-            qli_scores,
-            *score_views,
-            PAGE,
-            _GRAPH_QUERY_TOKENS,
-            HEADS,
-            DIM,
-            _GRAPH_QUERY_TOKENS,
-            batch,
-            key_stride,
-            scale_stride,
-            options=OPTION,
-        )
-        topk = compile_with_cache_lock(
+        # Share compiled kernels across buckets while retaining stream-local
+        # graph state. None reads batch/rows from the runtime descriptors.
+        score_config = (PAGE, _GRAPH_QUERY_TOKENS, HEADS, DIM, _GRAPH_QUERY_TOKENS, None)
+        if key_stride:
+            score_config += (key_stride, scale_stride)
+        score = _get_dynamic_artifact(qli_scores, score_views, score_config, device)
+        topk = _get_dynamic_artifact(
             qli_topk,
-            *topk_views,
-            rows,
-            max_k,
-            TOPK,
-            FILTER_MIN_KEYS,
-            options=OPTION,
+            topk_views,
+            (None, max_k, TOPK),
+            device,
+            # Match the static kernel's dense dispatch for this bucket.
+            (FILTER_MIN_KEYS, True, rows >= 64),
         )
         score_blocks = int(torch.npu.get_device_properties(device).cube_core_num)
     score(*score_views, block_num=score_blocks, stream=stream.npu_stream)
