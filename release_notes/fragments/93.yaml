@@ -2,7 +2,3 @@ pr: 93
 entries:
   - category: feature
     text: GLM-5.4 native block-FP8 checkpoints with MXFP8-compatible expert weights can use dynamic expert load balancing with --enable-eplb. Expert layouts that require BF16 fallback are rejected when EPLB is enabled.
-  - category: performance
-    text: GLM-5.4 single-token full-graph decode on A3 avoids gathering the top-2048 main KV bank into large temporary tensors on the supported four-head BF16 KV layout. No configuration change is required.
-  - category: performance
-    text: On Ascend 950, GLM-5.4 users can opt into fused second-pass attention for ordinary single-token decode with BF16 KV, top-2048 indices, 128-token pages and window, and no context parallelism. Set ascend_fusion_config.fusion_ops_two_bank_mla to true with a compatible TileLang installation; the default is unchanged.

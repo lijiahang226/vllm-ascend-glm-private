@@ -398,142 +398,7 @@ def test_hisparse_graph_masks_window_rows_using_live_query_end(attention_update,
     assert torch.all(second[1] == 0)
 
 
-@pytest.mark.parametrize("add_kv_head", [False, True], ids=["index-cache", "sfa-layout"])
-def test_a3_main_sfa_indices_preserve_valid_prefix_and_multiplicity(add_kv_head):
-    # Interior holes and future positions must not hide later valid entries.
-    # Use a strided input and preserve its content: this buffer belongs to the source layer.
-    indices = torch.tensor([[3, -1, 1, 9, 3, -4], [2, 1, -1, 0, 1, 0], [3, 2, 1, 0, -1, 5]])
-    indices = indices.repeat_interleave(2, dim=-1)[:, ::2]
-    if add_kv_head:
-        indices = indices.unsqueeze(1)
-    original = indices.clone()
-    actual, counts = loop_module._main_sfa_indices(indices, torch.tensor([3, 1, -1]))
-    torch.testing.assert_close(counts, torch.tensor([3, 4, 0], dtype=torch.int32))
-    expected = torch.tensor([[3, 1, 3, -1, -1, -1], [1, 0, 1, 0, -1, -1], [-1] * 6], dtype=torch.int32)
-    torch.testing.assert_close(actual, expected.unsqueeze(1))
-    torch.testing.assert_close(indices, original)
-
-
-@pytest.mark.parametrize(
-    "case",
-    [
-        "target",
-        "three-d-indices",
-        "a5",
-        "eager",
-        "cpu",
-        "prefill",
-        "spec",
-        "chunk",
-        "pcp",
-        "packed",
-        "fp16",
-        "heads",
-        "small-k",
-        "short-table",
-        "single-cache",
-        "strided-cache",
-    ],
-)
-def test_a3_main_sfa_dispatch_is_narrow(monkeypatch, case):
-    # No device execution: dispatch inspects only the static layout/type and host graph mode.
-    hardware = loop_module.AscendDeviceType.A5 if case == "a5" else loop_module.AscendDeviceType.A3
-    mode = loop_module.CUDAGraphMode.NONE if case == "eager" else loop_module.CUDAGraphMode.FULL
-    monkeypatch.setattr(loop_module, "get_ascend_device_type", lambda: hardware)
-    monkeypatch.setattr(loop_module, "get_forward_context", lambda: SimpleNamespace(cudagraph_runtime_mode=mode))
-    cache = SimpleNamespace(
-        window=128, impl=SimpleNamespace(pcp_enabled=case == "pcp", uses_packed_sfa_main_cache=case == "packed")
-    )
-    state = {"prefill": AscendAttentionState.ChunkedPrefill, "spec": AscendAttentionState.SpecDecoding}
-    metadata = SimpleNamespace(
-        attn_state=state.get(case, AscendAttentionState.DecodeOnly),
-        max_query_len=2 if case == "chunk" else 1,
-        block_table=torch.empty(2, 15 if case == "short-table" else 16, dtype=torch.int32),
-        seq_lens=torch.tensor([5, 409], dtype=torch.int32),
-        query_start_loc=torch.arange(3, dtype=torch.int32),
-    )
-    heads = 8 if case == "heads" else 4
-    query = SimpleNamespace(
-        shape=(2, heads, 512),
-        dtype=torch.float16 if case == "fp16" else torch.bfloat16,
-        device=SimpleNamespace(type="cpu" if case == "cpu" else "npu"),
-    )
-    rope = torch.empty(2, heads, 64, dtype=torch.bfloat16)
-    main = tuple(torch.empty(2, 128, 1, dim, device="meta", dtype=torch.bfloat16) for dim in (512, 64))
-    if case == "single-cache":
-        main = main[:1]
-    elif case == "strided-cache":
-        main = (main[0], torch.empty(2, 128, 1, 128, device="meta", dtype=torch.bfloat16)[..., ::2])
-    indices = torch.empty(2, 32 if case == "small-k" else 2048, dtype=torch.int32)
-    if case == "three-d-indices":
-        indices = indices.unsqueeze(1)
-    use_native = loop_module.LoopKVCache._use_a3_main_sfa(cache, metadata, query, rope, main, indices)
-    assert use_native == (case in ("target", "three-d-indices"))
-
-
-def test_a3_hybrid_mla_calls_native_only_for_main_and_merges_mass(monkeypatch, attention_update):
-    # Zero queries: each selected entry, including duplicates, contributes unit softmax mass.
-    q = torch.zeros(3, 2, 4, dtype=torch.bfloat16)
-    qr = torch.zeros_like(q)
-    main = tuple(torch.full((3, 128, 1, 4), 8, dtype=torch.bfloat16) for _ in range(2))
-    local = tuple(torch.zeros_like(x) for x in main)
-    local[0][0].fill_(2)
-    local[0][1].fill_(4)
-    indices = torch.tensor([[0, -1, 0, 1], [-1, 1, 2, -1], [0, -1, -1, -1]], dtype=torch.int32)
-    main_table = torch.tensor([[2], [1], [0], [1]], dtype=torch.int32)
-    local_table = torch.tensor([[0], [2], [1], [2]], dtype=torch.int32)
-    # TND includes an idle request: token rows must not be confused with request rows.
-    starts = torch.tensor([0, 1, 1, 2, 3], dtype=torch.int32)
-    lengths = torch.tensor([1, 8, 1, 0], dtype=torch.int32)
-    impl = SimpleNamespace(scale=1.0, qk_rope_head_dim=4)
-
-    def native(
-        sfa, query, rotary, cache, packed, metadata, ends, kernel_lengths, *, block_table, sparse_mode, return_lse
-    ):
-        assert sfa is impl and cache is main
-        torch.testing.assert_close(query, q)
-        torch.testing.assert_close(rotary, qr)
-        assert block_table is main_table and sparse_mode == 0 and return_lse
-        torch.testing.assert_close(ends, starts[1:])
-        # Hardware bounds the prefix count by this length; valid duplicate count can exceed true KV length.
-        torch.testing.assert_close(kernel_lengths, torch.tensor([2, 8, 1, 0], dtype=torch.int32))
-        torch.testing.assert_close(packed[:, 0], torch.tensor([[0, 0, -1, -1], [-1] * 4, [-1] * 4], dtype=torch.int32))
-        # Completely masked rows cannot contribute, even with unspecified native output/LSE storage.
-        maximum = torch.full((1, 3, 2), torch.nan)
-        total = torch.full_like(maximum, torch.nan)
-        maximum[0, 0], total[0, 0] = 0, 2
-        out = torch.full_like(q, torch.nan)
-        out[0] = 8
-        return out, maximum, total
-
-    sfa = Mock(side_effect=native)
-    monkeypatch.setattr(loop_module.DeviceOperator, "execute_sparse_flash_attention_process", sfa)
-    window = Mock(wraps=loop_module._torch_bank_state)
-    monkeypatch.setattr(loop_module, "_torch_bank_state", window)
-    result = loop_module.two_bank_mla(
-        q,
-        qr,
-        main,
-        local,
-        indices,
-        main_table,
-        starts,
-        lengths,
-        128,
-        1.0,
-        local_block_table=local_table,
-        separate_banks=True,
-        a3_main_impl=impl,
-    )
-    expected = torch.zeros_like(q)
-    expected[0], expected[1] = 6, 4
-    torch.testing.assert_close(result, expected)
-    sfa.assert_called_once()
-    window.assert_called_once()
-
-
-@pytest.mark.parametrize("use_a3", [False, True], ids=["reference", "a3-native-main"])
-def test_later_slot_dispatches_with_source_bank_and_its_own_metadata(monkeypatch, use_a3):
+def test_later_slot_dispatches_with_source_bank_and_its_own_metadata(monkeypatch):
     impl = AscendSFAImpl.__new__(AscendSFAImpl)
     impl._parallel_o_proj = None
     impl.pcp_enabled = False
@@ -573,13 +438,11 @@ def test_later_slot_dispatches_with_source_bank_and_its_own_metadata(monkeypatch
         "get_ascend_config",
         lambda: SimpleNamespace(ascend_fusion_config=SimpleNamespace(fusion_ops_two_bank_mla=False)),
     )
-    monkeypatch.setattr(loop_module.LoopKVCache, "_use_a3_main_sfa", lambda *args: use_a3)
     attention = Mock(return_value=query)
     monkeypatch.setattr(loop_module, "two_bank_mla", attention)
     output = torch.empty(2, 4)
     cache.impl.forward(cache.layer_name, torch.ones(2, 4), cache.kv_cache, window, output)
     torch.testing.assert_close(output, torch.ones_like(output))
-    assert attention.call_args.kwargs.get("a3_main_impl") is (impl if use_a3 else None)
     assert attention.call_args.args[2] is source.kv_cache
     assert attention.call_args.args[3] is cache.kv_cache
     assert attention.call_args.args[5] is main.block_table
@@ -824,71 +687,7 @@ def test_two_bank_fusion_accepts_pcp_prefill_metadata(monkeypatch, pcp_enabled, 
     )
     query = torch.empty(2, 1, 512, dtype=torch.bfloat16)
     rotary = torch.empty(2, 1, 64, dtype=torch.bfloat16)
-    assert loop_module.LoopKVCache._use_fused_attention(cache, metadata, query, rotary, (), torch.empty(0))
-
-
-@pytest.mark.parametrize(
-    "case",
-    [
-        "decode",
-        "kv-head-indices",
-        "off",
-        "a3",
-        "cpu",
-        "pcp",
-        "prefill",
-        "spec",
-        "chunk",
-        "window",
-        "page",
-        "small-k",
-        "packed",
-        "packed-window",
-        "fp16",
-        "fp16-kv",
-        "rope-dim",
-    ],
-)
-def test_two_bank_bf16_decode_opt_in(monkeypatch, case):
-    monkeypatch.setattr(
-        loop_module,
-        "get_ascend_config",
-        lambda: SimpleNamespace(ascend_fusion_config=SimpleNamespace(fusion_ops_two_bank_mla=case != "off")),
-    )
-    monkeypatch.setattr(
-        loop_module,
-        "get_ascend_device_type",
-        lambda: (loop_module.AscendDeviceType.A3 if case == "a3" else loop_module.AscendDeviceType.A5),
-    )
-    state = {"prefill": AscendAttentionState.ChunkedPrefill, "spec": AscendAttentionState.SpecDecoding}
-    meta = SimpleNamespace(
-        attn_state=state.get(case, AscendAttentionState.DecodeOnly), max_query_len=2 if case == "chunk" else 1
-    )
-    query = SimpleNamespace(
-        device=SimpleNamespace(type="cpu" if case == "cpu" else "npu"),
-        shape=(3, 4, 512),
-        dtype=torch.float16 if case == "fp16" else torch.bfloat16,
-    )
-    rope = torch.empty(3, 4, 32 if case == "rope-dim" else 64, device="meta", dtype=query.dtype)
-    main = tuple(
-        torch.empty(3, 64 if case == "page" else 128, 1, dim, device="meta", dtype=torch.bfloat16) for dim in (512, 64)
-    )
-    local = tuple(
-        torch.empty(4, 128, 1, dim, device="meta", dtype=torch.float16 if case == "fp16-kv" else torch.bfloat16)
-        for dim in (512, 64)
-    )
-    impl = SimpleNamespace(
-        enable_sparse_sfa_c8=False, pcp_enabled=case == "pcp", uses_packed_sfa_main_cache=case == "packed"
-    )
-    cache = SimpleNamespace(
-        impl=impl, kv_cache=local[:1] if case == "packed-window" else local, window=64 if case == "window" else 128
-    )
-    indices = torch.empty(3, 64 if case == "small-k" else 2048, dtype=torch.int32)
-    if case == "kv-head-indices":
-        indices = indices.unsqueeze(1)
-    assert loop_module.LoopKVCache._use_fused_attention(cache, meta, query, rope, main, indices) == (
-        case in ("decode", "kv-head-indices")
-    )
+    assert loop_module.LoopKVCache._use_fused_attention(cache, metadata, query, rotary)
 
 
 @pytest.mark.parametrize("actual_tokens", [0, 3])
