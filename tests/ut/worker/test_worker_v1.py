@@ -1928,6 +1928,71 @@ class TestNPUWorker(TestBase):
             mock_warm_up_atb.assert_called_once()
             mock_kernel_warmup.assert_called_once_with(worker)
 
+    def test_compile_or_warm_up_model_initializes_prefill_pcp_broadcast_before_capture(self):
+        from vllm_ascend.worker.worker import NPUWorker
+
+        configurations = (
+            ("kv_producer", True, 8, True, 0, True),
+            ("kv_producer", True, 8, True, 7, True),
+            ("kv_consumer", True, 8, True, 0, False),
+            (None, True, 8, True, 0, False),
+            ("kv_producer", False, 8, True, 0, False),
+            ("kv_producer", True, 1, True, 0, False),
+            ("kv_producer", True, 8, False, 0, False),
+        )
+        for role, speculative, pcp_size, has_manager, rank, enabled in configurations:
+            with (
+                self.subTest(role=role, speculative=speculative, pcp_size=pcp_size, has_manager=has_manager, rank=rank),
+                patch("vllm_ascend.worker.worker.get_pcp_group") as get_pcp_group,
+                patch("vllm_ascend.worker.worker.torch.zeros") as zeros,
+                patch("vllm_ascend.worker.worker.torch.npu.synchronize") as synchronize,
+                patch("vllm_ascend.worker.worker.set_random_seed"),
+                patch("vllm_ascend.worker.worker.get_ascend_config") as get_ascend_config,
+                patch("vllm_ascend.worker.worker.get_current_hardware_profile") as get_hardware_profile,
+                patch.object(kw_module, "kernel_warmup") as kernel_warmup,
+            ):
+                get_ascend_config.return_value.enable_cpu_binding = False
+                get_hardware_profile.return_value.supports.return_value = False
+                group = get_pcp_group.return_value
+                group.rank_in_group = rank
+                group.world_size = pcp_size
+                calls = MagicMock()
+                calls.attach_mock(group.broadcast, "broadcast")
+                calls.attach_mock(synchronize, "synchronize")
+                calls.attach_mock(kernel_warmup, "kernel_warmup")
+
+                worker = NPUWorker.__new__(NPUWorker)
+                worker.device = torch.device("npu:0")
+                worker.model_config = SimpleNamespace(enforce_eager=False, seed=0)
+                worker.cache_config = SimpleNamespace(kv_cache_memory_bytes=1024)
+                worker.parallel_config = SimpleNamespace(prefill_context_parallel_size=pcp_size)
+                worker.vllm_config = SimpleNamespace(
+                    kv_transfer_config=SimpleNamespace(kv_role=role) if role else None,
+                    speculative_config=object() if speculative else None,
+                    compilation_config=MagicMock(compile_sizes=[], cudagraph_capture_sizes=[], compilation_time=0.0),
+                )
+                worker.vllm_config.compilation_config.get_compile_ranges.return_value = []
+                worker.model_runner = SimpleNamespace(pcp_manager=object() if has_manager else None)
+                worker.model_runner.capture_model = calls.capture_model
+
+                worker.compile_or_warm_up_model()
+
+                expected_calls = [unittest.mock.call.kernel_warmup(worker)]
+                if enabled:
+                    get_pcp_group.assert_called_once_with()
+                    zeros.assert_called_once_with((1,), dtype=torch.int64, device=worker.device)
+                    expected_calls.extend(
+                        (
+                            unittest.mock.call.broadcast(zeros.return_value, src=0),
+                            unittest.mock.call.synchronize(worker.device),
+                        )
+                    )
+                else:
+                    get_pcp_group.assert_not_called()
+                    zeros.assert_not_called()
+                expected_calls.append(unittest.mock.call.capture_model())
+                self.assertEqual(calls.mock_calls, expected_calls)
+
     def test_compile_or_warm_up_model_saves_startup_plan_after_graph_capture(self):
         """Include the measured non-KV total when saving the startup plan."""
         from vllm_ascend.worker.worker import NPUWorker
