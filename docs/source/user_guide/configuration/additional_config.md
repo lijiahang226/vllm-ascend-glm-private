@@ -187,12 +187,34 @@ Design / ops (analysis branch): `docs/source/developer_guide/Design_Documents/ru
 
 **ascend_warmup_config**
 
-Both warmups run on a background thread during weight loading. The worker waits for them at the end of model loading, before memory profiling and KV cache allocation.
+Early NZ warmup runs during weight loading and joins before memory profiling.
 
 | Name | Type | Default | Description |
 | ---- | ---- | ------- | ----------- |
-| `enable_early_kernel_warmup` | bool | `False` | Compile the rejection sampler, penalty, and RMS norm Triton warmup kernels while weights load, so the regular kernel warmup hits the Triton cache. |
+| `enable_early_kernel_warmup` | bool | `False` | Deprecated no-op; Triton preparation uses the JIT warmup registry. |
 | `enable_early_nz_warmup` | bool | `False` | Pay the one-time lazy initialization of the first NZ format cast while weights load. Independent of the quantization scheme. |
+
+**Automatic CATLASS prefill preparation**
+
+Eager GLM-5.4 PCP producers with TP=DCP=1 automatically prepare enabled
+CATLASS QLI/QSFA/CSA paths after cache allocation, before worker readiness.
+CATLASS preparation follows the fusion flags even when eager mode disables JIT
+registry warmup. No request-shape list is required. Remove the old
+`ascend_warmup_config.catlass_prefill_warmup_shapes` key from launch configurations.
+
+QLI prepares the dynamic FP32 PCP prefill kernels for the reachable <=16K and
+>16K KV variants using the bound cache and page-table capacity. QSFA prepares
+representatives at its dispatch boundaries; CSA uses dynamic extents within
+its causal, no-LSE specialization. Preparation does not launch these kernels
+or publish synthetic sequence metadata. It then runs the existing idle dummy
+path on every rank, including the runner's MTP handling, with KV transfer
+disabled, and synchronizes before readiness.
+
+This does not guarantee zero compilation for every subsequent request.
+Unaligned or otherwise unsupported QLI layouts use the general fallback,
+which still specializes on tensor shape. Model operators such as MLA Prolog
+can also require variants beyond the small idle dummy path. Other models,
+consumer roles, non-PCP and non-eager deployments retain their existing startup.
 
 **eplb_config**
 

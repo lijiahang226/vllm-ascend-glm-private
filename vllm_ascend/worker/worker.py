@@ -1125,6 +1125,10 @@ class NPUWorker(GPUWorker):
 
         kernel_warmup(self)
 
+        from vllm_ascend.model_executor.warmup.catlass_prefill import warmup_catlass_prefill
+
+        warmup_catlass_prefill(self)
+
         npugraph_memory_bytes = 0
         kv_transfer_config = self.vllm_config.kv_transfer_config
         speculative_config = self.vllm_config.speculative_config

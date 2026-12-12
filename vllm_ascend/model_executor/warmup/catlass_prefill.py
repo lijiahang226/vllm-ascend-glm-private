@@ -1,0 +1,202 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Prepare enabled eager PCP CATLASS paths before worker readiness."""
+
+from time import perf_counter
+
+from vllm.logger import logger
+
+_FUSION_PATHS = ("fusion_ops_catlass_qli", "fusion_ops_catlass_qsfa", "fusion_ops_catlass_qsmla_csa")
+
+
+def _qsfa_prefill_rows(cores: int, max_rows: int) -> tuple[int, ...]:
+    # qsfa_group_wide chooses constexprs at one/two/three waves, at the
+    # 2/3 and 3/4 two-wave occupancy boundaries, and at a 1024-row span.
+    # qsfa_page_group also selects its grouped resolver at 256 aligned rows.
+    # Extents are dynamic within each resulting executable specialization.
+    grouped_resolver_rows = 256
+    streaming_span_rows = 1024
+    boundaries = (
+        cores,
+        2 * (2 * cores // 3),
+        2 * (3 * cores // 4),
+        2 * cores,
+        grouped_resolver_rows,
+        streaming_span_rows,
+    )
+    rows = {1}
+    for boundary in boundaries:
+        rows.update((boundary - 1, boundary, boundary + 1))
+    return tuple(sorted(row for row in rows if 0 < row <= max_rows))
+
+
+def _warmup_qli(cache, width: int, max_model_len: int) -> bool:
+    import torch
+
+    from vllm_ascend.ops.cutlass.quant_lightning_indexer_v2.kernels.pa128 import (
+        CONTEXT_BUCKETS,
+        FP32_PREFILL_TILE_ROWS,
+    )
+    from vllm_ascend.ops.cutlass.quant_lightning_indexer_v2.quant_lightning_indexer_v2_single import (
+        prepare_qli_v2_pcp_prefill,
+    )
+
+    key, key_scale = cache
+    page_size = key.shape[1]
+    capacity = min(width * page_size, max_model_len, CONTEXT_BUCKETS[-1])
+    rows = FP32_PREFILL_TILE_ROWS
+    if capacity < rows:
+        return False
+    device = key.device
+    query = torch.empty((rows, 32, 128), dtype=torch.float8_e4m3fn, device=device)
+    weights = torch.empty((rows, 32), dtype=torch.float32, device=device)
+    query_scale = torch.empty((rows, 32, 2, 2), dtype=torch.float8_e8m0fnu, device=device)
+    table = torch.empty((1, width), dtype=torch.int32, device=device)
+    starts = torch.empty((2,), dtype=torch.int32, device=device)
+    lengths = torch.empty((1,), dtype=torch.int32, device=device)
+    # The runtime caches one binary on either side of the short-context
+    # boundary. Use the smallest long-context bound to limit the temporary
+    # score workspace. Runtime calls bind a workspace sized for their own KV.
+    short_context = CONTEXT_BUCKETS[0]
+    bounds = (short_context, short_context + 1) if capacity > short_context else (capacity,)
+    for bound in bounds:
+        prepared = prepare_qli_v2_pcp_prefill(
+            query, key, weights, query_scale, key_scale, table, starts, lengths, ((0, rows), bound)
+        )
+        if prepared is None:
+            # Runtime keeps unsupported cache layouts on its existing fallback.
+            return False
+    return True
+
+
+def _warmup_attention(cache, width: int, scale: float, max_rows: int, fusion) -> None:
+    import torch
+
+    device = cache.device
+    table = torch.empty((1, width), dtype=torch.int32, device=device)
+    starts = torch.empty((2,), dtype=torch.int32, device=device)
+    lengths = torch.empty((1,), dtype=torch.int32, device=device)
+    if fusion.fusion_ops_catlass_qsfa:
+        from vllm_ascend.ops.cutlass.qsfa.updated.qsfa_group_wide import _run_quant_mode2
+        from vllm_ascend.ops.cutlass.qsfa.updated.qsfa_phys64 import _cube_cores
+
+        for rows in _qsfa_prefill_rows(_cube_cores(device), max_rows):
+            _run_quant_mode2(
+                torch.empty((rows, 64, 576), dtype=torch.bfloat16, device=device),
+                cache,
+                torch.empty((rows, 2048), dtype=torch.int32, device=device),
+                table,
+                starts,
+                None,
+                lengths,
+                None,
+                None,
+                scale,
+                3,
+                False,
+                False,
+                query_offsets_cpu=(0, rows),
+                compile_only=True,
+            )
+    if fusion.fusion_ops_catlass_qsmla_csa:
+        from vllm_ascend.ops.cutlass.qsmla_csa_updated.glm_attention import attention
+
+        # TP=DCP=1 PCP uses causal, no-LSE CSA. Its resolver and attention
+        # executables have dynamic extents; one row prepares their options.
+        attention(
+            torch.empty((1, 64, 576), dtype=torch.bfloat16, device=device),
+            cache,
+            cache,
+            table,
+            table,
+            torch.empty((1, 2048), dtype=torch.int32, device=device),
+            lengths,
+            lengths,
+            (0, 1),
+            scale=scale,
+            compile_only=True,
+        )
+
+
+def warmup_catlass_prefill(worker) -> None:
+    runner = worker.model_runner
+    config = getattr(runner, "ascend_config", None)
+    fusion = getattr(config, "ascend_fusion_config", None)
+    if not any(getattr(fusion, name, False) is True for name in _FUSION_PATHS):
+        return
+
+    # vLLM can disable registry warmup in eager mode. Keep CATLASS startup
+    # preparation independent so eager PCP ranks warm the paths they use.
+    from vllm_ascend.attention.glm54_sparse_decode import supports_glm54_sparse_decode
+
+    parallel = worker.vllm_config.parallel_config
+    transfer = worker.vllm_config.kv_transfer_config
+    if not (
+        supports_glm54_sparse_decode(worker.vllm_config, allow_pcp=True)
+        and parallel.prefill_context_parallel_size > 1
+        and transfer is not None
+        and transfer.kv_role == "kv_producer"
+        and worker.model_config.enforce_eager
+    ):
+        return
+
+    import torch
+
+    from vllm_ascend.attention.sfa_v1 import AscendSFAImpl
+
+    layers = worker.vllm_config.compilation_config.static_forward_context
+    seen = set()
+    warmed = 0
+    start = perf_counter()
+    for groups in runner.attn_groups:
+        for group in groups:
+            manager_table = runner.block_tables.input_block_tables[group.kv_cache_group_id]
+            width = manager_table.shape[1]
+            if group.kernel_block_table is not None:
+                width = group.kernel_block_table.shape[-1]
+            for name in group.layer_names:
+                impl = getattr(layers[name], "impl", None)
+                if not isinstance(impl, AscendSFAImpl) or not impl.uses_packed_sfa_main_cache:
+                    continue
+                cache = layers[name].kv_cache[0]
+                if tuple(cache.shape[1:]) != (128, 1, 656) or cache.dtype != torch.float8_e4m3fn:
+                    continue
+                indexer_cache = impl.indexer.k_cache.kv_cache if impl.runtime_has_indexer else None
+                if (
+                    not (fusion.fusion_ops_catlass_qsfa or fusion.fusion_ops_catlass_qsmla_csa)
+                    and indexer_cache is None
+                ):
+                    continue
+                signature = (
+                    cache.device,
+                    tuple(cache.shape),
+                    width,
+                    None if indexer_cache is None else tuple(indexer_cache[0].shape),
+                )
+                if signature in seen:
+                    continue
+                prepared = False
+                if fusion.fusion_ops_catlass_qli and indexer_cache is not None:
+                    prepared = _warmup_qli(indexer_cache, width, worker.model_config.max_model_len)
+                if fusion.fusion_ops_catlass_qsfa or fusion.fusion_ops_catlass_qsmla_csa:
+                    _warmup_attention(cache, width, impl.scale, runner.max_num_tokens, fusion)
+                    prepared = True
+                if not prepared:
+                    continue
+                seen.add(signature)
+                warmed += 1
+                logger.info(
+                    "CATLASS prefill prepared: layer=%s table_width=%d cache=%s", name, width, tuple(cache.shape)
+                )
+    if not warmed:
+        return
+
+    # EP spans DP workers. Reuse execute_dummy_batch's runner API on every
+    # rank so idle peers prepare their small decode path, including MTP,
+    # before requests arrive. The runner disables KV transfer for dummy runs.
+    from vllm.config import set_current_vllm_config
+
+    logger.info("CATLASS idle dummy warmup starting: tokens=%d", runner.decode_query_len)
+    with set_current_vllm_config(worker.vllm_config):
+        runner._dummy_run(runner.decode_query_len, uniform_decode=True, skip_gdn_state_update=True)
+    torch.npu.synchronize()
+    logger.info("CATLASS prefill warmup completed: %d cache layouts in %.3fs", warmed, perf_counter() - start)
