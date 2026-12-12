@@ -1590,7 +1590,8 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
         self._scatter_launchers: dict = {}
         # The cache is bound after builder construction. Keep the owners, not
         # the initial placeholders, so rebinding also updates the layout check.
-        context = getattr(vllm_config.compilation_config, "static_forward_context", None) or {}
+        compilation = getattr(vllm_config, "compilation_config", None)
+        context = getattr(compilation, "static_forward_context", None) or {}
         self._indexer_owners = tuple(context.get(name) for name in layer_names)
         self._device_metadata_enabled = False
         self._device_metadata_tasks: tuple[DeviceMetadataTask, ...] = ()
