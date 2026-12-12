@@ -569,11 +569,20 @@ class FusedMC2CommImpl(MoECommMethod):
             self.mega_moe_symm_buffer.dispatch_quant_mode = dispatch_quant_mode
             self.mega_moe_symm_buffer.dispatch_quant_out_dtype = dispatch_quant_out_dtype
 
+        topk_ids = fused_experts_input.topk_ids.to(torch.int32)
         x_active_mask = None
-        # Ascend 950 (A5) MegaMoe only support a null x_active_mask, and it
-        # must be passed as None. But on A2/A3 it must be valid.
         if get_current_hardware_profile().supports(HardwareCapability.CANN_MEGAMOE_MXFP):
-            x_active_mask = None
+            # A5 requires a null x_active_mask. Zero logits plus router bias can
+            # send every DP padding row to the same experts. CANN skips ID -1
+            # in both dispatch and combine. Keep the original dummy rows and
+            # collective shape, and leave the router's IDs intact for EPLB.
+            if not is_decode_only_node:
+                prepare = cast(PrepareAndFinalizeWithMC2, self.prepare_finalize)
+                # With TP=1 the rows added by prepare are exactly the suffix
+                # discarded by finalize. Split TP shards have a different layout.
+                if prepare.tp_size == 1 and prepare.num_tokens < num_tokens:
+                    pad_rows = num_tokens - prepare.num_tokens
+                    topk_ids = torch.nn.functional.pad(topk_ids[: prepare.num_tokens], (0, 0, 0, pad_rows), value=-1)
         else:
             if self.token_dispatcher.global_bs == 0 and fused_experts_input.routing.mc2_mask is not None:
                 # mc2_mask comes from the reserved bool buffer in
@@ -660,7 +669,7 @@ class FusedMC2CommImpl(MoECommMethod):
                 topk_weights = topk_weights * routed_scaling_factor
         out, expert_tokens = self.mega_moe(
             fused_experts_input.hidden_states,
-            fused_experts_input.topk_ids.to(torch.int32),
+            topk_ids,
             topk_weights,
             weight1,
             weight2,
