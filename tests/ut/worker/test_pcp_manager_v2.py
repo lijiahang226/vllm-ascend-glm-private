@@ -1984,19 +1984,28 @@ def test_short_prefill_uses_decode_request_ownership(num_prefill_tokens, kpool):
 
 
 @pytest.mark.parametrize(
-    ("kv_role", "strict_mode", "scheduled", "computed", "prefilling", "expected_mask", "decode_eligible"),
+    ("kv_role", "backend", "scheduled", "computed", "prefilling", "expected_mask", "decode_eligible"),
     [
-        pytest.param("kv_producer", "1", [1, 16383], [16256, 0], [True, True], None, False, id="strict-p-mixed"),
-        pytest.param("kv_producer", "1", [1, 1], [16256, 16256], [True, True], [True, True], True, id="all-tails"),
-        pytest.param("kv_producer", "0", [1, 16383], [16256, 0], [True, True], [True, False], False, id="non-strict"),
-        pytest.param("kv_consumer", "1", [1, 16383], [16256, 0], [True, True], [True, False], False, id="consumer"),
-        pytest.param("kv_producer", "1", [1, 1], [16256, 16383], [True, False], [True, False], True, id="live-decode"),
+        pytest.param("kv_producer", "qsfa", [1, 16383], [16256, 0], [True, True], None, False, id="qsfa-p-mixed"),
+        pytest.param("kv_producer", "csa", [1, 16383], [16256, 0], [True, True], None, False, id="csa-p-mixed"),
+        pytest.param("kv_producer", "qsfa", [1, 1], [16256, 16256], [True, True], [True, True], True, id="all-tails"),
+        pytest.param(
+            "kv_producer", "disabled", [1, 16383], [16256, 0], [True, True], [True, False], False, id="disabled"
+        ),
+        pytest.param("kv_consumer", "qsfa", [1, 16383], [16256, 0], [True, True], [True, False], False, id="consumer"),
+        pytest.param(
+            "kv_producer", "qsfa", [1, 1], [16256, 16383], [True, False], [True, False], True, id="live-decode"
+        ),
     ],
 )
 def test_catlass_p_short_prefill_classification(
-    monkeypatch, kv_role, strict_mode, scheduled, computed, prefilling, expected_mask, decode_eligible
+    monkeypatch, kv_role, backend, scheduled, computed, prefilling, expected_mask, decode_eligible
 ):
-    monkeypatch.setenv("GLM54_REQUIRE_CATLASS_ATTENTION", strict_mode)
+    fusion = SimpleNamespace(fusion_ops_catlass_qsfa=backend == "qsfa", fusion_ops_catlass_qsmla_csa=backend == "csa")
+    monkeypatch.setattr("vllm_ascend.attention.glm54_sparse_decode.is_950", lambda: True)
+    monkeypatch.setattr(
+        "vllm_ascend.worker.v2.pcp_manager.get_ascend_config", lambda: SimpleNamespace(ascend_fusion_config=fusion)
+    )
     manager = AscendPCPManager(8, 0, torch.device("cpu"), shard_decode_requests=True)
     config = _make_pcp_config(CUDAGraphMode.NONE)
     config.parallel_config.prefill_context_parallel_size = 8
