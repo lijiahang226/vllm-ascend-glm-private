@@ -1,0 +1,9 @@
+pr: 190
+entries:
+  - category: performance
+    text: >-
+      On Ascend 950, GLM-5.4 decode workers using `fusion_ops_catlass_qli`
+      with `FULL_DECODE_ONLY` balance work by live KV pages, skip padded
+      requests and avoid unused native indexer setup. In a single-card
+      replay of 21 QLI calls with one 128K-token request and 11 padding
+      slots, QLI latency fell by 77% with MTP3 and 79% with MTP5.

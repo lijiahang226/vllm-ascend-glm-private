@@ -320,6 +320,7 @@ def test_qli_graph_capture_uses_configured_width(monkeypatch, num_speculative_to
     captured = builder.build_for_cudagraph_capture(common)
     use_pa128 = uniform
     assert captured.catlass_qli_pa128_graph is use_pa128
+    assert (getattr(captured, "catlass_qli_decode_plans", None) is not None) is use_pa128
     assert captured.block_table.shape == (2, 8192 if use_pa128 else 8196)
     assert captured.block_table.data_ptr() == table.data_ptr()
 
@@ -936,6 +937,87 @@ def test_builder_prepares_qli_after_lengths_and_refreshes_each_step(monkeypatch,
     assert second.qli_inputs.metadata.data_ptr() == first.qli_inputs.metadata.data_ptr()
     torch.testing.assert_close(first.qli_inputs.metadata, common.seq_lens[:2].to(torch.int32))
     assert op.call_count == 2
+
+
+@pytest.mark.parametrize("num_speculative_tokens", [3, 4, 5])
+@pytest.mark.parametrize("batch", [1, 2])
+def test_qli_full_decode_only_builds_native_plan_on_first_fallback(monkeypatch, num_speculative_tokens, batch):
+    monkeypatch.setattr(indexer_module, "supports_glm54_sparse_decode", lambda *a, **kw: True)
+    monkeypatch.setattr(indexer_module, "get_cos_and_sin_mla", lambda pos, **kw: (torch.zeros(len(pos), 1, 1, 8),) * 2)
+    monkeypatch.setattr(indexer_module, "get_dcp_group", lambda: SimpleNamespace(world_size=1))
+    builder = _make_builder(num_speculative_tokens=num_speculative_tokens, catlass_qli_graph=True)
+    builder._qli_metadata_buffers = QLIMetadataBuffers(QLIMetadataConfig(32, 128, 3), 4)
+    producer = Mock(side_effect=lambda **kw: kw["seqused_k"].clone())
+    monkeypatch.setattr(indexer_module.DeviceOperator, "get_indexer_metadata_op", lambda: producer)
+    native = Mock(return_value=torch.zeros(1, dtype=torch.int32))
+    monkeypatch.setattr(indexer_module.DeviceOperator, "indexer_select_post_process", native)
+    catlass = Mock(return_value=torch.ones(1, dtype=torch.int32))
+    monkeypatch.setattr(indexer_module, "try_catlass_qli", catlass)
+
+    indexer = AscendSFAIndexerBackend.__new__(AscendSFAIndexerBackend)
+    indexer.use_pcp = indexer._sharded_dcp = indexer._sort_native_topk = False
+    indexer.enable_sparse_li_c4 = indexer.enable_sparse_li_c8 = False
+    indexer.enable_sparse_li_mxfp8 = indexer.use_torch_npu_lightning_indexer = True
+    indexer.topk_tokens = 2048
+    indexer.k_cache = SimpleNamespace(kv_cache=(Mock(), Mock()))
+    indexer.wk_weights_proj = indexer.wq_b = Mock()
+    indexer.write_cache = Mock()
+    indexer.forward_k = Mock(return_value=(Mock(), Mock(), Mock()))
+    indexer._forward_q = Mock(side_effect=lambda x, *_: (x, x, x.shape))
+
+    common = _make_common_metadata()
+    common.causal = True
+    common.seq_lens_cpu_is_exact = False
+    common.attn_state = AscendAttentionState.DecodeOnly
+    common.is_prefilling[:] = False
+    common.num_reqs = batch
+    common.seq_lens = torch.tensor([128, 256][:batch], dtype=torch.int32)
+    common.max_seq_len = 512
+
+    def set_width(width):
+        rows = batch * width
+        common.max_query_len = width
+        common.num_input_tokens = common.num_actual_tokens = rows
+        common.query_start_loc = common.query_start_loc_cpu = torch.arange(batch + 1) * width
+        common.slot_mapping = common.positions = torch.arange(rows)
+        return torch.zeros(rows, 1)
+
+    # Target and first draft use fresh metadata at warmup and FULL capture.
+    x = set_width(num_speculative_tokens + 1)
+    for _ in range(2):
+        metadata = builder.build_for_cudagraph_capture(common)
+        assert metadata.catlass_qli_pa128_graph
+        assert indexer.forward(x, x, x, metadata) is catlass.return_value
+        assert catlass.call_args.kwargs["decode_plan_cache"] is metadata.catlass_qli_decode_plans
+    assert catlass.call_args_list[0].kwargs["decode_plan_cache"] is not metadata.catlass_qli_decode_plans
+    # The Python build before replay has no Python forward to consume a plan.
+    assert builder.build(0, common).qli_inputs is None
+    # MRv2 records the subsequent single-token draft builds inside the graph.
+    x = set_width(1)
+    for _ in range(num_speculative_tokens - 1):
+        metadata = builder.build(0, common)
+        assert indexer.forward(x, x, x, metadata, compute_topk=False) is None
+    assert indexer.write_cache.call_count == num_speculative_tokens + 1
+    assert catlass.call_count == 2
+    producer.assert_not_called()
+    native.assert_not_called()
+
+    # A later layer may still need native QLI. Share it within this forward
+    # and refresh it for the next one, even with the same storage addresses.
+    catlass.return_value = None
+    for step in (1, 2, 3):
+        if step > 1:
+            # Reuse the same graph bucket when the last request leaves and returns.
+            common.seq_lens[0] += 1
+            if batch > 1:
+                common.num_actual_tokens = 1 if step == 2 else batch
+                common.seq_lens[-1] = 0 if step == 2 else 320
+            metadata = builder.build(0, common)
+        assert metadata.qli_inputs is None
+        for _ in range(2):
+            assert indexer.forward(x, x, x, metadata) is native.return_value
+        assert producer.call_count == step
+        torch.testing.assert_close(metadata.qli_inputs.metadata, common.seq_lens)
 
 
 @pytest.mark.parametrize("topk", [1024, 2048])

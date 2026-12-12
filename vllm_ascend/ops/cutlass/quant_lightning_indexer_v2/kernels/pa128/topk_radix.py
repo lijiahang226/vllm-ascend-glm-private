@@ -4,11 +4,16 @@ from __future__ import annotations
 
 import catlass.tla as tla
 
+from .decode_plan import ROW_HEADER
+
 # ---- TopK 常量（全部与 max_k 无关） ---------------------------------------
 CHUNK = 128  # 一次向量处理的元素数
 N_BINS = 256  # 8-bit 直方图 bin 数
 SIMT_THREADS = 256
 MAX_SHARE = 8
+# Ascend 950: the additional cross-AIV reductions only pay off for long
+# rows. In B8/B12/B60 replay sweeps the crossover was 32K to 48K keys.
+COMPACT_SPLIT_MIN_KEYS = 56 * 1024
 
 
 # =========================================================================
@@ -323,7 +328,7 @@ def _write_visible_prefix(scores_row, out_idx, out_val, idx_t, val_t, row, vis, 
 
 
 @tla.jit
-def _merge_candidates(work, idx_t, val_t, counts_t, share, quota, threshold, want, topk):
+def _merge_candidates(work, idx_t, val_t, counts_t, share, quota, threshold, want, topk, group_ties):
     # Each aligned slot contains eight i32 count lanes, then GT indices,
     # GT score bits, and EQ indices. EQ values are all the same score.
     stride = 3 * topk + 8
@@ -344,7 +349,15 @@ def _merge_candidates(work, idx_t, val_t, counts_t, share, quota, threshold, wan
                 counts_t[4 * slot] = pos
                 counts_t[4 * slot + 1] = ng
                 counts_t[4 * slot + 2] = ne
-                pos = pos + ng + ne
+                # If padding used to force a single AIV per row, keep
+                # that order: all greater scores, then ties in key order.
+                eq_dst = pos + ng
+                pos = eq_dst
+                if group_ties:
+                    eq_dst = want - eq_left
+                else:
+                    pos = pos + ne
+                counts_t[4 * slot + 3] = eq_dst
                 eq_left = eq_left - ne
         tla.arch.sync_threads()
         eq_bits = (threshold ^ 32768).to(tla.Int16)
@@ -359,8 +372,9 @@ def _merge_candidates(work, idx_t, val_t, counts_t, share, quota, threshold, wan
                 idx_t[dst + gt_i] = work[part_base + gt_i]
                 val_t[dst + gt_i] = values[2 * (part_base + topk) + gt_i]
             for eq_i in tla.range(tid_merge, eq_count, SIMT_THREADS):
-                idx_t[dst + gt_count + eq_i] = work[part_base + 2 * topk + eq_i]
-                val_t[dst + gt_count + eq_i] = eq_bits
+                tie_start = counts_t[4 * part + 3]
+                idx_t[tie_start + eq_i] = work[part_base + 2 * topk + eq_i]
+                val_t[tie_start + eq_i] = eq_bits
         for pad_i in tla.range(want + tid_merge, topk, SIMT_THREADS):
             idx_t[pad_i] = tla.Int32(-1)
             val_t[pad_i] = tla.Int16(-128)
@@ -585,11 +599,28 @@ def _compact_cdf(compact_scores, hist_t, cdf_t, filled, high_bin, digit):
     _widen_cdf(hist_t, cdf_t)
 
 
+@tla.jit
+def _clear_padding(out_idx, idx_t, row_map, live, rows, block, blocks, topk):
+    # Graph decode returns only indices. Write each padding row once, even
+    # after a replay that filled it with valid indices. Never read scores.
+    if block + live < rows:
+        with tla.vec.func(mode="simd"):
+            invalid = tla.full(-1, tla.Int32)
+            for chunk in tla.range(0, topk // 64, 1):
+                tla.tile_view(idx_t, tla.make_shape(64), tla.make_coord(chunk)).store(invalid)
+        tla.pipe_barrier(tla.pipes.ALL)
+        layout = tla.make_layout(tla.make_shape(topk), tla.make_stride(1))
+        for pad in tla.range(live + block, rows, blocks):
+            row = row_map[ROW_HEADER + pad]
+            tla.copy(tla.make_tensor(out_idx.ptr + row * topk, layout), idx_t)
+        tla.pipe_barrier(tla.pipes.ALL)
+
+
 @tla.kernel
 def qli_topk(
     scores: tla.Tensor,  # bf16 [rows, max_k], max_k is page-aligned
     visible: tla.Tensor,  # i32 [rows], valid prefix length
-    offsets: tla.Tensor,  # i32 [rows], logical index of the first score
+    offsets: tla.Tensor,  # i32 [rows] score offsets, or decode row map with implicit zero offsets
     rpart: tla.Tensor,  # i32 [rows, 2 * MAX_SHARE * N_BINS]
     candidates: tla.Tensor,  # i32 [rows, MAX_SHARE * (3 * topk + 8)] for split rows
     out_idx: tla.Tensor,  # i32 [rows, topk]
@@ -600,8 +631,9 @@ def qli_topk(
     filter_min_keys: tla.Constexpr[int] = FILTER_MIN_KEYS,
     enable_candidate_filter: tla.Constexpr[bool] = True,
     dense_decode: tla.Constexpr[bool] = False,
+    compact_decode: tla.Constexpr[bool] = False,
 ) -> None:
-    """Select the exact TopK set and write (-1, -inf) in unused slots."""
+    """Select exact TopK. Compact graph decode only guarantees indices on padding rows."""
     layout_block = tla.make_layout(tla.make_shape(BLOCK_ELEMS), tla.make_stride(1))
     layout_bins = tla.make_layout(tla.make_shape(N_BINS), tla.make_stride(1))
     layout_topk = tla.make_layout(tla.make_shape(topk), tla.make_stride(1))
@@ -646,7 +678,17 @@ def qli_topk(
     with tla.vector():
         blocks = tla.arch.block_num()
         block = tla.arch.block_idx()
+        live = query_rows
         share = blocks // query_rows
+        if tla.const_expr(compact_decode):
+            live = offsets[0]
+            _clear_padding(out_idx, idx_t, offsets, live, query_rows, block, blocks, topk)
+            # Keep the original split for already-sharded rows. The prefix
+            # path for short rows must also retain its sequential order.
+            if live == 0:
+                share = tla.Int32(1)
+            elif share < 2 and offsets[1] > topk and offsets[2] >= COMPACT_SPLIT_MIN_KEYS:
+                share = blocks // live
         if share < 1:
             share = 1
         if share > MAX_SHARE:
@@ -655,17 +697,25 @@ def qli_topk(
             share = 1
         shard = block % share
         start = block // share
-        end = query_rows
+        end = live
         if share > 1:
             # Spare AIVs have one empty task and join both cross-core barriers.
             end = start + 1
         for task in tla.range(start, end, blocks // share):
-            row = task
-            active = row < query_rows
+            work_row = task
+            active = task < live
             if not active:
-                row = 0
+                work_row = 0
+            if tla.const_expr(compact_decode):
+                row = offsets[ROW_HEADER + work_row]
+                offset = tla.Int32(0)
+                # Scratch is indexed by active work, never the padded row ID.
+                candidate_base = work_row * share * (3 * topk + 8)
+            else:
+                row = work_row
+                offset = offsets[row]
+                candidate_base = work_row * MAX_SHARE * (3 * topk + 8)
             vis = visible[row]
-            offset = offsets[row]
             want = tla.Int32(topk)
             if want > vis:
                 want = vis
@@ -679,7 +729,7 @@ def qli_topk(
             if max_k <= topk or (share == 1 and vis <= topk):
                 _write_visible_prefix(scores_row, out_idx, out_val, idx_t, val_t, row, vis, offset, max_k, topk)
             else:
-                part_ptr = rpart.ptr + row * 2 * MAX_SHARE * N_BINS
+                part_ptr = rpart.ptr + work_row * 2 * MAX_SHARE * N_BINS
                 high_part = tla.make_tensor(part_ptr, layout_parts)
                 low_part = tla.make_tensor(part_ptr + MAX_SHARE * N_BINS, layout_parts)
                 use_filter = tla.Int32(0)
@@ -687,7 +737,7 @@ def qli_topk(
                 used_gt = tla.Int32(0)
                 used_eq = tla.Int32(0)
                 if tla.const_expr(use_candidate_filter):
-                    if vis >= filter_min_keys:
+                    if active and vis >= filter_min_keys:
                         # A larger sample reduces full-scan fallback on long prefill rows.
                         if tla.const_expr(large_prefill and max_k >= 524288):
                             cut = _sample_cutoff(
@@ -721,7 +771,7 @@ def qli_topk(
                         )
                     # Both branches feed the same collective at each digit.
                     # This lets different rows fall back independently.
-                    cand_ptr_filter = candidates.ptr + row * MAX_SHARE * (3 * topk + 8)
+                    cand_ptr_filter = candidates.ptr + candidate_base
                     if _filter_is_exact(filled, active, shard, share, cand_ptr_filter, topk, cdf_t):
                         use_filter = tla.Int32(1)
 
@@ -828,7 +878,7 @@ def qli_topk(
 
                 if share > 1:
                     stride = 3 * topk + 8
-                    cand_ptr = candidates.ptr + row * MAX_SHARE * stride
+                    cand_ptr = candidates.ptr + candidate_base
                     if active:
                         slot_ptr = cand_ptr + shard * stride
                         with tla.vec.func(mode="simt", thread_block_dim=SIMT_THREADS):
@@ -853,7 +903,9 @@ def qli_topk(
                         work = tla.make_tensor(
                             cand_ptr, tla.make_layout(tla.make_shape(MAX_SHARE * stride), tla.make_stride(1))
                         )
-                        _merge_candidates(work, idx_t, val_t, cdf_t, share, quota, threshold, want, topk)
+                        _merge_candidates(
+                            work, idx_t, val_t, cdf_t, share, quota, threshold, want, topk, blocks < 2 * query_rows
+                        )
                         _write_topk(out_idx, out_val, idx_t, val_t, row, topk)
                 else:
                     with tla.vec.func(mode="simt", thread_block_dim=SIMT_THREADS):

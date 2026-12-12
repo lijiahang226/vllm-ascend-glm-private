@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from importlib import import_module
 from threading import Lock
@@ -14,7 +15,7 @@ from vllm.logger import logger
 from vllm_ascend.ops.cutlass.compiler import compile_with_cache_lock
 
 from ..launch import bind_launch
-from . import CONTEXT_BUCKETS
+from . import CONTEXT_BUCKETS, decode_plan
 from .topk_radix import MAX_SHARE, N_BINS
 
 HEADS = 32
@@ -327,8 +328,47 @@ _GRAPH_DECODE_KERNELS: dict[tuple, tuple] = {}
 _GRAPH_MAX_BATCH = 100
 
 
-def run_graph_decode(q, k, weights, sq, sk, block_table, key_lengths, *, allow_fallback=False):
-    """Run PA128 with the live length and page-table tensors bound to replay."""
+@dataclass
+class _DecodePlanner:
+    packed_rows: int
+    tile: int
+    slots: int
+    causal_offsets: torch.Tensor | None = None
+    kernel: Callable | None = None
+
+    def build(self, lengths, stream):
+        if self.slots:
+            visible = lengths.new_empty((lengths.numel() * self.packed_rows // self.tile, self.tile))
+            tasks = lengths.new_empty((self.slots, decode_plan.TASK_FIELDS))
+            row_map = lengths.new_empty((decode_plan.ROW_HEADER + visible.numel(),))
+            views = tuple(_view(t).mark_layout_dynamic() for t in (lengths, visible, tasks, row_map))
+            if self.kernel is None:
+                # Only the first (warmup) call can reach compilation.
+                self.kernel = _get_dynamic_artifact(decode_plan.qli_decode_plan, views, (PAGE,), lengths.device)
+            self.kernel(*views, block_num=1, stream=stream.npu_stream)
+            return visible.view(-1), tasks, row_map
+        if self.causal_offsets is None:
+            self.causal_offsets = torch.arange(self.packed_rows - 1, -1, -1, dtype=torch.int32, device=lengths.device)
+        return (lengths[:, None] - self.causal_offsets).clamp_min_(0).view(-1), lengths, None
+
+
+def _plan_slots(tiles: int, blocks: int) -> int:
+    # At least half a wave remains available for long requests even when
+    # the number of query tiles reaches or exceeds the hardware core count.
+    rounds = (tiles + blocks // 2 - 1) // blocks + 1
+    slots = rounds * blocks
+    if tiles > decode_plan.MAX_TILES or slots > decode_plan.MAX_TASKS:
+        logger.warning_once("CATLASS QLI page plan exceeds UB capacity. Using the regular PA128 scorer.")
+        return 0
+    return slots
+
+
+def run_graph_decode(q, k, weights, sq, sk, block_table, key_lengths, *, plan_cache=None, allow_fallback=False):
+    """Run PA128 with live length and page-table tensors bound to replay.
+
+    A plan_cache belongs to one graph forward and is shared by its indexer
+    layers. Eager callers pass None and keep the direct length-based scorer.
+    """
     batch, pages = block_table.shape
     device = q.device
     if (
@@ -362,9 +402,12 @@ def run_graph_decode(q, k, weights, sq, sk, block_table, key_lengths, *, allow_f
         sk_rows = sk_bytes.view(-1, 4)
 
     stream = torch.npu.current_stream(device)
-    cache_key = (stream, batch, packed_query_len, pages, physical_pages, key_stride, scale_stride)
+    tile = _decode_tile_rows(packed_query_len)
+    use_tasks = plan_cache is not None and tile <= decode_plan.MAX_TILE_ROWS
+    cache_key = (stream, batch, packed_query_len, pages, physical_pages, key_stride, scale_stride, use_tasks)
     kernels = _GRAPH_DECODE_KERNELS.get(cache_key)
-    if kernels is None and torch.npu.is_current_stream_capturing():
+    capturing = torch.npu.is_current_stream_capturing()
+    if kernels is None and capturing:
         if allow_fallback:
             logger.warning_once("CATLASS PA128 QLI has no warmup on the capture stream; using the native indexer.")
             return None
@@ -375,15 +418,6 @@ def run_graph_decode(q, k, weights, sq, sk, block_table, key_lengths, *, allow_f
     indices = torch.empty((rows, TOPK), dtype=torch.int32, device=device)
     values = torch.empty((rows, TOPK), dtype=torch.bfloat16, device=device)
     partial = torch.empty((AIC, 2 * MAX_SHARE * N_BINS), dtype=torch.int32, device=device)
-    aiv = 48 if rows < 48 else 64
-    candidate_shape = (rows, MAX_SHARE * (3 * TOPK + 8)) if aiv >= 2 * rows else (1, 8)
-    candidates = torch.empty(candidate_shape, dtype=torch.int32, device=device)
-    if kernels is None:
-        causal_offsets = torch.arange(packed_query_len - 1, -1, -1, dtype=torch.int32, device=device)
-        block_offsets = torch.zeros(rows, dtype=torch.int32, device=device)
-    else:
-        score, topk, score_blocks, causal_offsets, block_offsets = kernels
-    visible = (key_lengths[:, None] - causal_offsets).clamp_min_(0).view(rows)
     q_rows = q.view(torch.uint8).reshape(-1, DIM)
     sq_rows = sq.view(torch.uint8).reshape(-1, 4)
     if query_len != packed_query_len:
@@ -401,35 +435,91 @@ def run_graph_decode(q, k, weights, sq, sk, block_table, key_lengths, *, allow_f
         key_page_stride=key_stride,
         scale_page_stride=scale_stride,
     )
-    score_views = tuple(view.mark_layout_dynamic() for view in _views(inputs, key_lengths))
-    topk_views = tuple(
-        _view(tensor).mark_layout_dynamic()
-        for tensor in (scores, visible, block_offsets, partial, candidates, indices, values)
-    )
-    if kernels is None:
-        from .score_decode import qli_scores
-        from .topk_radix import FILTER_MIN_KEYS, qli_topk
 
-        # Share compiled kernels across buckets while retaining stream-local
-        # graph state. None reads batch/rows from the runtime descriptors.
-        tile = _decode_tile_rows(packed_query_len)
+    def score_views_for(lengths_or_tasks):
+        return tuple(view.mark_layout_dynamic() for view in _views(inputs, lengths_or_tasks))
+
+    if kernels is None:
+        props = torch.npu.get_device_properties(device)
+        score_blocks = int(props.cube_core_num)
+        aiv = 48 if rows < 48 else 64
+        slots = _plan_slots(rows // tile, score_blocks) if use_tasks else 0
         score_config = (PAGE, packed_query_len, HEADS, DIM, tile, None)
         if key_stride:
             score_config += (key_stride, scale_stride)
-        score = _get_dynamic_artifact(qli_scores, score_views, score_config, device)
-        topk = _get_dynamic_artifact(
-            qli_topk,
-            topk_views,
-            (None, max_k, TOPK),
-            device,
-            # Match the static kernel's dense dispatch for this bucket.
-            (FILTER_MIN_KEYS, True, rows >= 64),
+
+        def warmup_score(task_count):
+            planner = _DecodePlanner(packed_query_len, tile, task_count)
+            visible, score_input, row_map = planner.build(key_lengths, stream)
+            views = score_views_for(score_input)
+            kernel = _kernel("score_decode_ragged" if task_count else "score_decode", "qli_scores")
+            score = _get_dynamic_artifact(kernel, views, score_config, device)
+            return planner, visible, views, score, row_map
+
+        try:
+            planner, visible, score_views, score, row_map = warmup_score(slots)
+        except Exception as exc:
+            if not slots:
+                raise
+            logger.warning_once(
+                "CATLASS QLI dynamic page warmup failed (%s). Using the regular PA128 scorer.", str(exc)
+            )
+            planner, visible, score_views, score, row_map = warmup_score(0)
+        if planner.slots:
+            # Compact rows can take the cross-AIV barrier even in a large
+            # bucket. All blocks must be resident at the same time.
+            aiv = min(aiv, int(getattr(props, "vector_core_num", 0) or 2 * score_blocks))
+    else:
+        score, topk, score_blocks, aiv, planner, block_offsets = kernels
+        # Only share within this recording. Replaying the graph always runs
+        # the first layer's producer over the current device lengths.
+        plan_key = (stream, key_lengths, packed_query_len, pages, planner.slots)
+        plan = plan_cache.get(plan_key) if capturing and plan_cache is not None else None
+        if plan is None:
+            plan = planner.build(key_lengths, stream)
+            if capturing and plan_cache is not None:
+                plan_cache[plan_key] = plan
+        visible, score_input, row_map = plan
+        score_views = score_views_for(score_input)
+
+    def prepare_topk(mapping, artifact):
+        if mapping is not None:
+            # At most one candidate slot per launched AIV, independent of
+            # the padded batch size or the original row of the last live query.
+            candidate_shape = (aiv, 3 * TOPK + 8)
+        else:
+            candidate_shape = (rows, MAX_SHARE * (3 * TOPK + 8)) if aiv >= 2 * rows else (1, 8)
+        candidates = torch.empty(candidate_shape, dtype=torch.int32, device=device)
+        offsets = mapping
+        if offsets is None:
+            offsets = torch.zeros(rows, dtype=torch.int32, device=device) if artifact is None else block_offsets
+        views = tuple(
+            _view(tensor).mark_layout_dynamic()
+            for tensor in (scores, visible, offsets, partial, candidates, indices, values)
         )
-        score_blocks = int(torch.npu.get_device_properties(device).cube_core_num)
+        if artifact is None:
+            from .topk_radix import FILTER_MIN_KEYS, qli_topk
+
+            extra = (FILTER_MIN_KEYS, True, rows >= 64)
+            if mapping is not None:
+                extra += (True,)
+            artifact = _get_dynamic_artifact(qli_topk, views, (None, max_k, TOPK), device, extra)
+        return artifact, views, offsets if mapping is None else None
+
+    if kernels is None:
+        try:
+            topk, topk_views, block_offsets = prepare_topk(row_map, None)
+        except Exception as exc:
+            if row_map is None:
+                raise
+            logger.warning_once("CATLASS QLI compact TopK warmup failed (%s). Using regular TopK.", str(exc))
+            topk, topk_views, block_offsets = prepare_topk(None, None)
+    else:
+        topk, topk_views, _ = prepare_topk(row_map if block_offsets is None else None, topk)
     score(*score_views, block_num=score_blocks, stream=stream.npu_stream)
     topk(*topk_views, block_num=aiv, stream=stream.npu_stream)
     if kernels is None:
-        _GRAPH_DECODE_KERNELS[cache_key] = (score, topk, score_blocks, causal_offsets, block_offsets)
+        _GRAPH_DECODE_KERNELS[cache_key] = (score, topk, score_blocks, aiv, planner, block_offsets)
     if query_len != packed_query_len:
         indices = indices.view(batch, packed_query_len, TOPK)[:, 1:].reshape(-1, TOPK)
     return indices.unsqueeze(1)

@@ -25,8 +25,8 @@ def qli_scores(
     sq: tla.Tensor,  # e8m0 [rows*32, 4]
     sk: tla.Tensor,  # e8m0 column-major (4, pages*page)
     w: tla.Tensor,  # f32 [rows, 32]
-    block_table: tla.Tensor,  # i32 [1, pages]
-    tasks: tla.Tensor,  # i32 [rounds * 32, 3]
+    block_table: tla.Tensor,  # i32 [batch, pages]
+    tasks: tla.Tensor,  # i32 [rounds * blocks, 3] (query tile, first page, end page)
     scores: tla.Tensor,  # bf16 [rows, pages*page]
     page_size: tla.Constexpr[int],
     rows: tla.Constexpr[int],
@@ -137,17 +137,19 @@ def qli_scores(
         tla.cross_flag("qli_free_1", mode=4),
     )
 
-    # --- 2D task decomposition ---------------------------------------------
-    # tiles_q: query 方向的 tile 数
-    # page_groups: key(page) 方向的并行组数
-    # Stride query tiles across AICs as soon as they outnumber the cores.
+    # Task i in each wave belongs to the same Cube and its paired AIVs.
     tiles_per_batch = rows // tile_rows
     blocks = tla.arch.block_num()
     task_count = tasks.origin_shape[0]
 
     with tla.cube():
         _init_fix()
-        for cube_task in tla.range(tla.arch.block_idx(), task_count, blocks):
+        # The planner marks an entirely padded replay with a negative
+        # first owner. Both sides must skip the same Q and weight loads.
+        cube_tasks = task_count
+        if tasks[0, 0] < 0:
+            cube_tasks = tla.Int32(0)
+        for cube_task in tla.range(tla.arch.block_idx(), cube_tasks, blocks):
             cube_qt = tasks[cube_task, 0]
             batch = cube_qt // tiles_per_batch
             page_begin = tasks[cube_task, 1]
@@ -255,7 +257,10 @@ def qli_scores(
         for prime_slot in (0, 1):
             tla.cross_core_set_flag(free_flags[prime_slot], tla.pipes.VECTOR, aiv_id=0)
             tla.cross_core_set_flag(free_flags[prime_slot], tla.pipes.VECTOR, aiv_id=1)
-        for vector_task in tla.range(tla.arch.block_idx(), task_count, blocks):
+        vector_tasks = task_count
+        if tasks[0, 0] < 0:
+            vector_tasks = tla.Int32(0)
+        for vector_task in tla.range(tla.arch.block_idx(), vector_tasks, blocks):
             vector_qt = tasks[vector_task, 0]
             batch = vector_qt // tiles_per_batch
             page_begin = tasks[vector_task, 1]
