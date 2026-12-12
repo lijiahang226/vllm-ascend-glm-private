@@ -42,6 +42,7 @@ from vllm_ascend.attention.glm54_sparse_decode import (
     CATLASS_QSFA_TABLE_WIDTH,
     QSFA_MAX_BATCH,
     QSFA_QUERY_TOKENS,
+    catlass_qsfa_prefill_fits_l2,
     get_catlass_dcp_query_offsets,
     get_catlass_qsfa_query_offsets,
     is_d_single_token_suffix,
@@ -617,6 +618,7 @@ class AscendSFAMetadata:
     smla_sinks: torch.Tensor | None = None
     use_tilelang_qsfa: bool = False
     catlass_qsfa_query_offsets: tuple[int, ...] | None = None
+    catlass_qsfa_cache_prefill_kv: bool = False
     catlass_csa_batch: CatlassCsaBatch | None = None
     catlass_qsfa_required: bool = False
     catlass_csa_required: bool = False
@@ -927,6 +929,21 @@ class AscendSFAMetadataBuilder(MLACommonMetadataBuilder[AscendSFAMetadata]):
                 if self._use_catlass_csa and dcp_offsets is not None:
                     catlass_csa_batch = CatlassCsaBatch(dcp_offsets, None)
 
+        cache_prefill_kv = False
+        if (
+            catlass_qsfa_query_offsets is not None
+            and real_pcp_prefill
+            and draft_index is None
+            and not self._use_catlass_dcp
+            and self.model_config.enforce_eager
+            and pcp_context is not None
+        ):
+            # Use one bound per global request so every rank uses the same
+            # policy and mirrored spans do not count the same KV twice.
+            global_batch = pcp_context.global_batch
+            key_bounds = global_batch.seq_lens_cpu_upper_bound[: global_batch.num_reqs]
+            cache_prefill_kv = catlass_qsfa_prefill_fits_l2(key_bounds.tolist())
+
         metadata = self.metadata_cls(  # type: ignore
             num_input_tokens=num_input_tokens,
             num_actual_tokens=num_actual_tokens,
@@ -956,6 +973,7 @@ class AscendSFAMetadataBuilder(MLACommonMetadataBuilder[AscendSFAMetadata]):
                 and qsfa_fits_page_table(common_attn_metadata, block_table.shape[1])
             ),
             catlass_qsfa_query_offsets=catlass_qsfa_query_offsets,
+            catlass_qsfa_cache_prefill_kv=cache_prefill_kv,
             catlass_csa_batch=catlass_csa_batch,
             catlass_qsfa_required=require_catlass_d
             or require_catlass_p

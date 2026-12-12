@@ -13,7 +13,7 @@ _MAX_TABLE_WIDTH = 8192
 _lib = torch.library.Library("qsfa", "FRAGMENT")
 _lib.define(
     "model_attention(Tensor q, Tensor kv, Tensor indices, Tensor table, Tensor kv_lengths, "
-    "float scale, Tensor? query_starts=None, int[]? host_offsets=None) -> Tensor"
+    "float scale, Tensor? query_starts=None, int[]? host_offsets=None, bool cache_prefill_kv=False) -> Tensor"
 )
 
 
@@ -56,13 +56,13 @@ def _check(q, kv, indices, table, kv_lengths, query_starts, host_offsets):
 
 
 @torch.library.register_fake("qsfa::model_attention")
-def _output(q, kv, indices, table, kv_lengths, scale, query_starts=None, host_offsets=None):
+def _output(q, kv, indices, table, kv_lengths, scale, query_starts=None, host_offsets=None, cache_prefill_kv=False):
     _check(q, kv, indices, table, kv_lengths, query_starts, host_offsets)
     return q.new_empty((q.shape[0], _NUM_HEADS, _V_DIM))
 
 
 @torch.library.impl(_lib, "model_attention", "PrivateUse1")
-def _npu(q, kv, indices, table, kv_lengths, scale, query_starts=None, host_offsets=None):
+def _npu(q, kv, indices, table, kv_lengths, scale, query_starts=None, host_offsets=None, cache_prefill_kv=False):
     from .updated.qsfa_group_wide import run
 
     _check(q, kv, indices, table, kv_lengths, query_starts, host_offsets)
@@ -87,6 +87,7 @@ def _npu(q, kv, indices, table, kv_lengths, scale, query_starts=None, host_offse
         layout_q="TND",
         layout_kv="PA_BSND",
         packed_causal_topk=uniform,
+        cache_prefill_kv=cache_prefill_kv,
         query_offsets_cpu=host_offsets,
         sinks=sinks,
     )
@@ -131,6 +132,10 @@ def model_attention_with_lse(q, kv, indices, table, kv_lengths, scale, query_sta
     )
 
 
-def model_attention(q, kv, indices, table, kv_lengths, scale, query_starts=None, host_offsets=None):
+def model_attention(
+    q, kv, indices, table, kv_lengths, scale, query_starts=None, host_offsets=None, *, cache_prefill_kv=False
+):
     """Run QSFA as a single graph node, with optional live query starts for GLM."""
-    return torch.ops.qsfa.model_attention.default(q, kv, indices, table, kv_lengths, scale, query_starts, host_offsets)
+    return torch.ops.qsfa.model_attention.default(
+        q, kv, indices, table, kv_lengths, scale, query_starts, host_offsets, cache_prefill_kv
+    )

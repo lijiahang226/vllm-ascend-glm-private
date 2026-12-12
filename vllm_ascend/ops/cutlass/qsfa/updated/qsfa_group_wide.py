@@ -16,6 +16,7 @@ from .qsfa_online_pipeline import _online_tiles, _pipeline_buffers
 from .qsfa_phys64 import (
     _EXECUTOR_CACHE,
     _EXECUTOR_CACHE_LIMIT,
+    _MODE2_CACHE_L2_PACKED,
     _MODE2_MAX_PAGES_PER_SEQ,
     _MODE2_PAGE_SIZE,
     _MODE2_QUERY_DIM,
@@ -67,6 +68,9 @@ from .qsfa_phys64 import (
     vec_init_from_sinks,
     wait_p_ready,
 )
+
+
+_CACHE_SHORT_PREFILL_KV = 3
 
 
 @tla.jit
@@ -550,7 +554,10 @@ def _mode2_query_range(
     m = Q_ROWS
     rows = m // 2
     # Mode 5 keeps the FP8 unpacking used by mode 4 and admits selected physical rows to L2.
-    cache_mode = tla.Int32(6 if context_policy == 2 else 5 if context_policy else 4 if bypass_kv_cache else 0)
+    if tla.const_expr(context_policy == _CACHE_SHORT_PREFILL_KV):
+        cache_mode = tla.Int32(_MODE2_CACHE_L2_PACKED)
+    else:
+        cache_mode = tla.Int32(6 if context_policy == 2 else 5 if context_policy else 4 if bypass_kv_cache else 0)
     if tla.const_expr(mixed_kv_cache):
         # Keep L2 available to one in four blocks and reduce cache pressure
         # from the others' sparse reads.
@@ -1262,6 +1269,7 @@ def _run_quant_mode2(
     aligned=None,
     query_offsets_cpu=None,
     compile_only=False,
+    cache_prefill_kv=False,
 ):
     if compile_only and packed_causal_topk:
         raise ValueError("compile_only supports the live GLM prefill path with packed_causal_topk=False")
@@ -1388,6 +1396,8 @@ def _run_quant_mode2(
     split_startup = (waves == 1 and rows < cores) or (packed_lengths and batch == 1)
     # Two waves reuse cached KV. Longer streams bypass L2 for the sparse gathers.
     bypass_kv_cache = stream_queries and waves >= 3
+    if bypass_kv_cache and cache_prefill_kv:
+        context_policy = _CACHE_SHORT_PREFILL_KV
     if stream_queries:
         # Use the fewest cores that can finish in the same number of waves.
         blocks = (rows + waves - 1) // waves
@@ -1541,6 +1551,7 @@ def run(
     packed_causal_topk=False,
     *,
     query_offsets_cpu=None,
+    cache_prefill_kv=False,
 ):
     """Run quant_mode=2 on the current NPU stream.
 
@@ -1591,6 +1602,7 @@ def run(
             bool(return_softmax_lse),
             bool(packed_causal_topk),
             query_offsets_cpu=query_offsets_cpu,
+            cache_prefill_kv=cache_prefill_kv,
         )
         if return_softmax_lse:
             from .qsfa_empty_lse import mask_empty_spans

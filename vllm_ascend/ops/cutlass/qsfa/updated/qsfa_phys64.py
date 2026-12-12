@@ -1552,6 +1552,7 @@ def _mode2_gather(dst, src, resolved, rows, pair_descriptors, cache_policy):
 
 
 _CONTEXT_STRIPE_MASK = 7 << 14
+_MODE2_CACHE_L2_PACKED = 7
 _MAX_DMA_ROW_DELTA = ((1 << 31) - 1) // _MODE2_RECORD_BYTES
 
 
@@ -1629,6 +1630,7 @@ def _mode2_read_records(dst, src, resolved, rows, cache_mode, pair_descriptors: 
     elif cache_mode == 4:
         _mode2_gather(dst, src, resolved, rows, pair_descriptors, tla.params.CachePolicy.DISABLE)
     else:
+        # The packed L2 mode uses the same DMA order and unpack as mode 4.
         _mode2_gather(dst, src, resolved, rows, pair_descriptors, tla.params.CachePolicy.NORMAL)
 
 

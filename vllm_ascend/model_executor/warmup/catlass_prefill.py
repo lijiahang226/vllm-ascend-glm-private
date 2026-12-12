@@ -79,24 +79,30 @@ def _warmup_attention(cache, width: int, scale: float, max_rows: int, fusion) ->
         from vllm_ascend.ops.cutlass.qsfa.updated.qsfa_group_wide import _run_quant_mode2
         from vllm_ascend.ops.cutlass.qsfa.updated.qsfa_phys64 import _cube_cores
 
-        for rows in _qsfa_prefill_rows(_cube_cores(device), max_rows):
-            _run_quant_mode2(
-                torch.empty((rows, 64, 576), dtype=torch.bfloat16, device=device),
-                cache,
-                torch.empty((rows, 2048), dtype=torch.int32, device=device),
-                table,
-                starts,
-                None,
-                lengths,
-                None,
-                None,
-                scale,
-                3,
-                False,
-                False,
-                query_offsets_cpu=(0, rows),
-                compile_only=True,
-            )
+        cores = _cube_cores(device)
+        for rows in _qsfa_prefill_rows(cores, max_rows):
+            query = torch.empty((rows, 64, 576), dtype=torch.bfloat16, device=device)
+            indices = torch.empty((rows, 2048), dtype=torch.int32, device=device)
+            cache_policies = (False, True) if rows > 2 * cores else (False,)
+            for cache_prefill_kv in cache_policies:
+                _run_quant_mode2(
+                    query,
+                    cache,
+                    indices,
+                    table,
+                    starts,
+                    None,
+                    lengths,
+                    None,
+                    None,
+                    scale,
+                    3,
+                    False,
+                    False,
+                    query_offsets_cpu=(0, rows),
+                    compile_only=True,
+                    cache_prefill_kv=cache_prefill_kv,
+                )
     if fusion.fusion_ops_catlass_qsmla_csa:
         from vllm_ascend.ops.cutlass.qsmla_csa_updated.glm_attention import attention
 

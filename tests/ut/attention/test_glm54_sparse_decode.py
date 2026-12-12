@@ -15,6 +15,7 @@ from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.glm54_sparse_decode import (
     CATLASS_QSFA_TABLE_WIDTH,
     QSFA_TABLE_WIDTH,
+    catlass_qsfa_prefill_fits_l2,
     get_catlass_qsfa_query_offsets,
     get_fixed_qli_length,
     is_uniform_decode,
@@ -71,6 +72,22 @@ def test_qsfa_rejects_ragged_queries_and_page_table_overflow():
     assert not qsfa_fits_page_table(_metadata(6, 131073), table_width=1025)
     ragged = replace(metadata, query_start_loc_cpu=torch.tensor([0, 5, 12]))
     assert not is_uniform_decode(ragged, query_tokens=6, max_batch=50)
+
+
+@pytest.mark.parametrize(
+    ("key_length_bounds", "expected"),
+    [
+        ((), False),
+        ((16384,), True),
+        ((16385,), False),
+        ((8192, 8192), True),
+        ((12288, 2048, 2048), True),
+        ((12288, 8192), False),
+        ((8191, 8193), False),
+    ],
+)
+def test_catlass_qsfa_prefill_cache_budget_counts_pages_across_requests(key_length_bounds, expected):
+    assert catlass_qsfa_prefill_fits_l2(key_length_bounds) is expected
 
 
 def test_catlass_qsfa_uses_unpadded_host_offsets_for_decode():

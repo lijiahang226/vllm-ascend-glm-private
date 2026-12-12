@@ -96,6 +96,42 @@ def test_cutlass_qsfa_graph_replays_live_request_boundaries():
         assert relative_error.item() < 0.008
 
 
+@pytest.mark.parametrize("num_requests", [1, 2])
+def test_cutlass_qsfa_short_prefill_can_cache_kv_without_changing_output(num_requests):
+    pytest.importorskip("torch_npu")
+    if not torch.npu.is_available() or "950" not in torch.npu.get_device_name(0):
+        pytest.skip("Requires Ascend 950")
+    pytest.importorskip("catlass.tla")
+    from vllm_ascend.ops.cutlass.qsfa.model_attention import model_attention
+
+    rng = torch.Generator().manual_seed(547)
+    rows, pages = 2048, 128
+    num_spans = 2 * num_requests
+    span = rows // num_spans
+    pages_per_request = pages // num_requests
+    q = torch.randn(rows, 64, 576, generator=rng).bfloat16().npu()
+    latent = torch.randn(pages, 128, 512, generator=rng).to(torch.float8_e4m3fn)
+    rope = torch.randn(pages, 128, 64, generator=rng).bfloat16()
+    scales = 0.5 + torch.rand(pages, 128, 4, generator=rng)
+    cache = torch.cat([x.view(torch.uint8) for x in (latent, rope, scales)], dim=-1).unsqueeze(2).npu()
+    table = torch.randperm(pages, generator=rng).int().view(num_requests, pages_per_request)
+    table = table.repeat_interleave(2, dim=0).npu()
+    lengths = torch.tensor([span, pages_per_request * 128] * num_requests, dtype=torch.int32)
+    offsets = tuple(range(0, rows + 1, span))
+    starts = torch.tensor(offsets, dtype=torch.int32).npu()
+    # Each request's mirrored spans share a page table and exercise both
+    # short causal ranges and full TopK against non-contiguous physical pages.
+    row = torch.arange(span).repeat(num_spans).unsqueeze(1)
+    visible = lengths.repeat_interleave(span).unsqueeze(1) - (span - row - 1)
+    slots = torch.arange(2048) * 17 % 2048
+    indices = ((slots + row * 13) % visible).masked_fill(slots >= visible, -1)
+    args = (q, cache, indices.int().unsqueeze(1).npu(), table, lengths.npu(), 0.0625, starts, offsets)
+
+    expected = model_attention(*args)
+    actual = model_attention(*args, cache_prefill_kv=True)
+    torch.testing.assert_close(actual.cpu(), expected.cpu(), rtol=0, atol=0)
+
+
 def _compile_in_worker(cache_dir, barrier):
     # Use CATLASS's existing cache setting to reproduce concurrent cold starts.
     os.environ["CATLASS_DSL_CACHE_DIR"] = cache_dir

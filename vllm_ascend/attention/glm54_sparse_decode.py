@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from functools import lru_cache
 from os import getenv
 from typing import TYPE_CHECKING, NamedTuple
@@ -38,6 +38,7 @@ QSFA_QUERY_TOKENS = 6
 QSFA_MAX_BATCH = 50
 QSFA_TABLE_WIDTH = 1024
 CATLASS_QSFA_TABLE_WIDTH = 8192
+_CATLASS_QSFA_L2_PREFILL_MAX_PAGES = 16 * 1024 // PAGE_SIZE
 CATLASS_QSFA_HEADS = 64
 CATLASS_TP8_HEADS = 8
 QSFA_SCALE = 0.0625
@@ -182,6 +183,12 @@ def qsfa_fits_page_table(
     lengths = metadata.seq_lens_cpu_upper_bound
     max_length = min(table_width, max_table_width) * PAGE_SIZE
     return lengths is not None and bool((lengths[: metadata.num_reqs] <= max_length).all())
+
+
+def catlass_qsfa_prefill_fits_l2(key_length_bounds: Sequence[int]) -> bool:
+    """Check the page budget using one global KV length bound per request."""
+    pages = sum((length + PAGE_SIZE - 1) // PAGE_SIZE for length in key_length_bounds)
+    return 0 < pages <= _CATLASS_QSFA_L2_PREFILL_MAX_PAGES
 
 
 def get_catlass_qsfa_query_offsets(
@@ -542,6 +549,7 @@ def try_qsfa(
             scale,
             query_start_loc.contiguous(),
             catlass_query_offsets,
+            cache_prefill_kv=getattr(metadata, "catlass_qsfa_cache_prefill_kv", False),
         )
         return output if heads == CATLASS_QSFA_HEADS else output[:, :heads].contiguous()
     query = torch.cat((q_latent, q_rope), dim=-1)

@@ -163,7 +163,19 @@ def test_attention_preparation_selects_enabled_paths_without_launch(monkeypatch,
             fusion_ops_catlass_qsmla_csa=csa,
         ),
     )
-    assert qsfa_prepare.call_count == (len(warmup._qsfa_prefill_rows(32, 16384)) if qsfa else 0)
+    warmed_rows = warmup._qsfa_prefill_rows(32, 16384) if qsfa else ()
+    default_rows = [
+        call.kwargs["query_offsets_cpu"][-1]
+        for call in qsfa_prepare.call_args_list
+        if not call.kwargs["cache_prefill_kv"]
+    ]
+    cached_rows = [
+        call.kwargs["query_offsets_cpu"][-1]
+        for call in qsfa_prepare.call_args_list
+        if call.kwargs["cache_prefill_kv"]
+    ]
+    assert default_rows == list(warmed_rows)
+    assert cached_rows == [rows for rows in warmed_rows if rows > 64]
     for call in qsfa_prepare.call_args_list:
         assert call.kwargs["compile_only"] is True
         assert call.args[11:13] == (False, False)  # no LSE or packed-causal path
