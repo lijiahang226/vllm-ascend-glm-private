@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
 from importlib.metadata import PackageNotFoundError, version
 from typing import TYPE_CHECKING
@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 import torch
 from packaging.version import InvalidVersion, Version
 from vllm.logger import logger
+from vllm.utils.torch_utils import async_tensor_h2d
 
 from vllm_ascend.attention.glm54_sparse_decode import (
     CATLASS_QSFA_HEADS,
@@ -37,6 +38,8 @@ CSA_RECORD_BYTES = 656
 class CatlassCsaBatch:
     query_offsets: tuple[int, ...]
     kv_lengths: tuple[int, ...] | None
+    # Pass1 and Pass2 can have separate buffers for the same logical batch.
+    device_kv_lengths: torch.Tensor | None = field(default=None, compare=False, repr=False)
 
 
 def get_catlass_csa_batch(
@@ -67,7 +70,7 @@ def get_catlass_csa_batch(
 
     batch_size = metadata.num_reqs
     offsets = pcp_prefill_offsets or tuple(metadata.query_start_loc_cpu[: batch_size + 1].tolist())
-    lengths = tuple(metadata.seq_lens_cpu[:batch_size].tolist())
+    lengths = metadata.seq_lens_cpu[:batch_size].tolist()
     if (
         len(offsets) != batch_size + 1
         or len(lengths) != batch_size
@@ -79,7 +82,12 @@ def get_catlass_csa_batch(
         )
     ):
         return None
-    return CatlassCsaBatch(offsets, lengths)
+    device_kv_lengths = None
+    if pcp_prefill_offsets is not None and _is_npu(metadata.seq_lens):
+        # Each local PCP span has its own causal end. Upload the validated
+        # snapshot once per metadata build, outside the per-layer launch path.
+        device_kv_lengths = async_tensor_h2d(lengths, metadata.seq_lens.device, torch.int32)
+    return CatlassCsaBatch(offsets, tuple(lengths), device_kv_lengths)
 
 
 def get_catlass_csa_decode_batch(
@@ -228,7 +236,10 @@ def try_catlass_csa(
         from vllm_ascend.ops.cutlass.qsmla_csa_updated.glm_attention import attention
 
         if not dcp:
-            ori_lengths = cmp_lengths = torch.tensor(batch.kv_lengths, dtype=torch.int32, device=device)
+            shared_lengths = batch.device_kv_lengths
+            if shared_lengths is None or shared_lengths.device != device:
+                shared_lengths = torch.tensor(batch.kv_lengths, dtype=torch.int32, device=device)
+            ori_lengths = cmp_lengths = shared_lengths
         output, lse = attention(
             pack_catlass_query(q_latent, q_rope),
             banks[0],

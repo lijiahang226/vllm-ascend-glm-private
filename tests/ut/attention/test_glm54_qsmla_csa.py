@@ -119,6 +119,7 @@ def test_catlass_csa_pcp_prefill_keeps_separate_causal_ends_and_excludes_padding
         num_reqs=2,
         num_actual_tokens=792,
         num_input_tokens=800,
+        seq_lens=torch.tensor([400, 6392]),
         seq_lens_cpu=torch.tensor([400, 6392]),
         seq_lens_cpu_upper_bound=torch.tensor([400, 6392]),
         seq_lens_cpu_is_exact=False,
@@ -126,6 +127,7 @@ def test_catlass_csa_pcp_prefill_keeps_separate_causal_ends_and_excludes_padding
     )
     plan = csa.get_catlass_csa_batch(common, 50, speculative=True, pcp=True, allow_pcp_prefill=True)
     assert plan == csa.CatlassCsaBatch((0, 400, 792), (400, 6392))
+    assert plan.device_kv_lengths is None
     assert csa.get_catlass_csa_batch(common, 49, speculative=True, pcp=True, allow_pcp_prefill=True) is None
     assert csa.get_catlass_csa_batch(common, 50, speculative=True, pcp=True) is None
 
@@ -244,6 +246,61 @@ def test_catlass_csa_uses_separate_banks_and_logical_indices(monkeypatch):
     monkeypatch.setattr(csa, "_is_eager_npu", lambda _: False)
     assert csa.try_catlass_csa(q, rope, main_cache, window_cache, indices, main, window, 128, 0.0625, 128) is None
     run.assert_called_once()
+
+
+def test_catlass_csa_pcp_prefill_reuses_validated_lengths_only_within_a_batch(monkeypatch):
+    # Emulate the NPU copy on CPU. The runner buffer deliberately differs
+    # from the two validated causal ends and includes a padding entry.
+    common = SimpleNamespace(
+        causal=True,
+        attn_state=AscendAttentionState.ChunkedPrefill,
+        pcp_context=SimpleNamespace(global_batch=SimpleNamespace(is_prefilling_np=np.array([True]))),
+        num_reqs=2,
+        num_actual_tokens=3,
+        num_input_tokens=4,
+        seq_lens=torch.tensor([19, 234, 0], dtype=torch.int32),
+        seq_lens_cpu=torch.tensor([18, 233, 0], dtype=torch.int32),
+        seq_lens_cpu_upper_bound=torch.tensor([19, 234, 0]),
+        query_start_loc_cpu=torch.tensor([0, 2, 3]),
+    )
+    upload = Mock(side_effect=lambda values, device, dtype: torch.tensor(values, device=device, dtype=dtype))
+    monkeypatch.setattr(csa, "async_tensor_h2d", upload)
+    monkeypatch.setattr(csa, "_is_npu", lambda _: True)
+    monkeypatch.setattr(csa, "_is_eager_npu", lambda _: True)
+    monkeypatch.setattr(csa, "_has_catlass_csa", lambda: True)
+
+    def build(width):
+        return csa.get_catlass_csa_batch(common, width, speculative=True, pcp=True, allow_pcp_prefill=True)
+
+    assert build(1) is None
+    upload.assert_not_called()
+    plan = build(2)
+    upload.assert_called_once_with([18, 233], common.seq_lens.device, torch.int32)
+    q = torch.zeros((3, 64, 512), dtype=torch.bfloat16)
+    rope = torch.zeros((3, 64, 64), dtype=torch.bfloat16)
+    cache = (torch.empty((2, 128, 1, 656), dtype=torch.float8_e4m3fn),)
+    indices = torch.zeros((3, 2048), dtype=torch.int32)
+    table = torch.tensor([[0, 1], [0, 1]], dtype=torch.int32)
+    main = SimpleNamespace(block_size=128, block_table=table, seq_lens=common.seq_lens, catlass_csa_batch=plan)
+    window = SimpleNamespace(**vars(main))
+    window.catlass_csa_batch = csa.CatlassCsaBatch((0, 2, 3), (18, 233), plan.device_kv_lengths.clone())
+    run = Mock(return_value=(q, None))
+    monkeypatch.setitem(
+        sys.modules, "vllm_ascend.ops.cutlass.qsmla_csa_updated.glm_attention", SimpleNamespace(attention=run)
+    )
+    for _ in range(2):
+        assert csa.try_catlass_csa(q, rope, cache, cache, indices, main, window, 128, 0.0625, 128) is q
+        ori_lengths, cmp_lengths, offsets = run.call_args.args[6:]
+        assert ori_lengths is cmp_lengths is plan.device_kv_lengths
+        assert offsets == (0, 2, 3)
+    upload.assert_called_once()
+
+    common.seq_lens_cpu[1] = 234
+    next_plan = build(2)
+    assert next_plan != plan
+    assert upload.call_count == 2
+    torch.testing.assert_close(plan.device_kv_lengths, torch.tensor([18, 233], dtype=torch.int32))
+    torch.testing.assert_close(next_plan.device_kv_lengths, torch.tensor([18, 234], dtype=torch.int32))
 
 
 def test_catlass_csa_decode_passes_live_lengths_from_each_bank(monkeypatch):
