@@ -1,0 +1,8 @@
+pr: 188
+entries:
+  - category: performance
+    text: >
+      GLM-5.4 on Ascend 950 uses CATLASS MLA Prolog for long prefill chunks
+      with 64 local heads and packed MXFP8 KV caches. Compatible token counts
+      reuse compiled kernels. Eager PCP prefill workers prepare these kernels
+      during CATLASS startup warmup to reduce first-request latency.

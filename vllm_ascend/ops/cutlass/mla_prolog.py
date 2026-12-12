@@ -17,6 +17,7 @@ import catlass.tla as tla
 import torch
 import torch_npu
 from catlass.tla.runtime import from_dlpack
+from vllm.logger import logger
 
 from vllm_ascend.ops.cutlass.compiler import compile_with_cache_lock
 
@@ -33,7 +34,7 @@ _COMPILE_LOCK = Lock()
 
 
 def _static(buf, element_type=None, layout_tag=tla.arch.RowMajor, origin_shape=None):
-    """Bind a concrete shape. SIMT refuses dynamically shaped memrefs."""
+    """Bind a dense tensor before selecting any dynamic dimensions."""
     kwargs = {"layout_tag": layout_tag}
     if element_type is not None:
         kwargs["element_type"] = element_type
@@ -1405,38 +1406,15 @@ def _absorb_qc_m256(
 
 
 @tla.jit
-def _load_absorb_weight_panels(weight, head, slots):
-    gm = tla.make_tensor(
-        weight.ptr + head * 192 * 512,
-        tla.make_layout(tla.make_shape(192, 512), tla.make_stride(512, 1), layoutTag=tla.arch.RowMajor),
-    )
-    shape = tla.make_shape(192, 128)
-    layout = tla.make_layout_with_tag((192, 128), tla.BFloat16, tla.arch.zN)
-    for panel in (0, 1, 2, 3):
-        tile = tla.make_tensor(slots[panel], layout)
-        tla.copy(tile, tla.get_tile(gm, tla.make_coord(0, panel * 128), shape))
-
-
-@tla.jit
-def _bf16_absorb_d192(mm3, weight, query, weight_slots, l1a, l0a, l0b, l0c, flags, prefetch_next):
+def _bf16_absorb_d192(mm3, weight, query, weight_slots, l1a, l0a, l0b, l0c, flags):
     """Keep one head's Wuk in L1, and reuse each Qc row tile for four output panels."""
     ab_ready, l0_ready, l1_avail, l0_avail = flags
     rows = mm3.origin_shape[0]
-    prefetch_wuk = rows == 904 and prefetch_next
     projection_stride = mm3.origin_shape[1]
     query_stride = query.origin_shape[1]
     weight_shape = tla.make_shape(192, 128)
     weight_l1_layout = tla.make_layout_with_tag((192, 128), tla.BFloat16, tla.arch.zN)
     b = tla.make_tensor(l0b, tla.make_layout_with_tag((192, 128), tla.BFloat16, tla.arch.nZ))
-    if tla.const_expr(prefetch_wuk):
-        # The second bank is disjoint from all four first-head panels.
-        bank_panel_size = 192 * 128
-        next_weights = (
-            weight_slots[0] + bank_panel_size,
-            weight_slots[0] + 2 * bank_panel_size,
-            weight_slots[0] + 3 * bank_panel_size,
-            weight_slots[2] + bank_panel_size,
-        )
     for head in tla.range(tla.arch.block_idx(), 64, tla.arch.block_num()):
         w0, w1, w2, w3 = weight_slots
         if (head // tla.arch.block_num()) % 2 == 1:
@@ -1462,13 +1440,9 @@ def _bf16_absorb_d192(mm3, weight, query, weight_slots, l1a, l0a, l0b, l0c, flag
             query.ptr + head * 512,
             tla.make_layout(tla.make_shape(rows, 512), tla.make_stride(query_stride, 1), layoutTag=tla.arch.RowMajor),
         )
-        if tla.const_expr(prefetch_wuk):
-            if head < tla.arch.block_num():
-                _load_absorb_weight_panels(weight, head, head_weights)
-        else:
-            for load_panel in (0, 1, 2, 3):
-                load_weight = tla.make_tensor(head_weights[load_panel], weight_l1_layout)
-                tla.copy(load_weight, tla.get_tile(gm_weight, tla.make_coord(0, load_panel * 128), weight_shape))
+        for load_panel in (0, 1, 2, 3):
+            load_weight = tla.make_tensor(head_weights[load_panel], weight_l1_layout)
+            tla.copy(load_weight, tla.get_tile(gm_weight, tla.make_coord(0, load_panel * 128), weight_shape))
 
         tla.set_flag(l1_avail)
         tla.set_flag(l0_avail)
@@ -1484,9 +1458,6 @@ def _bf16_absorb_d192(mm3, weight, query, weight_slots, l1a, l0a, l0b, l0c, flag
             tla.wait_flag(l0_avail)
             tla.copy(a0, a1)
             tla.set_flag(l1_avail)
-            if tla.const_expr(prefetch_wuk):
-                if head < tla.arch.block_num() and row + 1 == (rows + 127) // 128:
-                    _load_absorb_weight_panels(weight, head + tla.arch.block_num(), next_weights)
             for panel in (0, 1, 2, 3):
                 if tla.const_expr(panel != 0):
                     tla.wait_flag(l0_avail)
@@ -1666,6 +1637,24 @@ def _mx_inv(amax):
 
 
 @tla.jit
+def _dense_rows(tensor, rows, width):
+    return tla.make_tensor(
+        tensor.ptr,
+        tla.make_layout(tla.make_shape(rows, width), tla.make_stride(width, 1), layoutTag=tla.arch.RowMajor),
+    )
+
+
+@tla.jit
+def _simt_row(tensor, row):
+    """SIMT accepts a fixed-width GM row, but not its dynamically sized parent."""
+    width = tensor.origin_shape[1]
+    return tla.make_tensor(
+        tensor.ptr + row * width,
+        tla.make_layout(tla.make_shape(1, width), tla.make_stride(width, 1), layoutTag=tla.arch.RowMajor),
+    )
+
+
+@tla.jit
 def _simd_query_quant(
     mm1,
     ub_row,
@@ -1769,11 +1758,12 @@ def _simd_query_quant(
         # The DMA reads FP8 bytes while the SIMT store reads the separate codes.
         # The next row's read barrier also protects both buffers before reuse.
         tla.copy(gm_o, row_o)
+        scale_row = _simt_row(scale_u8, row_i)
         with tla.vec.func(mode="simt", thread_block_dim=_THREADS):
             tid_s, _, _ = tla.arch.thread_idx()
             groups = columns // 32
             if tid_s < groups:
-                scale_u8[row_i, tid_s] = codes[tid_s * (32 if combine_groups else 64)].to(tla.UInt8)
+                scale_row[0, tid_s] = codes[tid_s * (32 if combine_groups else 64)].to(tla.UInt8)
 
 
 @tla.jit
@@ -1793,6 +1783,9 @@ def _simd_kv_cache(mm2, sin, cos, index, cache, ub_row, ub_gamma, params, scratc
     )
     pack_f8 = tla.recast_ptr(pack.ptr, dtype=tla.Float8E4M3FN)
     for row_i in tla.range(aiv, rows, nav):
+        sin_row = _simt_row(sin, row_i)
+        cos_row = _simt_row(cos, row_i)
+        slot = index[row_i]
         gm_f = tla.get_tile(mm2, tla.make_coord(row_i, 0), tla.make_shape(1, _KV + _KR))
         tla.copy(row_f, gm_f)
         if tla.const_expr(partial is not None):
@@ -1869,8 +1862,8 @@ def _simd_kv_cache(mm2, sin, cos, index, cache, ub_row, ub_gamma, params, scratc
                 if tla.const_expr(partial is not None):
                     even = even + partial[0, _KV + tid * 2]
                     odd = odd + partial[0, _KV + tid * 2 + 1]
-                lower = even * cos[row_i, tid].to(tla.Float32) - odd * sin[row_i, tid].to(tla.Float32)
-                upper = even * sin[row_i, _HALF + tid].to(tla.Float32) + odd * cos[row_i, _HALF + tid].to(tla.Float32)
+                lower = even * cos_row[0, tid].to(tla.Float32) - odd * sin_row[0, tid].to(tla.Float32)
+                upper = even * sin_row[0, _HALF + tid].to(tla.Float32) + odd * cos_row[0, _HALF + tid].to(tla.Float32)
                 low_bits = lower.to(tla.BFloat16).bitcast(tla.UInt16)
                 up_bits = upper.to(tla.BFloat16).bitcast(tla.UInt16)
                 pack[_KV + tid * 2] = (low_bits % tla.UInt16(256)).to(tla.UInt8)
@@ -1878,7 +1871,6 @@ def _simd_kv_cache(mm2, sin, cos, index, cache, ub_row, ub_gamma, params, scratc
                 pack[_KV + _KR + tid * 2] = (up_bits % tla.UInt16(256)).to(tla.UInt8)
                 pack[_KV + _KR + tid * 2 + 1] = (up_bits // tla.UInt16(256)).to(tla.UInt8)
             tla.arch.sync_threads()
-            slot = index[row_i]
             if slot >= 0:
                 for byte_s in tla.range(tid, _CACHE, _THREADS):
                     cache[slot, byte_s] = pack[byte_s]
@@ -1944,6 +1936,7 @@ def _store_rope_d192(mm3, sin, cos, query_rope, ub_fp, ub_trig):
         tla.make_layout(tla.make_shape(64, 64), tla.make_stride(64, 1), layoutTag=tla.arch.RowMajor),
     )
     for row in tla.range(aiv, rows, nav):
+        rope_row = _simt_row(query_rope, row)
         rotary = tla.make_tensor(
             mm3.ptr + row * width + 192,
             tla.make_layout(tla.make_shape(64, 64), tla.make_stride(256, 1), layoutTag=tla.arch.RowMajor),
@@ -1970,8 +1963,8 @@ def _store_rope_d192(mm3, sin, cos, query_rope, ub_fp, ub_trig):
                 upper = even * ub_trig[0, lane + _HALF].to(tla.Float32) + odd * ub_trig[0, _KR + _HALF + lane].to(
                     tla.Float32
                 )
-                query_rope[row, dst] = lower.to(tla.BFloat16)
-                query_rope[row, dst + _HALF] = upper.to(tla.BFloat16)
+                rope_row[0, dst] = lower.to(tla.BFloat16)
+                rope_row[0, dst + _HALF] = upper.to(tla.BFloat16)
         tla.pipe_barrier(tla.pipes.ALL)
 
 
@@ -1992,6 +1985,7 @@ def _store_rope(mm3, sin, cos, weight_uk, query_rope, ub_fp, ub_trig):
         tla.make_layout(tla.make_shape(1, 49152), tla.make_stride(49152, 1)),
     )
     for row in tla.range(aiv, rows, nav):
+        rope_row = _simt_row(query_rope, row)
         tla.copy(
             tla.get_tile(row_bf, tla.make_coord(0, 0), tla.make_shape(1, width)),
             tla.get_tile(mm3, tla.make_coord(row, 0), tla.make_shape(1, width)),
@@ -2017,8 +2011,8 @@ def _store_rope(mm3, sin, cos, weight_uk, query_rope, ub_fp, ub_trig):
                     upper = even * ub_trig[0, tid + _HALF].to(tla.Float32) + odd * ub_trig[0, _KR + _HALF + tid].to(
                         tla.Float32
                     )
-                    query_rope[row, dst] = lower.to(tla.BFloat16)
-                    query_rope[row, dst + _HALF] = upper.to(tla.BFloat16)
+                    rope_row[0, dst] = lower.to(tla.BFloat16)
+                    rope_row[0, dst + _HALF] = upper.to(tla.BFloat16)
         tla.pipe_barrier(tla.pipes.ALL)
 
 
@@ -2161,31 +2155,32 @@ def _mla_prolog_kernel(
     short_d192: tla.Constexpr[bool],
     decode_d192: tla.Constexpr[bool],
     packed_nz: tla.Constexpr[bool],
-    prefetch_next: tla.Constexpr[bool],
+    dynamic: tla.Constexpr[bool],
+    long_d192: tla.Constexpr[bool],
+    publish_long_cq: tla.Constexpr[bool],
 ) -> None:
     if tla.const_expr(packed_nz):
         weight_dq = _nz_from_storage(weight_dq)
         weight_dkv = _nz_from_storage(weight_dkv)
         weight_uq = _nz_from_storage(weight_uq)
     vectors = 1 if c1v1 else 2
-    d192_split = (
-        token_x.origin_shape[1] == 6144
-        and query_norm.origin_shape[1] == 2048
-        and mm3.origin_shape[1] == 64 * 256
-        and weight_uk.origin_shape[0] == 64 * 192
-        and weight_uk.origin_shape[1] == 512
-        and query.origin_shape[1] == 64 * 512
-        and query_rope.origin_shape[1] == 64 * 64
-    )
-    long_d192 = d192_split and token_x.origin_shape[0] >= 512
+    # The DSL needs explicit constant inner widths at the SIMT boundary.
+    # The views share the input row count and alias existing dense storage.
+    if tla.const_expr(dynamic):
+        rows = token_x.origin_shape[0]
+        mm3 = _dense_rows(mm3, rows, 64 * 256)
+        query_rope = _dense_rows(query_rope, rows, 64 * _KR)
+        scale_u8 = _dense_rows(scale_u8, rows, 2048 // 32)
+        sin = _dense_rows(sin, rows, _KR)
+        cos = _dense_rows(cos, rows, _KR)
     reuse_d192 = long_d192 or decode_d192
-    decode_tuned = decode_d192 and token_x.origin_shape[0] > 64
+    decode_tuned = decode_d192 and ltp_m > 64
     wide_input = (input_m == 256) and ((dcp_m != 0) or (staged_heads and ltp_m == 256 and not ltp_ring))
     l1a = tla.allocate(
         3 * 256 * 256
         if long_d192
         else 4 * 128 * 256
-        if (decode_d192 and token_x.origin_shape[0] > 64)
+        if (decode_d192 and ltp_m > 64)
         else _TM * 896
         if coarse_cq
         else (input_m if (wide_input or ltp_ring) else _TM) * 512,
@@ -2203,7 +2198,7 @@ def _mla_prolog_kernel(
         3 * 256 * 8
         if long_d192
         else 4 * 128 * 8
-        if (decode_d192 and token_x.origin_shape[0] > 64)
+        if (decode_d192 and ltp_m > 64)
         else _TM * 28
         if coarse_cq
         else (input_m if (wide_input or ltp_ring) else _TM) * 16,
@@ -2221,7 +2216,7 @@ def _mla_prolog_kernel(
         2 * 256 * 256
         if long_d192
         else 3 * 128 * 256
-        if (decode_d192 and token_x.origin_shape[0] > 64)
+        if (decode_d192 and ltp_m > 64)
         else _TM * 896
         if coarse_cq
         else (input_m if (wide_input or ltp_ring) else _TM) * 512,
@@ -2239,7 +2234,7 @@ def _mla_prolog_kernel(
         2 * 256 * 8
         if long_d192
         else 3 * 128 * 8
-        if (decode_d192 and token_x.origin_shape[0] > 64)
+        if (decode_d192 and ltp_m > 64)
         else _TM * 28
         if coarse_cq
         else (input_m if (wide_input or ltp_ring) else _TM) * 16,
@@ -2442,9 +2437,7 @@ def _mla_prolog_kernel(
         )
     else:
         released = None
-    publish_cq = (long_d192 and token_x.origin_shape[0] > 768) or (
-        staged_heads and coarse_cq and split_cq and ltp_m <= 128
-    )
+    publish_cq = publish_long_cq or (staged_heads and coarse_cq and split_cq and ltp_m <= 128)
     if tla.const_expr(publish_cq):
         cq_producers = tla.cross_flag("cq_producers_done", mode=0)
         cq_for_norm = tla.cross_flag("cq_for_norm", mode=4 if c1v1 else 2)
@@ -2804,7 +2797,7 @@ def _mla_prolog_kernel(
                 l0c,
                 mx3,
                 0,
-                query_norm.origin_shape[0] <= 64,
+                ltp_m <= 64,
                 small_q,
                 small_q_scale,
                 256,
@@ -2829,9 +2822,6 @@ def _mla_prolog_kernel(
                 cache_first_panels=5,
                 pair_ready=up_second,
                 pair_free=up_second_free,
-                decode_absorb_slot=(
-                    (query_norm.origin_shape[0] + 15) // 16 * 16 * 256 if query_norm.origin_shape[0] == 80 else 0
-                ),
             )
         elif tla.const_expr(decode_d192):
             _mx_tiles(
@@ -2853,7 +2843,7 @@ def _mla_prolog_kernel(
                 l0c,
                 mx3,
                 0,
-                query_norm.origin_shape[0] <= 64,
+                ltp_m <= 64,
                 small_q,
                 small_q_scale,
                 256,
@@ -2969,7 +2959,7 @@ def _mla_prolog_kernel(
                     tla.recast_ptr(l1a2, dtype=tla.BFloat16),
                     tla.recast_ptr(l1b2, dtype=tla.BFloat16),
                 )
-                _bf16_absorb_d192(mm3, weight_uk, query, weight_slots, l1a_f, l0a_f, l0b_f, l0c, bf, prefetch_next)
+                _bf16_absorb_d192(mm3, weight_uk, query, weight_slots, l1a_f, l0a_f, l0b_f, l0c, bf)
             else:
                 _bf16_tiles(mm3, weight_uk, query, l1a_f, l1b_f, l0a_f, l0b_f, l0c, bf)
     with tla.vector():
@@ -3177,6 +3167,13 @@ class _PreparedInputs:
             self.ready.wait(stream)
 
 
+def _dynamic_rows(bound):
+    # Keep weights, layer constants and the packed cache static. Rebind every
+    # alias of QueryNorm and its scales, including the byte views used by SIMT.
+    for tensor in (bound[0], bound[5], *bound[11:14], *bound[15:24]):
+        tensor.mark_compact_shape_dynamic(mode=0)
+
+
 def run(
     token_x,
     weight_dq,
@@ -3197,6 +3194,7 @@ def run(
     eps_ckv,
     *,
     owner=None,
+    compile_only=False,
 ):
     """Write packed KV in place and return split Query and MXFP8 QueryNorm."""
     device = token_x.device
@@ -3222,7 +3220,8 @@ def run(
     split_cq = (
         split_rows and head_dim == 128 and kv_dim == 512 and low_rank == 1536 and hidden % 1024 == 0 and block_num == 32
     )
-    d192 = hidden == 6144 and low_rank == 2048 and heads == 64 and head_dim == 192 and kv_dim == 512 and block_num == 32
+    dynamic = (hidden, low_rank, heads, head_dim, kv_dim) == (6144, 2048, 64, 192, 512)
+    d192 = dynamic and block_num == 32
     short_d192 = d192 and tokens <= 8
     decode_d192 = d192 and 16 < tokens <= 128
     # Per-call workspaces follow the PyTorch allocator on the current stream.
@@ -3299,14 +3298,33 @@ def run(
         short_d192,
         decode_d192,
         True,  # packed_nz
-        d192 and tokens == 904,
+        dynamic,
+        dynamic and tokens >= 512,
+        dynamic and tokens > 768,
     )
-    launch_key = (device, tokens, hidden, low_rank, heads, head_dim, kv_dim, cache_bytes.shape[0], tiling)
+    if dynamic:
+        _dynamic_rows(bound)
+    launch_key = (
+        device,
+        None if dynamic else tokens,
+        hidden,
+        low_rank,
+        heads,
+        head_dim,
+        kv_dim,
+        cache_bytes.shape[0],
+        tiling,
+    )
     with _COMPILE_LOCK:
         artifact = _COMPILED.get(launch_key)
         if artifact is None:
             kernel = mla_prolog_kernel_c1v1 if c1v1 else mla_prolog_kernel
             artifact = compile_with_cache_lock(kernel, *bound, *tiling, options="--npu-arch 3510")
             _COMPILED[launch_key] = artifact
+            logger.info(
+                "CATLASS MLA Prolog compiled rows=%d dynamic=%s cache_rows=%d", tokens, dynamic, cache_bytes.shape[0]
+            )
+    if compile_only:
+        return
     artifact(*bound, block_num=block_num)
     return query, query_rope, query_norm, norm_scale
