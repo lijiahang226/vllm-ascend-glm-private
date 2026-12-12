@@ -1,0 +1,6 @@
+pr: 184
+entries:
+  - category: bugfix
+    text: >-
+      Fixed a GLM-5.4 prefill-worker crash when cached prompt tails share a batch
+      with uncached prompts under strict CATLASS attention in PD disaggregation.

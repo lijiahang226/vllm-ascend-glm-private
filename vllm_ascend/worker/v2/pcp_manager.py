@@ -38,6 +38,7 @@ from vllm.v1.worker.gpu.pcp_manager import PCPManager
 from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
+from vllm_ascend.attention.glm54_sparse_decode import require_catlass_p_attention
 from vllm_ascend.attention.utils import apply_prefill_as_decode_mask, has_requests_to_run_as_prefill
 from vllm_ascend.ops.rotary_embedding import update_cos_sin
 from vllm_ascend.utils import get_max_replicated_pcp_prefill
@@ -264,6 +265,14 @@ class AscendPCPManager(PCPManager):
         if not prefill_runs_as_decode.any():
             return batch_state
         decode_graph_eligible = bool((prefill_runs_as_decode | ~batch_state.is_prefilling_np).all())
+        if (
+            not decode_graph_eligible
+            and batch_state.is_prefilling_np.all()
+            and require_catlass_p_attention(self.vllm_config)
+        ):
+            # Strict CATLASS P requires pure prefill or pure decode metadata.
+            # Keep the cached tails in prefill when they share a step with other prompt work.
+            return batch_state
         return batch_state._replace(
             prefill_runs_as_decode_np=prefill_runs_as_decode,
             decode_graph_eligible=decode_graph_eligible,
