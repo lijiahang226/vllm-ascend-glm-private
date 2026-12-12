@@ -18,6 +18,7 @@
 #
 
 from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
@@ -36,6 +37,7 @@ from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.pcp_manager import PCPManager
 from vllm.v1.worker.utils import AttentionGroup
 
+from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.utils import apply_prefill_as_decode_mask, has_requests_to_run_as_prefill
 from vllm_ascend.ops.rotary_embedding import update_cos_sin
 from vllm_ascend.utils import get_max_replicated_pcp_prefill
@@ -142,6 +144,7 @@ class AscendPCPManager(PCPManager):
     # Capture only the model against already staged inputs. Runtime staging
     # and the Python state used to restore global rows remain outside the graph.
     draft_model_graph_inputs: tuple[InputBuffers, torch.Tensor] | None = None
+    _capture_prefill = False
     # Short prefills that PCP dispatches through the decode path. The runner
     # publishes this before graph dispatch; partition_batch later receives the
     # same mask on AscendInputBatch and keeps the original request phase intact.
@@ -780,6 +783,30 @@ class AscendPCPManager(PCPManager):
         if gathered_slots.data_ptr() != slot_mappings.data_ptr():
             slot_mappings.copy_(gathered_slots)
 
+    @contextmanager
+    def prefill_capture(self) -> Iterator[None]:
+        """Treat the capture dummy as prefill while preparing attention metadata."""
+        previous = self._capture_prefill
+        self._capture_prefill = True
+        try:
+            yield
+        finally:
+            self._capture_prefill = previous
+
+    def prepare_inputs_for_capture_or_profile(self, input_batch: InputBatch) -> InputBatch:
+        input_batch = super().prepare_inputs_for_capture_or_profile(input_batch)
+        if not self._capture_prefill:
+            return input_batch
+        assert isinstance(input_batch, AscendInputBatch) and input_batch.is_dummy
+        # The prefill capture dummy has no previously computed context.
+        return replace(  # type: ignore[call-arg]
+            input_batch,
+            attn_state=AscendAttentionState.PrefillNoCache,
+            is_prefilling_np=np.ones_like(input_batch.is_prefilling_np),
+            has_prefill=True,
+            decode_graph_eligible=False,
+        )
+
     def _build_sharded_dummy_attention_context(
         self,
         input_batch: AscendInputBatch,
@@ -831,7 +858,7 @@ class AscendPCPManager(PCPManager):
             assert slot_mappings is not None
             num_tokens = input_batch.num_tokens_after_padding
             query_len, remainder = divmod(num_tokens, input_batch.num_reqs_after_padding)
-            if self.is_decode_sharded and remainder == 0:
+            if self.is_decode_sharded and remainder == 0 and not input_batch.has_prefill:
                 return self._build_sharded_dummy_attention_context(input_batch, query_len)
             restore_start = self.pcp_rank * num_tokens
             return AscendPCPAttentionContext(

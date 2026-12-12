@@ -11,6 +11,9 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.input_batch import InputBuffers
 
+from vllm_ascend.attention.attention_v1 import AscendAttentionState
+from vllm_ascend.attention.utils import has_requests_to_run_as_prefill
+from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
 from vllm_ascend.worker.v2.spec_decode.mtp.speculator import AscendMTPSpeculator
 from vllm_ascend.worker.v2.spec_decode.target_dependent_ar.aclgraph import (
@@ -186,6 +189,73 @@ def test_capture_returns_model_outputs_and_preserves_pcp_runtime_state(warmup):
         assert manager.model_graph_outputs[desc] is outputs
     else:
         assert not manager.model_graph_outputs
+
+
+def test_capture_marks_only_the_long_draft_batch_as_pcp_prefill():
+    device = torch.device("cpu")
+    manager = make_manager()
+    manager.use_breakable_cg = True
+    pcp_size = 8
+    local_tokens = 2048
+    max_tokens = local_tokens * pcp_size
+    pcp = AscendPCPManager(pcp_size, 0, device, max_num_reqs=4, max_num_tokens=max_tokens)
+    pcp.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(pcp_shard_decode_requests=True))
+    pcp.global_input_buffers = AscendInputBuffers(4, max_tokens, device)
+    pcp._local_block_tables = ()
+    pcp._block_tables = SimpleNamespace(get_dummy_block_tables=lambda num_reqs: ())
+    pcp._gathered_kv_slot_mappings = torch.empty((0, max_tokens), dtype=torch.int64)
+    pcp._global_batch_slot_mappings = torch.empty_like(pcp._gathered_kv_slot_mappings)
+    target_buffers = AscendInputBuffers(4, max_tokens, device)
+    draft_buffers = AscendInputBuffers(4, max_tokens, device)
+    manager.speculator = SimpleNamespace(input_buffers=draft_buffers)
+    piecewise = BatchExecutionDescriptor(cg_mode=CUDAGraphMode.PIECEWISE, num_tokens=local_tokens, num_reqs=None)
+    full = BatchExecutionDescriptor(cg_mode=CUDAGraphMode.FULL, num_tokens=2, num_reqs=1, uniform_token_count=2)
+
+    prepared_batches = []
+
+    def prepare_attn(batch, _, block_tables, slot_mappings, *args, for_capture):
+        pcp_context = pcp.build_attention_context(batch, block_tables, slot_mappings)
+        prepared_batches.append((for_capture, batch, pcp_context.global_batch))
+        return {}
+
+    def capture(_, create_forward_fn, **kwargs):
+        create_forward_fn(piecewise, warmup=True)
+        create_forward_fn(piecewise, warmup=False)
+        create_forward_fn(full, warmup=True)
+
+    prefix = "vllm_ascend.worker.v2.spec_decode.target_dependent_ar.aclgraph."
+    with (
+        patch(prefix + "communicator_switch", return_value=nullcontext()),
+        patch(prefix + "model_capture_wrapper", return_value=nullcontext()),
+        patch(prefix + "CudaGraphManager.capture", side_effect=capture),
+        patch("vllm.v1.worker.gpu.cudagraph_utils.InputBatch", AscendInputBatch),
+        patch("vllm_ascend.worker.v2.input_batch.update_cos_sin"),
+        patch("vllm_ascend.worker.v2.pcp_manager.update_cos_sin"),
+    ):
+        manager.capture(
+            MagicMock(),
+            SimpleNamespace(prepare_attn=prepare_attn),
+            target_buffers,
+            SimpleNamespace(cp_size=1),
+            [],
+            SimpleNamespace(kv_cache_groups=[]),
+            pcp_manager=pcp,
+        )
+
+    for for_capture, batch, global_batch in prepared_batches[:2]:
+        assert not for_capture
+        assert batch.num_tokens == local_tokens
+        assert batch.attn_state == AscendAttentionState.PrefillNoCache
+        assert global_batch is batch
+        assert has_requests_to_run_as_prefill(global_batch)
+        assert not batch.decode_graph_eligible
+
+    for_capture, batch, global_batch = prepared_batches[2]
+    assert for_capture
+    assert batch.attn_state == AscendAttentionState.DecodeOnly
+    assert global_batch.num_reqs > batch.num_reqs
+    assert not has_requests_to_run_as_prefill(global_batch)
+    assert batch.decode_graph_eligible
 
 
 @pytest.mark.parametrize("updatable", [False, True])

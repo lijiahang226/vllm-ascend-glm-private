@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import ExitStack
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
@@ -38,7 +39,7 @@ from vllm_ascend.worker.v2.aclgraph_utils import (
 from vllm_ascend.worker.v2.utils import communicator_switch
 
 if TYPE_CHECKING:
-    from vllm.v1.worker.gpu.pcp_manager import PCPManager
+    from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
 
 
 def dispatch_draft_prefill_cg_and_sync_dp(manager, num_reqs, num_tokens, uniform_token_count, *args, **kwargs):
@@ -195,7 +196,7 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
         attn_groups: list[list[AttentionGroup]],
         kv_cache_config: KVCacheConfig,
         progress_bar_desc: str = "Capturing CUDA graphs",
-        pcp_manager: "PCPManager | None" = None,
+        pcp_manager: "AscendPCPManager | None" = None,
     ) -> None:
         """Capture ACL graphs for autoregressive speculative decoding.
 
@@ -219,21 +220,24 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
                     if self.dp_size > 1
                     else None
                 )
-                attn_metadata, slot_mappings = prepare_inputs_to_capture(
-                    num_reqs,
-                    num_tokens,
-                    model_state,
-                    input_buffers,
-                    block_tables,
-                    attn_groups,
-                    kv_cache_config,
-                    full_cudagraph=(desc.cg_mode == CUDAGraphMode.FULL),
-                    # vLLM #58275 makes mixed FULL graphs capture prefill kernels
-                    # by bounding the dummy query length to the capture
-                    # descriptor.
-                    max_query_len=max_query_len,
-                    pcp_manager=pcp_manager,
-                )
+                with ExitStack() as capture_context:
+                    if pcp_piecewise:
+                        assert pcp_manager is not None
+                        capture_context.enter_context(pcp_manager.prefill_capture())
+                    attn_metadata, slot_mappings = prepare_inputs_to_capture(
+                        num_reqs,
+                        num_tokens,
+                        model_state,
+                        input_buffers,
+                        block_tables,
+                        attn_groups,
+                        kv_cache_config,
+                        full_cudagraph=(desc.cg_mode == CUDAGraphMode.FULL),
+                        # vLLM #58275 makes mixed FULL graphs capture prefill kernels
+                        # by bounding the dummy query length to the capture descriptor.
+                        max_query_len=max_query_len,
+                        pcp_manager=pcp_manager,
+                    )
                 if self.is_draft_model_prefill:
                     if self.pcp_model_only and (pcp_piecewise or desc.cg_mode == CUDAGraphMode.FULL):
                         assert pcp_manager is not None
