@@ -20,6 +20,46 @@
 
 Source: `vllm_ascend/ops/triton/sfa_indexer_store.py`.
 
+### SFA indexer scatter addresses
+
+The metadata builder uses flat slots directly if all bound K and scale
+planes in the group are contiguous. It checks the planes when the cache
+tuple is assigned. Rebinding updates the decision. An unknown layout,
+a mutable container or a page-strided plane keeps the coordinate path.
+
+For that path, `build_indexer_scatter_indices(slots, page_size, out)`
+operates on the **final** write order after any PCP gather, DCP expansion
+and slot masking. For each flat slot `s` it writes
+`[s // page_size, s % page_size]`. The divisor is the kernel page width.
+A manager block can span multiple such pages. All remaining rows receive
+`[-1, page_size - 1]`, including when a shorter draft reuses the buffer.
+K and scale scatters consume the same view. The operator never changes
+the input slots or publishes K or scale data.
+
+| Parameter | Direction | Type and layout | Meaning |
+| --- | --- | --- | --- |
+| `slots` | Input | INT32 or INT64, `[rows]` | Final cache slots, including `-1` padding |
+| `page_size` | Attribute | Positive integer | Kernel tokens per page, normally 128 |
+| `out` | Output | Same dtype and device, `[capacity, 2]` | Persistent non-overlapping storage with `capacity >= rows` |
+| `launchers` | Optional input/output | Builder-owned dictionary | Cached executables, empty on first use |
+| Return value | Output | View of `out[:rows]` | Coordinates in cache-write order |
+
+The Triton path uses an arithmetic shift and bit mask for power-of-two
+pages. Each program interleaves 256 pairs for contiguous NPU tensors.
+It combines the former PyTorch floor division, remainder, stack and tail
+fills in one launch. Empty inputs, non-contiguous views, other page sizes
+and environments without NPU Triton use PyTorch. The shared code targets
+Ascend devices with Triton support. Single-card checks were run on 950DT.
+
+The builder keeps separate buffers for persistent target and draft slot
+addresses. They must stay allocated through capture and replay. The
+kernel specializes on page shift, tile size and pointer types. Alignment,
+row count and capacity are runtime values. Each builder optionally reuses
+a compiled launcher per device, dtype, capacity (grid) and page size.
+It retains no tensors or streams. The first eligible build compiles on
+demand. Flat slots require no warmup. Triton pre-run hooks keep the
+ordinary JIT launch path.
+
 ## Parameters
 
 | Parameter | Input/Output/Attribute | Description | Data type | Data format |
@@ -66,6 +106,15 @@ The wrapper derives these attributes from the inputs and `block_size`.
   publication ahead of connector/query dependencies.
 
 ## Test Cases
+
+Compare scatter coordinates exactly against PyTorch floor division and
+remainder, including padding, maximum signed slots, changing graph inputs,
+partial tiles and shrinking live prefixes. Run the tests with
+
+```bash
+pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_sfa_indexer_slots.py
+pytest -q tests/ut/attention/test_indexer.py -k scatter
+```
 
 The ordinary INT8 test checks exact K bits and FP16 scale results, slot bounds,
 both slot dtypes and changing Graph inputs. The HiSparse test checks block128,

@@ -82,7 +82,7 @@ from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.models.glm54.layout import indexer_checkpoint_prefix
 from vllm_ascend.ops.rotary_embedding import get_cos_and_sin_mla
 from vllm_ascend.ops.triton.rope import rope_forward_triton_siso
-from vllm_ascend.ops.triton.sfa_indexer_store import store_indexer_key_scale
+from vllm_ascend.ops.triton.sfa_indexer_store import build_indexer_scatter_indices, store_indexer_key_scale
 from vllm_ascend.quantization.methods.kv_cache.turboquant import TURBOQUANT_CACHE_DTYPE
 from vllm_ascend.utils import (
     _round_up,
@@ -324,6 +324,22 @@ class AscendSFAIndexerCache(DeepseekV32IndexerCache):
         self.backend_cls = backend_cls
         self.cache_enabled = True
         get_current_vllm_config().compilation_config.static_forward_context[self.prefix] = self
+
+    @property
+    def kv_cache(self):
+        return self._kv_cache
+
+    @kv_cache.setter
+    def kv_cache(self, cache):
+        # Both Ascend binding paths assign the component tuple directly. Check
+        # once per binding rather than inspecting every plane on every step.
+        # Mutable containers and unbound placeholders stay on the safe path.
+        self._kv_cache = cache
+        self.uses_flat_slots = (
+            isinstance(cache, tuple)
+            and bool(cache)
+            and all(isinstance(plane, torch.Tensor) and plane.numel() and plane.is_contiguous() for plane in cache)
+        )
 
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> AscendSFAIndexerCacheSpec | None:
         if not self.cache_enabled:
@@ -1571,6 +1587,12 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
         self._pcp_indexer_slot_mapping_buffers: dict[object, torch.Tensor] = {}
         self._lim_token_masks: dict[object, CpuGpuBuffer] = {}
         self._cache_scatter_indices_buffers: dict[object, torch.Tensor] = {}
+        self._scatter_launchers: dict = {}
+        # The cache is bound after builder construction. Keep the owners, not
+        # the initial placeholders, so rebinding also updates the layout check.
+        compilation = getattr(vllm_config, "compilation_config", None)
+        context = getattr(compilation, "static_forward_context", None) or {}
+        self._indexer_owners = tuple(context.get(name) for name in layer_names)
         self._device_metadata_enabled = False
         self._device_metadata_tasks: tuple[DeviceMetadataTask, ...] = ()
         self._max_num_reqs = get_cp_max_num_reqs(vllm_config)
@@ -2082,6 +2104,13 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
         mask.np[:size] = (~active.numpy()[rows]) | (positions >= ends[-1])
         slot_mapping.masked_fill_(mask.copy_to_gpu(size), -1)
 
+    def _needs_cache_scatter_indices(self) -> bool:
+        # Mirror _write_cache_tensor for every consumer of the shared metadata.
+        # A single page-strided K or scale plane requires both coordinates.
+        return not self._indexer_owners or any(
+            getattr(owner, "uses_flat_slots", False) is not True for owner in self._indexer_owners
+        )
+
     def _build_cache_scatter_indices(
         self,
         slot_mapping: torch.Tensor,
@@ -2114,17 +2143,11 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
         if buffer is None:
             buffer = torch.empty((self._slot_capacity, 2), dtype=slots.dtype, device=slots.device)
             self._cache_scatter_indices_buffers[buffer_key] = buffer
-        indices = buffer[: slots.numel()]
-        # reshape_kv_cache exposes kernel-sized K/scale pages even when one
-        # physical allocation spans several pages. Use that same row width.
-        # Refresh the captured storage on every build; draft steps retain
-        # independent buffers under the existing slot-mapping address key.
-        torch.stack((slots // self.kernel_block_size, slots % self.kernel_block_size), dim=-1, out=indices)
-        # A captured replicated PCP draft can retain a longer view than the
-        # next step's live prefix. Match PAD_SLOT_ID=-1 for those padded rows.
-        buffer[slots.numel() :, 0].fill_(-1)
-        buffer[slots.numel() :, 1].fill_(self.kernel_block_size - 1)
-        return indices
+        # Resolve the final write order first. One manager block can contain
+        # several kernel pages, and a captured draft can outlive its live prefix.
+        return build_indexer_scatter_indices(
+            slots, self.kernel_block_size, buffer, launchers=getattr(self, "_scatter_launchers", None)
+        )
 
     def _build(
         self,
@@ -2269,7 +2292,9 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
                 num_decode_tokens,
                 is_pcp_sharded,
                 buffer_key,
-            ),
+            )
+            if self._needs_cache_scatter_indices()
+            else None,
             actual_seq_lengths_query=actual_seq_lengths_query,
             actual_seq_lengths_key=actual_seq_lengths_key,
             num_decode_tokens=num_decode_tokens,

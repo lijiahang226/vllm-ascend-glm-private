@@ -61,6 +61,7 @@ def _make_builder(
     hisparse_stride: int | None = None,
     capture_size: int = 0,
     catlass_qli_graph: bool = False,
+    owners: list[AscendSFAIndexerCache] | None = None,
 ) -> AscendSFAIndexerMetadataBuilder:
     kv_cache_spec = FullAttentionSpec(
         block_size=physical_block_size,
@@ -115,6 +116,9 @@ def _make_builder(
         patch("vllm_ascend.attention.indexer.enable_sfa_dcp_sharded_indexer", return_value=sharded_dcp),
     ):
         builder_cls = AscendSFAIndexerMetadataBuilder
+        if owners is not None:
+            layer_names = [f"model.layers.{i}.self_attn.indexer.k_cache" for i in range(len(owners))]
+            vllm_config.compilation_config.static_forward_context = dict(zip(layer_names, owners))
         if hisparse_stride is not None:
             vllm_config.compilation_config.max_cudagraph_capture_size = capture_size
             vllm_config.compilation_config.static_forward_context = {
@@ -818,6 +822,60 @@ def test_cache_scatter_indices_refresh_capture_storage_and_isolate_draft_steps(m
     rebuilt = builder.build_for_drafting(common, 1)
     assert rebuilt.cache_scatter_indices.data_ptr() == draft.cache_scatter_indices.data_ptr()
     torch.testing.assert_close(draft.cache_scatter_indices, torch.tensor([[2, 127], [3, 0], [-1, 127], [-1, 127]]))
+
+
+@pytest.mark.parametrize("mtp", [3, 5])
+@patch("vllm_ascend.attention.indexer.get_ascend_config")
+@patch("vllm_ascend.attention.indexer.get_cos_and_sin_mla")
+def test_indexer_scatter_follows_all_bound_planes(mock_cos_sin, mock_config, mtp):
+    mock_cos_sin.return_value = (torch.zeros(5, 1, 1, 8), torch.zeros(5, 1, 1, 8))
+    common = _make_common_metadata()
+    common.slot_mapping = torch.tensor([127, 128, -1, 511], dtype=torch.int32)
+    dense = torch.empty((4, 128, 1, 128))
+    scale = torch.empty((4, 128, 1, 1))
+    first, last = (AscendSFAIndexerCache.__new__(AscendSFAIndexerCache) for _ in range(2))
+    for owner in (first, last):
+        torch.nn.Module.__init__(owner)
+    first.kv_cache = (dense, scale)
+    last.kv_cache = []
+    builder = _make_builder(num_speculative_tokens=mtp, physical_block_size=256, owners=[first, last])
+    assert builder._needs_cache_scatter_indices()
+    last.kv_cache = [dense, scale]
+    assert builder._needs_cache_scatter_indices()
+    last.kv_cache = (dense, scale)
+    captured = builder.build_for_graph_capture(common)
+    assert captured.cache_scatter_indices is None
+    assert not builder._cache_scatter_indices_buffers
+    torch.testing.assert_close(captured.slot_mapping, common.slot_mapping)
+    draft = builder.build_for_drafting(common, 1)
+    assert draft.cache_scatter_indices is None
+    # Just the final scale plane can require coordinates. A manager page
+    # spans two kernel pages in this case.
+    last.kv_cache = (dense, torch.empty((4, 256, 1, 1))[:, :128])
+    strided = builder.build(0, common)
+    expected = torch.tensor([[0, 127], [1, 0], [-1, 127], [3, 127]], dtype=torch.int32)
+    torch.testing.assert_close(strided.cache_scatter_indices, expected)
+    first.kv_cache = (torch.empty((4, 256, 1, 128))[:, :128], scale)
+    last.kv_cache = (dense, scale)
+    torch.testing.assert_close(builder.build(0, common).cache_scatter_indices, expected)
+    first.kv_cache = (dense, scale)
+    assert builder.build(0, common).cache_scatter_indices is None
+
+
+@pytest.mark.parametrize("page_size", [96, 128])
+def test_indexer_scatter_noncontiguous_reference_and_validation(page_size):
+    slots = torch.tensor([0, 9, 127, 9, -1, 9, 384, 9])[::2]
+    out = torch.zeros((6, 4), dtype=slots.dtype)[:, ::2]
+    view = indexer_module.build_indexer_scatter_indices(slots, page_size, out)
+    assert view.shape == (4, 2) and view.data_ptr() == out.data_ptr()
+    padded = torch.tensor([0, 127, -1, 384, -1, -1])
+    torch.testing.assert_close(out, torch.stack((padded // page_size, padded % page_size), dim=-1))
+    with pytest.raises(ValueError, match="geometry"):
+        indexer_module.build_indexer_scatter_indices(slots, page_size, out[:3])
+    with pytest.raises(ValueError, match="geometry"):
+        indexer_module.build_indexer_scatter_indices(slots, 0, out)
+    with pytest.raises(ValueError, match="dtype"):
+        indexer_module.build_indexer_scatter_indices(slots, page_size, out.int())
 
 
 def test_replicated_pcp_draft_invalidates_captured_padding_when_live_prefix_shrinks():
