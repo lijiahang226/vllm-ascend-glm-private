@@ -4,11 +4,9 @@
 
 import ctypes
 import threading
-from collections.abc import Callable, Iterable, Iterator, Sequence
-from concurrent.futures import Future
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import replace
 from functools import partial
-from itertools import groupby
 from typing import Any
 
 import numpy as np
@@ -39,7 +37,6 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.push_worker import (
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.transport import _MemFabricTransport
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     as_kv_cache_tensors,
-    collect_configured_register_regions,
 )
 from vllm_ascend.distributed.kv_transfer.utils.utils import as_uint64_transfer_array
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
@@ -284,117 +281,6 @@ def _mla_components(
     return row_offset, components
 
 
-class _PushResidentImport:
-    """Reserve request-owned GPU pages before the proxy dispatches P."""
-
-    def __init__(self, coordinator) -> None:
-        self.coordinator = coordinator
-        self._pending: dict[str, set[int]] = {}
-        self._completing: tuple[str, set[int]] | None = None
-        self._finish = coordinator.finish_host_import
-        self._plan = getattr(coordinator, "_plan_page_transfer", None)
-        self._plan_many = getattr(coordinator, "_plan_page_transfers", None)
-        self._promote = getattr(coordinator, "_promote_imported_pages", None)
-        coordinator.finish_host_import = self.finish
-        if self._plan_many is not None:
-            coordinator._plan_page_transfers = self.plan_many
-        elif self._plan is not None:
-            coordinator._plan_page_transfer = self.plan
-        if self._promote is not None:
-            coordinator._promote_imported_pages = self.promote
-
-    def reserve(self, request_id: str, start: int, count: int) -> tuple[tuple[int, ...], ...]:
-        coordinator = self.coordinator
-        managers = coordinator.resident_managers
-        pool = coordinator.gpu_pool
-        tokens = managers[0].block_size
-        host_blocks = coordinator.host_manager.req_to_blocks[request_id]
-        state = coordinator._get_request_state(request_id)
-        spare = max(0, pool.get_num_free_blocks() - coordinator.transition_watermark)
-        # Keep the full row contents of any locally cached partial prefix.
-        first = (start + tokens - 1) // tokens
-        last = min(
-            (start + count + tokens - 1) // tokens,
-            len(host_blocks),
-            *(len(manager.req_to_blocks.get(request_id, ())) for manager in managers),
-        )
-        pages = []
-        for index in range(last - 1, first - 1, -1):
-            if host_blocks[index].is_null or index in state.pending_pages:
-                continue
-            blocks = [manager.get_resident_page(request_id, index) for manager in managers]
-            needed = blocks.count(None)
-            if needed > spare:
-                continue
-            new_blocks = iter(pool.get_new_blocks(needed)) if needed else iter(())
-            resident_ids = []
-            for manager, block in zip(managers, blocks, strict=True):
-                if block is None:
-                    block = next(new_blocks)
-                    adopt_many = getattr(manager, "adopt_resident_pages", None)
-                    adopted = (
-                        adopt_many(request_id, (index,), (block,))
-                        if adopt_many is not None
-                        else manager.adopt_resident_page(request_id, index, block)
-                    )
-                    assert adopted
-                resident_ids.append(block.block_id)
-            spare -= needed
-            if index < state.synced_pages:
-                state.stale_pages.add(index)
-            pages.append((index, *resident_ids))
-        self._pending[request_id] = {page[0] for page in pages}
-        return tuple(pages)
-
-    def finish(self, request_id: str, *, failed: bool, **kwargs) -> None:
-        pages = self._pending.pop(request_id, None)
-        if (
-            pages is not None
-            and not failed
-            and kwargs.get("restore", True)
-            and request_id in self.coordinator._pending_imports
-        ):
-            self._completing = request_id, pages
-        try:
-            self._finish(request_id, failed=failed, **kwargs)
-            if self._completing is not None and pages:
-                coordinator = self.coordinator
-                state = coordinator._get_request_state(request_id)
-                # Make fully populated GPU copies reclaimable like completed
-                # restores. A partial tail is still writable by Decode.
-                clean = sorted(pages & state.valid_pages)
-                if self._plan_many is not None:
-                    state.pinned_clean.update(clean)
-                    if coordinator._can_read_from_host(request_id):
-                        coordinator._unpin_pages(request_id, state, clean)
-                else:
-                    for page in clean:
-                        coordinator._page_became_clean(request_id, state, page)
-        finally:
-            self._completing = None
-
-    def plan(self, request_id: str, page_idx: int, **kwargs) -> bool:
-        if kwargs.get("restore") and self._completing is not None:
-            importing, pages = self._completing
-            if importing == request_id and page_idx in pages:
-                return False
-        assert self._plan is not None
-        return self._plan(request_id, page_idx, **kwargs)
-
-    def plan_many(self, request_id: str, page_indices: Iterable[int], budget: int, *, restore: bool = False) -> None:
-        if restore and self._completing is not None and self._completing[0] == request_id:
-            confirmed = self._completing[1]
-            page_indices = (page for page in page_indices if page not in confirmed)
-        assert self._plan_many is not None
-        self._plan_many(request_id, page_indices, budget, restore=restore)
-
-    def promote(self, request_id: str, num_pages: int, **kwargs) -> list[int]:
-        if self._completing is not None and self._completing[0] == request_id:
-            return []
-        assert self._promote is not None
-        return self._promote(request_id, num_pages, **kwargs)
-
-
 class _HiSparseDestinationCaches(MooncakeBaseConnectorWorker):
     def _register_transfer_buffers(self, ptrs: list[int], lengths: list[int]) -> None:
         # URMA is communication-based: both P sources and D Host/Indexer destinations need MRs.
@@ -528,18 +414,6 @@ class _MemFabricPushWorker(_MemFabricTransport, MooncakePushConnectorWorker):
                 raise ValueError("P and D layerwise HiSparse transfer layers differ")
         return remote
 
-    def _submit_layer_transfer(self, batch: LayerTransferBatch) -> Future:
-        pp = batch.remote_metadata.metadata_by_pp_rank[batch.remote_rank[0]]
-        if batch.layer_name not in pp.hisparse_host_layers or not any(req.resident_pages for req in batch.requests):
-            return super()._submit_layer_transfer(batch)
-
-        # Queue both writes before the join, even with a single sender thread.
-        # DONE and source-slot reuse must wait for both, including on failure.
-        assert self._sender_executor is not None
-        host = super()._submit_layer_transfer(batch)
-        resident = super()._submit_layer_transfer(replace(batch, resident_only=True))
-        return self._sender_executor.submit(self._wait_for_transfers, [host, resident])
-
     def _build_attention_transfer_arrays(
         self,
         batch: LayerTransferBatch,
@@ -573,39 +447,9 @@ class _MemFabricPushWorker(_MemFabricTransport, MooncakePushConnectorWorker):
                 spec,
                 self.vllm_config.model_config,
             )
-            if not batch.resident_only:
-                src, dst, sizes = self._host_write_addresses(
-                    batch.requests, tokens, components, row_bytes, remote_bases[0], pp.block_strides[remote_index][0]
-                )
-            else:
-                if self.dcp_size != 1 or batch.remote_metadata.dcp_size != 1:
-                    raise ValueError("HiSparse Resident Push requires unsharded KV rows")
-                base, stride, group, page_bytes = worker.hisparse_resident[batch.layer_name]
-                if page_bytes != tokens * row_bytes:
-                    raise ValueError("HiSparse Push Host and Resident page shapes differ")
-                resident_requests = []
-                for req in batch.requests:
-                    first = req.start_token // tokens
-                    selected = (
-                        (offset, blocks[group])
-                        for offset in range(len(req.local_block_ids))
-                        if (blocks := req.resident_pages.get(first + offset)) is not None
-                    )
-                    for _, span in groupby(enumerate(selected), key=lambda item: item[1][0] - item[0]):
-                        offsets, blocks = zip(*(entry for _, entry in span), strict=True)
-                        start, stop = offsets[0], offsets[-1] + 1
-                        resident_requests.append(
-                            replace(
-                                req,
-                                local_block_ids=req.local_block_ids[start:stop],
-                                remote_block_ids=blocks,
-                                start_token=max(req.start_token, (first + start) * tokens),
-                                end_token=min(req.end_token, (first + stop) * tokens),
-                            )
-                        )
-                src, dst, sizes = self._host_write_addresses(
-                    resident_requests, tokens, components, row_bytes, base, stride
-                )
+            src, dst, sizes = self._host_write_addresses(
+                batch.requests, tokens, components, row_bytes, remote_bases[0], pp.block_strides[remote_index][0]
+            )
         return np.asarray(src, dtype=np.uint64), np.asarray(dst, dtype=np.uint64), np.asarray(sizes, dtype=np.uint64)
 
     @staticmethod
@@ -789,58 +633,12 @@ def _append_page_writes(
 
 
 class _HiSparsePushWorker(_HiSparseDestinationCaches, _MemFabricPushWorker):
-    """Publish Host Source and the device destinations for layerwise Push."""
-
-    def _register_transfer_buffers(self, ptrs: list[int], lengths: list[int]) -> None:
-        if self._resident_regions is not None:
-            ptrs, lengths = self._resident_regions.ptrs, self._resident_regions.lengths
-        super()._register_transfer_buffers(ptrs, lengths)
+    """Publish only the D Host Source owner and each rank's NPU Indexer."""
 
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor | list[torch.Tensor]]) -> None:
-        from vllm.v1.hisparse.layout import HISPARSE_RESIDENT_SUFFIX
-
         validate_hisparse_pd_config(self.kv_transfer_config, self.kv_cache_config)
-        resident = {}
-        self._resident_regions = None
-        config = self.kv_cache_config
-        if self.dcp_size == self.pcp_size == self.pp_size == 1 and (
-            self.tp_size == 1 or not config.hisparse_shared_host_pool
-        ):
-            groups = [
-                group for group in config.kv_cache_groups if group.layer_names[0].endswith(HISPARSE_RESIDENT_SUFFIX)
-            ]
-            register_caches = {
-                name: kv_caches[name]
-                for group_id in config.transfer_group_ids
-                for name in config.kv_cache_groups[group_id].layer_names
-            }
-            for index, group in enumerate(groups):
-                for name in group.layer_names:
-                    (cache,) = as_kv_cache_tensors(kv_caches[name])
-                    page = cache[0]
-                    if not page.is_contiguous():
-                        raise ValueError("HiSparse Resident Push needs contiguous rows within each page")
-                    width = page.numel() * cache.element_size()
-                    stride = cache.stride(0) * cache.element_size()
-                    base = cache.data_ptr()
-                    resident[name.removesuffix(HISPARSE_RESIDENT_SUFFIX)] = (base, stride, index, width)
-                    register_caches[name] = cache
-            tensors = []
-            for tensor in config.kv_cache_tensors:
-                layers = [name for name in get_kv_cache_tensor_layers(tensor) if name in register_caches]
-                if layers:
-                    tensors.append(replace(tensor, layers=layers))
-            self._resident_regions = collect_configured_register_regions(
-                replace(config, kv_cache_tensors=tensors), register_caches
-            )
-        try:
-            super().register_kv_caches(kv_caches)
-        finally:
-            self._resident_regions = None
+        super().register_kv_caches(kv_caches)
         self._set_host_handshake_layout()
-        metadata = self.xfer_handshake_metadata
-        assert isinstance(metadata, MooncakeTransferMetadata)
-        self.xfer_handshake_metadata = replace(metadata, hisparse_resident=resident)
 
 
 def validate_hisparse_pd_config(transfer, kv_cache_config: KVCacheConfig) -> None:

@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 import ctypes
 import threading
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from types import SimpleNamespace as NS
 from unittest.mock import MagicMock, patch
@@ -18,12 +17,11 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.hisparse_pd import (
     _HiSparsePDWorker,
     _HiSparsePullThread,
     _MemFabricPushWorker,
-    _PushResidentImport,
     validate_hisparse_pd_config,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import transport
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_worker import MooncakePullConnectorWorker
-from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.push_worker import LayerTransferBatch, LayerTransferRequest
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.push_worker import LayerTransferRequest
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.stats import MooncakeKVConnectorStats
 from vllm_ascend.distributed.kv_transfer.utils.utils import concat_uint64_chunks
 from vllm_ascend.hisparse.binding import _bind_indexer_views
@@ -491,13 +489,11 @@ def test_pull_unpacks_flat_component_major_mla_slot():
 
 
 @pytest.mark.parametrize("packed", [False, True])
-@pytest.mark.parametrize("dual_write", [False, True])
-def test_push_writes_only_valid_rows(packed, dual_write):
+def test_push_writes_only_valid_host_rows(packed):
     worker = _MemFabricPushWorker.__new__(_MemFabricPushWorker)
     width = 3
     tokens = 4
     target = ctypes.create_string_buffer(bytes([255]) * 48)
-    resident = ctypes.create_string_buffer(bytes([255]) * 48)
     nope = bytes(range(16))
     rope = bytes(range(80, 88))
     rows = [nope[2 * i : 2 * i + 2] + rope[i : i + 1] for i in range(8)]
@@ -519,133 +515,17 @@ def test_push_writes_only_valid_rows(packed, dual_write):
         block_size_scales=[[1]],
     )
     pp = NS(layer_names=["main"], hisparse_host_layers=("main",), block_lens=[[12]], block_strides=[[16]])
-    dest = NS(
-        kv_caches_base_addr=[[ctypes.addressof(target)]],
-        hisparse_resident={"main": (ctypes.addressof(resident), 16, 0, 12)},
+    dest = NS(kv_caches_base_addr=[[ctypes.addressof(target)]])
+    req = NS(local_block_ids=(1, 0), remote_block_ids=(2, 1), start_token=2, end_token=5)
+    addresses = worker._build_attention_transfer_arrays(
+        NS(layer_name="main", requests=[req]), 0, 0, pp, dest, worker.kv_cache_specs[0]
     )
-    worker.dcp_size = 1
-    req = LayerTransferRequest("request", (1, 0), (2, 1), 2, 5, {1: (2,)} if dual_write else {})
-    pp.metadata_by_pcp_rank = {0: NS(metadata_by_tp_rank={0: dest})}
-    dest.local_ip, dest.te_rpc_port = "localhost", 1234
-    remote = NS(dcp_size=1, metadata_by_pp_rank={0: pp})
-    batch = LayerTransferBatch("main", (0, 0, 0), remote, (req,), MagicMock())
-    barrier = threading.Barrier(2 if dual_write else 1, timeout=5)
-
-    def write(session, sources, destinations, lengths):
-        barrier.wait()
-        for src, dst, size in zip(sources, destinations, lengths, strict=True):
-            ctypes.memmove(int(dst), int(src), int(size))
-        return 0
-
-    worker.engine = NS(batch_transfer_sync_write=write)
-    with ThreadPoolExecutor(max_workers=2) as worker._sender_executor:
-        assert worker._submit_layer_transfer(batch).result(timeout=10) is None
+    for src, dst, size in zip(*addresses, strict=True):
+        ctypes.memmove(int(dst), int(src), int(size))
     expected = bytearray([255] * 48)
     expected[32 + 2 * width : 32 + 4 * width] = rows[6] + rows[7]
     expected[16 : 16 + width] = rows[0]
     assert target.raw[:48] == expected
-    expected_resident = bytearray([255] * 48)
-    if dual_write:
-        expected_resident[32:35] = rows[0]
-    assert resident.raw[:48] == expected_resident
-
-
-@pytest.mark.parametrize("fail_resident", [False, True])
-def test_resident_write_failure_drains_both_destinations(fail_resident):
-    worker = _MemFabricPushWorker.__new__(_MemFabricPushWorker)
-    remote = NS(metadata_by_pp_rank={0: NS(hisparse_host_layers=("main",))})
-    request = LayerTransferRequest("req", (1,), (2,), 0, 128, {0: (3,)})
-    batch = LayerTransferBatch("main", (0, 0, 0), remote, (request,), None)
-    failed, release = threading.Event(), threading.Event()
-
-    def write(part):
-        if part.resident_only == fail_resident:
-            failed.set()
-            return "write failed"
-        assert release.wait(5)
-
-    worker._execute_layer_transfer = write
-    with ThreadPoolExecutor(max_workers=3) as worker._sender_executor:
-        result = worker._submit_layer_transfer(batch)
-        try:
-            assert failed.wait(5)
-            assert not result.done()
-        finally:
-            release.set()
-        assert result.result(timeout=5) == "write failed"
-
-
-@pytest.mark.parametrize("failed", [False, True])
-@pytest.mark.parametrize("batch_api", [False, True])
-def test_push_resident_reservation_reuses_watermark_and_core_completion(failed, batch_api):
-    request_id = "request"
-    state = NS(pending_pages={}, synced_pages=2, stale_pages=set(), valid_pages=set(), pinned_clean=set())
-    resident = {3: NS(block_id=9)}
-    manager = NS(
-        block_size=4,
-        req_to_blocks={request_id: [None] * 4},
-        get_resident_page=lambda _, page: resident.get(page),
-        adopt_resident_page=lambda _, page, block: resident.setdefault(page, block),
-    )
-    pool = NS(get_num_free_blocks=lambda: 3, get_new_blocks=MagicMock(return_value=[NS(block_id=8)]))
-    coordinator = NS(
-        resident_managers=[manager],
-        host_manager=NS(req_to_blocks={request_id: [NS(is_null=False)] * 4}),
-        gpu_pool=pool,
-        transition_watermark=2,
-        _get_request_state=lambda _: state,
-        _pending_imports={request_id: 13},
-        _plan_page_transfer=MagicMock(return_value=True),
-        _promote_imported_pages=MagicMock(return_value=[0]),
-        _page_became_clean=MagicMock(),
-    )
-    original_plan = coordinator._plan_page_transfer
-    unpin = MagicMock()
-    if batch_api:
-        manager.adopt_resident_pages = lambda req_id, indices, blocks: [
-            (page, manager.adopt_resident_page(req_id, page, block))
-            for page, block in zip(indices, blocks, strict=True)
-        ]
-        coordinator._plan_page_transfers = lambda req_id, pages, budget, *, restore: [
-            original_plan(req_id, page, restore=restore) for page in pages
-        ]
-        coordinator._can_read_from_host = lambda _: True
-        coordinator._unpin_pages = unpin
-    original_promote = coordinator._promote_imported_pages
-
-    def finish(req_id, *, failed):
-        if not failed:
-            state.valid_pages = {0, 1, 2}
-            opts = {"start_page": 1} if batch_api else {}
-            pages = (3, *coordinator._promote_imported_pages(req_id, 3, **opts))
-            if batch_api:
-                coordinator._plan_page_transfers(req_id, pages, len(pages), restore=True)
-            else:
-                for page in pages:
-                    coordinator._plan_page_transfer(req_id, page, restore=True)
-
-    coordinator.finish_host_import = finish
-    importer = _PushResidentImport(coordinator)
-    assert importer.reserve(request_id, 1, 12) == ((3, 9), (2, 8))
-    pool.get_new_blocks.assert_called_once_with(1)
-    coordinator._page_became_clean.assert_not_called()
-    coordinator.finish_host_import(request_id, failed=failed)
-    original_plan.assert_not_called()
-    original_promote.assert_not_called()
-    if failed:
-        coordinator._page_became_clean.assert_not_called()
-    elif batch_api:
-        assert state.pinned_clean == {2}
-        unpin.assert_called_once_with(request_id, state, [2])
-    else:
-        coordinator._page_became_clean.assert_called_once_with(request_id, state, 2)
-    if batch_api:
-        coordinator._plan_page_transfers("pull", [0], 1, restore=True)
-    else:
-        assert coordinator._plan_page_transfer("pull", 0, restore=True)
-    original_plan.assert_called_once_with("pull", 0, restore=True)
-    assert coordinator._promote_imported_pages("pull", 1, start_page=1) == [0]
-    original_promote.assert_called_once_with("pull", 1, start_page=1)
 
 
 @pytest.mark.parametrize("dtype,scale_dtype", [(torch.int8, torch.float16), (torch.float8_e4m3fn, torch.float32)])
@@ -702,7 +582,9 @@ def _push_addresses(layer, spec, requests, src, dst, sizes_p, sizes_d, strides_p
         tp_base_addrs={0: [[ctypes.addressof(buf) for buf in dst]]},
     )
     pp = replace(pp, hisparse_host_layers=("main",))
-    batch = LayerTransferBatch(layer, (0, 0, 0), make_metadata_groups(pp_metadata=pp), tuple(requests), None)
+    batch = NS(
+        layer_name=layer, requests=requests, remote_rank=(0, 0, 0), remote_metadata=make_metadata_groups(pp_metadata=pp)
+    )
     peer = pp.metadata_by_pcp_rank[0].metadata_by_tp_rank[0]
     src_addrs, dst_addrs, lengths = worker._build_attention_transfer_arrays(batch, 0, 0, pp, peer, spec)
     assert all(a.dtype == np.uint64 and a.flags.c_contiguous for a in (src_addrs, dst_addrs, lengths))
@@ -762,7 +644,7 @@ def test_push_coalesces_byte_contiguous_pages(
         expected[d : d + width] = src.raw[p : p + width]
 
     layer, spec = push_layer
-    req = LayerTransferRequest("request", p_ids, d_ids, start, end)
+    req = NS(local_block_ids=p_ids, remote_block_ids=d_ids, start_token=start, end_token=end)
     addresses = _push_addresses(layer, spec, [req], [src], [dst], [8], [8], [p_stride], [d_stride])
     assert addresses[2] == expected_lengths
     for p, d, size in zip(*addresses, strict=True):
@@ -795,7 +677,7 @@ def test_push_indexer_key_and_scale(p_packed, d_packed, start, end):
             d = page * sum(sizes) + sum(sizes[:plane]) + row * width if d_packed else token * width
             expected[0 if d_packed else plane][d : d + width] = src[0 if p_packed else plane].raw[p : p + width]
 
-    req = LayerTransferRequest("request", (0, 1, 2), (0, 1, 2), start, end)
+    req = NS(local_block_ids=(0, 1, 2), remote_block_ids=(0, 1, 2), start_token=start, end_token=end)
     addresses = _push_addresses("indexer", spec, [req], src, dst, p_sizes, d_sizes, p_sizes, d_sizes)
     if p_packed and d_packed:
         assert addresses[2] == ([72] if start == 0 else [6, 40, 8])
@@ -811,6 +693,6 @@ def test_push_indexer_key_and_scale(p_packed, d_packed, start, end):
 def test_push_keeps_adjacent_requests_separate(push_layer):
     buf = ctypes.create_string_buffer(32)
     layer, spec = push_layer
-    requests = [LayerTransferRequest(str(i), (i,), (i,), 0, 4) for i in (1, 2)]
+    requests = [NS(local_block_ids=(i,), remote_block_ids=(i,), start_token=0, end_token=4) for i in (1, 2)]
     addresses = _push_addresses(layer, spec, requests, [buf], [buf], [8], [8], [8], [8])
     assert addresses[2] == [8, 8]

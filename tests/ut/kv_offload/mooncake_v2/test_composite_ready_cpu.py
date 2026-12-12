@@ -167,7 +167,8 @@ def test_last_shared_hook_submits_writes_once():
     obj._reqs_send_state = {"r": state}
     obj._pending_sends = []
     obj._sending_futures = {"d": [Future()]}
-    obj._submit_layer_transfer = Mock(side_effect=[resident_write, shared_write])
+    obj._sender_executor = SimpleNamespace(submit=Mock(side_effect=[resident_write, shared_write]))
+    obj._execute_layer_transfer = Mock()
     obj._build_layer_transfer_request = Mock(return_value=(SimpleNamespace(request_id="r"), event))
     process = load(
         PUSH,

@@ -3,7 +3,7 @@
 """Metadata types for Mooncake KV transfer connectors."""
 
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
 
 from vllm.distributed.kv_transfer.kv_connector.utils import BlockIds
@@ -43,7 +43,6 @@ class MooncakeTransferMetadata(KVConnectorHandshakeMetadata):
     handshake_port: int = 0
     hisparse_host_layers: tuple[str, ...] = ()
     hisparse_shared_host: bool = False
-    hisparse_resident: dict[str, tuple[int, int, int, int]] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if self.cp_kv_cache_interleave_size <= 0:
@@ -98,7 +97,6 @@ class MooncakeTPTransferMetadata:
     kv_caches_base_addr: list[list[int]]
     local_ip: str
     handshake_port: int
-    hisparse_resident: dict[str, tuple[int, int, int, int]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -170,7 +168,6 @@ class PushReqMeta:
     local_block_ids: tuple[tuple[int, ...], ...]
     num_computed_tokens: int
     num_external_tokens: int
-    resident_page_count: int = field(default=0, kw_only=True)
     do_virtual: bool = False
 
 
@@ -195,7 +192,6 @@ class PushSendReqMeta:
     remote_num_computed_tokens: int
     remote_num_external_tokens: int
     remote_worker_addresses: tuple[tuple[int, int, int, str], ...]
-    remote_resident_pages: tuple[tuple[int, ...], ...] = field(default=(), kw_only=True)
     # External prefix adopted on P, distinct from D's requested transfer range.
     num_external_tokens: int = 0
 
@@ -250,7 +246,6 @@ class MooncakeConnectorMetadata(KVConnectorMetadata):
             local_block_ids=tuple(tuple(group) for group in local_block_ids),
             num_computed_tokens=kv_transfer_params["num_computed_tokens"],
             num_external_tokens=num_external_tokens,
-            resident_page_count=len(kv_transfer_params.get("remote_resident_pages", ())),
             do_virtual=kv_transfer_params.get("do_virtual", False),
         )
 
@@ -276,7 +271,6 @@ class MooncakeConnectorMetadata(KVConnectorMetadata):
             remote_host=kv_transfer_params["remote_host"],
             remote_port=kv_transfer_params["remote_port"],
             remote_block_ids=tuple(tuple(group) for group in kv_transfer_params["remote_block_ids"]),
-            remote_resident_pages=tuple(tuple(page) for page in kv_transfer_params.get("remote_resident_pages", ())),
             remote_num_computed_tokens=kv_transfer_params["remote_num_computed_tokens"],
             remote_num_external_tokens=kv_transfer_params["remote_num_external_tokens"],
             remote_worker_addresses=tuple(tuple(worker) for worker in kv_transfer_params["remote_worker_addresses"]),

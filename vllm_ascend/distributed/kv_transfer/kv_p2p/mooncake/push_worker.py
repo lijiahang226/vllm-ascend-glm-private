@@ -67,7 +67,6 @@ class _ReceiveState:
     start_time: float
     expected_ranks: set[WorkerRank] = field(default_factory=set)
     finished_ranks: set[WorkerRank] = field(default_factory=set)
-    resident_page_count: int = 0
     failed: bool = False
 
 
@@ -175,7 +174,6 @@ class LayerTransferRequest:
     remote_block_ids: tuple[int, ...]
     start_token: int
     end_token: int
-    resident_pages: dict[int, tuple[int, ...]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -187,7 +185,6 @@ class LayerTransferBatch:
     remote_metadata: MooncakeTransferMetadataGroups
     requests: tuple[LayerTransferRequest, ...]
     event: Any
-    resident_only: bool = False
 
 
 @dataclass
@@ -353,7 +350,6 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                     self._pending_completions.pop(recv_request.request_id, None)
                     self._result_queue.put(("virtual", recv_request.request_id, None))
                     continue
-                self._reqs_recv_state[recv_request.request_id].resident_page_count = recv_request.resident_page_count
                 for completion in self._pending_completions.pop(recv_request.request_id, {}).values():
                     self._result_queue.put(("done", recv_request.request_id, completion))
             for request_id, not_dispatched in metadata.push_failed_requests.items():
@@ -412,8 +408,6 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
             )
             if error:
                 message["error"] = error
-            elif params.get("resident_pages"):
-                message["resident_page_count"] = len(params["resident_pages"])
             ensure_zmq_send(sock, msgspec.msgpack.encode(message), path)
             reply = msgspec.msgpack.decode(ensure_zmq_recv(sock, path))
             if reply != {"kind": "done_ack", "request_id": params["request_id"]}:
@@ -436,7 +430,6 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
             consumer_engine_id=request.remote_engine_id,
             scheduler_address=path,
             block_ids=request.remote_block_ids,
-            resident_pages={page[0]: page[1:] for page in request.remote_resident_pages},
             num_computed_tokens=request.remote_num_computed_tokens,
             num_external_tokens=request.remote_num_external_tokens,
         )
@@ -649,12 +642,7 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                 remote_ids.append(remote_block * remote_scale + remote_kernel_index % remote_scale)
         # An empty DCP stripe still advances this destination's processed range.
         # Keep its event/future so completion follows the same WRITE ordering.
-        return (
-            LayerTransferRequest(
-                request_id, tuple(local_ids), tuple(remote_ids), start, end, params.get("resident_pages", {})
-            ),
-            event,
-        )
+        return LayerTransferRequest(request_id, tuple(local_ids), tuple(remote_ids), start, end), event
 
     def _build_attention_transfer_arrays(
         self,
@@ -705,10 +693,6 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
             )
             length_chunks.append(np.full(local_blocks.size, local_len * heads, dtype=np.uint64))
         return concat_uint64_chunks(src_chunks), concat_uint64_chunks(dst_chunks), concat_uint64_chunks(length_chunks)
-
-    def _submit_layer_transfer(self, batch: LayerTransferBatch) -> Future:
-        assert self._sender_executor is not None
-        return self._sender_executor.submit(self._execute_layer_transfer, batch)
 
     def _execute_layer_transfer(self, batch: LayerTransferBatch) -> str | None:
         # Backend contract: synchronous WRITE returns only after host/device
@@ -861,24 +845,21 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                     state.destinations[rank].pending_layers.remove(layer_name)
             if active:
                 batch = LayerTransferBatch(layer_name, rank, remote, tuple(active), event)
-                future = self._submit_layer_transfer(batch)
+                assert self._sender_executor is not None
+                future = self._sender_executor.submit(self._execute_layer_transfer, batch)
                 self._pending_sends.append((batch, future))
                 self._sending_futures.setdefault(engine_id, []).append(future)
 
     def _send_done_after_transfers(self, params: dict[str, Any], error: str | None, transfers: list[Future]) -> bool:
         # This task is submitted after all its dependencies. Its Future includes
         # the notification itself, unlike a WRITE Future's add_done_callback.
-        return self._send_done(params, self._wait_for_transfers(transfers, error))
-
-    @staticmethod
-    def _wait_for_transfers(transfers: list[Future], error: str | None = None) -> str | None:
         for future in transfers:
             try:
                 transfer_error = future.result()
             except Exception as exc:
                 transfer_error = str(exc) or type(exc).__name__
             error = error or transfer_error
-        return error
+        return self._send_done(params, error)
 
     def _send_completions(self) -> None:
         """Queue DONE after a request's complete set of submitted WRITEs."""
@@ -1058,9 +1039,6 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                         (pp, pcp, tp) for pp in range(sizes[0]) for pcp in range(sizes[1]) for tp in range(sizes[2])
                     }
                 source = tuple(payload["producer_rank"])
-                if state.resident_page_count and payload.get("resident_page_count") != state.resident_page_count:
-                    logger.error("Missing Resident WRITE confirmation for request %s from %s", request_id, source)
-                    state.failed = True
                 state.failed |= payload["status"] == "error"
                 if source in state.finished_ranks:
                     continue
