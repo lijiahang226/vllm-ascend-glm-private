@@ -1,0 +1,4 @@
+pr: 187
+entries:
+  - category: performance
+    text: Reduced redundant expert dispatch during uneven data-parallel prefill with TP1 and CANN MegaMoe on Ascend 950.
