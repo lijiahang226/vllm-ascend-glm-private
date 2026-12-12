@@ -401,6 +401,73 @@ def test_first_request_preserves_ascend_speculative_padding_without_cached_token
     assert output.scheduled_spec_decode_tokens[request.request_id] == [-1, -1]
 
 
+@pytest.mark.parametrize("draft", [0, 3, 5])
+def test_glm54_local_aligned_prompt_private_tail(draft):
+    scheduler = _make_schedule_test_scheduler()
+    size = scheduler.block_size
+    length = 2 * size
+    src = create_request(request_id=1, num_tokens=length, block_size=size)
+    scheduler.add_request(src)
+    first = scheduler.schedule()
+    original = scheduler.kv_cache_manager.get_block_ids(src.request_id)[0]
+    scheduler.update_from_output(first, create_model_runner_output([src]))
+    assert first.num_scheduled_tokens[src.request_id] == length
+
+    # Keep decoding the original while two identical prompts refill the batch.
+    scheduler.vllm_config.kv_transfer_config = SimpleNamespace(kv_role="kv_consumer")
+    scheduler.num_spec_tokens = scheduler.num_lookahead_tokens = draft
+    scheduler.dynamic_sd_lookup = None
+    arrivals = []
+    for name in ("next-a", "next-b"):
+        req = create_request(request_id=1, num_tokens=length, block_size=size)
+        req.request_id = name
+        scheduler.add_request(req)
+        arrivals.append(req)
+    with patch("vllm_ascend.core.recompute_scheduler.is_glm54_model", return_value=True):
+        out = scheduler.schedule()
+    assert src.request_id in out.num_scheduled_tokens
+    assert {r.num_computed_tokens for r in out.scheduled_new_reqs} == {length - 1}
+    copies = out.kv_cache_block_copies
+    assert len(copies) == 2
+    assert {pair.src_block_id for pair in copies} == {original[-1]}
+    targets = set()
+    for req in arrivals:
+        ids = scheduler.kv_cache_manager.get_block_ids(req.request_id)[0]
+        assert ids[0] == original[0]
+        targets.add(ids[1])
+        assert out.num_scheduled_tokens[req.request_id] == 1 + draft
+        assert out.scheduled_spec_decode_tokens.get(req.request_id, []) == [-1] * draft
+    assert len(targets) == 2
+    assert targets.isdisjoint(original)
+    assert targets == {pair.dst_block_id for pair in copies}
+
+
+@pytest.mark.parametrize("case", ["changed", "remote", "bounded", "miss", "unaligned", "producer", "other_model"])
+def test_glm54_local_tail_requires_full_local_hit(case):
+    scheduler = _make_schedule_test_scheduler()
+    size = scheduler.block_size
+    length = 2 * size
+    src = create_request(request_id=1, num_tokens=length, block_size=size)
+    scheduler.add_request(src)
+    scheduler.schedule()
+    role = "kv_producer" if case == "producer" else "kv_consumer"
+    scheduler.vllm_config.kv_transfer_config = SimpleNamespace(kv_role=role)
+    req = create_request(request_id=1, num_tokens=length + (case == "unaligned"), block_size=size)
+    req.request_id = "arrival"
+    if case == "changed":
+        req.block_hashes[-1] = create_request(request_id=2, num_tokens=length, block_size=size).block_hashes[-1]
+    if case == "remote":
+        req.kv_transfer_params = {"do_remote_prefill": True}
+    if case == "bounded":
+        req.prefix_cache_hit_limit = size
+    blocks, hit, _, _ = scheduler._get_local_prefix_cache_hit(req)
+    if case == "miss":
+        blocks, hit = scheduler.kv_cache_manager.empty_kv_cache_blocks, 0
+    with patch("vllm_ascend.core.recompute_scheduler.is_glm54_model", return_value=case != "other_model"):
+        result, length_hit = scheduler._reuse_local_prompt_tail(req, blocks, hit)
+    assert result is blocks and length_hit == hit
+
+
 def _make_mm_recompute_scheduler():
     config = make_dyntra_test_config(block_size=16)
     config.kv_transfer_config = None

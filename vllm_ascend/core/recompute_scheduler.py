@@ -33,6 +33,7 @@ from vllm.v1.core.sched.request_queue import (
     SchedulingPolicy,
 )
 from vllm.v1.core.sched.scheduler import Scheduler
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
 from vllm.v1.engine import (
     EngineCoreEventType,
     EngineCoreOutput,
@@ -48,6 +49,7 @@ from vllm_ascend.core.dyntra_lb_scheduler import (
     print_scheduler_summary,
 )
 from vllm_ascend.core.scheduler_output import make_cached_request_data
+from vllm_ascend.models.glm54.cache_config import is_glm54_model
 from vllm_ascend.utils import get_ascend_config, scheduler_collects_stats, vllm_version_is
 
 if not vllm_version_is("0.34.0"):
@@ -106,6 +108,55 @@ class RecomputeScheduler(Scheduler):
     """
 
     prefill_capacity_bound: bool
+
+    def _reuse_local_prompt_tail(
+        self, request: Request, blocks: KVCacheBlocks, num_cached: int
+    ) -> tuple[KVCacheBlocks, int]:
+        """Replay only the final token of a fully cached, aligned GLM-5.4 prompt."""
+        transfer = self.vllm_config.kv_transfer_config
+        length = request.num_prompt_tokens
+        if (
+            transfer is None
+            or transfer.kv_role != "kv_consumer"
+            or request.kv_transfer_params
+            or request.status != RequestStatus.WAITING
+            or request.num_tokens != length
+            or request.prefix_cache_hit_limit is not None
+            or request.mm_features
+            or self.block_size <= 1
+            or length % self.block_size
+            or num_cached != length - self.block_size
+            or self.hash_block_size != self.block_size
+            or not is_glm54_model(self.vllm_config)
+        ):
+            return blocks, num_cached
+
+        # The ordinary lookup stops at length - 1, rounded down to a page.
+        # Probe only the missing page, using the full chained hash including
+        # its final token. Every group must have the same logical boundary.
+        cache = self.kv_cache_manager
+        pages = length // self.block_size
+        if (
+            not cache.prefix_cache_lookup_enabled(request)
+            or len(request.block_hashes) != pages
+            or len(blocks.blocks) != cache.num_kv_cache_groups
+            or any(len(group) != pages - 1 for group in blocks.blocks)
+            or any(
+                manager.block_size != self.block_size
+                or type(manager) not in (FullAttentionManager, SlidingWindowManager)
+                for manager in cache.coordinator.single_type_managers
+            )
+        ):
+            return blocks, num_cached
+        tail = cache.block_pool.get_cached_block(request.block_hashes[-1], list(range(cache.num_kv_cache_groups)))
+        if not tail:
+            return blocks, num_cached
+
+        # A sub-page local hit makes allocate_slots reserve a private copy
+        # per group. V2 copies it before the forward pass and retains both
+        # pages until completion. Never overwrite another request's last KV.
+        groups = tuple([*group, last] for group, last in zip(blocks.blocks, tail, strict=True))
+        return cache.create_kv_cache_blocks(groups), length - 1
 
     def _allocate_encoder_inputs(self, request: Request, input_ids: list[int], duplicate_input_ids: list[int]) -> None:
         allocate = getattr(super(), "_allocate_encoder_inputs", None)
@@ -635,6 +686,15 @@ class RecomputeScheduler(Scheduler):
                         connector_prefix_cache_queries = request.num_tokens - num_new_local_computed_tokens
                         connector_prefix_cache_hits = num_external_computed_tokens
 
+                    if not (
+                        load_kv_async or num_external_computed_tokens or request.shared_prefix_boundary or hit_diverged
+                    ):
+                        new_computed_blocks, num_new_local_computed_tokens = self._reuse_local_prompt_tail(
+                            request, new_computed_blocks, num_new_local_computed_tokens
+                        )
+                        if self.connector is not None:
+                            connector_prefix_cache_queries = request.num_tokens - num_new_local_computed_tokens
+
                     # Total computed tokens (local + external).
                     num_computed_tokens = num_new_local_computed_tokens + num_external_computed_tokens
                     assert num_computed_tokens <= request.num_tokens
@@ -875,6 +935,7 @@ class RecomputeScheduler(Scheduler):
                         self.vllm_config.kv_transfer_config is not None
                         and self.vllm_config.kv_transfer_config.kv_role == "kv_consumer"
                         and not request.kv_transfer_params
+                        and num_computed_tokens < request.num_tokens - 1
                     ):
                         logger.warning(
                             "[D_NO_KV_TRANSFER_PARAMS] dp=%s request_id=%s prompt_len=%d: "
