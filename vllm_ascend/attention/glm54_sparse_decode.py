@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from functools import lru_cache
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -386,6 +387,32 @@ def pack_catlass_query(q_latent: torch.Tensor, q_rope: torch.Tensor) -> torch.Te
     return F.pad(query, (0, 0, 0, head_padding)) if head_padding else query
 
 
+@dataclass
+class QSFATranslation:
+    """One live TopK generation, shared by shallow mRoPE copies of step metadata."""
+
+    buffer: torch.Tensor | None = None
+    table: torch.Tensor | None = None
+    starts: torch.Tensor | None = None
+    lengths: torch.Tensor | None = None
+    offsets: tuple[int, ...] | None = None
+    pages: int = 0
+    slots: torch.Tensor | None = None
+
+    def matches(self, buffer, table, starts, lengths, offsets, pages):
+        # KV contents belong to each layer. Only the page numbering and
+        # addressable page count must match the writer.
+        return (
+            self.slots is not None
+            and self.buffer is buffer
+            and self.table is table
+            and self.starts is starts
+            and self.lengths is lengths
+            and self.offsets == offsets
+            and self.pages == pages
+        )
+
+
 def try_qsfa(
     q_latent: torch.Tensor,
     q_rope: torch.Tensor | None,
@@ -398,6 +425,8 @@ def try_qsfa(
     *,
     return_lse: bool = False,
     sparse_mode: int = 3,
+    topk_buffer: torch.Tensor | None = None,
+    skip_topk: bool = False,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None:
     physical = table is None
     catlass_query_offsets = getattr(metadata, "catlass_qsfa_query_offsets", None)
@@ -488,7 +517,23 @@ def try_qsfa(
                 sparse_mode,
             )
             return output[:, :heads].contiguous(), lse[:, :heads].contiguous()
-        output = model_attention(
+        translation = getattr(metadata, "catlass_qsfa_translation", None)
+        share = (
+            translation is not None
+            and topk_buffer is not None
+            and topk_buffer.dtype == indices.dtype
+            and topk_buffer.shape[-1] == TOPK
+            and not getattr(metadata, "catlass_qsfa_cache_prefill_kv", False)
+        )
+        if share and skip_topk:
+            share = (
+                translation.matches(topk_buffer, table, query_start_loc, lengths, catlass_query_offsets, cache.shape[0])
+                and indices.is_contiguous()
+                and indices.data_ptr() == topk_buffer.data_ptr()
+            )
+            if share:
+                indices = translation.slots
+        args = (
             pack_catlass_query(q_latent, q_rope),
             cache,
             indices.contiguous(),
@@ -497,8 +542,21 @@ def try_qsfa(
             scale,
             query_start_loc.contiguous(),
             catlass_query_offsets,
-            cache_prefill_kv=getattr(metadata, "catlass_qsfa_cache_prefill_kv", False),
         )
+        if share:
+            from vllm_ascend.ops.cutlass.qsfa.model_attention import shared_model_attention
+
+            output, slots = shared_model_attention(*args, mapped=skip_topk)
+            if not skip_topk:
+                translation.buffer = topk_buffer
+                translation.table = table
+                translation.starts = query_start_loc
+                translation.lengths = lengths
+                translation.offsets = catlass_query_offsets
+                translation.pages = cache.shape[0]
+                translation.slots = slots
+        else:
+            output = model_attention(*args, cache_prefill_kv=getattr(metadata, "catlass_qsfa_cache_prefill_kv", False))
         return output if heads == CATLASS_QSFA_HEADS else output[:, :heads].contiguous()
     if getattr(metadata, "catlass_qsfa_requested", False):
         logger.warning_once("CATLASS QSFA is unavailable for this batch; using TileLang QSFA.")

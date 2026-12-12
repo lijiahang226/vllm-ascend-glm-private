@@ -1,0 +1,13 @@
+pr: 193
+entries:
+  - category: performance
+    text: >
+      GLM-5.4 target decode on Ascend 950 now translates a shared TopK
+      selection once across compatible layers when fusion_ops_catlass_qsfa
+      is enabled with FP8 KV, PCP1 and DCP1. Single and batched requests
+      benefit without configuration changes.
+  - category: bugfix
+    text: >
+      Fixed incorrect GLM-5.4 CATLASS QSFA attention results when request
+      boundaries changed after graph capture, including when a padded
+      request had no query rows.

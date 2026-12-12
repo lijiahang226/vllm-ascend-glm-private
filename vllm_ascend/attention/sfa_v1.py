@@ -42,6 +42,7 @@ from vllm_ascend.attention.glm54_sparse_decode import (
     CATLASS_QSFA_TABLE_WIDTH,
     QSFA_MAX_BATCH,
     QSFA_QUERY_TOKENS,
+    QSFATranslation,
     catlass_qsfa_prefill_fits_l2,
     get_catlass_dcp_query_offsets,
     get_catlass_qsfa_query_offsets,
@@ -614,6 +615,7 @@ class AscendSFAMetadata:
     use_tilelang_qsfa: bool = False
     catlass_qsfa_query_offsets: tuple[int, ...] | None = None
     catlass_qsfa_cache_prefill_kv: bool = False
+    catlass_qsfa_translation: QSFATranslation | None = None
     catlass_csa_batch: CatlassCsaBatch | None = None
     catlass_qsfa_requested: bool = False
     catlass_csa_requested: bool = False
@@ -947,6 +949,14 @@ class AscendSFAMetadataBuilder(MLACommonMetadataBuilder[AscendSFAMetadata]):
             decode_threshold=self.decode_threshold,
             treat_short_extends_as_decodes=not self.use_pcp,
         )
+        if (
+            catlass_qsfa_query_offsets is not None
+            and draft_index is None
+            and not metadata.num_prefills
+            and not self.use_pcp
+            and not self._use_catlass_dcp
+        ):
+            metadata.catlass_qsfa_translation = QSFATranslation()
         if self.nope:
             self._prepare_nope_metadata(metadata, draft_index)
         return metadata
@@ -2183,7 +2193,13 @@ class AscendSFAImpl(MLAAttentionImpl):
             topk_indices = topk_indices.unsqueeze(1)
         return topk_indices
 
-    def _update_indexcache_topk_indices(self, topk_indices: torch.Tensor) -> None:
+    def _update_indexcache_topk_indices(
+        self, topk_indices: torch.Tensor, translation: QSFATranslation | None = None
+    ) -> None:
+        # A new full indexer may overwrite the same buffer. Invalidate
+        # before dispatch even when this layer falls back from CATLASS.
+        if translation is not None:
+            translation.slots = None
         if self.topk_indices_buffer is None:
             return
         num_tokens = topk_indices.shape[0]
@@ -2287,6 +2303,10 @@ class AscendSFAImpl(MLAAttentionImpl):
                 actual_seq_lengths_key,
                 self.scale,
                 attn_metadata,
+                topk_buffer=self.topk_indices_buffer
+                if getattr(self, "use_index_cache", False) and not self._is_mtp_layer
+                else None,
+                skip_topk=getattr(self, "skip_topk", False),
             )
             if output is not None:
                 if live_rows < input_rows:
@@ -2763,7 +2783,9 @@ class AscendSFAImpl(MLAAttentionImpl):
             if self.skip_topk:
                 topk_indices = self._get_indexcache_topk_indices(topk_num_tokens)
             elif self.use_index_cache and has_local_query:
-                self._update_indexcache_topk_indices(topk_indices)
+                self._update_indexcache_topk_indices(
+                    topk_indices, getattr(attn_metadata, "catlass_qsfa_translation", None)
+                )
         elif self.skip_topk:
             # Static shared-index layers keep no runtime indexer cache and
             # only reuse the shared top-k indices.
