@@ -7,7 +7,7 @@ import torch
 import torch_npu
 from vllm.logger import logger
 
-from vllm_ascend.attention.glm54_sparse_decode import _is_eager_npu
+from vllm_ascend.attention.glm54_sparse_decode import _is_eager_npu, _is_npu
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ
 
@@ -26,10 +26,14 @@ def _load_kernel():
     return run
 
 
-def try_glm54_mla_prolog(config, token_x, sin, cos, cache_index, cache, common, scales):
-    """Return Query and QueryNorm for eligible eager calls, otherwise use CANN."""
+def try_glm54_mla_prolog(config, token_x, sin, cos, cache_index, cache, common, scales, *, owner=None):
+    """Use graph capture only after immutable layer inputs have been prepared."""
+    prepared = getattr(owner, "_catlass_mla_prolog_prepared", None)
+    eager = _is_eager_npu(token_x)
+    allow_prepare = owner is not None and not getattr(owner, "rl_weight_update_enabled", False)
     if (
-        not _is_eager_npu(token_x)
+        not eager
+        and not (allow_prepare and prepared is not None and _is_npu(token_x))
         or getattr(config.model_config.hf_text_config, "model_type", None) != "glm_loop_text"
         or not is_950()
         or token_x.ndim != 2
@@ -53,7 +57,11 @@ def try_glm54_mla_prolog(config, token_x, sin, cos, cache_index, cache, common, 
         and heads in (12, 96)
         or ((hidden, rank, head_dim) == (6144, 2048, 192) and heads in (8, 64))
     )
-    if kv_dim != _KV_DIM or not 1 <= rows <= 512 or not valid_geometry:
+    # The split D192 kernel consumes the local PCP rows, including full prefill chunks.
+    full_d192 = (hidden, rank, head_dim, heads) == (6144, 2048, 192, 64)
+    if not full_d192 and (rows > 512 or not eager):
+        return None
+    if kv_dim != _KV_DIM or rows < 1 or not valid_geometry:
         return None
     if (
         sin is None
@@ -75,12 +83,14 @@ def try_glm54_mla_prolog(config, token_x, sin, cos, cache_index, cache, common, 
     weight_scales = (scales["dequant_scale_w_dq"], scales["dequant_scale_w_dkv_kr"], scales["dequant_scale_w_uq_qr"])
     scale_x = scales["dequant_scale_x"]
     if (
-        scale_x.shape != (rows, hidden // _MX_GROUP)
+        scale_x is None
+        or scale_x.shape != (rows, hidden // _MX_GROUP)
         or scale_x.dtype != torch.float8_e8m0fnu
         or any(
             weight.shape != (inputs, outputs)
             or weight.dtype != token_x.dtype
             or torch_npu.get_npu_format(weight) != ACL_FORMAT_FRACTAL_NZ
+            or scale is None
             or scale.shape != (outputs, inputs // _MX_GROUP)
             or scale.dtype != scale_x.dtype
             for weight, scale, (inputs, outputs) in zip(weights, weight_scales, weight_shapes)
@@ -123,6 +133,7 @@ def try_glm54_mla_prolog(config, token_x, sin, cos, cache_index, cache, common, 
         weight_scales[1],
         common["rmsnorm_epsilon_cq"],
         common["rmsnorm_epsilon_ckv"],
+        owner=owner if full_d192 and allow_prepare else None,
     )
     logger.info_once("CATLASS MLA Prolog executed for GLM-5.4 (tokens=%d, heads=%d)", rows, heads)
     return q_nope, q_rope, q_norm, q_scale

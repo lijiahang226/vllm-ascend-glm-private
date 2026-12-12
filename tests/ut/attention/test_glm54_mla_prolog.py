@@ -60,7 +60,9 @@ def _inputs(rows, heads):
     )
 
 
-@pytest.mark.parametrize(("rows", "heads"), [(1, 8), (1, 64), (512, 8), (512, 64)])
+@pytest.mark.parametrize(
+    ("rows", "heads"), [(1, 8), (1, 64), (512, 8), (512, 64), (513, 64), (2048, 64), (8192, 64), (8448, 64)]
+)
 def test_mxfp8_route_for_supported_batch_limits(route, rows, heads):
     inputs = _inputs(rows, heads)
     assert prolog.try_glm54_mla_prolog(**inputs) == route.outputs
@@ -70,7 +72,7 @@ def test_mxfp8_route_for_supported_batch_limits(route, rows, heads):
     assert args[10] is inputs["cache_index"]
 
 
-@pytest.mark.parametrize(("rows", "heads"), [(0, 8), (513, 64), (6, 16)])
+@pytest.mark.parametrize(("rows", "heads"), [(0, 8), (513, 8), (6, 16)])
 def test_unsupported_geometry_falls_back(route, rows, heads):
     assert prolog.try_glm54_mla_prolog(**_inputs(rows, heads)) is None
     route.loader.assert_not_called()
@@ -90,3 +92,20 @@ def test_unsupported_inputs_fall_back(route, reason):
 
     assert prolog.try_glm54_mla_prolog(**inputs) is None
     route.kernel.assert_not_called()
+
+
+@pytest.mark.parametrize("ready, updating, expected", [(False, False, False), (True, False, True), (True, True, False)])
+def test_capture_requires_prepared_weights(route, monkeypatch, ready, updating, expected):
+    route.eager.return_value = False
+    monkeypatch.setattr(prolog, "_is_npu", lambda _: True)
+    owner = SimpleNamespace(rl_weight_update_enabled=updating, _catlass_mla_prolog_prepared=object() if ready else None)
+    result = prolog.try_glm54_mla_prolog(**_inputs(32, 64), owner=owner)
+    assert result == (route.outputs if expected else None)
+    assert route.kernel.called is expected
+
+
+def test_other_models_keep_their_existing_route(route):
+    inputs = _inputs(2048, 64)
+    inputs["config"].model_config.hf_text_config.model_type = "glm_moe_dsa"
+    assert prolog.try_glm54_mla_prolog(**inputs) is None
+    route.loader.assert_not_called()
