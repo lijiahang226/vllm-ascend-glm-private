@@ -25,8 +25,8 @@ def qli_scores(
     sq: tla.Tensor,  # e8m0 [rows*32, 4]
     sk: tla.Tensor,  # e8m0 column-major (4, pages*page)
     w: tla.Tensor,  # f32 [rows, 32]
-    block_table: tla.Tensor,  # i32 [1, pages]
-    tasks: tla.Tensor,  # i32 [rounds * 32, 3]
+    block_table: tla.Tensor,  # i32 [batch, pages]
+    tasks: tla.Tensor,  # i32 [rounds * blocks, 3] (query tile, first page, end page)
     scores: tla.Tensor,  # bf16 [rows, pages*page]
     page_size: tla.Constexpr[int],
     rows: tla.Constexpr[int],
@@ -137,10 +137,7 @@ def qli_scores(
         tla.cross_flag("qli_free_1", mode=4),
     )
 
-    # --- 2D task decomposition ---------------------------------------------
-    # tiles_q: query 方向的 tile 数
-    # page_groups: key(page) 方向的并行组数
-    # Stride query tiles across AICs as soon as they outnumber the cores.
+    # Task i in each wave belongs to the same Cube and its paired AIVs.
     tiles_per_batch = rows // tile_rows
     blocks = tla.arch.block_num()
     task_count = tasks.origin_shape[0]

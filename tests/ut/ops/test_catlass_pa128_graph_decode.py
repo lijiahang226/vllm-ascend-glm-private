@@ -33,6 +33,7 @@ def graph_decode(monkeypatch):
     package = register("_catlass_graph_decode_test", __path__=[str(source)])
     tla = register(
         "catlass.tla",
+        kernel=lambda f: f,
         from_dlpack=_TensorView,
         arch=SimpleNamespace(RowMajor=0, ColumnMajor=1, RowMajorMxScaleA=2, ColMajorMxScaleB=3),
         Float8E4M3FN=object(),
@@ -42,6 +43,7 @@ def graph_decode(monkeypatch):
     register("torch_npu")
     score, topk = object(), object()
     register(f"{package.__name__}.pa128.score_decode", qli_scores=score)
+    register(f"{package.__name__}.pa128.score_decode_ragged", qli_scores=object())
     register(f"{package.__name__}.pa128.topk_radix", qli_topk=topk, FILTER_MIN_KEYS=0, MAX_SHARE=2, N_BINS=64)
     launches = []
 
@@ -64,19 +66,25 @@ def graph_decode(monkeypatch):
     try:
         yield import_module(module_name), npu, compile_kernel, score, topk, launches
     finally:
-        for name in (module_name, f"{package.__name__}.pa128", f"{package.__name__}.launch"):
+        for name in (
+            module_name,
+            f"{package.__name__}.pa128.decode_plan",
+            f"{package.__name__}.pa128",
+            f"{package.__name__}.launch",
+        ):
             sys.modules.pop(name, None)
 
 
-def _run(operator, batch, pages=2, **kwargs):
-    rows = 6 * batch
+def _run(operator, batch, pages=2, query_len=6, lengths=None, **kwargs):
+    rows = query_len * batch
     q = torch.empty((rows, 32, 128), dtype=torch.uint8)
     k = torch.empty((pages, 128, 1, 128), dtype=torch.uint8)
     weights = torch.empty((rows, 32), dtype=torch.float32)
     sq = torch.empty((rows, 32, 4), dtype=torch.uint8)
     sk = torch.empty((pages, 128, 4), dtype=torch.uint8)
     table = torch.zeros((batch, pages), dtype=torch.int32)
-    lengths = torch.full((batch,), 128, dtype=torch.int32)
+    if lengths is None:
+        lengths = torch.full((batch,), 128, dtype=torch.int32)
     return operator.run_graph_decode(q, k, weights, sq, sk, table, lengths, **kwargs)
 
 
@@ -117,3 +125,83 @@ def test_topk_retains_dense_and_max_context_specializations(graph_decode):
         (None, 256, 2048, 0, True, True),
         (None, 384, 2048, 0, True, True),
     ]
+
+
+@pytest.mark.parametrize("query_len", [1, 3, 4, 5, 6, 8])
+def test_page_planner_shares_dynamic_artifacts_across_buckets(graph_decode, query_len):
+    operator, npu, compile_kernel, score, _, launches = graph_decode
+    npu.get_device_properties.return_value.cube_core_num = 28
+    for batch in (2, 12, 28, 29, 60, 100):
+        _run(operator, batch, query_len=query_len, plan_cache={})
+        visible, tasks = (v.tensor for v in launches[0].call_args.args[1:])
+        tiles = batch * (2 if query_len == 8 else 1)
+        assert visible.shape[0] == tiles
+        assert tasks.shape[1] == 3 and tasks.shape[0] % 28 == 0
+        assert tasks.shape[0] >= tiles + 14
+        assert launches[0].call_args.kwargs["block_num"] == 1
+        assert launches[1].call_args.kwargs["block_num"] == 28
+        assert launches[1].call_args.args[6].tensor is tasks
+    assert compile_kernel.call_args_list[0].args[0] is operator.decode_plan.qli_decode_plan
+    assert all(v.dynamic for v in compile_kernel.call_args_list[0].args[1:4])
+    assert compile_kernel.call_args_list[1].args[0] is not score
+    assert launches[0].call_count == launches[1].call_count == 6
+
+
+def test_graph_shares_tasks_only_within_one_capture(graph_decode):
+    operator, npu, compile_kernel, score, _, launches = graph_decode
+    lengths = torch.tensor([131072] + [4096] * 11, dtype=torch.int32)
+    _run(operator, 12, 1024, lengths=lengths)
+    assert compile_kernel.call_args_list[0].args[0] is score
+    npu.is_current_stream_capturing.return_value = True
+    assert _run(operator, 12, 1024, lengths=lengths, plan_cache={}, allow_fallback=True) is None
+    npu.is_current_stream_capturing.return_value = False
+    cache = {}
+    _run(operator, 12, 1024, lengths=lengths, plan_cache=cache)
+    assert not cache
+    assert compile_kernel.call_count == 4  # The two score variants share one TopK.
+    _, topk, planner, ragged = launches
+    npu.is_current_stream_capturing.return_value = True
+    for _ in range(2):
+        _run(operator, 12, 1024, lengths=lengths, plan_cache=cache)
+    assert planner.call_count == 2  # One warmup, one recording.
+    warm, first, second = (call.args[6].tensor for call in ragged.call_args_list)
+    assert first is second and first is not warm
+    assert topk.call_args_list[-1].args[1].tensor is topk.call_args_list[-2].args[1].tensor
+    _run(operator, 12, 1024, lengths=lengths.flip(0), plan_cache=cache)
+    assert ragged.call_args.args[6].tensor is not first
+    _run(operator, 12, 1024, lengths=lengths, plan_cache={})
+    assert ragged.call_args.args[6].tensor is not first
+    assert planner.call_count == 4
+
+
+@pytest.mark.parametrize("batch,width", [(1, 4), (100, 10)])
+def test_single_request_or_oversize_plan_keeps_regular_scorer(graph_decode, batch, width):
+    operator, _, compile_kernel, score, _, launches = graph_decode
+    _run(operator, batch, query_len=width, plan_cache={})
+    assert compile_kernel.call_args_list[0].args[0] is score
+    assert launches[0].call_args.args[6].tensor.shape == (batch,)
+
+
+@pytest.mark.parametrize("fail_score", [False, True])
+def test_failed_plan_warmup_keeps_regular_scorer_during_capture(graph_decode, fail_score):
+    operator, npu, compile_kernel, score, _, launches = graph_decode
+    original = compile_kernel.side_effect
+
+    def compile_or_fail(kernel, *args, **kwargs):
+        unavailable = (
+            operator._kernel("score_decode_ragged", "qli_scores")
+            if fail_score
+            else operator.decode_plan.qli_decode_plan
+        )
+        if kernel is unavailable:
+            raise RuntimeError("unavailable")
+        return original(kernel, *args, **kwargs)
+
+    compile_kernel.side_effect = compile_or_fail
+    _run(operator, 2, plan_cache={})
+    assert compile_kernel.call_args_list[-2].args[0] is score
+    npu.is_current_stream_capturing.return_value = True
+    _run(operator, 2, plan_cache={})
+    assert compile_kernel.call_count == 3 + int(fail_score)
+    assert launches[-2].call_count == 2
+    assert launches[-2].call_args.args[6].tensor.shape == (2,)

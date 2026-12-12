@@ -293,6 +293,9 @@ class AscendSFAIndexerMetadata:
     catlass_qli_host_lengths: tuple[tuple[int, ...], tuple[int, ...]] | None = None
     catlass_qli_prefill_layout: tuple[tuple[int, ...], int] | None = None
     catlass_qli_pa128_graph: bool = False
+    # One capture forward per metadata group. Cache device tensors only
+    # within that forward so the graph records their producer exactly once.
+    catlass_qli_decode_plans: dict | None = None
     catlass_qli_pa128_eager_pages: int | None = None
     catlass_qli_pcp_prefill: bool = False
     catlass_qli_fp32_qk: bool = False
@@ -1311,6 +1314,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
                 prefill_layout=indexer_metadata.catlass_qli_prefill_layout,
                 pa128_graph_decode=indexer_metadata.catlass_qli_pa128_graph and self.topk_tokens == TOPK,
                 pa128_eager_pages=indexer_metadata.catlass_qli_pa128_eager_pages,
+                decode_plan_cache=indexer_metadata.catlass_qli_decode_plans,
                 allow_device_lengths=indexer_metadata.use_catlass_qli,
                 fp32_qk=indexer_metadata.catlass_qli_fp32_qk,
                 prefill_plan_cache=indexer_metadata.catlass_qli_prefill_plans,
@@ -2030,6 +2034,7 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
             and 0 < pages * PAGE_SIZE <= CATLASS_QLI_MAX_CONTEXT_TOKENS
         ):
             metadata.catlass_qli_pa128_graph = True
+            metadata.catlass_qli_decode_plans = {}
             # The Core manager can append columns beyond the model's logical limit.
             metadata.block_table = metadata.block_table[:, :pages]
         return metadata
@@ -2313,11 +2318,15 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
                 )
                 return qli_buffers.build(buffer_key, query_start_loc, actual_seq_lengths_key, metadata_op)
 
-            if self._use_catlass_qli and self.vllm_config.model_config.enforce_eager:
-                # Share one native plan across the fallback layers of this eager batch.
+            if self._use_catlass_qli and (
+                self.vllm_config.model_config.enforce_eager or self._use_catlass_qli_pa128_graph
+            ):
+                # MRv2 FULL decode captures fresh metadata over persistent query/KV
+                # lengths. Record the producer at the first native consumer so replay
+                # refreshes it in-graph. CATLASS and shared-TopK steps need no plan.
                 metadata.build_native_qli_inputs = build_native_qli_inputs
             else:
-                # Native graph replay reads a stable buffer refreshed before each replay.
+                # Other native graphs keep their pre-replay buffer refresh.
                 metadata.qli_inputs = build_native_qli_inputs()
         if self._device_metadata_enabled and kv_gather_block_ids is None:
             self._defer_local_qli_metadata(metadata)

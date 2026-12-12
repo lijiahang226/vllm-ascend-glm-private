@@ -528,6 +528,7 @@ def try_catlass_qli(
     host_lengths: tuple[tuple[int, ...], tuple[int, ...]] | None = None,
     prefill_layout: tuple[tuple[int, ...], int] | None = None,
     pa128_graph_decode: bool = False,
+    decode_plan_cache: dict | None = None,
     pa128_eager_pages: int | None = None,
     allow_device_lengths: bool = True,
     fp32_qk: bool = False,
@@ -613,6 +614,7 @@ def try_catlass_qli(
             key_scale,
             table.contiguous(),
             lengths.to(torch.int32).contiguous(),
+            plan_cache=decode_plan_cache if pa128_graph_decode else None,
             allow_fallback=True,
         )
         if indices is not None and torch.npu.is_current_stream_capturing():
