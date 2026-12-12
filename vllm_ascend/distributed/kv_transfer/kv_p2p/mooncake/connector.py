@@ -325,11 +325,7 @@ class MooncakePushConnector(MooncakeBaseConnector):
             and scheduler.dcp_size == scheduler.pcp_size == scheduler.pp_size == 1
             and (scheduler.tp_size == 1 or not kv_cache_manager.kv_cache_config.hisparse_shared_host_pool)
         ):
-            from vllm.v1.hisparse.coordinator import get_hisparse_coordinator
-
-            from vllm_ascend.distributed.kv_transfer.kv_p2p.hisparse_pd import _PushResidentImport
-
-            scheduler.hisparse_resident_import = _PushResidentImport(get_hisparse_coordinator(kv_cache_manager))
+            scheduler.hisparse_kv_cache_manager = kv_cache_manager
 
     @property
     def supports_layerwise_buffer_reuse(self) -> bool:

@@ -4,7 +4,7 @@
 
 import ctypes
 import threading
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import replace
 from functools import partial
 from itertools import groupby
@@ -291,10 +291,14 @@ class _PushResidentImport:
         self._pending: dict[str, set[int]] = {}
         self._completing: tuple[str, set[int]] | None = None
         self._finish = coordinator.finish_host_import
-        self._plan = coordinator._plan_page_transfer
+        self._plan = getattr(coordinator, "_plan_page_transfer", None)
+        self._plan_many = getattr(coordinator, "_plan_page_transfers", None)
         self._promote = getattr(coordinator, "_promote_imported_pages", None)
         coordinator.finish_host_import = self.finish
-        coordinator._plan_page_transfer = self.plan
+        if self._plan_many is not None:
+            coordinator._plan_page_transfers = self.plan_many
+        elif self._plan is not None:
+            coordinator._plan_page_transfer = self.plan
         if self._promote is not None:
             coordinator._promote_imported_pages = self.promote
 
@@ -326,7 +330,12 @@ class _PushResidentImport:
             for manager, block in zip(managers, blocks, strict=True):
                 if block is None:
                     block = next(new_blocks)
-                    adopted = manager.adopt_resident_page(request_id, index, block)
+                    adopt_many = getattr(manager, "adopt_resident_pages", None)
+                    adopted = (
+                        adopt_many(request_id, (index,), (block,))
+                        if adopt_many is not None
+                        else manager.adopt_resident_page(request_id, index, block)
+                    )
                     assert adopted
                 resident_ids.append(block.block_id)
             spare -= needed
@@ -352,8 +361,14 @@ class _PushResidentImport:
                 state = coordinator._get_request_state(request_id)
                 # Make fully populated GPU copies reclaimable like completed
                 # restores. A partial tail is still writable by Decode.
-                for page in sorted(pages & state.valid_pages):
-                    coordinator._page_became_clean(request_id, state, page)
+                clean = sorted(pages & state.valid_pages)
+                if self._plan_many is not None:
+                    state.pinned_clean.update(clean)
+                    if coordinator._can_read_from_host(request_id):
+                        coordinator._unpin_pages(request_id, state, clean)
+                else:
+                    for page in clean:
+                        coordinator._page_became_clean(request_id, state, page)
         finally:
             self._completing = None
 
@@ -362,7 +377,15 @@ class _PushResidentImport:
             importing, pages = self._completing
             if importing == request_id and page_idx in pages:
                 return False
+        assert self._plan is not None
         return self._plan(request_id, page_idx, **kwargs)
+
+    def plan_many(self, request_id: str, page_indices: Iterable[int], budget: int, *, restore: bool = False) -> None:
+        if restore and self._completing is not None and self._completing[0] == request_id:
+            confirmed = self._completing[1]
+            page_indices = (page for page in page_indices if page not in confirmed)
+        assert self._plan_many is not None
+        self._plan_many(request_id, page_indices, budget, restore=restore)
 
     def promote(self, request_id: str, num_pages: int) -> list[int]:
         if self._completing is not None and self._completing[0] == request_id:
@@ -765,7 +788,6 @@ class _HiSparsePushWorker(_HiSparseDestinationCaches, _MemFabricPushWorker):
 
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor | list[torch.Tensor]]) -> None:
         from vllm.v1.hisparse.layout import HISPARSE_RESIDENT_SUFFIX
-        from vllm.v1.kv_cache_interface import HiSparseResidentSpec
 
         validate_hisparse_pd_config(self.kv_transfer_config, self.kv_cache_config)
         resident = {}
@@ -775,7 +797,7 @@ class _HiSparsePushWorker(_HiSparseDestinationCaches, _MemFabricPushWorker):
             self.tp_size == 1 or not config.hisparse_shared_host_pool
         ):
             groups = [
-                group for group in config.kv_cache_groups if isinstance(get_group_layout(group), HiSparseResidentSpec)
+                group for group in config.kv_cache_groups if group.layer_names[0].endswith(HISPARSE_RESIDENT_SUFFIX)
             ]
             register_caches = {
                 name: kv_caches[name]

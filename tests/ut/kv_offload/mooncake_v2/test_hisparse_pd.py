@@ -539,9 +539,10 @@ def test_push_writes_only_valid_rows(packed, dual_write):
 
 
 @pytest.mark.parametrize("failed", [False, True])
-def test_push_resident_reservation_reuses_watermark_and_core_completion(failed):
+@pytest.mark.parametrize("batch_api", [False, True])
+def test_push_resident_reservation_reuses_watermark_and_core_completion(failed, batch_api):
     request_id = "request"
-    state = NS(pending_pages={}, synced_pages=2, stale_pages=set(), valid_pages=set())
+    state = NS(pending_pages={}, synced_pages=2, stale_pages=set(), valid_pages=set(), pinned_clean=set())
     resident = {3: NS(block_id=9)}
     manager = NS(
         block_size=4,
@@ -562,13 +563,28 @@ def test_push_resident_reservation_reuses_watermark_and_core_completion(failed):
         _page_became_clean=MagicMock(),
     )
     original_plan = coordinator._plan_page_transfer
+    unpin = MagicMock()
+    if batch_api:
+        manager.adopt_resident_pages = lambda req_id, indices, blocks: [
+            (page, manager.adopt_resident_page(req_id, page, block))
+            for page, block in zip(indices, blocks, strict=True)
+        ]
+        coordinator._plan_page_transfers = lambda req_id, pages, budget, *, restore: [
+            original_plan(req_id, page, restore=restore) for page in pages
+        ]
+        coordinator._can_read_from_host = lambda _: True
+        coordinator._unpin_pages = unpin
     original_promote = coordinator._promote_imported_pages
 
     def finish(req_id, *, failed):
         if not failed:
             state.valid_pages = {0, 1, 2}
-            for page in (3, *coordinator._promote_imported_pages(req_id, 3)):
-                coordinator._plan_page_transfer(req_id, page, restore=True)
+            pages = (3, *coordinator._promote_imported_pages(req_id, 3))
+            if batch_api:
+                coordinator._plan_page_transfers(req_id, pages, len(pages), restore=True)
+            else:
+                for page in pages:
+                    coordinator._plan_page_transfer(req_id, page, restore=True)
 
     coordinator.finish_host_import = finish
     importer = _PushResidentImport(coordinator)
@@ -580,9 +596,16 @@ def test_push_resident_reservation_reuses_watermark_and_core_completion(failed):
     original_promote.assert_not_called()
     if failed:
         coordinator._page_became_clean.assert_not_called()
+    elif batch_api:
+        assert state.pinned_clean == {2}
+        unpin.assert_called_once_with(request_id, state, [2])
     else:
         coordinator._page_became_clean.assert_called_once_with(request_id, state, 2)
-    assert coordinator._plan_page_transfer("pull", 0, restore=True)
+    if batch_api:
+        coordinator._plan_page_transfers("pull", [0], 1, restore=True)
+    else:
+        assert coordinator._plan_page_transfer("pull", 0, restore=True)
+    original_plan.assert_called_once_with("pull", 0, restore=True)
     assert coordinator._promote_imported_pages("pull", 1) == [0]
 
 
@@ -702,7 +725,7 @@ def test_push_coalesces_byte_contiguous_pages(
         expected[d : d + width] = src.raw[p : p + width]
 
     layer, spec = push_layer
-    req = NS(local_block_ids=p_ids, remote_block_ids=d_ids, start_token=start, end_token=end)
+    req = LayerTransferRequest("request", p_ids, d_ids, start, end)
     addresses = _push_addresses(layer, spec, [req], [src], [dst], [8], [8], [p_stride], [d_stride])
     assert addresses[2] == expected_lengths
     for p, d, size in zip(*addresses, strict=True):
@@ -735,7 +758,7 @@ def test_push_indexer_key_and_scale(p_packed, d_packed, start, end):
             d = page * sum(sizes) + sum(sizes[:plane]) + row * width if d_packed else token * width
             expected[0 if d_packed else plane][d : d + width] = src[0 if p_packed else plane].raw[p : p + width]
 
-    req = NS(local_block_ids=(0, 1, 2), remote_block_ids=(0, 1, 2), start_token=start, end_token=end)
+    req = LayerTransferRequest("request", (0, 1, 2), (0, 1, 2), start, end)
     addresses = _push_addresses("indexer", spec, [req], src, dst, p_sizes, d_sizes, p_sizes, d_sizes)
     if p_packed and d_packed:
         assert addresses[2] == ([72] if start == 0 else [6, 40, 8])
@@ -751,6 +774,6 @@ def test_push_indexer_key_and_scale(p_packed, d_packed, start, end):
 def test_push_keeps_adjacent_requests_separate(push_layer):
     buf = ctypes.create_string_buffer(32)
     layer, spec = push_layer
-    requests = [NS(local_block_ids=(i,), remote_block_ids=(i,), start_token=0, end_token=4) for i in (1, 2)]
+    requests = [LayerTransferRequest(str(i), (i,), (i,), 0, 4) for i in (1, 2)]
     addresses = _push_addresses(layer, spec, requests, [buf], [buf], [8], [8], [8], [8])
     assert addresses[2] == [8, 8]

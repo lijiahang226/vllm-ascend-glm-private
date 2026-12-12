@@ -26,7 +26,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import MooncakeMetaserverClient
 
 if TYPE_CHECKING:
-    from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+    from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
     from vllm.v1.core.sched.output import SchedulerOutput
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.outputs import KVConnectorOutput
@@ -56,6 +56,7 @@ class MooncakePushConnectorScheduler(MooncakeBaseConnectorScheduler):
     """Publish D allocations through the layerwise proxy; track P sends."""
 
     hisparse_resident_import: "_PushResidentImport | None" = None
+    hisparse_kv_cache_manager: "KVCacheManager | None" = None
 
     def __init__(self, vllm_config: VllmConfig, engine_id: str, kv_cache_config: "KVCacheConfig") -> None:
         super().__init__(vllm_config, engine_id, kv_cache_config)
@@ -131,6 +132,15 @@ class MooncakePushConnectorScheduler(MooncakeBaseConnectorScheduler):
                 remote_num_external_tokens=num_external_tokens,
                 remote_worker_addresses=self._remote_worker_addresses,
             )
+            if self.hisparse_kv_cache_manager is not None and self.hisparse_resident_import is None:
+                from vllm.v1.hisparse.coordinator import get_hisparse_coordinator
+
+                from vllm_ascend.distributed.kv_transfer.kv_p2p.hisparse_pd import _PushResidentImport
+
+                # The HiSparse child has already bound its configured coordinator.
+                self.hisparse_resident_import = _PushResidentImport(
+                    get_hisparse_coordinator(self.hisparse_kv_cache_manager)
+                )
             if self.hisparse_resident_import is not None and num_external_tokens:
                 pages = self.hisparse_resident_import.reserve(
                     request.request_id, params["num_computed_tokens"], num_external_tokens
