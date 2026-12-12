@@ -68,7 +68,7 @@ def graph_decode(monkeypatch):
             sys.modules.pop(name, None)
 
 
-def _run(operator, batch, pages=2):
+def _run(operator, batch, pages=2, **kwargs):
     rows = 6 * batch
     q = torch.empty((rows, 32, 128), dtype=torch.uint8)
     k = torch.empty((pages, 128, 1, 128), dtype=torch.uint8)
@@ -77,7 +77,7 @@ def _run(operator, batch, pages=2):
     sk = torch.empty((pages, 128, 4), dtype=torch.uint8)
     table = torch.zeros((batch, pages), dtype=torch.int32)
     lengths = torch.full((batch,), 128, dtype=torch.int32)
-    return operator.run_graph_decode(q, k, weights, sq, sk, table, lengths)
+    return operator.run_graph_decode(q, k, weights, sq, sk, table, lengths, **kwargs)
 
 
 def test_graph_warmup_shares_artifacts_across_batch_sizes(graph_decode):
@@ -99,6 +99,8 @@ def test_graph_warmup_shares_artifacts_across_batch_sizes(graph_decode):
     npu.current_stream.return_value = Mock(npu_stream=2)
     with pytest.raises(RuntimeError, match="must be warmed on its capture stream"):
         _run(operator, 59)
+    assert _run(operator, 59, allow_fallback=True) is None
+    assert len(launches[1].call_args_list) == 4
     npu.is_current_stream_capturing.return_value = False
     _run(operator, 59)
     assert compile_kernel.call_count == 2

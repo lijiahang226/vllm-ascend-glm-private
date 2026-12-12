@@ -1693,7 +1693,8 @@ def test_sfa_dcp_split_uses_builder_config_without_current_context(is_consumer, 
     assert common.block_table_tensor is blocks
 
 
-def test_sfa_dcp_prefill_passes_contiguous_gathered_cache() -> None:
+@pytest.mark.parametrize("catlass_requested", [False, True])
+def test_sfa_dcp_prefill_passes_contiguous_gathered_cache(catlass_requested: bool) -> None:
     impl = AscendSFADCPImpl.__new__(AscendSFADCPImpl)
     impl._sharded_indexer = False
     impl._local_topk = False
@@ -1702,24 +1703,35 @@ def test_sfa_dcp_prefill_passes_contiguous_gathered_cache() -> None:
     impl.use_rope = impl.qk_rope_head_dim > 0
     impl.enable_sparse_sfa_turboquant = False
     impl.dcp_group = Mock()
+    impl.scale = 0.0625
     packed = torch.randn(2, 128, 1, 576)
     gathered = packed.split((512, 64), dim=-1)
     assert all(not tensor.is_contiguous() for tensor in gathered)
     context = SimpleNamespace(
         gather_context=object(), kv_gather_block_table=object(), kv_gather_block_ids=torch.arange(2)
     )
-    metadata = SimpleNamespace(dcp_context=context)
+    metadata = SimpleNamespace(
+        dcp_context=context,
+        catlass_qsfa_requested=catlass_requested,
+        catlass_qsfa_query_offsets=(0, 4, 8) if catlass_requested else None,
+    )
     output = object()
+    query = torch.randn(8, 1, 512)
+    topk = torch.zeros(8, 1, 2048, dtype=torch.int32)
     with (
         patch.object(impl, "_has_prefill", return_value=True),
         patch.object(impl, "_finish_dcp_gather", return_value=gathered),
+        patch("vllm_ascend.attention.context_parallel.sfa_cp.try_qsfa", return_value=None) as catlass,
+        patch("vllm_ascend.attention.context_parallel.sfa_cp.logger.warning_once") as warning,
         patch(
             "vllm_ascend.attention.sfa_v1.DeviceOperator.execute_sparse_flash_attention_process",
             return_value=output,
         ) as execute,
     ):
-        result = impl._execute_sparse_flash_attention_process(None, None, (), None, metadata, None, None)
+        result = impl._execute_sparse_flash_attention_process(query, None, (), topk, metadata, None, None)
     assert result is output
+    assert catlass.call_count == int(catlass_requested)
+    assert warning.call_count == int(catlass_requested)
     for actual, expected in zip(execute.call_args.args[3], gathered):
         assert actual.is_contiguous()
         torch.testing.assert_close(actual, expected)
@@ -1891,10 +1903,10 @@ def _make_sfa_split_builder(use_pcp: bool, threshold: int = 1) -> AscendSFAMetad
     builder.use_pcp = use_pcp
     builder._use_catlass_dcp = False
     builder._use_catlass_csa = False
-    builder._require_catlass_d_attention = False
-    builder._require_catlass_p_attention = False
-    builder._require_pcp_qsfa = False
-    builder._require_pcp_csa = False
+    builder._use_catlass_qsfa = False
+    builder._catlass_qsfa_requested = False
+    builder._catlass_csa_requested = False
+    builder._use_catlass_pcp_prefill = False
     builder.is_pcp_decode_sharded = False
     builder.decode_threshold = threshold
     builder.nope = False
@@ -1927,6 +1939,7 @@ def _make_sfa_split_common(query_lens, flags, actual, threshold, capture=False, 
         seq_lens=seq_lens,
         _seq_lens_cpu=seq_lens,
         seq_lens_cpu=seq_lens,
+        seq_lens_cpu_upper_bound=seq_lens,
         causal=True,
         max_query_len=max(query_lens, default=0),
         max_seq_len=100,
@@ -1964,6 +1977,32 @@ def test_sfa_split_counts_with_and_without_pcp(
     assert (meta.num_decodes, meta.num_prefills, meta.num_decode_tokens) == (
         expected_with if use_pcp else expected_without
     )
+
+
+@pytest.mark.parametrize("qsfa,csa", [(False, False), (True, False), (False, True), (True, True)])
+@pytest.mark.parametrize("draft_index", [None, 1])
+def test_sfa_catlass_flags_independently_request_each_operator(qsfa, csa, draft_index):
+    builder = _make_sfa_split_builder(use_pcp=False)
+    builder._catlass_qsfa_requested = builder._use_catlass_qsfa = qsfa
+    builder._catlass_csa_requested = builder._use_catlass_csa = csa
+    common = _make_sfa_split_common([1, 1], [False, False], 2, 1, capture=True)
+    with patch(
+        "vllm_ascend.attention.sfa_v1.get_cos_and_sin_mla", return_value=(torch.ones(2, 64), torch.zeros(2, 64))
+    ):
+        metadata = builder._build(common, draft_index=draft_index)
+        assert metadata.catlass_qsfa_requested is qsfa
+        assert metadata.catlass_csa_requested is csa
+        assert (metadata.catlass_qsfa_query_offsets is not None) is qsfa
+        assert (metadata.catlass_csa_batch is not None) is csa
+        if csa and draft_index is not None:
+            assert metadata.catlass_csa_batch.kv_lengths is None
+
+        common.causal = False
+        unsupported = builder._build(common, draft_index=draft_index)
+    assert unsupported.catlass_qsfa_query_offsets is None
+    assert unsupported.catlass_csa_batch is None
+    assert unsupported.catlass_qsfa_requested is qsfa
+    assert unsupported.catlass_csa_requested is csa
 
 
 @pytest.mark.parametrize("global_has_prefill", [False, True])

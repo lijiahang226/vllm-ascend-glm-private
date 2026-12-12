@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 
 import torch
 from packaging.version import InvalidVersion, Version
+from vllm.logger import logger
 
 from vllm_ascend.attention.glm54_sparse_decode import (
     CATLASS_QSFA_HEADS,
@@ -110,7 +111,11 @@ def _has_catlass_csa() -> bool:
             return True
     except InvalidVersion:
         pass
-    raise RuntimeError(f"GLM-5.4 CATLASS QSMLA requires DSL >= 2.3.0; loaded {loaded_version!r}")
+    logger.warning_once(
+        "CATLASS QSMLA CSA needs DSL >= 2.3.0 (loaded %r); using the existing Pass2 attention backend.",
+        loaded_version,
+    )
+    return False
 
 
 def _supported_cache(cache: tuple[torch.Tensor, ...], device: torch.device) -> bool:

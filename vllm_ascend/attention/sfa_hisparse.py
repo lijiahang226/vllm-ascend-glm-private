@@ -806,6 +806,9 @@ class AscendHiSparseImpl(AscendSFAImpl):
         block_table=None,
     ):
         metadata = attn_metadata
+        catlass_requested = getattr(metadata, "catlass_qsfa_requested", False)
+        if catlass_requested and metadata.num_prefills:
+            logger.warning_once("CATLASS Gather + QSFA needs decode-only HiSparse; using the existing HiSparse path.")
         logical = topk_indices.squeeze(1) if topk_indices.ndim == 3 else topk_indices
         assert metadata.req_id_per_token is not None
         assert metadata.query_start_loc is not None
@@ -880,6 +883,11 @@ class AscendHiSparseImpl(AscendSFAImpl):
                 elif metadata.hisparse_for_capture:
                     rows = torch.arange(num_decode, device=decoded.device)
                     decoded = decoded.masked_fill((rows >= metadata.query_start_loc[-1])[:, None, None], 0)
+            if catlass_requested and not metadata.num_prefills and decoded is None:
+                logger.warning_once(
+                    "CATLASS Gather + QSFA needs supported queries and packed HiSparse refill metadata; "
+                    "using separate refill and attention."
+                )
             if (
                 decoded is None
                 and lengths is not None

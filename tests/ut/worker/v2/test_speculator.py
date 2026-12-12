@@ -22,8 +22,9 @@ from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator import (
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendAttentionState
 from vllm_ascend.attention.context_parallel.common_cp import CPKVScope
 from vllm_ascend.attention.dsa_v1 import AscendDSABackend
+from vllm_ascend.attention.indexer import AscendSFAIndexerMetadata
 from vllm_ascend.attention.mla_v1 import AscendMLABackend, AscendMLAMetadata
-from vllm_ascend.attention.sfa_v1 import AscendSFABackend
+from vllm_ascend.attention.sfa_v1 import AscendSFABackend, AscendSFAMetadata
 from vllm_ascend.distributed.eplb.tensor_ops import make_allgather_mask
 from vllm_ascend.utils import pad_num_tokens
 from vllm_ascend.worker.v2.input_batch import AscendInputBuffers
@@ -243,6 +244,7 @@ def test_multi_step_decode_forwards_explicit_speculative_steps():
 def test_prefill_filters_target_only_metadata():
     """Test filtering target-only metadata during prefill."""
     speculator = AscendTargetDependentARSpeculator.__new__(AscendTargetDependentARSpeculator)
+    speculator.attn_architecture = "MLA"
     draft_metadata = object()
     target_metadata = object()
     attn_metadata = {"draft": draft_metadata, "target": target_metadata}
@@ -285,10 +287,46 @@ def test_prefill_preserves_mla_query_lengths_from_caller(runtime_mode):
     assert parent_prefill.call_args.args[3] is slot_mappings
 
 
+@pytest.mark.parametrize("num_reqs,query_len", [(1, 4), (2, 4), (3, 6), (3, 1)])
+@pytest.mark.parametrize(
+    "qsfa,csa,qli",
+    [(False, False, False), (True, False, False), (False, True, False), (False, False, True), (True, True, True)],
+)
+def test_draft_prefill_reuses_target_catlass_requirements(num_reqs, query_len, qsfa, csa, qli):
+    speculator = AscendTargetDependentARSpeculator.__new__(AscendTargetDependentARSpeculator)
+    speculator.draft_attn_layer_names = {"sfa", "indexer"}
+    speculator._lmhead_pad_size_context = MagicMock(return_value=nullcontext())
+    sfa = AscendSFAMetadata.__new__(AscendSFAMetadata)
+    indexer = AscendSFAIndexerMetadata.__new__(AscendSFAIndexerMetadata)
+    sfa.query_start_loc = indexer.query_start_loc = torch.arange(num_reqs + 1, dtype=torch.int32) * query_len
+    sfa.catlass_qsfa_requested = qsfa
+    sfa.catlass_csa_requested = csa
+    indexer.catlass_qli_requested = qli
+
+    with patch.object(TargetDependentARSpeculator, "_prefill") as parent_prefill:
+        speculator._prefill(
+            num_reqs,
+            num_reqs * query_len,
+            {"sfa": sfa, "indexer": indexer, "target_only": object()},
+            None,
+            None,
+            CUDAGraphMode.FULL,
+        )
+
+    forwarded = parent_prefill.call_args.args[2]
+    assert forwarded == {"sfa": sfa, "indexer": indexer}
+    assert forwarded["sfa"] is sfa
+    assert forwarded["indexer"] is indexer
+    assert forwarded["sfa"].catlass_qsfa_requested is qsfa
+    assert forwarded["sfa"].catlass_csa_requested is csa
+    assert forwarded["indexer"].catlass_qli_requested is qli
+
+
 @pytest.mark.parametrize("skip_sample", [False, True])
 def test_prefill_forwards_skip_sample_on_main(skip_sample):
     """Preserve upstream prefill arguments inside the LMHead padding scope."""
     speculator = AscendTargetDependentARSpeculator.__new__(AscendTargetDependentARSpeculator)
+    speculator.attn_architecture = "MLA"
     speculator.method = "mtp"
     speculator.max_num_reqs = 8
     speculator.num_speculative_steps = 3

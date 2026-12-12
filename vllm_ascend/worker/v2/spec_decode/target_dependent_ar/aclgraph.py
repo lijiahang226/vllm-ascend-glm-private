@@ -213,7 +213,7 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
                 pcp_piecewise = (
                     self.pcp_model_only and self.use_breakable_cg and desc.cg_mode == CUDAGraphMode.PIECEWISE
                 )
-                num_reqs = 1 if pcp_piecewise else desc.num_reqs or min(num_tokens, self.max_num_reqs)
+                num_reqs = desc.num_reqs or min(num_tokens, self.max_num_reqs)
                 max_query_len = num_tokens if pcp_piecewise else desc.max_query_len or desc.uniform_token_count
                 num_tokens_across_dp = (
                     torch.full((self.dp_size,), num_tokens, dtype=torch.int32, device="cpu")

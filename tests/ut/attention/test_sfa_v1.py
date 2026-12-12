@@ -742,8 +742,8 @@ class TestAscendSFAKPathFusion(TestBase):
         sin = torch.randn(num_tokens, 1, 1, 64)
         indexer_metadata = SimpleNamespace(
             num_actual_tokens=num_tokens,
-            catlass_qli_required=False,
-            build_native_qli_inputs=None,
+            catlass_qli_requested=False,
+            use_catlass_qli=False,
             kv_gather_block_ids=None,
             cos=cos,
             sin=sin,
@@ -789,6 +789,22 @@ class TestAscendSFAKPathFusion(TestBase):
             compute_topk=True,
         )
         self.assertEqual(wk_weights_proj.call_count, 3)
+
+        indexer_metadata.catlass_qli_requested = True
+        native_inputs = object()
+        build_native_inputs = MagicMock(return_value=native_inputs)
+        indexer_metadata.build_native_qli_inputs = build_native_inputs
+        mock_devop.reset_mock()
+        with patch("vllm_ascend.attention.indexer.logger.warning_once") as warning:
+            fallback = indexer.forward(
+                hidden_states, torch.randn(num_tokens, 64), hidden_states, indexer_metadata, compute_topk=True
+            )
+        self.assertIs(fallback, expected_topk)
+        self.assertIs(indexer_metadata.qli_inputs, native_inputs)
+        self.assertIsNone(indexer_metadata.build_native_qli_inputs)
+        build_native_inputs.assert_called_once()
+        warning.assert_called_once()
+        mock_devop.assert_called_once()
 
 
 class TestAscendSFAMetadata(TestBase):

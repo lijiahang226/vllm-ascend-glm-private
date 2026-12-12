@@ -7,8 +7,10 @@ import mmap
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from dataclasses import replace
 from types import SimpleNamespace as NS
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -1051,6 +1053,65 @@ def test_prefill_mask_is_reused_without_mutating_layer_topk(
         assert metadata.prefill_valid_token_mask is mask
     torch.testing.assert_close(logical, original)
     torch.testing.assert_close(mask, expected_mask)
+
+
+@pytest.mark.parametrize("fused_succeeds", [False, True])
+@pytest.mark.parametrize("capture", [False, True])
+@pytest.mark.parametrize(("num_reqs", "query_len"), [(2, 1), (2, 4), (3, 6)])
+def test_hisparse_catlass_qsfa_falls_back_to_separate_refill(monkeypatch, fused_succeeds, capture, num_reqs, query_len):
+    rows = num_reqs * query_len
+    query = torch.zeros(rows, 1, 4)
+    physical = torch.zeros(rows, 4, dtype=torch.int32)
+    metadata = NS(
+        catlass_qsfa_requested=True,
+        req_id_per_token=torch.arange(num_reqs).repeat_interleave(query_len),
+        query_start_loc=torch.arange(0, rows + 1, query_len, dtype=torch.int32),
+        num_prefills=0,
+        num_decode_tokens=rows,
+        use_qsfa_gather=True,
+        hisparse_for_capture=capture,
+        block_size=128,
+    )
+    refill_plan = (object(),)
+    refill_inputs = (object(),)
+    ops = NS(
+        attention_indices_are_physical=True,
+        supports_fused_refill=True,
+        logical_attention_capacity=0,
+        defer_compact_refill=Mock(return_value=nullcontext(([refill_plan], refill_inputs))),
+        hisparse_gather_compact=Mock(),
+    )
+    impl = AscendHiSparseImpl.__new__(AscendHiSparseImpl)
+    impl.index_group_index = 0
+    impl.index_group = NS(set_logical_topk_ready=Mock(), physical_kv_cache=Mock(return_value=object()))
+    impl.enable_sparse_sfa_c8 = False
+    impl.on_hisparse_decode_selected = None
+    impl.has_kv_reuse_cache = False
+    impl.scale = 1.0
+    impl.hisparse_cache = NS(
+        source_block_table=torch.zeros(num_reqs, 1, dtype=torch.int32),
+        prefetch_decode_group=True,
+        swap_in=Mock(return_value=physical),
+        runtime=NS(cache_ops=ops),
+    )
+    impl._attention_physical = Mock(return_value=query)
+    fallback_order = Mock()
+    fallback_order.attach_mock(ops.hisparse_gather_compact, "refill")
+    fallback_order.attach_mock(impl._attention_physical, "attend")
+    warning = Mock()
+    monkeypatch.setattr(sfa_hisparse.logger, "warning_once", warning)
+    fused = Mock(return_value=query if fused_succeeds else None)
+    monkeypatch.setattr(sfa_hisparse, "try_hisparse_qsfa_gather", fused)
+
+    result = impl._execute_sparse_flash_attention_process(query, query, (), physical, metadata, None, None)
+    torch.testing.assert_close(result, query)
+    fused.assert_called_once()
+    torch.testing.assert_close(impl.hisparse_cache.swap_in.call_args.args[0], metadata.req_id_per_token)
+    assert fused.call_args.args[4] is refill_plan
+    assert fused.call_args.kwargs["for_graph"] is capture
+    assert impl.hisparse_cache.prefetch_decode_group
+    assert [call[0] for call in fallback_order.mock_calls] == ([] if fused_succeeds else ["refill", "attend"])
+    assert warning.call_count == int(not fused_succeeds)
 
 
 def test_prefill_mask_refreshes_for_new_batches_and_draft_owners(prefill_mask_builder):

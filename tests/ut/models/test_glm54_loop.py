@@ -101,7 +101,7 @@ def test_window_spec_accepts_core_mla_spec():
 
 @pytest.mark.parametrize("use_prolog", [False, True])
 @pytest.mark.parametrize(
-    "fused_enabled,pcp_enabled,kernel_view,actual_tokens,require_catlass",
+    "fused_enabled,pcp_enabled,kernel_view,actual_tokens,catlass_requested",
     [
         (False, False, True, 2, False),
         (True, False, False, 2, False),
@@ -112,7 +112,7 @@ def test_window_spec_accepts_core_mla_spec():
     ],
 )
 def test_hisparse_fp8_loop_uses_resolved_history_and_its_own_window(
-    monkeypatch, attention_update, kernel_view, pcp_enabled, actual_tokens, fused_enabled, require_catlass, use_prolog
+    monkeypatch, attention_update, kernel_view, pcp_enabled, actual_tokens, fused_enabled, catlass_requested, use_prolog
 ):
     impl = AscendHiSparseImpl.__new__(AscendHiSparseImpl)
     impl.pcp_enabled = pcp_enabled
@@ -200,7 +200,7 @@ def test_hisparse_fp8_loop_uses_resolved_history_and_its_own_window(
         req_id_per_token=torch.tensor([0, 1]),
         prefill_valid_token_mask=None,
         catlass_csa_batch=None,
-        catlass_csa_required=require_catlass,
+        catlass_csa_requested=catlass_requested,
         cos=q_rope,
         sin=q_rope,
     )
@@ -254,15 +254,10 @@ def test_hisparse_fp8_loop_uses_resolved_history_and_its_own_window(
     fused = Mock(side_effect=AssertionError("unexpected TileLang path"))
     monkeypatch.setattr(tilelang_module, "two_bank_mla_tilelang", fused)
     output = torch.empty_like(q_latent.squeeze(1))
-    if require_catlass:
-        with pytest.raises(RuntimeError, match="CATLASS QSMLA CSA is required"):
-            cache.attend(torch.ones(2, 4), None, metadata, output)
-        impl._c8_physical_attention.assert_not_called()
-        swa.assert_not_called()
-        save.assert_not_called()
-        assert prolog.call_count == int(use_prolog)
-        return
+    warning = Mock()
+    monkeypatch.setattr(loop_module.logger, "warning_once", warning)
     cache.attend(torch.ones(2, 4), None, metadata, output)
+    assert warning.call_count == int(catlass_requested)
     saved = save.call_args.args[1]
     assert len(saved) == 1 and saved[0] is cache.kv_cache
 

@@ -164,16 +164,16 @@ def test_catlass_qli_graph_replays_with_fresh_lengths_and_pages(initial_length):
                     )
 
 
-@pytest.mark.parametrize("batches", [(1, 2), (11, 12)])
+@pytest.mark.parametrize("query_len,batches", [(3, (1, 2)), (4, (1, 2)), (4, (11, 12)), (6, (1, 2)), (6, (11, 12))])
 @torch.inference_mode()
-def test_catlass_pa128_replays_across_batch_sizes(batches):
+def test_catlass_pa128_replays_across_batch_sizes(query_len, batches):
     if DeviceOperator is not A5DeviceAdaptor:
         pytest.skip("requires Ascend 950")
     pytest.importorskip("catlass.tla")
     torch.npu.set_device(0)
     torch.manual_seed(17)
     pages, topk = 32, 2048
-    rows = 6 * max(batches)
+    rows = query_len * max(batches)
     query, query_scale = _mx_quant((rows, 32, 128))
     key, key_scale = _mx_quant((pages, 128, 1, 128))
     weights = torch.rand(rows, 32, dtype=torch.float32, device="npu")
@@ -184,7 +184,7 @@ def test_catlass_pa128_replays_across_batch_sizes(batches):
     outputs = {}
 
     def select(batch):
-        count = 6 * batch
+        count = query_len * batch
         result = try_catlass_qli(
             query[:count],
             query_scale[:count],
@@ -196,7 +196,7 @@ def test_catlass_pa128_replays_across_batch_sizes(batches):
             lengths[:batch],
             topk,
             pa128_graph_decode=True,
-            allow_device_fallback=False,
+            allow_device_lengths=False,
         )
         assert result is not None
         return result
@@ -210,14 +210,15 @@ def test_catlass_pa128_replays_across_batch_sizes(batches):
         for batch in batches:
             with torch.npu.graph(graphs[batch], stream=stream):
                 outputs[batch] = select(batch)
-        for length in (3968, 253, 4096):
-            lengths.fill_(length)
+        for length in (3968, query_len, 253, 4096):
+            live_lengths = (length + torch.arange(max(batches), dtype=torch.int32)).clamp_max(pages * 128)
+            lengths.copy_(live_lengths)
             table.copy_(table.flip(1))
             for batch in reversed(batches):
                 graphs[batch].replay()
                 actual = outputs[batch].cpu()
-                assert actual.shape == (6 * batch, 1, topk)
+                assert actual.shape == (query_len * batch, 1, topk)
                 torch.testing.assert_close(actual, select(batch).cpu(), rtol=0, atol=0)
                 if length < topk:
-                    visible = (length - 5 + torch.arange(6)).repeat(batch).view(-1, 1, 1)
+                    visible = (live_lengths[:batch, None] - query_len + 1 + torch.arange(query_len)).view(-1, 1, 1)
                     assert torch.equal((actual >= 0).sum(-1, keepdim=True), visible)
