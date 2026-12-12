@@ -237,7 +237,8 @@ def test_catlass_pa128_replays_across_batch_sizes(query_len, batches):
 
 
 @pytest.mark.parametrize(
-    "query_len,batch,strided", [(1, 2, False), (4, 12, False), (5, 2, True), (6, 60, True), (8, 29, False)]
+    "query_len,batch,strided",
+    [(1, 2, False), (4, 1, False), (4, 12, False), (5, 2, True), (6, 60, True), (8, 29, False)],
 )
 @torch.inference_mode()
 def test_catlass_pa128_live_page_schedule(query_len, batch, strided):
@@ -246,7 +247,7 @@ def test_catlass_pa128_live_page_schedule(query_len, batch, strided):
     pytest.importorskip("catlass.tla")
     torch.npu.set_device(0)
     torch.manual_seed(17)
-    pages = 64
+    pages = 512 if query_len in (4, 6) else 64
     query, query_scale = _mx_quant((query_len * batch, 32, 128))
     weights = torch.rand(query_len * batch, 32, dtype=torch.float32, device="npu")
     step = 2 if strided else 1
@@ -285,11 +286,20 @@ def test_catlass_pa128_live_page_schedule(query_len, batch, strided):
             first = select(plans)
             second = select(plans)
         assert len(plans) == 1
-        visible, tasks = next(iter(plans.values()))
+        visible, tasks, row_map = next(iter(plans.values()))
         packed = query_len + query_len % 2
         tile = 4 if packed == 8 else packed
         mixed = torch.tensor(([8191, 0, 129, 256, 4097] * batch)[:batch], dtype=torch.int32)
-        for live in (mixed, mixed.flip(0), torch.full_like(mixed, 4096), torch.zeros_like(mixed), mixed):
+        last = torch.zeros_like(mixed)
+        last[-1] = pages * 128 - 1
+        pair = last.clone()
+        pair[0] = 8065
+        empty = torch.zeros_like(mixed)
+        for live in (mixed, mixed.flip(0), torch.full_like(mixed, 4096), last, empty, pair, mixed, last):
+            if live is last and batch > 1:
+                # Reproduce ties across shards, including a nonzero output
+                # offset and a previous replay with a different padding map.
+                weights[-1].zero_()
             lengths.copy_(live)
             table.copy_(table.flip(1))
             graph.replay()
@@ -298,6 +308,19 @@ def test_catlass_pa128_live_page_schedule(query_len, batch, strided):
             causal = (live[:, None] - torch.arange(packed - 1, -1, -1)).clamp_min(0).flatten()
             assert torch.equal(visible.cpu(), causal)
             page_counts = ((causal[tile - 1 :: tile] + 127) // 128).tolist()
+            # Preserve indices and order even when a live row at the end
+            # of a large bucket can use several AIVs for the first time.
+            if (live == 0).any():
+                assert (expected.view(batch, query_len, -1)[live == 0] == -1).all()
+            ordered = row_map.cpu().tolist()
+            active_rows = [i for i in range(len(causal)) if page_counts[i // tile] > 0]
+            padding_rows = [i for i in range(len(causal)) if page_counts[i // tile] == 0]
+            assert ordered[0] == len(active_rows)
+            assert ordered[3:] == active_rows + padding_rows
+            if not active_rows:
+                assert tasks.cpu().tolist() == [[-1, 0, 0]] * len(tasks)
+                continue
+            assert ordered[1:3] == [causal[active_rows].min().item(), causal[active_rows].max().item()]
             ends = [0] * len(page_counts)
             assignments = [0] * len(page_counts)
             for owner, start, end in tasks.cpu().tolist():

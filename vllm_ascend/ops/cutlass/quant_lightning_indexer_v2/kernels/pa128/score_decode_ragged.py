@@ -144,7 +144,12 @@ def qli_scores(
 
     with tla.cube():
         _init_fix()
-        for cube_task in tla.range(tla.arch.block_idx(), task_count, blocks):
+        # The planner marks an entirely padded replay with a negative
+        # first owner. Both sides must skip the same Q and weight loads.
+        cube_tasks = task_count
+        if tasks[0, 0] < 0:
+            cube_tasks = tla.Int32(0)
+        for cube_task in tla.range(tla.arch.block_idx(), cube_tasks, blocks):
             cube_qt = tasks[cube_task, 0]
             batch = cube_qt // tiles_per_batch
             page_begin = tasks[cube_task, 1]
@@ -252,7 +257,10 @@ def qli_scores(
         for prime_slot in (0, 1):
             tla.cross_core_set_flag(free_flags[prime_slot], tla.pipes.VECTOR, aiv_id=0)
             tla.cross_core_set_flag(free_flags[prime_slot], tla.pipes.VECTOR, aiv_id=1)
-        for vector_task in tla.range(tla.arch.block_idx(), task_count, blocks):
+        vector_tasks = task_count
+        if tasks[0, 0] < 0:
+            vector_tasks = tla.Int32(0)
+        for vector_task in tla.range(tla.arch.block_idx(), vector_tasks, blocks):
             vector_qt = tasks[vector_task, 0]
             batch = vector_qt // tiles_per_batch
             page_begin = tasks[vector_task, 1]

@@ -11,6 +11,8 @@ MAX_TILES = 256
 MAX_TASKS = 384
 MAX_TILE_ROWS = 6
 TASK_FIELDS = 3
+# [live row count, shortest and longest visible spans, live IDs..., padding IDs...]
+ROW_HEADER = 3
 
 
 @tla.kernel
@@ -18,6 +20,7 @@ def qli_decode_plan(
     key_lengths: tla.Tensor,
     visible: tla.Tensor,
     tasks: tla.Tensor,
+    row_map: tla.Tensor,
     page_size: tla.Constexpr[int],
 ):
     batch = key_lengths.origin_shape[0]
@@ -35,6 +38,12 @@ def qli_decode_plan(
         tla.allocate(MAX_TILES * MAX_TILE_ROWS, tla.Int32, tla.AddressSpace.ub, 256),
         tla.make_layout(tla.make_shape(MAX_TILES * MAX_TILE_ROWS), tla.make_stride(1)),
     )
+    map_size = ROW_HEADER + MAX_TILES * MAX_TILE_ROWS
+    row_ids = tla.make_tensor(
+        tla.allocate(map_size, tla.Int32, tla.AddressSpace.ub, 256),
+        tla.make_layout(tla.make_shape(map_size), tla.make_stride(1)),
+    )
+    map_layout = tla.make_layout(tla.make_shape(ROW_HEADER + tiles * tile_rows), tla.make_stride(1))
     plan = tla.make_tensor(
         tla.allocate(MAX_TASKS * TASK_FIELDS, tla.Int32, tla.AddressSpace.ub, 256),
         tla.make_layout(tla.make_shape(MAX_TASKS * TASK_FIELDS), tla.make_stride(1)),
@@ -62,6 +71,8 @@ def qli_decode_plan(
         with tla.vec.func(mode="simt", thread_block_dim=MAX_TILES):
             tid, _, _ = tla.arch.thread_idx()
             if tid < tiles:
+                minimum = tla.Int32(2147483647)
+                maximum = tla.Int32(0)
                 total = tla.Int32(0)
                 active = tla.Int32(0)
                 prefix = tla.Int32(0)
@@ -74,6 +85,23 @@ def qli_decode_plan(
                     total = total + count
                     if count > 0:
                         active = active + 1
+                        first = rows[j * tile_rows]
+                        if first < minimum:
+                            minimum = first
+                        last_visible = rows[(j + 1) * tile_rows - 1]
+                        if last_visible > maximum:
+                            maximum = last_visible
+                # Compact only the schedule. Keep the original score and output
+                # addresses, including non-contiguous holes in a replay batch.
+                if tid == 0:
+                    row_ids[0] = active * tile_rows
+                    row_ids[1] = minimum
+                    row_ids[2] = maximum
+                dest = before
+                if pages[tid] == 0:
+                    dest = active + tid - before
+                for r in tla.range(0, tile_rows, 1):
+                    row_ids[ROW_HEADER + dest * tile_rows + r] = tid * tile_rows + r
                 # Each nonempty tile gets one slot. Distribute the rest by
                 # cumulative pages so adjacent partitions share a boundary.
                 size = pages[tid]
@@ -88,10 +116,11 @@ def qli_decode_plan(
                 # A fully padded DP rank must overwrite every previous task.
                 if total == 0:
                     for empty in tla.range(tid, slots, tiles):
-                        plan[empty * TASK_FIELDS] = tla.Int32(0)
+                        plan[empty * TASK_FIELDS] = tla.Int32(-1)
                         plan[empty * TASK_FIELDS + 1] = tla.Int32(0)
                         plan[empty * TASK_FIELDS + 2] = tla.Int32(0)
         tla.pipe_barrier(tla.pipes.ALL)
+        tla.copy(tla.make_tensor(row_map.ptr, map_layout), tla.make_tensor(row_ids.ptr, map_layout))
         tla.copy(tla.make_tensor(visible.ptr, rows_layout), tla.make_tensor(rows.ptr, rows_layout))
         tla.copy(tla.make_tensor(tasks.ptr, tasks_layout), tla.make_tensor(plan.ptr, tasks_layout))
         tla.pipe_barrier(tla.pipes.ALL)

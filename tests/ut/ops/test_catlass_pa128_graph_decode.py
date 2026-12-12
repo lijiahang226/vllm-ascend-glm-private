@@ -131,9 +131,14 @@ def test_topk_retains_dense_and_max_context_specializations(graph_decode):
 def test_page_planner_shares_dynamic_artifacts_across_buckets(graph_decode, query_len):
     operator, npu, compile_kernel, score, _, launches = graph_decode
     npu.get_device_properties.return_value.cube_core_num = 28
-    for batch in (2, 12, 28, 29, 60, 100):
+    for batch in (1, 2, 12, 28, 29, 60, 100):
         _run(operator, batch, query_len=query_len, plan_cache={})
-        visible, tasks = (v.tensor for v in launches[0].call_args.args[1:])
+        visible, tasks, row_map = (v.tensor for v in launches[0].call_args.args[1:])
+        assert row_map.numel() == visible.numel() + operator.decode_plan.ROW_HEADER
+        topk = launches[-1].call_args
+        assert topk.args[2].tensor is row_map
+        assert topk.kwargs["block_num"] == (48 if visible.numel() < 48 else 56)
+        assert topk.args[4].tensor.shape == (topk.kwargs["block_num"], 3 * operator.TOPK + 8)
         tiles = batch * (2 if query_len == 8 else 1)
         assert visible.shape[0] == tiles
         assert tasks.shape[1] == 3 and tasks.shape[0] % 28 == 0
@@ -142,9 +147,9 @@ def test_page_planner_shares_dynamic_artifacts_across_buckets(graph_decode, quer
         assert launches[1].call_args.kwargs["block_num"] == 28
         assert launches[1].call_args.args[6].tensor is tasks
     assert compile_kernel.call_args_list[0].args[0] is operator.decode_plan.qli_decode_plan
-    assert all(v.dynamic for v in compile_kernel.call_args_list[0].args[1:4])
+    assert all(v.dynamic for v in compile_kernel.call_args_list[0].args[1:5])
     assert compile_kernel.call_args_list[1].args[0] is not score
-    assert launches[0].call_count == launches[1].call_count == 6
+    assert launches[0].call_count == launches[1].call_count == 7
 
 
 def test_graph_shares_tasks_only_within_one_capture(graph_decode):
@@ -158,8 +163,8 @@ def test_graph_shares_tasks_only_within_one_capture(graph_decode):
     cache = {}
     _run(operator, 12, 1024, lengths=lengths, plan_cache=cache)
     assert not cache
-    assert compile_kernel.call_count == 4  # The two score variants share one TopK.
-    _, topk, planner, ragged = launches
+    assert compile_kernel.call_count == 5  # Compact and regular TopK use different scratch layouts.
+    _, _, planner, ragged, topk = launches
     npu.is_current_stream_capturing.return_value = True
     for _ in range(2):
         _run(operator, 12, 1024, lengths=lengths, plan_cache=cache)
@@ -167,6 +172,7 @@ def test_graph_shares_tasks_only_within_one_capture(graph_decode):
     warm, first, second = (call.args[6].tensor for call in ragged.call_args_list)
     assert first is second and first is not warm
     assert topk.call_args_list[-1].args[1].tensor is topk.call_args_list[-2].args[1].tensor
+    assert topk.call_args_list[-1].args[2].tensor is topk.call_args_list[-2].args[2].tensor
     _run(operator, 12, 1024, lengths=lengths.flip(0), plan_cache=cache)
     assert ragged.call_args.args[6].tensor is not first
     _run(operator, 12, 1024, lengths=lengths, plan_cache={})
@@ -174,12 +180,33 @@ def test_graph_shares_tasks_only_within_one_capture(graph_decode):
     assert planner.call_count == 4
 
 
-@pytest.mark.parametrize("batch,width", [(1, 4), (100, 10)])
-def test_single_request_or_oversize_plan_keeps_regular_scorer(graph_decode, batch, width):
+def test_oversize_plan_keeps_regular_scorer(graph_decode):
+    batch, width = 100, 10
     operator, _, compile_kernel, score, _, launches = graph_decode
     _run(operator, batch, query_len=width, plan_cache={})
     assert compile_kernel.call_args_list[0].args[0] is score
     assert launches[0].call_args.args[6].tensor.shape == (batch,)
+
+
+def test_failed_compact_topk_warmup_keeps_ragged_scores_and_regular_offsets(graph_decode):
+    operator, npu, compile_kernel, _, topk, launches = graph_decode
+    original = compile_kernel.side_effect
+
+    def compile_or_fail(kernel, *args, **kwargs):
+        if kernel is topk and args[-4:] == (0, True, True, True):
+            raise RuntimeError("compact variant unavailable")
+        return original(kernel, *args, **kwargs)
+
+    compile_kernel.side_effect = compile_or_fail
+    _run(operator, 60, plan_cache={})
+    assert compile_kernel.call_count == 4
+    npu.is_current_stream_capturing.return_value = True
+    _run(operator, 60, plan_cache={})
+    assert compile_kernel.call_count == 4
+    planner, ragged, regular = launches
+    assert ragged.call_args.args[6].tensor is planner.call_args.args[2].tensor
+    assert regular.call_args.args[4].tensor.shape == (1, 8)
+    assert torch.equal(regular.call_args.args[2].tensor, torch.zeros(360, dtype=torch.int32))
 
 
 @pytest.mark.parametrize("fail_score", [False, True])
