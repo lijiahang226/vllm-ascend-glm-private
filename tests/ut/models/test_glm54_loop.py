@@ -615,7 +615,7 @@ def test_later_slot_dcp_uses_owner_topk_and_live_window_positions(monkeypatch):
     torch.testing.assert_close(window_args[4], torch.tensor([[[0, -1, -1]], [[129, 128, 127]]], dtype=torch.int32))
 
 
-@pytest.mark.parametrize("path", ["qsmla", "catlass", "two-bank"])
+@pytest.mark.parametrize("path", ["qsmla", "catlass", "catlass-fallback", "two-bank"])
 def test_later_slot_dispatches_qsmla_for_pcp_prefill(monkeypatch, path):
     query = torch.ones(5, 1, 512, dtype=torch.bfloat16)
     rope = torch.zeros(5, 1, 64, dtype=torch.bfloat16)
@@ -647,10 +647,10 @@ def test_later_slot_dispatches_qsmla_for_pcp_prefill(monkeypatch, path):
         query_start_loc=torch.tensor([0, 2, 4], dtype=torch.int32),
         seq_lens=torch.tensor([128, 258], dtype=torch.int32),
         positions=torch.tensor([126, 127, 256, 257, -1]),
-        catlass_csa_batch=object() if path == "catlass" else None,
+        catlass_csa_batch=object() if path.startswith("catlass") else None,
     )
     window = SimpleNamespace(block_table=metadata.block_table.clone())
-    qsmla = Mock(return_value=query[:4] if path == "qsmla" else None)
+    qsmla = Mock(return_value=query[:4] if path in ("qsmla", "catlass-fallback") else None)
     cache = SimpleNamespace(
         _source_ref=lambda: SimpleNamespace(impl=impl),
         _use_fused_attention=lambda *args: False,
@@ -662,7 +662,7 @@ def test_later_slot_dispatches_qsmla_for_pcp_prefill(monkeypatch, path):
     )
     context = SimpleNamespace(attn_metadata={cache.layer_name: window})
     monkeypatch.setattr(loop_module, "get_forward_context", lambda: context)
-    catlass = Mock(return_value=query[:4])
+    catlass = Mock(return_value=query[:4] if path == "catlass" else None)
     fallback = Mock(return_value=query[:4])
     monkeypatch.setattr(loop_module, "try_catlass_csa", catlass)
     monkeypatch.setattr(loop_module, "_run_two_bank_attention", fallback)
@@ -670,12 +670,19 @@ def test_later_slot_dispatches_qsmla_for_pcp_prefill(monkeypatch, path):
     output = torch.empty(5, 512, dtype=torch.bfloat16)
     assert loop_module.LoopKVCache._attend(cache, query, main_cache, metadata, output) is output
 
-    qsmla.assert_called_once()
-    args = qsmla.call_args.args
-    assert args[0] is impl and args[3] is main_cache and args[5] is metadata and args[6] is window
-    assert all(arg.shape[0] == metadata.num_actual_tokens for arg in (args[1], args[2], args[4]))
+    assert catlass.call_count == int(path.startswith("catlass"))
+    if path == "catlass":
+        qsmla.assert_not_called()
+        args = catlass.call_args.args
+        assert args[2] is main_cache and args[5] is metadata and args[6] is window
+        live_inputs = args[0], args[1], args[4]
+    else:
+        qsmla.assert_called_once()
+        args = qsmla.call_args.args
+        assert args[0] is impl and args[3] is main_cache and args[5] is metadata and args[6] is window
+        live_inputs = args[1], args[2], args[4]
+    assert all(arg.shape[0] == metadata.num_actual_tokens for arg in live_inputs)
     impl._get_sfa_kv_slot_mapping.assert_called_once_with(window)
-    assert catlass.call_count == (1 if path == "catlass" else 0)
     if path == "two-bank":
         fallback.assert_called_once()
         _, (window_table, positions) = fallback.call_args.args[0][0]

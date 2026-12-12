@@ -18,6 +18,7 @@ from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator import (
     TargetDependentARSpeculator,
 )
 
+from vllm_ascend.ascend_config import AscendFusionConfig
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendAttentionState
 from vllm_ascend.attention.context_parallel import sfa_cp
 from vllm_ascend.attention.context_parallel.sfa_cp import AscendSFADCPMetadata, AscendSFADCPMetadataBuilder
@@ -73,6 +74,10 @@ class FakeDecodeMetadata:
 
 
 def _speculator(monkeypatch, kind, architecture, width, padded, step, use_dcp=True):
+    monkeypatch.setattr(
+        "vllm_ascend.worker.v2.spec_decode.target_dependent_ar.speculator.get_ascend_config",
+        lambda: SimpleNamespace(ascend_fusion_config=AscendFusionConfig()),
+    )
     config = SimpleNamespace(
         attention_config=AttentionConfig(),
         kv_transfer_config=None,

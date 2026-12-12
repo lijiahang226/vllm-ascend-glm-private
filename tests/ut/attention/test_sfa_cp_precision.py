@@ -140,13 +140,13 @@ def test_sfa_consumes_shared_local_topk_without_second_remap(local_output):
     expected = impl._remap_sparse_indices(global_ids)
     impl._update_indexcache_topk_indices(expected if local_output else global_ids)
     shared = impl._get_indexcache_topk_indices(1)
+    gather = DCPGatherContext(torch.ones(1, 2, 5), None, None, (4, 1))
     metadata = SimpleNamespace(
-        dcp_context=SimpleNamespace(gather_context=object(), seq_lens=None, block_table=None, kv_gather_block_ids=None)
+        dcp_context=SimpleNamespace(gather_context=gather, seq_lens=None, block_table=None, kv_gather_block_ids=None)
     )
     output = torch.ones(1, 2, 4)
     with (
         patch.object(impl, "_has_prefill", return_value=False),
-        patch.object(impl, "_finish_dcp_gather", return_value=(None, None)),
         patch.object(impl, "_remap_sparse_indices", wraps=impl._remap_sparse_indices) as remap,
         patch.object(
             sfa_cp.DeviceOperator,
