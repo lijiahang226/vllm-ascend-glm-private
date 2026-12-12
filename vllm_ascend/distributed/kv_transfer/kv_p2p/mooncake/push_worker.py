@@ -187,6 +187,7 @@ class LayerTransferBatch:
     remote_metadata: MooncakeTransferMetadataGroups
     requests: tuple[LayerTransferRequest, ...]
     event: Any
+    resident_only: bool = False
 
 
 @dataclass
@@ -706,6 +707,10 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
             length_chunks.append(np.full(local_blocks.size, local_len * heads, dtype=np.uint64))
         return concat_uint64_chunks(src_chunks), concat_uint64_chunks(dst_chunks), concat_uint64_chunks(length_chunks)
 
+    def _submit_layer_transfer(self, batch: LayerTransferBatch) -> Future:
+        assert self._sender_executor is not None
+        return self._sender_executor.submit(self._execute_layer_transfer, batch)
+
     def _execute_layer_transfer(self, batch: LayerTransferBatch) -> str | None:
         # Backend contract: synchronous WRITE returns only after host/device
         # accesses finish, including on failure. The connector waits for this
@@ -857,21 +862,24 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                     state.destinations[rank].pending_layers.remove(layer_name)
             if active:
                 batch = LayerTransferBatch(layer_name, rank, remote, tuple(active), event)
-                assert self._sender_executor is not None
-                future = self._sender_executor.submit(self._execute_layer_transfer, batch)
+                future = self._submit_layer_transfer(batch)
                 self._pending_sends.append((batch, future))
                 self._sending_futures.setdefault(engine_id, []).append(future)
 
     def _send_done_after_transfers(self, params: dict[str, Any], error: str | None, transfers: list[Future]) -> bool:
         # This task is submitted after all its dependencies. Its Future includes
         # the notification itself, unlike a WRITE Future's add_done_callback.
+        return self._send_done(params, self._wait_for_transfers(transfers, error))
+
+    @staticmethod
+    def _wait_for_transfers(transfers: list[Future], error: str | None = None) -> str | None:
         for future in transfers:
             try:
                 transfer_error = future.result()
             except Exception as exc:
                 transfer_error = str(exc) or type(exc).__name__
             error = error or transfer_error
-        return self._send_done(params, error)
+        return error
 
     def _send_completions(self) -> None:
         """Queue DONE after a request's complete set of submitted WRITEs."""

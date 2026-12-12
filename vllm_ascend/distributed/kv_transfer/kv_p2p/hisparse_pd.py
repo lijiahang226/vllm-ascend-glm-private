@@ -5,6 +5,7 @@
 import ctypes
 import threading
 from collections.abc import Callable, Iterable, Iterator, Sequence
+from concurrent.futures import Future
 from dataclasses import replace
 from functools import partial
 from itertools import groupby
@@ -527,6 +528,18 @@ class _MemFabricPushWorker(_MemFabricTransport, MooncakePushConnectorWorker):
                 raise ValueError("P and D layerwise HiSparse transfer layers differ")
         return remote
 
+    def _submit_layer_transfer(self, batch: LayerTransferBatch) -> Future:
+        pp = batch.remote_metadata.metadata_by_pp_rank[batch.remote_rank[0]]
+        if batch.layer_name not in pp.hisparse_host_layers or not any(req.resident_pages for req in batch.requests):
+            return super()._submit_layer_transfer(batch)
+
+        # Queue both writes before the join, even with a single sender thread.
+        # DONE and source-slot reuse must wait for both, including on failure.
+        assert self._sender_executor is not None
+        host = super()._submit_layer_transfer(batch)
+        resident = super()._submit_layer_transfer(replace(batch, resident_only=True))
+        return self._sender_executor.submit(self._wait_for_transfers, [host, resident])
+
     def _build_attention_transfer_arrays(
         self,
         batch: LayerTransferBatch,
@@ -560,10 +573,11 @@ class _MemFabricPushWorker(_MemFabricTransport, MooncakePushConnectorWorker):
                 spec,
                 self.vllm_config.model_config,
             )
-            src, dst, sizes = self._host_write_addresses(
-                batch.requests, tokens, components, row_bytes, remote_bases[0], pp.block_strides[remote_index][0]
-            )
-            if any(req.resident_pages for req in batch.requests):
+            if not batch.resident_only:
+                src, dst, sizes = self._host_write_addresses(
+                    batch.requests, tokens, components, row_bytes, remote_bases[0], pp.block_strides[remote_index][0]
+                )
+            else:
                 if self.dcp_size != 1 or batch.remote_metadata.dcp_size != 1:
                     raise ValueError("HiSparse Resident Push requires unsharded KV rows")
                 base, stride, group, page_bytes = worker.hisparse_resident[batch.layer_name]
@@ -589,13 +603,9 @@ class _MemFabricPushWorker(_MemFabricTransport, MooncakePushConnectorWorker):
                                 end_token=min(req.end_token, (first + stop) * tokens),
                             )
                         )
-                # A single synchronous WRITE must finish both destinations before DONE.
-                for addresses, extra in zip(
-                    (src, dst, sizes),
-                    self._host_write_addresses(resident_requests, tokens, components, row_bytes, base, stride),
-                    strict=True,
-                ):
-                    addresses.extend(extra)
+                src, dst, sizes = self._host_write_addresses(
+                    resident_requests, tokens, components, row_bytes, base, stride
+                )
         return np.asarray(src, dtype=np.uint64), np.asarray(dst, dtype=np.uint64), np.asarray(sizes, dtype=np.uint64)
 
     @staticmethod

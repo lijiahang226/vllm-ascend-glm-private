@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 import ctypes
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from types import SimpleNamespace as NS
 from unittest.mock import MagicMock, patch
@@ -22,7 +23,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.hisparse_pd import (
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import transport
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.pull_worker import MooncakePullConnectorWorker
-from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.push_worker import LayerTransferRequest
+from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.push_worker import LayerTransferBatch, LayerTransferRequest
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.stats import MooncakeKVConnectorStats
 from vllm_ascend.distributed.kv_transfer.utils.utils import concat_uint64_chunks
 from vllm_ascend.hisparse.binding import _bind_indexer_views
@@ -524,10 +525,21 @@ def test_push_writes_only_valid_rows(packed, dual_write):
     )
     worker.dcp_size = 1
     req = LayerTransferRequest("request", (1, 0), (2, 1), 2, 5, {1: (2,)} if dual_write else {})
-    batch = NS(layer_name="main", requests=[req], remote_metadata=NS(dcp_size=1))
-    addresses = worker._build_attention_transfer_arrays(batch, 0, 0, pp, dest, worker.kv_cache_specs[0])
-    for src, dst, size in zip(*addresses, strict=True):
-        ctypes.memmove(int(dst), int(src), int(size))
+    pp.metadata_by_pcp_rank = {0: NS(metadata_by_tp_rank={0: dest})}
+    dest.local_ip, dest.te_rpc_port = "localhost", 1234
+    remote = NS(dcp_size=1, metadata_by_pp_rank={0: pp})
+    batch = LayerTransferBatch("main", (0, 0, 0), remote, (req,), MagicMock())
+    barrier = threading.Barrier(2 if dual_write else 1, timeout=5)
+
+    def write(session, sources, destinations, lengths):
+        barrier.wait()
+        for src, dst, size in zip(sources, destinations, lengths, strict=True):
+            ctypes.memmove(int(dst), int(src), int(size))
+        return 0
+
+    worker.engine = NS(batch_transfer_sync_write=write)
+    with ThreadPoolExecutor(max_workers=2) as worker._sender_executor:
+        assert worker._submit_layer_transfer(batch).result(timeout=10) is None
     expected = bytearray([255] * 48)
     expected[32 + 2 * width : 32 + 4 * width] = rows[6] + rows[7]
     expected[16 : 16 + width] = rows[0]
@@ -536,6 +548,31 @@ def test_push_writes_only_valid_rows(packed, dual_write):
     if dual_write:
         expected_resident[32:35] = rows[0]
     assert resident.raw[:48] == expected_resident
+
+
+@pytest.mark.parametrize("fail_resident", [False, True])
+def test_resident_write_failure_drains_both_destinations(fail_resident):
+    worker = _MemFabricPushWorker.__new__(_MemFabricPushWorker)
+    remote = NS(metadata_by_pp_rank={0: NS(hisparse_host_layers=("main",))})
+    request = LayerTransferRequest("req", (1,), (2,), 0, 128, {0: (3,)})
+    batch = LayerTransferBatch("main", (0, 0, 0), remote, (request,), None)
+    failed, release = threading.Event(), threading.Event()
+
+    def write(part):
+        if part.resident_only == fail_resident:
+            failed.set()
+            return "write failed"
+        assert release.wait(5)
+
+    worker._execute_layer_transfer = write
+    with ThreadPoolExecutor(max_workers=3) as worker._sender_executor:
+        result = worker._submit_layer_transfer(batch)
+        try:
+            assert failed.wait(5)
+            assert not result.done()
+        finally:
+            release.set()
+        assert result.result(timeout=5) == "write failed"
 
 
 @pytest.mark.parametrize("failed", [False, True])
@@ -663,9 +700,7 @@ def _push_addresses(layer, spec, requests, src, dst, sizes_p, sizes_d, strides_p
         tp_base_addrs={0: [[ctypes.addressof(buf) for buf in dst]]},
     )
     pp = replace(pp, hisparse_host_layers=("main",))
-    batch = NS(
-        layer_name=layer, requests=requests, remote_rank=(0, 0, 0), remote_metadata=make_metadata_groups(pp_metadata=pp)
-    )
+    batch = LayerTransferBatch(layer, (0, 0, 0), make_metadata_groups(pp_metadata=pp), tuple(requests), None)
     peer = pp.metadata_by_pcp_rank[0].metadata_by_tp_rank[0]
     src_addrs, dst_addrs, lengths = worker._build_attention_transfer_arrays(batch, 0, 0, pp, peer, spec)
     assert all(a.dtype == np.uint64 and a.flags.c_contiguous for a in (src_addrs, dst_addrs, lengths))
