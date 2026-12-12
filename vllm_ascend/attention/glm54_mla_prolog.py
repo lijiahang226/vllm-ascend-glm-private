@@ -28,13 +28,29 @@ def _load_kernel():
 
 def try_glm54_mla_prolog(config, token_x, sin, cos, cache_index, cache, common, scales, *, owner=None):
     """Use graph capture only after immutable layer inputs have been prepared."""
+    model_type = getattr(config.model_config.hf_text_config, "model_type", None)
+    is_mtp = model_type == "glm_loop_mtp"
+    if is_mtp:
+        # The PCP producer's draft layer uses the same packed D192 layout as the target.
+        transfer = config.kv_transfer_config
+        parallel = config.parallel_config
+        if (
+            transfer is None
+            or transfer.kv_role != "kv_producer"
+            or parallel.prefill_context_parallel_size <= 1
+            or parallel.tensor_parallel_size != 1
+            or parallel.decode_context_parallel_size != 1
+        ):
+            return None
+    elif model_type != "glm_loop_text":
+        return None
+
     prepared = getattr(owner, "_catlass_mla_prolog_prepared", None)
     eager = _is_eager_npu(token_x)
     allow_prepare = owner is not None and not getattr(owner, "rl_weight_update_enabled", False)
     if (
         not eager
         and not (allow_prepare and prepared is not None and _is_npu(token_x))
-        or getattr(config.model_config.hf_text_config, "model_type", None) != "glm_loop_text"
         or not is_950()
         or token_x.ndim != 2
         or token_x.dtype != torch.float8_e4m3fn
@@ -59,7 +75,7 @@ def try_glm54_mla_prolog(config, token_x, sin, cos, cache_index, cache, common, 
     )
     # The split D192 kernel consumes the local PCP rows, including full prefill chunks.
     full_d192 = (hidden, rank, head_dim, heads) == (6144, 2048, 192, 64)
-    if not full_d192 and (rows > 512 or not eager):
+    if not full_d192 and (is_mtp or rows > 512 or not eager):
         return None
     if kv_dim != _KV_DIM or rows < 1 or not valid_geometry:
         return None

@@ -94,14 +94,48 @@ def test_unsupported_inputs_fall_back(route, reason):
     route.kernel.assert_not_called()
 
 
+def _mtp_inputs(rows, heads=64, *, role="kv_producer", pcp=8, tp=1, dcp=1):
+    inputs = _inputs(rows, heads)
+    config = inputs["config"]
+    config.model_config.hf_text_config.model_type = "glm_loop_mtp"
+    config.kv_transfer_config = SimpleNamespace(kv_role=role) if role else None
+    config.parallel_config = SimpleNamespace(
+        prefill_context_parallel_size=pcp, tensor_parallel_size=tp, decode_context_parallel_size=dcp
+    )
+    return inputs
+
+
+@pytest.mark.parametrize("rows", [2, 512, 2048])
+def test_pcp_mtp_uses_own_weights_and_cache(route, rows):
+    inputs = _mtp_inputs(rows)
+    owner = SimpleNamespace()
+    assert prolog.try_glm54_mla_prolog(**inputs, owner=owner) == route.outputs
+    call = route.kernel.call_args
+    assert call.kwargs["owner"] is owner
+    assert call.args[1] is inputs["common"]["weight_dq"]
+    assert call.args[9] is inputs["cache"]
+    assert call.args[10] is inputs["cache_index"]
+
+
+@pytest.mark.parametrize("mtp", [False, True])
 @pytest.mark.parametrize("ready, updating, expected", [(False, False, False), (True, False, True), (True, True, False)])
-def test_capture_requires_prepared_weights(route, monkeypatch, ready, updating, expected):
+def test_capture_requires_prepared_weights(route, monkeypatch, mtp, ready, updating, expected):
     route.eager.return_value = False
     monkeypatch.setattr(prolog, "_is_npu", lambda _: True)
     owner = SimpleNamespace(rl_weight_update_enabled=updating, _catlass_mla_prolog_prepared=object() if ready else None)
-    result = prolog.try_glm54_mla_prolog(**_inputs(32, 64), owner=owner)
+    inputs = _mtp_inputs(2048) if mtp else _inputs(32, 64)
+    result = prolog.try_glm54_mla_prolog(**inputs, owner=owner)
     assert result == (route.outputs if expected else None)
     assert route.kernel.called is expected
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [{"role": None}, {"role": "kv_consumer"}, {"role": "kv_both"}, {"pcp": 1}, {"tp": 8}, {"dcp": 8}, {"heads": 8}],
+)
+def test_mtp_other_deployments_and_geometries_fall_back(route, overrides):
+    assert prolog.try_glm54_mla_prolog(**_mtp_inputs(512, **overrides)) is None
+    route.loader.assert_not_called()
 
 
 def test_other_models_keep_their_existing_route(route):
