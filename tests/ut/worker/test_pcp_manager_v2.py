@@ -95,6 +95,7 @@ def _make_pcp_config(
             hf_text_config=hf_text_config,
         ),
         lora_config=None,
+        kv_transfer_config=None,
         speculative_config=speculative_config,
         compilation_config=SimpleNamespace(cudagraph_mode=cudagraph_mode),
     )
@@ -1980,6 +1981,50 @@ def test_short_prefill_uses_decode_request_ownership(num_prefill_tokens, kpool):
         expected = [(rank, 0, int(counts[rank]))] if rank < 4 else []
         assert chunks == expected
     assert manager.get_num_tokens_for_dispatch(counts, prefilling) == max(4, num_prefill_tokens)
+
+
+@pytest.mark.parametrize(
+    ("kv_role", "strict_mode", "scheduled", "computed", "prefilling", "expected_mask", "decode_eligible"),
+    [
+        pytest.param("kv_producer", "1", [1, 16383], [16256, 0], [True, True], None, False, id="strict-p-mixed"),
+        pytest.param("kv_producer", "1", [1, 1], [16256, 16256], [True, True], [True, True], True, id="all-tails"),
+        pytest.param("kv_producer", "0", [1, 16383], [16256, 0], [True, True], [True, False], False, id="non-strict"),
+        pytest.param("kv_consumer", "1", [1, 16383], [16256, 0], [True, True], [True, False], False, id="consumer"),
+        pytest.param("kv_producer", "1", [1, 1], [16256, 16383], [True, False], [True, False], True, id="live-decode"),
+    ],
+)
+def test_catlass_p_short_prefill_classification(
+    monkeypatch, kv_role, strict_mode, scheduled, computed, prefilling, expected_mask, decode_eligible
+):
+    monkeypatch.setenv("GLM54_REQUIRE_CATLASS_ATTENTION", strict_mode)
+    manager = AscendPCPManager(8, 0, torch.device("cpu"), shard_decode_requests=True)
+    config = _make_pcp_config(CUDAGraphMode.NONE)
+    config.parallel_config.prefill_context_parallel_size = 8
+    config.model_config.hf_text_config.model_type = "glm_loop_text"
+    config.kv_transfer_config = SimpleNamespace(kv_role=kv_role)
+    manager.bind_config(config)
+    batch_state = vllm_model_runner.BatchReqState(
+        req_ids=["tail", "other"],
+        num_scheduled_tokens=np.array(scheduled, dtype=np.int32),
+        num_tokens=sum(scheduled),
+        num_draft_tokens_np=None,
+        idx_mapping_np=np.arange(2, dtype=np.intp),
+        prefill_len_np=np.array([16383, 16383], dtype=np.int32),
+        num_computed_prefill_tokens_np=np.array(computed, dtype=np.int32),
+        is_prefilling_np=np.array(prefilling),
+        has_prefill=True,
+        max_seq_len_np=None,
+        prefill_runs_as_decode_np=None,
+        decode_graph_eligible=False,
+    )
+
+    result = manager.prepare_pcp_batch_req_state(batch_state)
+
+    if expected_mask is None:
+        assert result is batch_state
+    else:
+        np.testing.assert_array_equal(result.prefill_runs_as_decode_np, expected_mask)
+    assert result.decode_graph_eligible is decode_eligible
 
 
 @pytest.mark.parametrize("next_step", ["dummy", "decode", "fresh", "dcp"])
