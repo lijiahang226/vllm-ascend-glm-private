@@ -864,7 +864,7 @@ class AscendSFAMetadataBuilder(MLACommonMetadataBuilder[AscendSFAMetadata]):
             )
 
         catlass_csa_batch = None
-        if self._use_catlass_csa:
+        if self._use_catlass_csa and not self._use_catlass_dcp:
             if draft_index is None:
                 catlass_csa_batch = get_catlass_csa_batch(
                     common_attn_metadata,
@@ -880,7 +880,6 @@ class AscendSFAMetadataBuilder(MLACommonMetadataBuilder[AscendSFAMetadata]):
 
         if self._use_catlass_dcp:
             catlass_qsfa_query_offsets = None
-            catlass_csa_batch = None
             if not self.use_pcp or (pcp_prefill and not pcp_context.global_batch.is_dummy):
                 dcp_offsets = get_catlass_dcp_query_offsets(common_attn_metadata)
                 if self._use_catlass_qsfa:

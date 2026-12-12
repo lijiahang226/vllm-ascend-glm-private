@@ -1,0 +1,6 @@
+pr: 189
+entries:
+  - category: performance
+    text: >-
+      GLM-5.4 prefill with CATLASS and prefill context parallelism on Ascend 950
+      avoids a blocking host-to-device transfer before each sparse attention layer.
