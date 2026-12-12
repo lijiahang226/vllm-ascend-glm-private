@@ -28,7 +28,7 @@ from .kernels.metadata import (
     bind_qli_v2_metadata_plan,
     run_qli_v2_metadata_plan,
 )
-from .kernels.pa128 import FP32_PREFILL_TILE_ROWS, supports_fp32_prefill_layout
+from .kernels.pa128 import FP32_PREFILL_TILE_ROWS, host_variant, supports_fp32_prefill_layout
 from .kernels.pa128 import operator as pa128
 from .kernels.prefill import PREFILL_TILE_ROWS, qli_v2_prefill_main
 from .kernels.s1 import (
@@ -161,7 +161,7 @@ def _tensor_cache_key(tensor):
     )
 
 
-def _prepare_pa128(q, k, w, sq, sk, table, queries, keys, *, return_value, cache_launch):
+def _prepare_pa128(q, k, w, sq, sk, table, queries, keys, *, decode, return_value, cache_launch):
     device = q.device
     if device.type != "npu" or device.index != torch.npu.current_device():
         raise ValueError("prepare QLI on the current NPU")
@@ -173,6 +173,7 @@ def _prepare_pa128(q, k, w, sq, sk, table, queries, keys, *, return_value, cache
             keys,
             str(device),
             stream,
+            decode,
             return_value,
             *map(_tensor_cache_key, (q, k, w, sq, sk, table)),
         )
@@ -182,8 +183,8 @@ def _prepare_pa128(q, k, w, sq, sk, table, queries, keys, *, return_value, cache
     key_page_stride = 0
     scale_page_stride = 0
     if not k.is_contiguous() or not sk.is_contiguous():
-        if any(query != 6 for query in queries):
-            raise ValueError("strided PA128 pages are supported only for six-token decode")
+        if not decode:
+            raise ValueError("strided PA128 pages are supported only for uniform decode")
         key_pages = k.shape[0]
         key_bytes = k.view(torch.uint8).squeeze(2)
         scale_bytes = sk.view(torch.uint8).reshape(key_pages, 128, 4)
@@ -205,6 +206,7 @@ def _prepare_pa128(q, k, w, sq, sk, table, queries, keys, *, return_value, cache
         table,
         query_lengths=queries,
         key_lengths=keys,
+        decode=decode,
         key_page_stride=key_page_stride,
         scale_page_stride=scale_page_stride,
         physical_pages=k.shape[0] if key_page_stride else None,
@@ -255,10 +257,13 @@ def _valid_pa128_inputs(q, k, w, sq, sk, table, *, allow_strided_keys=False):
 
 def _decode_launch(q, k, w, descale_q, descale_k, block_table, key_lengths, *, return_value, use_cache):
     keys = _host_lengths("key_lengths", key_lengths)
-    if not 1 <= len(keys) <= 20 or not all(6 <= key <= pa128.CONTEXT_BUCKETS[-1] for key in keys):
-        raise ValueError(f"decode requires B=1..20 and key lengths in [6, {pa128.CONTEXT_BUCKETS[-1]}]")
-    if q.ndim != 3 or q.shape[0] != 6 * len(keys):
-        raise ValueError("decode Q must have exactly 6 rows per request")
+    if not 1 <= len(keys) <= 20:
+        raise ValueError("decode requires B=1..20")
+    if q.ndim != 3 or not q.shape[0] or q.shape[0] % len(keys):
+        raise ValueError("decode Q must have the same positive number of rows per request")
+    query_len = q.shape[0] // len(keys)
+    if not all(query_len <= key <= pa128.CONTEXT_BUCKETS[-1] for key in keys):
+        raise ValueError(f"decode key lengths must be in [{query_len}, {pa128.CONTEXT_BUCKETS[-1]}]")
     if not _valid_pa128_inputs(
         q,
         k,
@@ -276,8 +281,9 @@ def _decode_launch(q, k, w, descale_q, descale_k, block_table, key_lengths, *, r
         descale_q,
         descale_k,
         block_table[: len(keys)],
-        (6,) * len(keys),
+        (query_len,) * len(keys),
         keys,
+        decode=True,
         return_value=return_value,
         cache_launch=use_cache,
     )
@@ -294,7 +300,7 @@ def prepare_quant_lightning_indexer_v2_decode(
     *,
     return_value=False,
 ):
-    """Prepare causal MXFP8 PA128 decode with six Q tokens per request.
+    """Prepare causal MXFP8 PA128 decode with a uniform number of Q tokens per request.
 
     Host key lengths are bound at preparation time. Reuse the compiled kernels
     across batches; keep the callable alive during graph replay.
@@ -323,7 +329,7 @@ def quant_lightning_indexer_v2_decode(
     *,
     return_value=False,
 ):
-    """Run causal MXFP8 PA128 decode with six Q tokens per request and TopK=2048."""
+    """Run causal MXFP8 PA128 decode with a uniform query length and TopK=2048."""
     return _decode_launch(
         q,
         k,
@@ -501,9 +507,9 @@ def quant_lightning_indexer_v2_single(
         )
         plan = _host_length_plan(q, k, w, descale_q, descale_k, fast_options, fp32_qk=fp32_qk)
         if plan is not None:
-            queries, keys = plan
+            queries, keys, variant = plan
             table = block_table[: len(queries)]
-            prefill = queries[0] != 6
+            prefill = variant == "prefill"
             max_k = max(keys)
             # Large uniform prefill benefits from distributing the TopK work
             # after scoring. Bound the full score matrix for this split path.
@@ -538,6 +544,7 @@ def quant_lightning_indexer_v2_single(
                     table,
                     queries,
                     keys,
+                    decode=not prefill,
                     return_value=return_value,
                     cache_launch=False,
                 )
@@ -919,33 +926,28 @@ def _host_length_plan(q, k, w, sq, sk, options, *, fp32_qk):
     else:
         queries = _host_lengths("query_lengths", queries)
         keys = _host_lengths("key_lengths", keys)
-    if not queries or len(queries) != len(keys) or len(queries) > 100:
-        return None
-    if fp32_qk:
-        if any(n < FP32_PREFILL_TILE_ROWS or n % FP32_PREFILL_TILE_ROWS != 0 for n in queries):
-            return None
-    elif any(n != 6 and (n < 256 or n % PREFILL_TILE_ROWS != 0) for n in queries):
-        return None
-    if any(kv < qv for qv, kv in zip(queries, keys)) or sum(queries) != q.shape[0]:
+    if not 1 <= len(queries) == len(keys) <= 100 or sum(queries) != q.shape[0]:
         return None
     max_k = max(keys)
-    decode_count = queries.count(6)
-    if decode_count == 0:
-        min_k = 1 if fp32_qk else pa128.CONTEXT_BUCKETS[0]
-        if not min_k <= max_k <= pa128.CONTEXT_BUCKETS[-1]:
+    if fp32_qk:
+        if (
+            not 1 <= max_k <= pa128.CONTEXT_BUCKETS[-1]
+            or any(kv < qv for qv, kv in zip(queries, keys))
+            or any(n < FP32_PREFILL_TILE_ROWS or n % FP32_PREFILL_TILE_ROWS for n in queries)
+        ):
             return None
-    elif decode_count == len(queries):
-        if len(queries) > 20 or max_k > pa128.CONTEXT_BUCKETS[-1]:
-            return None
+        variant = "prefill"
     else:
-        return None
+        variant = host_variant(queries, keys)
+        if variant is None:
+            return None
 
     table = options["block_table"]
-    if not _valid_pa128_inputs(q, k, w, sq, sk, table, allow_strided_keys=decode_count == len(queries)):
+    if not _valid_pa128_inputs(q, k, w, sq, sk, table, allow_strided_keys=variant == "decode"):
         return None
     if table.shape[0] < len(queries) or table.shape[1] * 128 < max_k:
         return None
-    return queries, keys
+    return queries, keys, variant
 
 
 def prepare_qli_v2_pcp_prefill(q, k, w, sq, sk, table, starts, lengths, layout, *, return_value=False):

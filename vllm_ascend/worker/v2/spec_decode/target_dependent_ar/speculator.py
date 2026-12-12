@@ -20,7 +20,6 @@ import logging
 from collections.abc import Mapping
 from contextlib import contextmanager
 from copy import copy
-from os import getenv
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -45,13 +44,9 @@ from vllm_ascend.ascend_config import draft_config_context, get_ascend_config
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendAttentionState
 from vllm_ascend.attention.context_parallel.common_cp import CPKVScope
 from vllm_ascend.attention.dsa_v1 import AscendDSABackend
-from vllm_ascend.attention.glm54_sparse_decode import (
-    CATLASS_QLI_PA128_DECODE_QUERY_LEN,
-    supports_glm54_sparse_decode,
-)
-from vllm_ascend.attention.indexer import AscendSFAIndexerBackend, AscendSFAIndexerMetadata
+from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
 from vllm_ascend.attention.mla_v1 import AscendMLABackend, AscendMLAMetadata
-from vllm_ascend.attention.sfa_v1 import AscendSFABackend, AscendSFAMetadata
+from vllm_ascend.attention.sfa_v1 import AscendSFABackend
 from vllm_ascend.compilation.updatable_graph import ContextSource, SharedSource
 from vllm_ascend.utils import model_supports_dcp, vllm_version_is
 from vllm_ascend.worker.dcp_utils import DCPManager
@@ -549,35 +544,6 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
             attn_metadata = {
                 name: metadata for name, metadata in attn_metadata.items() if name in self.draft_attn_layer_names
             }
-            if num_reqs == 1 and self.attn_architecture == "SFA":
-                transfer = self.vllm_config.kv_transfer_config
-                if (
-                    getenv("GLM54_REQUIRE_CATLASS_ATTENTION") == "1"
-                    and transfer is not None
-                    and transfer.kv_role == "kv_consumer"
-                    and self.vllm_config.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
-                    and supports_glm54_sparse_decode(self.vllm_config)
-                ):
-                    graph_draft = (
-                        cudagraph_runtime_mode == CUDAGraphMode.FULL
-                        and num_tokens == self.num_speculative_steps + 1 == CATLASS_QLI_PA128_DECODE_QUERY_LEN
-                    )
-                    eager_draft = (
-                        cudagraph_runtime_mode == CUDAGraphMode.NONE and num_tokens == 1 and not self._eplb_dummy_run
-                    )
-                    if graph_draft or eager_draft:
-                        # Draft prefill can borrow target metadata. Mark copies
-                        # so the same buffers retain their capture/replay addresses.
-                        for name, metadata in attn_metadata.items():
-                            if isinstance(metadata, AscendSFAMetadata):
-                                draft_metadata = copy(metadata)
-                                draft_metadata.catlass_qsfa_required = True
-                                draft_metadata.catlass_csa_required = True
-                                attn_metadata[name] = draft_metadata
-                            elif isinstance(metadata, AscendSFAIndexerMetadata):
-                                draft_metadata = copy(metadata)
-                                draft_metadata.catlass_qli_required = True
-                                attn_metadata[name] = draft_metadata
 
         # Runtime dummy sampling must fit the outer DP bound; keep the padded
         # forward token count and capture descriptor's request count unchanged.
@@ -628,18 +594,12 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
             # a PCP draft keeps short extends as decodes.
             is_prefilling = torch.zeros_like(is_prefilling)
 
-        transfer = self.vllm_config.kv_transfer_config
-        require_catlass_draft_qsfa = (
-            step > 0
-            and num_reqs > 0
-            and batch_desc.num_tokens == (batch_desc.num_reqs or num_reqs)
-            and self.attn_architecture == "SFA"
-            and getenv("GLM54_REQUIRE_CATLASS_ATTENTION") == "1"
-            and transfer is not None
-            and transfer.kv_role == "kv_consumer"
-            and self.vllm_config.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
-            and supports_glm54_sparse_decode(self.vllm_config)
-        )
+        catlass_draft_decode = False
+        if step > 0 and num_reqs > 0 and self.attn_architecture == "SFA":
+            fusion = get_ascend_config().ascend_fusion_config
+            catlass_draft_decode = (
+                fusion.fusion_ops_catlass_qsfa or fusion.fusion_ops_catlass_qsmla_csa or fusion.fusion_ops_catlass_qli
+            )
 
         # Upstream's uniform builder calls self._build_attn_metadata, so this
         # single hook also covers graph capture and eager draft decode.
@@ -652,7 +612,7 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
             is_prefilling,
             seq_lens_cpu=seq_lens_cpu,
             # SFA checks the state while constructing the device-length QSFA plan.
-            attn_state=AscendAttentionState.DecodeOnly if require_catlass_draft_qsfa else None,
+            attn_state=AscendAttentionState.DecodeOnly if catlass_draft_decode else None,
             parallel_config=self.draft_vllm_config.parallel_config,
             offload_kwargs=offload_kwargs,
         ):
@@ -670,11 +630,6 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
                 if metadata is None:
                     continue
                 metadata.attn_state = AscendAttentionState.DecodeOnly
-                if require_catlass_draft_qsfa and isinstance(metadata, AscendSFAMetadata):
-                    metadata.catlass_qsfa_required = True
-                    metadata.catlass_csa_required = True
-                elif require_catlass_draft_qsfa and isinstance(metadata, AscendSFAIndexerMetadata):
-                    metadata.catlass_qli_required = True
             # Only draft decode steps (step > 0) update CPU-side lengths.
             # Step 0 is draft prefill and skips this decode update.
             if step > 0:

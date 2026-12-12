@@ -60,7 +60,7 @@ def test_catlass_csa_batch(overrides, width, speculative, expected):
     assert csa.get_catlass_csa_batch(metadata, width, speculative=speculative) == expected
 
 
-@pytest.mark.parametrize("offsets", [(0, 2, 4), (0, 1, 4)])
+@pytest.mark.parametrize("offsets", [(0, 4, 8), (0, 6, 12), (0, 1, 4)])
 @pytest.mark.parametrize("global_prefill", [None, False, True])
 def test_catlass_csa_capture_selects_uniform_queries_without_exact_cpu_lengths(offsets, global_prefill):
     common = SimpleNamespace(
@@ -68,8 +68,8 @@ def test_catlass_csa_capture_selects_uniform_queries_without_exact_cpu_lengths(o
         attn_state=AscendAttentionState.SpecDecoding,
         is_prefilling=None,
         num_reqs=2,
-        num_actual_tokens=4,
-        num_input_tokens=4,
+        num_actual_tokens=offsets[-1],
+        num_input_tokens=offsets[-1],
         seq_lens_cpu=None,
         seq_lens_cpu_upper_bound=torch.tensor([129, 235]),
         query_start_loc_cpu=torch.tensor(offsets),
@@ -82,12 +82,12 @@ def test_catlass_csa_capture_selects_uniform_queries_without_exact_cpu_lengths(o
     builder = SimpleNamespace(
         _use_catlass_csa=True,
         _use_catlass_dcp=False,
-        _require_catlass_d_attention=False,
         use_pcp=global_prefill is not None,
         build=Mock(return_value=meta),
     )
     result = AscendSFAMetadataBuilder.build_for_cudagraph_capture(builder, common)
-    expected = csa.CatlassCsaBatch(offsets, None) if offsets == (0, 2, 4) and not global_prefill else None
+    uniform = offsets[1] * 2 == offsets[-1]
+    expected = csa.CatlassCsaBatch(offsets, None) if uniform and not global_prefill else None
     assert result.catlass_csa_batch == expected
     assert is_unpadded_pcp_decode(common) is (not global_prefill)
     common.seq_lens_cpu = torch.tensor([129, 235])
@@ -111,11 +111,12 @@ def test_catlass_csa_pcp_prefill_does_not_assume_suffix_queries():
     assert csa.get_catlass_csa_batch(common, 1, speculative=False) == csa.CatlassCsaBatch((0, 2), (8,))
 
 
-def test_catlass_csa_pcp_prefill_keeps_separate_causal_ends_and_excludes_padding():
+@pytest.mark.parametrize("is_dummy", [False, True])
+def test_catlass_csa_pcp_prefill_keeps_separate_causal_ends_and_excludes_padding(is_dummy):
     common = SimpleNamespace(
         causal=True,
         attn_state=AscendAttentionState.ChunkedPrefill,
-        pcp_context=SimpleNamespace(global_batch=SimpleNamespace(is_dummy=False, is_prefilling_np=np.array([True]))),
+        pcp_context=SimpleNamespace(global_batch=SimpleNamespace(is_dummy=is_dummy, is_prefilling_np=np.array([True]))),
         num_reqs=2,
         num_actual_tokens=792,
         num_input_tokens=800,
@@ -132,7 +133,8 @@ def test_catlass_csa_pcp_prefill_keeps_separate_causal_ends_and_excludes_padding
 
 @pytest.mark.parametrize("offsets", [(0, 400, 792), (0, 399, 792), (0, 400, 800)])
 @pytest.mark.parametrize("exact", [False, True])
-def test_catlass_qli_pcp_prefill_routes_only_live_rows(monkeypatch, offsets, exact):
+@pytest.mark.parametrize(("is_dummy", "enforce_eager"), [(False, True), (False, False), (True, False)])
+def test_catlass_qli_pcp_prefill_routes_only_live_rows(monkeypatch, offsets, exact, is_dummy, enforce_eager):
     module_name = "vllm_ascend.ops.cutlass.quant_lightning_indexer_v2.quant_lightning_indexer_v2_single"
     plan_module = ModuleType(module_name)
     plan = Mock(return_value={("plan",): object()})
@@ -145,7 +147,7 @@ def test_catlass_qli_pcp_prefill_routes_only_live_rows(monkeypatch, offsets, exa
         causal=True,
         pcp_context=SimpleNamespace(
             global_batch=SimpleNamespace(
-                is_dummy=False,
+                is_dummy=is_dummy,
                 is_prefilling_np=np.array([True]),
                 num_reqs=1,
                 seq_lens_cpu_upper_bound=torch.tensor([6500]),
@@ -174,12 +176,10 @@ def test_catlass_qli_pcp_prefill_routes_only_live_rows(monkeypatch, offsets, exa
         block_size=128,
     )
     builder = SimpleNamespace(
-        _require_catlass_d_attention=False,
-        _require_catlass_p_attention=True,
         _use_catlass_dcp=False,
         _use_catlass_qli_pcp_prefill=True,
         vllm_config=SimpleNamespace(
-            model_config=SimpleNamespace(enforce_eager=True, hf_text_config=SimpleNamespace(index_topk=2048))
+            model_config=SimpleNamespace(enforce_eager=enforce_eager, hf_text_config=SimpleNamespace(index_topk=2048))
         ),
         _metadata_buffer_key=Mock(return_value=0),
         _build=Mock(return_value=metadata),
@@ -189,17 +189,16 @@ def test_catlass_qli_pcp_prefill_routes_only_live_rows(monkeypatch, offsets, exa
     assert result.use_catlass_qli == result.catlass_qli_pcp_prefill == (offsets[-1] == 792)
     assert result.catlass_qli_fp32_qk
     has_live_rows = offsets[-1] == 792
-    aligned = has_live_rows and offsets[1] % 4 == 0
+    aligned = enforce_eager and has_live_rows and offsets[1] % 4 == 0
     bound = 6392 if exact else 6500
     assert result.catlass_qli_prefill_layout == ((offsets, bound) if aligned else None)
-    if has_live_rows and not aligned:
+    if enforce_eager and has_live_rows and not aligned:
         plan.assert_called_once_with(starts, lengths, table, total_q=792, page_size=128, topk=2048)
         assert result.catlass_qli_prefill_plans[((starts, lengths), None)] is plan.return_value
     else:
         plan.assert_not_called()
-        assert result.catlass_qli_prefill_plans == ({} if has_live_rows else None)
+        assert result.catlass_qli_prefill_plans == ({} if enforce_eager and has_live_rows else None)
     assert not result.catlass_qli_pa128_graph
-    assert builder._build.call_args.kwargs["require_catlass_qli"]
 
 
 def test_catlass_csa_uses_separate_banks_and_logical_indices(monkeypatch):

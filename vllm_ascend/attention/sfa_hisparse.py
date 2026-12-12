@@ -806,6 +806,9 @@ class AscendHiSparseImpl(AscendSFAImpl):
         block_table=None,
     ):
         metadata = attn_metadata
+        require_catlass = getattr(metadata, "catlass_qsfa_required", False)
+        if require_catlass and metadata.num_prefills:
+            raise RuntimeError("fusion_ops_catlass_qsfa requires a HiSparse decode-only batch")
         logical = topk_indices.squeeze(1) if topk_indices.ndim == 3 else topk_indices
         assert metadata.req_id_per_token is not None
         assert metadata.query_start_loc is not None
@@ -831,6 +834,8 @@ class AscendHiSparseImpl(AscendSFAImpl):
                 and getattr(metadata, "use_qsfa_gather", False)
                 and ops.supports_fused_refill
             )
+            if require_catlass and not fused_refill:
+                raise RuntimeError("fusion_ops_catlass_qsfa requires a HiSparse packed refill plan")
             swap_args = dict(
                 block_table=cache.source_block_table,
                 logical_topk_indices=logical[:num_decode],
@@ -875,11 +880,16 @@ class AscendHiSparseImpl(AscendSFAImpl):
                     refill_inputs=refill_inputs,
                     for_graph=metadata.hisparse_for_capture,
                 )
-                if decoded is None:
+                if decoded is None and not require_catlass:
                     ops.hisparse_gather_compact(*refill_plan)
-                elif metadata.hisparse_for_capture:
+                elif decoded is not None and metadata.hisparse_for_capture:
                     rows = torch.arange(num_decode, device=decoded.device)
                     decoded = decoded.masked_fill((rows >= metadata.query_start_loc[-1])[:, None, None], 0)
+            if require_catlass and decoded is None:
+                raise RuntimeError(
+                    f"CATLASS Gather + QSFA is required by fusion_ops_catlass_qsfa for HiSparse decode "
+                    f"(rows={num_decode})."
+                )
             if (
                 decoded is None
                 and lengths is not None

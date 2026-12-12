@@ -170,9 +170,7 @@ def test_attention_preparation_selects_enabled_paths_without_launch(monkeypatch,
         if not call.kwargs["cache_prefill_kv"]
     ]
     cached_rows = [
-        call.kwargs["query_offsets_cpu"][-1]
-        for call in qsfa_prepare.call_args_list
-        if call.kwargs["cache_prefill_kv"]
+        call.kwargs["query_offsets_cpu"][-1] for call in qsfa_prepare.call_args_list if call.kwargs["cache_prefill_kv"]
     ]
     assert default_rows == list(warmed_rows)
     assert cached_rows == [rows for rows in warmed_rows if rows > 64]

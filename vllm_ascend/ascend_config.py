@@ -1039,11 +1039,23 @@ class AscendConfig:
         indexer_mxfp8 = vllm_config.attention_config.indexer_kv_dtype == "mxfp8"
         if self.ascend_fusion_config.fusion_ops_catlass_qli and not indexer_mxfp8:
             raise ValueError("CATLASS QLI requires attention_config.indexer_kv_dtype='mxfp8'.")
-        if indexer_mxfp8:
+        catlass_attention = (
+            self.ascend_fusion_config.fusion_ops_catlass_qsfa or self.ascend_fusion_config.fusion_ops_catlass_qsmla_csa
+        )
+        if indexer_mxfp8 or catlass_attention:
             from vllm_ascend.attention.glm54_sparse_decode import (
                 supports_glm54_catlass_dcp,
                 supports_glm54_sparse_decode,
             )
+        if catlass_attention and (
+            cache_dtype != "fp8"
+            or not (supports_glm54_sparse_decode(vc, allow_pcp=True, allow_tp8=True) or supports_glm54_catlass_dcp(vc))
+        ):
+            raise ValueError(
+                "fusion_ops_catlass_qsfa and fusion_ops_catlass_qsmla_csa require GLM-5.4 on Ascend 950 "
+                "with FP8 KV and a supported TP/PCP/DCP layout."
+            )
+        if indexer_mxfp8:
             from vllm_ascend.models.glm54.config import supports_glm54_fp8_pd
 
             hf_config = vc.model_config.hf_text_config

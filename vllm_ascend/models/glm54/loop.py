@@ -799,7 +799,7 @@ class LoopKVCache(AscendMLAAttention):
                 and not metadata.num_prefills
                 and metadata.num_decode_tokens == num_tokens
                 and get_ascend_device_type() == AscendDeviceType.A5
-                and get_ascend_config().ascend_fusion_config.fusion_ops_catlass_qsmla_csa
+                and require_catlass
             ):
                 from vllm_ascend.models.glm54.qsmla_csa import try_decode
 
@@ -892,7 +892,7 @@ class LoopKVCache(AscendMLAAttention):
         if require_catlass:
             if latent_output is None:
                 raise RuntimeError(
-                    f"CATLASS QSMLA CSA is required for GLM-5.4 at {self.layer_name}: "
+                    f"CATLASS QSMLA CSA is required by fusion_ops_catlass_qsmla_csa at {self.layer_name}: "
                     f"main={metadata.catlass_csa_batch}, window={local_metadata.catlass_csa_batch}"
                 )
             if num_tokens == 1:

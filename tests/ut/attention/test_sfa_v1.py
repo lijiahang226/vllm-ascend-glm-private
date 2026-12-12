@@ -743,7 +743,7 @@ class TestAscendSFAKPathFusion(TestBase):
         indexer_metadata = SimpleNamespace(
             num_actual_tokens=num_tokens,
             catlass_qli_required=False,
-            build_native_qli_inputs=None,
+            use_catlass_qli=False,
             kv_gather_block_ids=None,
             cos=cos,
             sin=sin,
@@ -789,6 +789,16 @@ class TestAscendSFAKPathFusion(TestBase):
             compute_topk=True,
         )
         self.assertEqual(wk_weights_proj.call_count, 3)
+
+        # An unavailable CATLASS kernel must fail before the native postprocessor.
+        indexer_metadata.catlass_qli_required = True
+        indexer_metadata.block_table = torch.zeros(1, 1, dtype=torch.int32)
+        mock_devop.reset_mock()
+        with self.assertRaisesRegex(RuntimeError, "fusion_ops_catlass_qli"):
+            indexer.forward(
+                hidden_states, torch.randn(num_tokens, 64), hidden_states, indexer_metadata, compute_topk=True
+            )
+        mock_devop.assert_not_called()
 
 
 class TestAscendSFAMetadata(TestBase):

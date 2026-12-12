@@ -69,7 +69,6 @@ from .qsfa_phys64 import (
     wait_p_ready,
 )
 
-
 _CACHE_SHORT_PREFILL_KV = 3
 
 

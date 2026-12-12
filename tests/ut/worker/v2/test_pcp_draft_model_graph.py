@@ -191,7 +191,8 @@ def test_capture_returns_model_outputs_and_preserves_pcp_runtime_state(warmup):
         assert not manager.model_graph_outputs
 
 
-def test_capture_marks_only_the_long_draft_batch_as_pcp_prefill():
+@pytest.mark.parametrize("piecewise_num_reqs", [None, 2])
+def test_capture_marks_only_the_long_draft_batch_as_pcp_prefill(piecewise_num_reqs):
     device = torch.device("cpu")
     manager = make_manager()
     manager.use_breakable_cg = True
@@ -208,7 +209,9 @@ def test_capture_marks_only_the_long_draft_batch_as_pcp_prefill():
     target_buffers = AscendInputBuffers(4, max_tokens, device)
     draft_buffers = AscendInputBuffers(4, max_tokens, device)
     manager.speculator = SimpleNamespace(input_buffers=draft_buffers)
-    piecewise = BatchExecutionDescriptor(cg_mode=CUDAGraphMode.PIECEWISE, num_tokens=local_tokens, num_reqs=None)
+    piecewise = BatchExecutionDescriptor(
+        cg_mode=CUDAGraphMode.PIECEWISE, num_tokens=local_tokens, num_reqs=piecewise_num_reqs
+    )
     full = BatchExecutionDescriptor(cg_mode=CUDAGraphMode.FULL, num_tokens=2, num_reqs=1, uniform_token_count=2)
 
     prepared_batches = []
@@ -245,6 +248,7 @@ def test_capture_marks_only_the_long_draft_batch_as_pcp_prefill():
     for for_capture, batch, global_batch in prepared_batches[:2]:
         assert not for_capture
         assert batch.num_tokens == local_tokens
+        assert batch.num_reqs == (piecewise_num_reqs or manager.max_num_reqs)
         assert batch.attn_state == AscendAttentionState.PrefillNoCache
         assert global_batch is batch
         assert has_requests_to_run_as_prefill(global_batch)

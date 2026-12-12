@@ -10,12 +10,14 @@ import pytest
 import torch
 import torch_npu
 from vllm.config import ParallelConfig
+from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.attention.backend import AttentionCGSupport, MultipleOf
 from vllm.v1.attention.ops import pcp
 from vllm.v1.kv_cache_interface import SparseCacheRole
 
 from vllm_ascend.ascend_config import AscendFusionConfig
 from vllm_ascend.attention import indexer as indexer_module
+from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.indexer import (
     AscendSFAIndexerBackend,
     AscendSFAIndexerCache,
@@ -58,6 +60,7 @@ def _make_builder(
     interleave: int = 128,
     hisparse_stride: int | None = None,
     capture_size: int = 0,
+    catlass_qli_graph: bool = False,
 ) -> AscendSFAIndexerMetadataBuilder:
     kv_cache_spec = FullAttentionSpec(
         block_size=physical_block_size,
@@ -65,6 +68,14 @@ def _make_builder(
         head_size=160,
         dtype=torch.uint8,
     )
+    if catlass_qli_graph:
+        kv_cache_spec = AscendSFAIndexerCacheSpec(
+            block_size=physical_block_size,
+            num_kv_heads=1,
+            head_size=128,
+            dtype=torch.uint8,
+            cache_sparse_li_mxfp8=True,
+        )
     layer_names = ["model.layers.0.self_attn.indexer.k_cache"]
     vllm_config = MagicMock()
     vllm_config.model_config = SimpleNamespace(
@@ -86,10 +97,15 @@ def _make_builder(
     vllm_config.speculative_config = (
         None if num_speculative_tokens is None else SimpleNamespace(num_speculative_tokens=num_speculative_tokens)
     )
+    if catlass_qli_graph:
+        vllm_config.kv_transfer_config = SimpleNamespace(kv_role="kv_consumer")
+        vllm_config.compilation_config.cudagraph_mode = CUDAGraphMode.FULL_DECODE_ONLY
     with (
         patch(
             "vllm_ascend.attention.indexer.get_ascend_config",
-            return_value=SimpleNamespace(ascend_fusion_config=AscendFusionConfig()),
+            return_value=SimpleNamespace(
+                ascend_fusion_config=AscendFusionConfig(fusion_ops_catlass_qli=catlass_qli_graph)
+            ),
         ),
         patch(
             "vllm_ascend.attention.indexer.select_common_block_size",
@@ -280,23 +296,49 @@ def test_sfa_indexer_native_dcp_decode_boundary(mock_cos_sin, mock_get_ascend_co
     assert metadata.num_decode_tokens == metadata.num_actual_tokens == 2
 
 
-def test_qli_graph_capture_uses_logical_1m_indexer_table_width(monkeypatch):
-    builder = _make_builder(num_speculative_tokens=5, max_model_len=1048576)
-    builder._use_catlass_qli_pa128_graph = True
-    table = torch.zeros((1, 8196), dtype=torch.int32)
+@pytest.mark.parametrize("num_speculative_tokens", [0, 2, 3, 5, 7])
+@pytest.mark.parametrize("uniform", [False, True])
+@pytest.mark.parametrize("draft_decode", [False, True])
+def test_qli_graph_capture_uses_configured_width(monkeypatch, num_speculative_tokens, uniform, draft_decode):
+    monkeypatch.setattr(indexer_module, "supports_glm54_sparse_decode", lambda *args, **kwargs: True)
+    builder = _make_builder(
+        num_speculative_tokens=num_speculative_tokens, max_model_len=1048576, catlass_qli_graph=True
+    )
+    assert builder._use_catlass_qli_pa128_graph
+    span = 1 if draft_decode else num_speculative_tokens + 1
+    table = torch.zeros((2, 8196), dtype=torch.int32)
     metadata = SimpleNamespace(block_table=table, catlass_qli_pa128_graph=False)
     monkeypatch.setattr(indexer_module.AttentionMetadataBuilder, "build_for_cudagraph_capture", lambda *args: metadata)
     common = SimpleNamespace(
-        num_reqs=1,
+        num_reqs=2,
         causal=True,
-        num_input_tokens=6,
-        num_actual_tokens=6,
-        query_start_loc_cpu=torch.tensor([0, 6], dtype=torch.int32),
+        num_input_tokens=2 * span,
+        num_actual_tokens=2 * span,
+        query_start_loc_cpu=torch.tensor([0, span if uniform else span - 1, 2 * span], dtype=torch.int32),
     )
     captured = builder.build_for_cudagraph_capture(common)
-    assert captured.catlass_qli_pa128_graph
-    assert captured.block_table.shape == (1, 8192)
+    use_pa128 = uniform
+    assert captured.catlass_qli_pa128_graph is use_pa128
+    assert captured.block_table.shape == (2, 8192 if use_pa128 else 8196)
     assert captured.block_table.data_ptr() == table.data_ptr()
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("causal", [False, True])
+def test_qli_draft_builder_keeps_required_flag_when_fast_path_is_unavailable(monkeypatch, enabled, causal):
+    monkeypatch.setattr(indexer_module, "supports_glm54_sparse_decode", lambda *args, **kwargs: True)
+    monkeypatch.setattr(indexer_module, "get_cos_and_sin_mla", lambda *args, **kwargs: (torch.zeros(5, 1, 1, 8),) * 2)
+    builder = _make_builder(catlass_qli_graph=enabled)
+    common = _make_common_metadata()
+    common.causal = causal
+    common.seq_lens_cpu_is_exact = False
+    common.attn_state = AscendAttentionState.DecodeOnly
+    common.is_prefilling[:] = False
+    common.max_seq_len = 6
+    metadata = builder.build_for_drafting(common, draft_index=1)
+    assert metadata.catlass_qli_required is enabled
+    assert metadata.use_catlass_qli is (enabled and causal)
+    assert metadata.catlass_qli_pa128_eager_pages == (1 if enabled and causal else None)
 
 
 @pytest.mark.parametrize("pcp_size,dcp_size,expected_decode_tokens", [(2, 1, 1), (2, 2, 1), (1, 8, 1)])

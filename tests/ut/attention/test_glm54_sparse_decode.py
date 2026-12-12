@@ -132,9 +132,7 @@ def test_catlass_accepts_135k_but_preserves_tilelang_capacity():
 @pytest.mark.parametrize("width", [1055, CATLASS_QSFA_TABLE_WIDTH + 1])
 def test_catlass_graph_capture_checks_full_table_capacity(width):
     metadata = SimpleNamespace(block_table=torch.empty(2, width), catlass_qsfa_query_offsets=(0, 6, 12))
-    builder = SimpleNamespace(
-        build=Mock(return_value=metadata), _require_catlass_d_attention=False, _use_catlass_csa=False
-    )
+    builder = SimpleNamespace(build=Mock(return_value=metadata), _use_catlass_csa=False)
     result = AscendSFAMetadataBuilder.build_for_cudagraph_capture(builder, _metadata(6, 1))
     assert result.catlass_qsfa_query_offsets == ((0, 6, 12) if width <= CATLASS_QSFA_TABLE_WIDTH else None)
 
@@ -218,14 +216,18 @@ def test_qli_requires_matching_exact_kv_lengths(length):
 
 
 @pytest.mark.parametrize(
-    "queries,keys,eligible",
+    "decode_query_len,queries,keys,eligible",
     [
-        ((2048,), (1_048_576,), True),
-        ((6, 2048), (8192, 1_048_576), True),
-        ((6, 2048), (8192, 1_048_577), False),
+        (6, (2048,), (1_048_576,), True),
+        (6, (6, 2048), (8192, 1_048_576), True),
+        (6, (6, 2048), (8192, 1_048_577), False),
+        (4, (4, 2048, 4), (8192, 1_048_576, 300), True),
+        (4, (4, 6, 2048), (8192, 8192, 1_048_576), False),
+        (4, (4, 4), (8192, 1_048_576), True),
+        (4, (6, 6), (8192, 1_048_576), False),
     ],
 )
-def test_catlass_qli_1m_prefill_host_lengths(queries, keys, eligible):
+def test_catlass_qli_1m_prefill_host_lengths(decode_query_len, queries, keys, eligible):
     metadata = SimpleNamespace(
         num_reqs=len(queries),
         causal=True,
@@ -235,7 +237,8 @@ def test_catlass_qli_1m_prefill_host_lengths(queries, keys, eligible):
         seq_lens_cpu=torch.tensor(keys),
         query_start_loc_cpu=torch.tensor((0, *queries)).cumsum(0),
     )
-    assert glm54_sparse_decode.get_catlass_qli_host_lengths(metadata) == ((queries, keys) if eligible else None)
+    result = glm54_sparse_decode.get_catlass_qli_host_lengths(metadata, decode_query_len=decode_query_len)
+    assert result == ((queries, keys) if eligible else None)
 
 
 def test_pa128_eager_accepts_1m_context():
@@ -243,6 +246,9 @@ def test_pa128_eager_accepts_1m_context():
 
     assert host_variant((2048,), (1_048_576,)) == "prefill"
     assert host_variant((6,), (1_048_576,)) == "decode"
+    assert host_variant((4, 4), (512, 1_048_576)) == "decode"
+    assert host_variant((3, 3), (3, 2048)) == "decode"
+    assert host_variant((4, 6), (8192, 1_048_576)) is None
     assert host_variant((6, 2048), (8192, 1_048_576)) is None
     assert host_variant((2048,), (1_048_577,)) is None
 
@@ -378,6 +384,35 @@ def test_catlass_qli_device_dispatch_preserves_qk_precision(monkeypatch, page_si
     assert kwargs["fp32_qk"] is fp32_qk
 
 
+def test_catlass_qli_strided_eager_reads_live_pa128_lengths(monkeypatch):
+    monkeypatch.setattr(glm54_sparse_decode, "_is_npu", lambda _: True)
+    monkeypatch.setattr(glm54_sparse_decode, "_is_eager_npu", lambda _: True)
+    monkeypatch.setattr(glm54_sparse_decode.torch.npu, "is_current_stream_capturing", lambda: False)
+    module_name = "vllm_ascend.ops.cutlass.quant_lightning_indexer_v2.kernels.pa128.operator"
+    kernel = ModuleType(module_name)
+    indices = torch.empty((2, 1, 2048), dtype=torch.int32)
+    kernel.run_graph_decode = Mock(return_value=indices)
+    monkeypatch.setitem(sys.modules, module_name, kernel)
+
+    query = torch.empty((2, 32, 128), dtype=torch.float8_e4m3fn)
+    query_scale = torch.empty((2, 32, 2, 2), dtype=torch.float8_e8m0fnu)
+    weights = torch.empty((2, 32), dtype=torch.float32)
+    key = torch.empty((6, 128, 1, 128), dtype=torch.float8_e4m3fn)[::2]
+    key_scale = torch.empty((6, 128, 1, 2, 2), dtype=torch.float8_e8m0fnu)[::2]
+    table = torch.zeros((2, 5), dtype=torch.int32)
+    starts = torch.tensor([0, 1, 2], dtype=torch.int32)
+    lengths = torch.tensor([235, 97], dtype=torch.int32)
+    result = glm54_sparse_decode.try_catlass_qli(
+        query, query_scale, weights, key, key_scale, table, starts, lengths, 2048, pa128_eager_pages=2
+    )
+    assert result is indices
+    kernel.run_graph_decode.assert_called_once()
+    args = kernel.run_graph_decode.call_args.args
+    assert args[1] is key and args[4] is key_scale
+    torch.testing.assert_close(args[5], table[:, :2])
+    assert args[6] is lengths
+
+
 @pytest.mark.parametrize(
     "mode,draft,capturing,expected",
     [
@@ -449,6 +484,7 @@ def test_catlass_qli_fp32_prefill_uses_local_pcp_layout(monkeypatch, dynamic_sup
         assert kwargs["cu_seqlens_q"] is starts and kwargs["seqused_k"] is lengths
 
 
+@pytest.mark.parametrize("query_len", [3, 4, 6])
 @pytest.mark.parametrize(
     "pa128_graph,table_pages,context,eligible",
     [
@@ -461,13 +497,13 @@ def test_catlass_qli_fp32_prefill_uses_local_pcp_layout(monkeypatch, dynamic_sup
         (False, 8196, 1048577, False),
     ],
 )
-def test_catlass_qli_strided_cache_dispatch(monkeypatch, pa128_graph, table_pages, context, eligible):
+def test_catlass_qli_strided_cache_dispatch(monkeypatch, pa128_graph, table_pages, context, eligible, query_len):
     monkeypatch.setattr(glm54_sparse_decode, "_is_npu", lambda _: True)
     monkeypatch.setattr(glm54_sparse_decode, "_is_eager_npu", lambda _: not pa128_graph)
     prefix = "vllm_ascend.ops.cutlass.quant_lightning_indexer_v2"
     kernel_name = f"{prefix}.quant_lightning_indexer_v2_single"
     kernel = ModuleType(kernel_name)
-    indices = torch.empty((6, 1, 2048), dtype=torch.int32)
+    indices = torch.empty((query_len, 1, 2048), dtype=torch.int32)
     kernel.quant_lightning_indexer_v2_single = Mock(return_value=(indices, None))
     monkeypatch.setitem(sys.modules, kernel_name, kernel)
     operator_name = f"{prefix}.kernels.pa128.operator"
@@ -479,21 +515,21 @@ def test_catlass_qli_strided_cache_dispatch(monkeypatch, pa128_graph, table_page
     raw = torch.empty((2, 16896), dtype=torch.uint8)
     key = raw[:, :16384].view(torch.float8_e4m3fn).unflatten(1, (128, 1, 128))
     scale = raw[:, 16384:].view(torch.float8_e8m0fnu).unflatten(1, (128, 1, 2, 2))
-    query = torch.empty((6, 32, 128), dtype=torch.float8_e4m3fn)
-    query_scale = torch.empty((6, 32, 2, 2), dtype=torch.float8_e8m0fnu)
-    weights = torch.empty((6, 32), dtype=torch.float32)
+    query = torch.empty((query_len, 32, 128), dtype=torch.float8_e4m3fn)
+    query_scale = torch.empty((query_len, 32, 2, 2), dtype=torch.float8_e8m0fnu)
+    weights = torch.empty((query_len, 32), dtype=torch.float32)
     table = torch.zeros((1, table_pages), dtype=torch.int32)
     lengths = torch.tensor([context], dtype=torch.int32)
     metadata = SimpleNamespace(
         num_reqs=1,
         causal=True,
-        num_input_tokens=6,
-        num_actual_tokens=6,
+        num_input_tokens=query_len,
+        num_actual_tokens=query_len,
         seq_lens_cpu_is_exact=True,
         seq_lens_cpu=lengths,
-        query_start_loc_cpu=torch.tensor([0, 6], dtype=torch.int32),
+        query_start_loc_cpu=torch.tensor([0, query_len], dtype=torch.int32),
     )
-    host_lengths = glm54_sparse_decode.get_catlass_qli_host_lengths(metadata)
+    host_lengths = glm54_sparse_decode.get_catlass_qli_host_lengths(metadata, decode_query_len=query_len)
     result = glm54_sparse_decode.try_catlass_qli(
         query,
         query_scale,
@@ -522,7 +558,7 @@ def test_catlass_qli_strided_cache_dispatch(monkeypatch, pa128_graph, table_page
         args, kwargs = kernel.quant_lightning_indexer_v2_single.call_args
         assert args[1] is key and args[4] is scale
         assert kwargs["block_table"].shape[1] == (context + 127) // 128
-        assert kwargs["query_lengths"] == (6,) and kwargs["key_lengths"] == (context,)
+        assert kwargs["query_lengths"] == (query_len,) and kwargs["key_lengths"] == (context,)
         operator.run_graph_decode.assert_not_called()
 
 

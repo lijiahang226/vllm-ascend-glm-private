@@ -943,6 +943,10 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
         assert attn_metadata.dcp_context is not None, "DCP SFA requires attn_metadata.dcp_context."
         assert self.dcp_group is not None, "DCP SFA requires dcp_group when dcp_size > 1."
         dcp_context = attn_metadata.dcp_context
+        if getattr(attn_metadata, "catlass_qsfa_required", False) and (
+            self.enable_sparse_sfa_turboquant or attn_metadata.catlass_qsfa_query_offsets is None
+        ):
+            raise RuntimeError("fusion_ops_catlass_qsfa requires a valid CATLASS QSFA plan for DCP")
         if self.qk_rope_head_dim == 0:
             kv_cache = (_view_cache_as_operator_pages(kv_cache[0], attn_metadata.block_size), *kv_cache[1:])
             if q_pe is None and self.enable_sparse_sfa_turboquant:
