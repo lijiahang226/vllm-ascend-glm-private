@@ -9,6 +9,13 @@ For GLM-5.4 serving, pass `--kv-cache-dtype fp8` and
 Pass1 decode supports eager execution and `FULL_DECODE_ONLY` with live query offsets,
 KV lengths and page tables. Use TP1 with DCP1, or TP8 with PCP1 and DCP1.
 
+For target decode with PCP1 and DCP1, layers that share the same TopK selection
+can reuse its physical KV row numbers. Each layer still reads its own KV cache.
+The model translates each new selection on every replay using the live request
+boundaries, KV lengths and page table. A different page layout or cache capacity
+requires a fresh translation. This works for single and batched requests,
+including MTP3 and MTP5, with no additional option.
+
 ```python
 from vllm_ascend.ops.cutlass.qsfa.qsfa import run
 

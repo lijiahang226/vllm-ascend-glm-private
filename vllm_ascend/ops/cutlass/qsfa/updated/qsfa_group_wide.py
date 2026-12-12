@@ -1269,7 +1269,13 @@ def _run_quant_mode2(
     query_offsets_cpu=None,
     compile_only=False,
     cache_prefill_kv=False,
+    share_translation=False,
+    indices_are_mapped=False,
 ):
+    if indices_are_mapped and not share_translation:
+        raise ValueError("Mapped indices require the shared QSFA path")
+    if share_translation and (want_lse or packed_causal_topk or mask != 3 or query_offsets_cpu is None):
+        raise ValueError("Shared QSFA requires causal Pass1 attention with live query starts")
     if compile_only and packed_causal_topk:
         raise ValueError("compile_only supports the live GLM prefill path with packed_causal_topk=False")
     _check_tensor("q", q, torch.bfloat16, 3)
@@ -1438,11 +1444,16 @@ def _run_quant_mode2(
 
         indices, native_kv = prepare(indices, table, kv_lengths, q_span, kv)
     else:
-        from .qsfa_page_group import resolve
+        if not indices_are_mapped:
+            from .qsfa_page_group import resolve
 
-        indices = resolve(
-            indices, table, cu_q, kv_lengths, q_span, addressable_pages, mask == 3, compile_only=compile_only
-        )
+            # Equal spans at capture do not imply equal spans on replay.
+            # Use the live device offsets, including repeated starts for padding.
+            live_starts = batch > 1 and query_offsets_cpu is not None and not packed_causal_topk
+            span = 0 if live_starts and not compile_only and torch.npu.is_current_stream_capturing() else q_span
+            indices = resolve(
+                indices, table, cu_q, kv_lengths, span, addressable_pages, mask == 3, compile_only=compile_only
+            )
         native_kv = kv.view(torch.uint8) if aligned is None else aligned
     guard_ws = torch.empty((blocks, 16), dtype=torch.float32, device=device)
     inputs = (
@@ -1513,6 +1524,8 @@ def _run_quant_mode2(
         out.view(batch, q_span, Q_ROWS, HEAD_DIM)[:, : q_span - width * _MODE2_PAGE_SIZE].zero_()
     if packed_lengths and batch == 1 and not want_lse and sinks is None and rows > width * _MODE2_PAGE_SIZE:
         out[: rows - width * _MODE2_PAGE_SIZE].zero_()
+    if share_translation:
+        return out, None if indices_are_mapped else indices
     return out, lse
 
 

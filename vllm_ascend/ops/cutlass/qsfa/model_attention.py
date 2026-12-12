@@ -23,6 +23,14 @@ _lib.define(
 )
 
 
+# Keep the translation edge explicit in the graph. Only the producer returns
+# slots. Readers never return an alias of the supplied slot tensor.
+_lib.define(
+    "_shared_model_attention(Tensor q, Tensor kv, Tensor indices, Tensor table, Tensor kv_lengths, "
+    "float scale, Tensor query_starts, int[] host_offsets, bool mapped) -> (Tensor, Tensor?)"
+)
+
+
 def _check(q, kv, indices, table, kv_lengths, query_starts, host_offsets):
     if q.ndim != 3 or q.shape[1:] != (_NUM_HEADS, _Q_DIM) or q.dtype != torch.bfloat16:
         raise ValueError("QSFA expects BF16 queries [T, 64, 576]")
@@ -92,6 +100,44 @@ def _npu(q, kv, indices, table, kv_lengths, scale, query_starts=None, host_offse
         sinks=sinks,
     )
     return result
+
+
+@torch.library.register_fake("qsfa::_shared_model_attention")
+def _shared_output(q, kv, indices, table, kv_lengths, scale, query_starts, host_offsets, mapped):
+    output = _output(q, kv, indices, table, kv_lengths, scale, query_starts, host_offsets)
+    return output, None if mapped else torch.empty_like(indices)
+
+
+@torch.library.impl(_lib, "_shared_model_attention", "PrivateUse1")
+def _shared_npu(q, kv, indices, table, kv_lengths, scale, query_starts, host_offsets, mapped):
+    from .updated.qsfa_group_wide import _run_quant_mode2
+
+    _check(q, kv, indices, table, kv_lengths, query_starts, host_offsets)
+    return _run_quant_mode2(
+        q,
+        kv,
+        indices,
+        table,
+        query_starts,
+        None,
+        kv_lengths,
+        None,
+        None,
+        scale,
+        mask=3,
+        want_lse=False,
+        packed_causal_topk=False,
+        query_offsets_cpu=host_offsets,
+        share_translation=True,
+        indices_are_mapped=mapped,
+    )
+
+
+def shared_model_attention(q, kv, indices, table, kv_lengths, scale, query_starts, host_offsets, *, mapped):
+    """Pass1 only. Mapped rows must come from the same TopK write and KV layout."""
+    return torch.ops.qsfa._shared_model_attention.default(
+        q, kv, indices, table, kv_lengths, scale, query_starts, host_offsets, mapped
+    )
 
 
 @torch.library.register_fake("qsfa::model_attention_with_lse")

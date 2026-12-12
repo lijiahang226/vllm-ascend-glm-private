@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import sys
+from copy import copy
 from dataclasses import replace
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock
@@ -562,6 +563,122 @@ def test_catlass_qli_strided_cache_dispatch(monkeypatch, pa128_graph, table_page
         operator.run_graph_decode.assert_not_called()
 
 
+@pytest.mark.parametrize("width", [4, 6])
+def test_qsfa_translation_lifetime(monkeypatch, width):
+    from vllm_ascend.attention import sfa_v1
+
+    monkeypatch.setattr(sfa_v1, "get_cos_and_sin_mla", lambda *args, **kwargs: (None, None))
+    builder = SimpleNamespace(
+        kernel_block_size=128,
+        nope=False,
+        use_rope=True,
+        use_pcp=False,
+        decode_threshold=width,
+        _use_catlass_dcp=False,
+        _use_catlass_csa=False,
+        _use_catlass_qsfa=True,
+        _use_catlass_pcp_prefill=False,
+        _catlass_qsfa_requested=True,
+        _catlass_csa_requested=False,
+        model_config=Mock(),
+        attn_mask_builder=Mock(),
+        metadata_cls=sfa_v1.AscendSFAMetadata,
+    )
+
+    def build(span, draft_index=None):
+        batch = _metadata(span, 131072)
+        batch.block_table_tensor = torch.zeros((2, 1024), dtype=torch.int32)
+        batch.positions = torch.arange(2 * span)
+        return AscendSFAMetadataBuilder._build(builder, batch, draft_index).catlass_qsfa_translation
+
+    first = build(width)
+    assert first is not None and build(width) is not first
+    assert build(width, draft_index=0) is None
+    assert build(width + 1) is None
+    builder._use_catlass_qsfa = False
+    assert build(width) is None
+
+
+@pytest.mark.parametrize("offsets", [(0, 1), (0, 4), (0, 6), (0, 4, 8), (0, 6, 12), (0, 1, 4, 9)])
+def test_qsfa_translation_follows_topk_writes(monkeypatch, offsets):
+    from vllm_ascend.ops.cutlass.qsfa import model_attention
+
+    monkeypatch.setattr(glm54_sparse_decode, "_is_npu", lambda _: True)
+    rows, batch = offsets[-1], len(offsets) - 1
+    metadata = SimpleNamespace(
+        block_table=torch.arange(2 * batch, dtype=torch.int32).view(batch, 2),
+        query_start_loc=torch.tensor(offsets, dtype=torch.int32),
+        catlass_qsfa_query_offsets=offsets,
+        catlass_qsfa_translation=glm54_sparse_decode.QSFATranslation(),
+        uses_pcp_sharded_layout=False,
+    )
+    lengths = torch.full((batch,), 256, dtype=torch.int32)
+    q = torch.zeros(rows, 8, 576, dtype=torch.bfloat16)
+    cache = torch.empty(2 * batch, 128, 1, 656, dtype=torch.float8_e4m3fn)
+    buffer = torch.empty(rows + 1, 2048, dtype=torch.int32)
+    impl = SimpleNamespace(
+        use_index_cache=True,
+        _is_mtp_layer=False,
+        skip_topk=False,
+        topk_indices_buffer=buffer,
+        enable_sparse_sfa_turboquant=False,
+        qk_rope_head_dim=64,
+        scale=0.0625,
+    )
+    output = torch.zeros(rows, 64, 512, dtype=torch.bfloat16)
+    calls = []
+
+    def shared(query, kv, indices, *args, mapped):
+        calls.append((kv, indices, mapped))
+        return output, None if mapped else indices + 128
+
+    fallback = Mock(return_value=output)
+    monkeypatch.setattr(model_attention, "shared_model_attention", shared)
+    monkeypatch.setattr(model_attention, "model_attention", fallback)
+
+    def attend(indices, kv=cache, meta=metadata, lens=lengths):
+        # GLM mRoPE takes a fresh shallow metadata copy in every layer.
+        return AscendSFAImpl._execute_sparse_flash_attention_process(
+            impl, q[..., :512], q[..., 512:], (kv,), indices, copy(meta), meta.query_start_loc[1:], lens
+        )
+
+    other_kv = torch.empty_like(cache)
+    for token in (7, 19):
+        logical = torch.full((rows, 1, 2048), token, dtype=torch.int32)
+        impl.skip_topk = False
+        AscendSFAImpl._update_indexcache_topk_indices(impl, logical, metadata.catlass_qsfa_translation)
+        assert metadata.catlass_qsfa_translation.slots is None
+        attend(logical)
+        slots = metadata.catlass_qsfa_translation.slots
+        assert torch.equal(slots, logical + 128)
+        impl.skip_topk = True
+        for _ in range(3):
+            attend(AscendSFAImpl._get_indexcache_topk_indices(impl, rows), other_kv)
+            assert calls[-1][0] is other_kv and calls[-1][1] is slots
+        assert torch.equal(buffer[:rows], logical[:, 0])
+    assert [mapped for _, _, mapped in calls] == [False, True, True, True] * 2
+    fallback.assert_not_called()
+
+    # Changed layout, a non-aliasing TopK, and a producer falling back before
+    # QSFA must all translate the logical indices through the original path.
+    reused = AscendSFAImpl._get_indexcache_topk_indices(impl, rows)
+    attend(reused, cache[:-1])
+    attend(reused, lens=lengths.clone())
+    for attr in ("block_table", "query_start_loc"):
+        changed = copy(metadata)
+        setattr(changed, attr, getattr(changed, attr).clone())
+        attend(reused, meta=changed)
+    attend(reused.clone())
+    impl.topk_indices_buffer = buffer.clone()
+    attend(AscendSFAImpl._get_indexcache_topk_indices(impl, rows))
+    impl.topk_indices_buffer = buffer
+    AscendSFAImpl._update_indexcache_topk_indices(impl, logical, metadata.catlass_qsfa_translation)
+    attend(reused)
+    assert len(calls) == 8 and fallback.call_count == 7
+    for call in fallback.call_args_list:
+        assert torch.equal(call.args[2], logical)
+
+
 def test_catlass_qsfa_model_attention_fake_dispatch():
     from torch.fx.experimental.proxy_tensor import make_fx
 
@@ -577,6 +694,31 @@ def test_catlass_qsfa_model_attention_fake_dispatch():
     node = next(node for node in graph.graph.nodes if node.target == torch.ops.qsfa.model_attention.default)
     assert node.meta["val"].shape == (4, 64, 512)
     assert node.meta["val"].dtype == torch.bfloat16
+
+
+def test_qsfa_shared_translation_is_explicit_in_graph():
+    from torch.fx.experimental.proxy_tensor import make_fx
+
+    from vllm_ascend.ops.cutlass.qsfa.model_attention import shared_model_attention
+
+    def group(q, kv, indices, table, lengths, starts):
+        args = table, lengths, 0.0625, starts, (0, 1, 4)
+        a, slots = shared_model_attention(q, kv, indices, *args, mapped=False)
+        b, _ = shared_model_attention(q, kv, slots, *args, mapped=True)
+        return a, b
+
+    graph = make_fx(group, tracing_mode="fake")(
+        torch.empty((4, 64, 576), dtype=torch.bfloat16),
+        torch.empty((2, 128, 1, 656), dtype=torch.uint8),
+        torch.empty((4, 1, 2048), dtype=torch.int32),
+        torch.empty((2, 1), dtype=torch.int32),
+        torch.empty((2,), dtype=torch.int32),
+        torch.empty((3,), dtype=torch.int32),
+    )
+    producer, reader = [n for n in graph.graph.nodes if n.target == torch.ops.qsfa._shared_model_attention.default]
+    assert reader.args[2].args == (producer, 1)
+    assert reader.args[2].meta["val"].shape == (4, 1, 2048)
+    assert reader.meta["val"][1] is None
 
 
 @pytest.mark.parametrize("for_graph", [False, True])
