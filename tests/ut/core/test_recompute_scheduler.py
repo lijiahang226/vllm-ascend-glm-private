@@ -5,16 +5,23 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, call, patch
 
 import pytest
+import torch
+from vllm.config import VllmConfig
+from vllm.utils.hashing import sha256
+from vllm.v1.core.kv_cache_utils import get_request_block_hasher
 from vllm.v1.core.sched.request_queue import SchedulingPolicy
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.engine import EngineCoreOutput, EngineCoreOutputs
-from vllm.v1.request import RequestStatus
+from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.request import Request, RequestStatus
+from vllm.v1.structured_output import StructuredOutputManager
 
 from tests.ut.core.test_dyntra_lb_scheduler import create_dyntra_lb_scheduler, make_dyntra_test_config
 from tests.ut.core.test_score_encoder_cache_scheduler import _request as make_mm_request
-from tests.ut.kv_offload.utils import create_model_runner_output, create_request
+from tests.ut.kv_offload.utils import create_model_runner_output, create_request, create_vllm_config
 from vllm_ascend.ascend_config import FinegrainedTPConfig
 from vllm_ascend.core.dyntra_lb_scheduler import DyntraLBPolicyMixin
+from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec, SlidingWindowSpec
 from vllm_ascend.core.recompute_scheduler import (
     AsyncDyntraLBRecomputeScheduler,
     AsyncRecomputeScheduler,
@@ -466,6 +473,156 @@ def test_glm54_local_tail_requires_full_local_hit(case):
     with patch("vllm_ascend.core.recompute_scheduler.is_glm54_model", return_value=case != "other_model"):
         result, length_hit = scheduler._reuse_local_prompt_tail(req, blocks, hit)
     assert result is blocks and length_hit == hit
+
+
+def _make_tail_scheduler(draft=3, *, asynchronous=False, long_context=False):
+    def configure(**kwargs):
+        spec = kwargs["speculative_config"]
+        if spec is not None:
+            spec.draft_model_config.hf_config.num_nextn_predict_layers = 1
+        kwargs["kv_transfer_config"] = None
+        kwargs["scheduler_config"].async_scheduling = asynchronous
+        if long_context:
+            kwargs["model_config"].max_model_len = 135000
+            kwargs["scheduler_config"].max_model_len = 135000
+            kwargs["scheduler_config"].max_num_batched_tokens = 360
+        return VllmConfig(**kwargs)
+
+    with patch("tests.ut.kv_offload.utils.VllmConfig", new=configure):
+        config = create_vllm_config(speculative_method="mtp" if draft else None, num_speculative_tokens=draft)
+    config.cache_config.num_gpu_blocks = 4096 if long_context else 512
+    args = dict(block_size=128, num_kv_heads=1, head_size=1, dtype=torch.float16)
+    groups = [
+        KVCacheGroupSpec(["mla"], FullAttentionSpec(**args)),
+        KVCacheGroupSpec(["window"], SlidingWindowSpec(**args, sliding_window=128)),
+    ]
+    cls = AsyncRecomputeScheduler if asynchronous else RecomputeScheduler
+    scheduler = cls(
+        vllm_config=config,
+        kv_cache_config=KVCacheConfig(
+            num_blocks=config.cache_config.num_gpu_blocks, kv_cache_tensors=[], kv_cache_groups=groups
+        ),
+        block_size=128,
+        collect_stats=True,
+        structured_output_manager=StructuredOutputManager(config),
+    )
+    config.kv_transfer_config = SimpleNamespace(kv_role="kv_consumer")
+    assert scheduler.num_hash_lookahead_tokens == int(bool(draft))
+    return scheduler
+
+
+def _tail_request(scheduler, name, length, *, last=None, salt=None):
+    tokens = list(range(length))
+    if last is not None:
+        tokens[-1] = last
+    params = create_request(1).sampling_params
+    return Request(
+        request_id=name,
+        prompt_token_ids=tokens,
+        sampling_params=params,
+        pooling_params=None,
+        cache_salt=salt,
+        block_hasher=get_request_block_hasher(
+            scheduler.hash_block_size, sha256, num_hash_lookahead_tokens=scheduler.num_hash_lookahead_tokens
+        ),
+    )
+
+
+@pytest.mark.parametrize("draft", [3, 5])
+@pytest.mark.parametrize("length", [64, 128, 256, 257, 383, 512])
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_glm54_tail_real_mtp_hashes(monkeypatch, draft, length, asynchronous):
+    monkeypatch.setattr("vllm_ascend.core.recompute_scheduler.is_glm54_model", lambda _: True)
+    scheduler = _make_tail_scheduler(draft, asynchronous=asynchronous)
+    warm = _tail_request(scheduler, "warm", length)
+    assert len(warm.block_hashes) == (length - 1) // 128
+    scheduler.add_request(warm)
+    step = scheduler.schedule()
+    scheduler.update_from_output(step, create_model_runner_output([warm], use_eos=True))
+    for i in range(2):
+        arrivals = [_tail_request(scheduler, f"refill-{i}-{j}", length) for j in range(8)]
+        for req in arrivals:
+            scheduler.add_request(req)
+        step = scheduler.schedule()
+        assert len(step.scheduled_new_reqs) == len(arrivals)
+        assert {r.num_computed_tokens for r in step.scheduled_new_reqs} == {length - 1}
+        assert set(step.num_scheduled_tokens.values()) == {1 + draft}
+        copies = step.kv_cache_block_copies or ()
+        expected = 0 if (length - 1) % 128 == 0 else 2 * len(arrivals)
+        assert len(copies) == len({p.dst_block_id for p in copies}) == expected
+        assert {p.src_block_id for p in copies}.isdisjoint(p.dst_block_id for p in copies)
+        scheduler.update_from_output(step, create_model_runner_output(arrivals, use_eos=True))
+    assert all(b.ref_cnt == 0 for b in scheduler.kv_cache_manager.block_pool.blocks if not b.is_null)
+
+
+@pytest.mark.parametrize("case", ["changed", "salt", "evicted", "reset", "remote", "bounded", "disabled"])
+def test_glm54_mtp_tail_requires_same_resident_prompt(monkeypatch, case):
+    monkeypatch.setattr("vllm_ascend.core.recompute_scheduler.is_glm54_model", lambda _: True)
+    scheduler = _make_tail_scheduler()
+    cache = scheduler.kv_cache_manager
+    warm = _tail_request(scheduler, "warm", 128)
+    scheduler.add_request(warm)
+    step = scheduler.schedule()
+    window = cache.get_block_ids(warm.request_id)[1][0]  # Exclude the speculative runway.
+    scheduler.update_from_output(step, create_model_runner_output([warm], use_eos=True))
+    req = _tail_request(
+        scheduler, "probe", 128, last=5 if case == "changed" else None, salt="x" if case == "salt" else None
+    )
+    if case == "evicted":
+        cache.block_pool.evict_blocks({window})
+    elif case == "reset":
+        assert cache.block_pool.reset_prefix_cache()
+    elif case == "remote":
+        req.kv_transfer_params = {"do_remote_prefill": True}
+    elif case == "bounded":
+        req.prefix_cache_hit_limit = 64
+    elif case == "disabled":
+        req.prefix_cache_hit_limit = 0
+    blocks, hit, _, _ = scheduler._get_local_prefix_cache_hit(req)
+    assert scheduler._reuse_local_prompt_tail(req, blocks, hit) == (blocks, 0)
+
+
+@pytest.mark.parametrize("draft", [0, 3, 5])
+def test_glm54_partial_page_promotion_while_decoding(monkeypatch, draft):
+    monkeypatch.setattr("vllm_ascend.core.recompute_scheduler.is_glm54_model", lambda _: True)
+    scheduler = _make_tail_scheduler(draft)
+    src = _tail_request(scheduler, "source", 254)
+    scheduler.add_request(src)
+    for _ in range(4):
+        step = scheduler.schedule()
+        scheduler.update_from_output(step, create_model_runner_output([src]))
+    arrival = _tail_request(scheduler, "arrival", 254)
+    scheduler.add_request(arrival)
+    out = scheduler.schedule()
+    assert src.request_id in out.num_scheduled_tokens
+    assert out.scheduled_new_reqs[0].num_computed_tokens == 253
+    assert len(out.kv_cache_block_copies) == 2
+
+
+@pytest.mark.parametrize("draft,length", [(3, 16384), (5, 131072), (3, 131072)])
+def test_glm54_tail_chunked_warmup(monkeypatch, draft, length):
+    monkeypatch.setattr("vllm_ascend.core.recompute_scheduler.is_glm54_model", lambda _: True)
+    scheduler = _make_tail_scheduler(draft, asynchronous=True, long_context=True)
+    warm = _tail_request(scheduler, "warm", length)
+    scheduler.add_request(warm)
+    for _ in range(length // 128 + 1):
+        step = scheduler.schedule()
+        assert 0 < step.num_scheduled_tokens[warm.request_id] <= 360
+        output = create_model_runner_output([warm], use_eos=True)
+        if warm.num_computed_tokens < length:
+            output.sampled_token_ids = [[]]
+        scheduler.update_from_output(step, output)
+        if warm.is_finished():
+            break
+    assert warm.is_finished()
+    arrivals = [_tail_request(scheduler, f"arrival-{i}", length) for i in range(8)]
+    for req in arrivals:
+        scheduler.add_request(req)
+    out = scheduler.schedule()
+    assert len(out.scheduled_new_reqs) == 8
+    assert {r.num_computed_tokens for r in out.scheduled_new_reqs} == {length - 1}
+    assert set(out.num_scheduled_tokens.values()) == {1 + draft}
+    assert len(out.kv_cache_block_copies) == 16
 
 
 def _make_mm_recompute_scheduler():
