@@ -388,11 +388,11 @@ class _PushResidentImport:
         assert self._plan_many is not None
         self._plan_many(request_id, page_indices, budget, restore=restore)
 
-    def promote(self, request_id: str, num_pages: int) -> list[int]:
+    def promote(self, request_id: str, num_pages: int, **kwargs) -> list[int]:
         if self._completing is not None and self._completing[0] == request_id:
             return []
         assert self._promote is not None
-        return self._promote(request_id, num_pages)
+        return self._promote(request_id, num_pages, **kwargs)
 
 
 class _HiSparseDestinationCaches(MooncakeBaseConnectorWorker):

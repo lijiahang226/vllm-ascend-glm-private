@@ -170,8 +170,8 @@ class PushReqMeta:
     local_block_ids: tuple[tuple[int, ...], ...]
     num_computed_tokens: int
     num_external_tokens: int
+    resident_page_count: int = field(default=0, kw_only=True)
     do_virtual: bool = False
-    resident_page_count: int = 0
 
 
 @dataclass(frozen=True)
@@ -195,9 +195,9 @@ class PushSendReqMeta:
     remote_num_computed_tokens: int
     remote_num_external_tokens: int
     remote_worker_addresses: tuple[tuple[int, int, int, str], ...]
+    remote_resident_pages: tuple[tuple[int, ...], ...] = field(default=(), kw_only=True)
     # External prefix adopted on P, distinct from D's requested transfer range.
     num_external_tokens: int = 0
-    remote_resident_pages: tuple[tuple[int, ...], ...] = ()
 
 
 class MooncakeConnectorMetadata(KVConnectorMetadata):
@@ -250,8 +250,8 @@ class MooncakeConnectorMetadata(KVConnectorMetadata):
             local_block_ids=tuple(tuple(group) for group in local_block_ids),
             num_computed_tokens=kv_transfer_params["num_computed_tokens"],
             num_external_tokens=num_external_tokens,
-            do_virtual=kv_transfer_params.get("do_virtual", False),
             resident_page_count=len(kv_transfer_params.get("remote_resident_pages", ())),
+            do_virtual=kv_transfer_params.get("do_virtual", False),
         )
 
     def add_new_push_send_req(
@@ -276,9 +276,9 @@ class MooncakeConnectorMetadata(KVConnectorMetadata):
             remote_host=kv_transfer_params["remote_host"],
             remote_port=kv_transfer_params["remote_port"],
             remote_block_ids=tuple(tuple(group) for group in kv_transfer_params["remote_block_ids"]),
+            remote_resident_pages=tuple(tuple(page) for page in kv_transfer_params.get("remote_resident_pages", ())),
             remote_num_computed_tokens=kv_transfer_params["remote_num_computed_tokens"],
             remote_num_external_tokens=kv_transfer_params["remote_num_external_tokens"],
-            remote_resident_pages=tuple(tuple(page) for page in kv_transfer_params.get("remote_resident_pages", ())),
             remote_worker_addresses=tuple(tuple(worker) for worker in kv_transfer_params["remote_worker_addresses"]),
         )
 

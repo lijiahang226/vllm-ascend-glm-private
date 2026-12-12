@@ -616,7 +616,8 @@ def test_push_resident_reservation_reuses_watermark_and_core_completion(failed, 
     def finish(req_id, *, failed):
         if not failed:
             state.valid_pages = {0, 1, 2}
-            pages = (3, *coordinator._promote_imported_pages(req_id, 3))
+            opts = {"start_page": 1} if batch_api else {}
+            pages = (3, *coordinator._promote_imported_pages(req_id, 3, **opts))
             if batch_api:
                 coordinator._plan_page_transfers(req_id, pages, len(pages), restore=True)
             else:
@@ -643,7 +644,8 @@ def test_push_resident_reservation_reuses_watermark_and_core_completion(failed, 
     else:
         assert coordinator._plan_page_transfer("pull", 0, restore=True)
     original_plan.assert_called_once_with("pull", 0, restore=True)
-    assert coordinator._promote_imported_pages("pull", 1) == [0]
+    assert coordinator._promote_imported_pages("pull", 1, start_page=1) == [0]
+    original_promote.assert_called_once_with("pull", 1, start_page=1)
 
 
 @pytest.mark.parametrize("dtype,scale_dtype", [(torch.int8, torch.float16), (torch.float8_e4m3fn, torch.float32)])

@@ -67,8 +67,8 @@ class _ReceiveState:
     start_time: float
     expected_ranks: set[WorkerRank] = field(default_factory=set)
     finished_ranks: set[WorkerRank] = field(default_factory=set)
-    failed: bool = False
     resident_page_count: int = 0
+    failed: bool = False
 
 
 class MooncakeDecodeListenerThread(threading.Thread):
@@ -348,13 +348,12 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                     or recv_request.request_id in self._reqs_recv_state
                 ):
                     continue
-                self._reqs_recv_state[recv_request.request_id] = _ReceiveState(
-                    request_id, time.monotonic(), resident_page_count=recv_request.resident_page_count
-                )
+                self._reqs_recv_state[recv_request.request_id] = _ReceiveState(request_id, time.monotonic())
                 if recv_request.do_virtual:
                     self._pending_completions.pop(recv_request.request_id, None)
                     self._result_queue.put(("virtual", recv_request.request_id, None))
                     continue
+                self._reqs_recv_state[recv_request.request_id].resident_page_count = recv_request.resident_page_count
                 for completion in self._pending_completions.pop(recv_request.request_id, {}).values():
                     self._result_queue.put(("done", recv_request.request_id, completion))
             for request_id, not_dispatched in metadata.push_failed_requests.items():
@@ -437,9 +436,9 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
             consumer_engine_id=request.remote_engine_id,
             scheduler_address=path,
             block_ids=request.remote_block_ids,
+            resident_pages={page[0]: page[1:] for page in request.remote_resident_pages},
             num_computed_tokens=request.remote_num_computed_tokens,
             num_external_tokens=request.remote_num_external_tokens,
-            resident_pages={page[0]: page[1:] for page in request.remote_resident_pages},
         )
         key = (request.remote_engine_id, path)
         future = self._remote_metadata.get(key)
@@ -1059,10 +1058,10 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                         (pp, pcp, tp) for pp in range(sizes[0]) for pcp in range(sizes[1]) for tp in range(sizes[2])
                     }
                 source = tuple(payload["producer_rank"])
-                state.failed |= payload["status"] == "error"
                 if state.resident_page_count and payload.get("resident_page_count") != state.resident_page_count:
                     logger.error("Missing Resident WRITE confirmation for request %s from %s", request_id, source)
                     state.failed = True
+                state.failed |= payload["status"] == "error"
                 if source in state.finished_ranks:
                     continue
                 state.finished_ranks.add(source)

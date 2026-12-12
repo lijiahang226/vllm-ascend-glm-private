@@ -321,7 +321,7 @@ class MooncakePushConnector(MooncakeBaseConnector):
             isinstance(scheduler, MooncakePushConnectorScheduler)
             and scheduler.kv_transfer_config.is_kv_consumer
             and _uses_memfabric(scheduler.kv_transfer_config)
-            and getattr(kv_cache_manager.kv_cache_config, "hisparse_host_num_blocks", None) is not None
+            and scheduler.vllm_config.attention_config.hisparse_config is not None
             and scheduler.dcp_size == scheduler.pcp_size == scheduler.pp_size == 1
             and (scheduler.tp_size == 1 or not kv_cache_manager.kv_cache_config.hisparse_shared_host_pool)
         ):
