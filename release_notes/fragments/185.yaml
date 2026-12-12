@@ -2,12 +2,12 @@ pr: 185
 entries:
   - category: breaking
     text: >-
-      In GLM-5.4, each enabled CATLASS fusion option now requires its operator
-      and raises an error for unsupported batches. Replace
+      In GLM-5.4, each enabled CATLASS fusion option gives its operator priority.
+      Unsupported layouts log a warning and use the existing backend. Replace
       `GLM54_REQUIRE_CATLASS_ATTENTION` with the options
       `fusion_ops_catlass_qsfa`, `fusion_ops_catlass_qsmla_csa`, and
       `fusion_ops_catlass_qli` in `ascend_fusion_config` for the operators
-      you want to require.
+      you want to prioritize.
   - category: feature
     text: >-
       GLM-5.4 on Ascend 950 supports multi-request CATLASS verification with

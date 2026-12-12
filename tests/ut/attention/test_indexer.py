@@ -83,6 +83,7 @@ def _make_builder(
         hf_config=SimpleNamespace(),
         # DCP fixtures below provide two 128-token columns per rank.
         max_model_len=max_model_len,
+        enforce_eager=False,
     )
     vllm_config.parallel_config = ParallelConfig(
         prefill_context_parallel_size=pcp_size,
@@ -325,7 +326,7 @@ def test_qli_graph_capture_uses_configured_width(monkeypatch, num_speculative_to
 
 @pytest.mark.parametrize("enabled", [False, True])
 @pytest.mark.parametrize("causal", [False, True])
-def test_qli_draft_builder_keeps_required_flag_when_fast_path_is_unavailable(monkeypatch, enabled, causal):
+def test_qli_draft_builder_keeps_preference_when_fast_path_is_unavailable(monkeypatch, enabled, causal):
     monkeypatch.setattr(indexer_module, "supports_glm54_sparse_decode", lambda *args, **kwargs: True)
     monkeypatch.setattr(indexer_module, "get_cos_and_sin_mla", lambda *args, **kwargs: (torch.zeros(5, 1, 1, 8),) * 2)
     builder = _make_builder(catlass_qli_graph=enabled)
@@ -336,7 +337,7 @@ def test_qli_draft_builder_keeps_required_flag_when_fast_path_is_unavailable(mon
     common.is_prefilling[:] = False
     common.max_seq_len = 6
     metadata = builder.build_for_drafting(common, draft_index=1)
-    assert metadata.catlass_qli_required is enabled
+    assert metadata.catlass_qli_requested is enabled
     assert metadata.use_catlass_qli is (enabled and causal)
     assert metadata.catlass_qli_pa128_eager_pages == (1 if enabled and causal else None)
 

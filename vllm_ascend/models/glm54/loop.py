@@ -616,7 +616,7 @@ class LoopKVCache(AscendMLAAttention):
             sharded_main=sharded_main,
         )
         if result is None:
-            raise RuntimeError(f"CATLASS QSMLA CSA cannot run DCP attention for {self.layer_name}")
+            return None
         if sharded_main:
             partial, lse = result
             logger.info_once("CATLASS QSMLA CSA executed with local DCP KV and LSE reduction")
@@ -790,7 +790,7 @@ class LoopKVCache(AscendMLAAttention):
         first_indices = indices[:num_tokens]
         quant_block_size = impl.sfa_qsfa_tile_size if impl.uses_packed_sfa_main_cache else None
         latent_output = None
-        require_catlass = getattr(metadata, "catlass_csa_required", False) is True
+        catlass_requested = getattr(metadata, "catlass_csa_requested", False) is True
         if hisparse:
             from vllm_ascend.models.glm54.hisparse import two_bank_mla_hisparse
 
@@ -799,7 +799,7 @@ class LoopKVCache(AscendMLAAttention):
                 and not metadata.num_prefills
                 and metadata.num_decode_tokens == num_tokens
                 and get_ascend_device_type() == AscendDeviceType.A5
-                and require_catlass
+                and catlass_requested
             ):
                 from vllm_ascend.models.glm54.qsmla_csa import try_decode
 
@@ -807,7 +807,11 @@ class LoopKVCache(AscendMLAAttention):
                 latent_output = try_decode(
                     impl, q_latent, q_rope, metadata, local_cache[0], window_table, self.window, cache
                 )
-            if latent_output is None and not require_catlass:
+            if latent_output is None:
+                if catlass_requested:
+                    logger.warning_once(
+                        "CATLASS QSMLA CSA needs supported FP8 HiSparse decode rows; using HiSparse two-bank MLA."
+                    )
                 physical_cache = None
                 physical_selection = self.saved_physical_indices if int8_hisparse else None
                 if not int8_hisparse and metadata.num_decode_tokens:
@@ -844,10 +848,27 @@ class LoopKVCache(AscendMLAAttention):
                 latent_output = self._attend_catlass_dcp(
                     impl, q_latent, q_rope, main_cache, metadata, local_metadata, first_indices, quant_block_size
                 )
-            elif not require_catlass:
+            if latent_output is None:
+                if catlass_requested:
+                    logger.warning_once("CATLASS QSMLA CSA has no supported DCP plan; using DCP two-bank MLA.")
                 latent_output = self._attend_dcp(impl, q_latent, q_rope, main_cache, metadata, local_metadata)
-        elif (
-            not require_catlass
+        elif getattr(metadata, "catlass_csa_batch", None) is not None:
+            latent_output = try_catlass_csa(
+                q_latent,
+                q_rope,
+                main_cache,
+                local_cache,
+                first_indices,
+                metadata,
+                local_metadata,
+                self.window,
+                impl.scale,
+                quant_block_size,
+            )
+        if not hisparse and not isinstance(impl, AscendSFADCPImpl) and latent_output is None and catlass_requested:
+            logger.warning_once("CATLASS QSMLA CSA has no supported two-bank plan; using the existing Pass2 attention.")
+        if (
+            latent_output is None
             and impl.enable_sparse_sfa_c8
             and not hisparse
             and main_cache[0].dtype == torch.int8
@@ -876,27 +897,6 @@ class LoopKVCache(AscendMLAAttention):
                     quant_block_size=quant_block_size,
                     sfa_impl=impl,
                 )
-        if latent_output is None and not hisparse and getattr(metadata, "catlass_csa_batch", None) is not None:
-            latent_output = try_catlass_csa(
-                q_latent,
-                q_rope,
-                main_cache,
-                local_cache,
-                first_indices,
-                metadata,
-                local_metadata,
-                self.window,
-                impl.scale,
-                quant_block_size,
-            )
-        if require_catlass:
-            if latent_output is None:
-                raise RuntimeError(
-                    f"CATLASS QSMLA CSA is required by fusion_ops_catlass_qsmla_csa at {self.layer_name}: "
-                    f"main={metadata.catlass_csa_batch}, window={local_metadata.catlass_csa_batch}"
-                )
-            if num_tokens == 1:
-                logger.info_once("CATLASS QSMLA CSA executed for GLM-5.4 D target single-token input")
         if (
             latent_output is None
             and envs.VLLM_BATCH_INVARIANT

@@ -742,7 +742,7 @@ class TestAscendSFAKPathFusion(TestBase):
         sin = torch.randn(num_tokens, 1, 1, 64)
         indexer_metadata = SimpleNamespace(
             num_actual_tokens=num_tokens,
-            catlass_qli_required=False,
+            catlass_qli_requested=False,
             use_catlass_qli=False,
             kv_gather_block_ids=None,
             cos=cos,
@@ -790,15 +790,21 @@ class TestAscendSFAKPathFusion(TestBase):
         )
         self.assertEqual(wk_weights_proj.call_count, 3)
 
-        # An unavailable CATLASS kernel must fail before the native postprocessor.
-        indexer_metadata.catlass_qli_required = True
-        indexer_metadata.block_table = torch.zeros(1, 1, dtype=torch.int32)
+        indexer_metadata.catlass_qli_requested = True
+        native_inputs = object()
+        build_native_inputs = MagicMock(return_value=native_inputs)
+        indexer_metadata.build_native_qli_inputs = build_native_inputs
         mock_devop.reset_mock()
-        with self.assertRaisesRegex(RuntimeError, "fusion_ops_catlass_qli"):
-            indexer.forward(
+        with patch("vllm_ascend.attention.indexer.logger.warning_once") as warning:
+            fallback = indexer.forward(
                 hidden_states, torch.randn(num_tokens, 64), hidden_states, indexer_metadata, compute_topk=True
             )
-        mock_devop.assert_not_called()
+        self.assertIs(fallback, expected_topk)
+        self.assertIs(indexer_metadata.qli_inputs, native_inputs)
+        self.assertIsNone(indexer_metadata.build_native_qli_inputs)
+        build_native_inputs.assert_called_once()
+        warning.assert_called_once()
+        mock_devop.assert_called_once()
 
 
 class TestAscendSFAMetadata(TestBase):

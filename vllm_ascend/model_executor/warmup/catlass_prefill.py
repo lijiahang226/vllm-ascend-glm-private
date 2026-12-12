@@ -68,7 +68,7 @@ def _warmup_qli(cache, width: int, max_model_len: int) -> bool:
     return True
 
 
-def _warmup_attention(cache, width: int, scale: float, max_rows: int, fusion) -> None:
+def _warmup_attention(cache, width: int, scale: float, max_rows: int, fusion) -> bool:
     import torch
 
     device = cache.device
@@ -104,6 +104,10 @@ def _warmup_attention(cache, width: int, scale: float, max_rows: int, fusion) ->
                     cache_prefill_kv=cache_prefill_kv,
                 )
     if fusion.fusion_ops_catlass_qsmla_csa:
+        from vllm_ascend.attention.glm54_qsmla_csa import _has_catlass_csa
+
+        if not _has_catlass_csa():
+            return fusion.fusion_ops_catlass_qsfa
         from vllm_ascend.ops.cutlass.qsmla_csa_updated.glm_attention import attention
 
         # TP=DCP=1 PCP uses causal, no-LSE CSA. Its resolver and attention
@@ -121,6 +125,7 @@ def _warmup_attention(cache, width: int, scale: float, max_rows: int, fusion) ->
             scale=scale,
             compile_only=True,
         )
+    return fusion.fusion_ops_catlass_qsfa or fusion.fusion_ops_catlass_qsmla_csa
 
 
 def warmup_catlass_prefill(worker) -> None:
@@ -182,10 +187,16 @@ def warmup_catlass_prefill(worker) -> None:
                     continue
                 prepared = False
                 if fusion.fusion_ops_catlass_qli and indexer_cache is not None:
-                    prepared = _warmup_qli(indexer_cache, width, worker.model_config.max_model_len)
+                    try:
+                        prepared = _warmup_qli(indexer_cache, width, worker.model_config.max_model_len)
+                    except ImportError as exc:
+                        logger.warning_once("CATLASS QLI warmup is unavailable (%s).", str(exc))
                 if fusion.fusion_ops_catlass_qsfa or fusion.fusion_ops_catlass_qsmla_csa:
-                    _warmup_attention(cache, width, impl.scale, runner.max_num_tokens, fusion)
-                    prepared = True
+                    try:
+                        attention_ready = _warmup_attention(cache, width, impl.scale, runner.max_num_tokens, fusion)
+                        prepared = attention_ready or prepared
+                    except ImportError as exc:
+                        logger.warning_once("CATLASS attention warmup is unavailable (%s).", str(exc))
                 if not prepared:
                     continue
                 seen.add(signature)

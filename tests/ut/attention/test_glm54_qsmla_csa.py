@@ -26,11 +26,10 @@ def test_catlass_csa_minimum_dsl_version(monkeypatch, loaded_version, supported)
     monkeypatch.setitem(sys.modules, "catlass", catlass)
     monkeypatch.setitem(sys.modules, "catlass.tla", catlass.tla)
     check_version = csa._has_catlass_csa.__wrapped__
-    if supported:
-        assert check_version()
-    else:
-        with pytest.raises(RuntimeError, match=r"requires DSL >= 2\.3\.0"):
-            check_version()
+    warning = Mock()
+    monkeypatch.setattr(csa.logger, "warning_once", warning)
+    assert check_version() is supported
+    assert warning.call_count == int(not supported)
 
 
 @pytest.mark.parametrize(

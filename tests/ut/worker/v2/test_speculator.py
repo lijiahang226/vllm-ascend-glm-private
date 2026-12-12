@@ -299,9 +299,9 @@ def test_draft_prefill_reuses_target_catlass_requirements(num_reqs, query_len, q
     sfa = AscendSFAMetadata.__new__(AscendSFAMetadata)
     indexer = AscendSFAIndexerMetadata.__new__(AscendSFAIndexerMetadata)
     sfa.query_start_loc = indexer.query_start_loc = torch.arange(num_reqs + 1, dtype=torch.int32) * query_len
-    sfa.catlass_qsfa_required = qsfa
-    sfa.catlass_csa_required = csa
-    indexer.catlass_qli_required = qli
+    sfa.catlass_qsfa_requested = qsfa
+    sfa.catlass_csa_requested = csa
+    indexer.catlass_qli_requested = qli
 
     with patch.object(TargetDependentARSpeculator, "_prefill") as parent_prefill:
         speculator._prefill(
@@ -317,9 +317,9 @@ def test_draft_prefill_reuses_target_catlass_requirements(num_reqs, query_len, q
     assert forwarded == {"sfa": sfa, "indexer": indexer}
     assert forwarded["sfa"] is sfa
     assert forwarded["indexer"] is indexer
-    assert forwarded["sfa"].catlass_qsfa_required is qsfa
-    assert forwarded["sfa"].catlass_csa_required is csa
-    assert forwarded["indexer"].catlass_qli_required is qli
+    assert forwarded["sfa"].catlass_qsfa_requested is qsfa
+    assert forwarded["sfa"].catlass_csa_requested is csa
+    assert forwarded["indexer"].catlass_qli_requested is qli
 
 
 @pytest.mark.parametrize("skip_sample", [False, True])

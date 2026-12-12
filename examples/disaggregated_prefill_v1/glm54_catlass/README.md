@@ -47,8 +47,8 @@ Use an MXFP8 model, a 135,000-token context limit, FP8 KV cache, 128-token block
 measured configuration.
 
 Enable these three fusion options in `--additional-config` on both roles. Each
-option requires its corresponding CATLASS operator. An unsupported batch or
-operator configuration raises an error instead of using another backend.
+option gives its CATLASS operator priority. An unsupported batch or
+configuration logs a warning and uses the existing backend.
 
 ```json
 {

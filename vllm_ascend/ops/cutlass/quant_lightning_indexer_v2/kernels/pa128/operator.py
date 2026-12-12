@@ -9,6 +9,7 @@ from threading import Lock
 import catlass.tla as tla
 import torch
 import torch_npu  # noqa: F401
+from vllm.logger import logger
 
 from vllm_ascend.ops.cutlass.compiler import compile_with_cache_lock
 
@@ -326,7 +327,7 @@ _GRAPH_DECODE_KERNELS: dict[tuple, tuple] = {}
 _GRAPH_MAX_BATCH = 100
 
 
-def run_graph_decode(q, k, weights, sq, sk, block_table, key_lengths):
+def run_graph_decode(q, k, weights, sq, sk, block_table, key_lengths, *, allow_fallback=False):
     """Run PA128 with the live length and page-table tensors bound to replay."""
     batch, pages = block_table.shape
     device = q.device
@@ -341,6 +342,8 @@ def run_graph_decode(q, k, weights, sq, sk, block_table, key_lengths):
         or key_lengths.dtype != torch.int32
         or any(t.device != device for t in (k, weights, sq, sk, block_table, key_lengths))
     ):
+        if allow_fallback:
+            return None
         raise ValueError("invalid uniform-query inputs for PA128 QLI graph decode")
 
     query_len = q.shape[0] // batch
@@ -362,6 +365,9 @@ def run_graph_decode(q, k, weights, sq, sk, block_table, key_lengths):
     cache_key = (stream, batch, packed_query_len, pages, physical_pages, key_stride, scale_stride)
     kernels = _GRAPH_DECODE_KERNELS.get(cache_key)
     if kernels is None and torch.npu.is_current_stream_capturing():
+        if allow_fallback:
+            logger.warning_once("CATLASS PA128 QLI has no warmup on the capture stream; using the native indexer.")
+            return None
         raise RuntimeError("PA128 QLI graph decode must be warmed on its capture stream")
 
     max_k = pages * PAGE

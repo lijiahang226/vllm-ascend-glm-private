@@ -267,9 +267,9 @@ def _can_run_dynamic_qli_prefill(query: torch.Tensor) -> bool:
 
 
 def qsfa_enabled(metadata):
-    return getattr(metadata, "catlass_qsfa_query_offsets", None) is not None or (
-        getattr(metadata, "catlass_qsfa_required", False) is not True
-        and getattr(metadata, "use_tilelang_qsfa", False) is True
+    return (
+        getattr(metadata, "catlass_qsfa_query_offsets", None) is not None
+        or getattr(metadata, "use_tilelang_qsfa", False) is True
     )
 
 
@@ -401,10 +401,7 @@ def try_qsfa(
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None:
     physical = table is None
     catlass_query_offsets = getattr(metadata, "catlass_qsfa_query_offsets", None)
-    use_tilelang = (
-        getattr(metadata, "catlass_qsfa_required", False) is not True
-        and getattr(metadata, "use_tilelang_qsfa", False) is True
-    )
+    use_tilelang = getattr(metadata, "use_tilelang_qsfa", False) is True
     query_start_loc = metadata.query_start_loc
     if physical:
         if q_latent.shape[1] != CATLASS_QSFA_HEADS:
@@ -446,6 +443,12 @@ def try_qsfa(
         and query_start_loc.dtype == torch.int32
         and query_start_loc.device == q_latent.device
     )
+    if catlass:
+        try:
+            from vllm_ascend.ops.cutlass.qsfa.model_attention import model_attention, model_attention_with_lse
+        except ImportError as exc:
+            logger.warning_once("CATLASS QSFA import failed (%s); using the existing SFA backend.", str(exc))
+            catlass = False
     if not catlass and (
         return_lse
         or sparse_mode != 3
@@ -472,8 +475,6 @@ def try_qsfa(
         # Resolver slots are causal already. Keep every slot and TopK column visible to all six queries.
         lengths = indices.new_full((batch,), max(table.shape[1] * PAGE_SIZE, TOPK) + QSFA_QUERY_TOKENS - 1)
     if catlass:
-        from vllm_ascend.ops.cutlass.qsfa.model_attention import model_attention, model_attention_with_lse
-
         if return_lse or sparse_mode != 3:
             output, lse = model_attention_with_lse(
                 pack_catlass_query(q_latent, q_rope),
@@ -499,6 +500,8 @@ def try_qsfa(
             cache_prefill_kv=getattr(metadata, "catlass_qsfa_cache_prefill_kv", False),
         )
         return output if heads == CATLASS_QSFA_HEADS else output[:, :heads].contiguous()
+    if getattr(metadata, "catlass_qsfa_requested", False):
+        logger.warning_once("CATLASS QSFA is unavailable for this batch; using TileLang QSFA.")
     query = torch.cat((q_latent, q_rope), dim=-1)
     table = table[:, :QSFA_TABLE_WIDTH]
     if table.shape[1] < QSFA_TABLE_WIDTH:
@@ -592,7 +595,11 @@ def try_catlass_qli(
 
     batch = table.shape[0]
     if live_pa128_decode:
-        from vllm_ascend.ops.cutlass.quant_lightning_indexer_v2.kernels.pa128.operator import run_graph_decode
+        try:
+            from vllm_ascend.ops.cutlass.quant_lightning_indexer_v2.kernels.pa128.operator import run_graph_decode
+        except ImportError as exc:
+            logger.warning_once("CATLASS PA128 QLI import failed (%s); using the existing indexer backend.", str(exc))
+            return None
 
         if not pa128_graph_decode:
             table = table[:, : graph_pages if long_eager_decode else pa128_eager_pages]
@@ -606,10 +613,19 @@ def try_catlass_qli(
             key_scale,
             table.contiguous(),
             lengths.to(torch.int32).contiguous(),
+            allow_fallback=True,
         )
-        if torch.npu.is_current_stream_capturing():
+        if indices is not None and torch.npu.is_current_stream_capturing():
             logger.info_once("CATLASS QLI captured PA128 with live KV lengths (batch=%d, rows=%d)", batch, rows)
         return indices
+
+    try:
+        from vllm_ascend.ops.cutlass.quant_lightning_indexer_v2.quant_lightning_indexer_v2_single import (
+            quant_lightning_indexer_v2_single,
+        )
+    except ImportError as exc:
+        logger.warning_once("CATLASS QLI import failed (%s); using the existing indexer backend.", str(exc))
+        return None
 
     if host_lengths is not None and topk == TOPK and _is_eager_npu(query):
         query_lengths, key_lengths = host_lengths
@@ -620,10 +636,6 @@ def try_catlass_qli(
             and table.shape[1] >= pages
             and (fp32_qk or host_variant_name is not None)
         ):
-            from vllm_ascend.ops.cutlass.quant_lightning_indexer_v2.quant_lightning_indexer_v2_single import (
-                quant_lightning_indexer_v2_single,
-            )
-
             indices, _ = quant_lightning_indexer_v2_single(
                 query.contiguous(),
                 key,
@@ -649,10 +661,6 @@ def try_catlass_qli(
         or lengths.shape != (batch,)
     ):
         return None
-    from vllm_ascend.ops.cutlass.quant_lightning_indexer_v2.quant_lightning_indexer_v2_single import (
-        quant_lightning_indexer_v2_single,
-    )
-
     query = query.contiguous()
     query_scale = query_scale.contiguous()
     weights = weights.to(torch.float32).contiguous()

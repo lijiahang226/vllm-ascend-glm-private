@@ -1672,10 +1672,12 @@ class AscendSFAKVOffloadImpl(AscendSFAImpl):
         manager = get_sparse_kv_offload_manager()
         layer_name = self._offload_layer_name()
 
-        if getattr(attn_metadata, "catlass_qsfa_required", False) and (
+        if getattr(attn_metadata, "catlass_qsfa_requested", False) and (
             attn_metadata.fused_copy_sfa_enabled or (num_decode_tokens > 0 and self.use_fused_overlap)
         ):
-            raise RuntimeError("fusion_ops_catlass_qsfa is incompatible with Copy-SFA and fused overlap KV offload")
+            logger.warning_once(
+                "CATLASS QSFA cannot use the active sparse KV offload layout; using Copy-SFA or fused overlap."
+            )
 
         if attn_metadata.fused_copy_sfa_enabled:
             result = self._copy_sfa_attention(ql_nope, q_pe, topk_indices, attn_metadata, manager, layer_name)

@@ -914,10 +914,7 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
             sparse_mode=sparse_mode,
         )
         if output is None:
-            raise RuntimeError(
-                f"CATLASS QSFA cannot run DCP attention: query={tuple(q_latent.shape)}, "
-                f"cache={tuple(cache.shape)}, table={tuple(table.shape)}, mode={sparse_mode}"
-            )
+            return None
         padding = q_latent.shape[0] - rows
         if isinstance(output, tuple):
             latent, lse = output
@@ -943,15 +940,14 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
         assert attn_metadata.dcp_context is not None, "DCP SFA requires attn_metadata.dcp_context."
         assert self.dcp_group is not None, "DCP SFA requires dcp_group when dcp_size > 1."
         dcp_context = attn_metadata.dcp_context
-        if getattr(attn_metadata, "catlass_qsfa_required", False) and (
-            self.enable_sparse_sfa_turboquant or attn_metadata.catlass_qsfa_query_offsets is None
-        ):
-            raise RuntimeError("fusion_ops_catlass_qsfa requires a valid CATLASS QSFA plan for DCP")
+        catlass_requested = getattr(attn_metadata, "catlass_qsfa_requested", False)
         if self.qk_rope_head_dim == 0:
             kv_cache = (_view_cache_as_operator_pages(kv_cache[0], attn_metadata.block_size), *kv_cache[1:])
             if q_pe is None and self.enable_sparse_sfa_turboquant:
                 q_pe = ql_nope[..., :0]
         if self.enable_sparse_sfa_turboquant:
+            if catlass_requested:
+                logger.warning_once("CATLASS QSFA does not support TurboQuant DCP KV; using TurboQuant SFA.")
             if return_lse:
                 raise ValueError("Returning merged SFA LSE is unavailable with TurboQuant KV")
             return self._execute_tq_dcp_sfa(
@@ -984,6 +980,8 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
             if catlass_output is not None:
                 logger.info_once("CATLASS QSFA executed with gathered DCP KV")
                 return catlass_output
+            if catlass_requested:
+                logger.warning_once("CATLASS QSFA has no supported gathered DCP plan; using native SFA.")
             attn_output = DeviceOperator.execute_sparse_flash_attention_process(
                 self,
                 ql_nope,
@@ -1011,9 +1009,11 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
             gather_context = self._start_dcp_query_gather(ql_nope, q_pe)
         if not self._local_topk:
             topk_indices = self._remap_sparse_indices(topk_indices)
+        gathered = None
         if getattr(attn_metadata, "catlass_qsfa_query_offsets", None) is not None:
-            gathered_nope, gathered_rope = self._finish_dcp_gather(gather_context, keep_view=True)
-            partial, lse = self._catlass_dcp_qsfa(
+            gathered = self._finish_dcp_packed_gather(gather_context, keep_view=True)
+            gathered_nope, gathered_rope = torch.split(gathered, gather_context.split_sizes, dim=-1)
+            result = self._catlass_dcp_qsfa(
                 gathered_nope,
                 gathered_rope,
                 kv_cache[0],
@@ -1024,11 +1024,15 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
                 return_lse=True,
                 sparse_mode=0,
             )
-            logger.info_once("CATLASS QSFA executed with local DCP KV and LSE reduction")
-            merged = self._merge_dcp_outputs(partial.float() if return_lse else partial, lse, return_lse=return_lse)
-            if return_lse:
-                return merged[..., :-1], merged[..., -1:]
-            return merged.to(partial.dtype)
+            if result is not None:
+                partial, lse = result
+                logger.info_once("CATLASS QSFA executed with local DCP KV and LSE reduction")
+                merged = self._merge_dcp_outputs(partial.float() if return_lse else partial, lse, return_lse=return_lse)
+                if return_lse:
+                    return merged[..., :-1], merged[..., -1:]
+                return merged.to(partial.dtype)
+        if catlass_requested:
+            logger.warning_once("CATLASS QSFA has no supported local DCP plan; using native SFA and LSE reduction.")
         # Keep the gathered query as a strided view of the head-major gather
         # output. The split query fragments handed to npu_sparse_flash_
         # attention have always been strided views (torch.split never copies),
@@ -1036,19 +1040,17 @@ class AscendSFADCPImpl(DCPImplMixin, AscendSFAImpl):
         # [T, H, D] storage behind the views;
         # additional-config sfa_dcp_force_tmajor_restore=true keeps the
         # t-major materialization selectable for comparison runs.
+        keep_view = not enable_sfa_dcp_force_tmajor_restore()
+        if gathered is None:
+            gathered = self._finish_dcp_packed_gather(gather_context, keep_view=keep_view)
+        elif not keep_view:
+            gathered = gathered.contiguous()
         packed_query_kwargs = {}
         if kv_cache[0].dtype in (torch.int8, torch.float8_e4m3fn, torch.float8_e5m2):
             # Quantized SFA consumes the complete gathered query on A3/A5.
-            # The adaptor materializes contiguous TND storage when needed.
-            packed_query_kwargs["packed_query"] = self._finish_dcp_packed_gather(
-                gather_context,
-                keep_view=not enable_sfa_dcp_force_tmajor_restore(),
-            )
+            packed_query_kwargs["packed_query"] = gathered
         else:
-            ql_nope, q_pe = self._finish_dcp_gather(
-                gather_context,
-                keep_view=not enable_sfa_dcp_force_tmajor_restore(),
-            )
+            ql_nope, q_pe = torch.split(gathered, gather_context.split_sizes, dim=-1)
         sfa_output, softmax_max, softmax_sum = DeviceOperator.execute_sparse_flash_attention_process(
             self,
             ql_nope,

@@ -134,7 +134,7 @@ def test_eager_paths_prepare_bound_cache_once_before_idle_dummy(monkeypatch, fak
         ),
     )
     qli = Mock(side_effect=lambda *a: events.append("qli") or True)
-    attention = Mock(side_effect=lambda *a: events.append("attention"))
+    attention = Mock(side_effect=lambda *a: events.append("attention") or True)
     monkeypatch.setattr(warmup, "_warmup_qli", qli)
     monkeypatch.setattr(warmup, "_warmup_attention", attention)
     warmup.warmup_catlass_prefill(worker)
@@ -149,6 +149,7 @@ def test_eager_paths_prepare_bound_cache_once_before_idle_dummy(monkeypatch, fak
 @pytest.mark.parametrize("qsfa, csa", [(True, False), (False, True), (True, True)])
 def test_attention_preparation_selects_enabled_paths_without_launch(monkeypatch, fake_torch, qsfa, csa):
     qsfa_prepare, csa_prepare = Mock(), Mock()
+    _module(monkeypatch, "vllm_ascend.attention.glm54_qsmla_csa", _has_catlass_csa=lambda: True)
     _module(monkeypatch, "vllm_ascend.ops.cutlass.qsfa.updated.qsfa_group_wide", _run_quant_mode2=qsfa_prepare)
     _module(monkeypatch, "vllm_ascend.ops.cutlass.qsfa.updated.qsfa_phys64", _cube_cores=lambda device: 32)
     _module(monkeypatch, "vllm_ascend.ops.cutlass.qsmla_csa_updated.glm_attention", attention=csa_prepare)

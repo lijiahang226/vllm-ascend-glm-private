@@ -291,9 +291,9 @@ def test_hisparse_physical_slots_do_not_dispatch_catlass(monkeypatch):
     kernel.assert_not_called()
 
 
-def test_strict_catlass_disables_tilelang_fallback():
-    metadata = SimpleNamespace(use_tilelang_qsfa=True, catlass_qsfa_required=True, catlass_qsfa_query_offsets=None)
-    assert not glm54_sparse_decode.qsfa_enabled(metadata)
+def test_tilelang_qsfa_remains_available_when_catlass_has_no_plan():
+    metadata = SimpleNamespace(use_tilelang_qsfa=True, catlass_qsfa_requested=True, catlass_qsfa_query_offsets=None)
+    assert glm54_sparse_decode.qsfa_enabled(metadata)
     metadata.catlass_qsfa_query_offsets = (0, 1)
     assert glm54_sparse_decode.qsfa_enabled(metadata)
 
