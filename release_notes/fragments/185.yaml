@@ -1,0 +1,18 @@
+pr: 185
+entries:
+  - category: breaking
+    text: >-
+      In GLM-5.4, each enabled CATLASS fusion option now requires its operator
+      and raises an error for unsupported batches. Replace
+      `GLM54_REQUIRE_CATLASS_ATTENTION` with the options
+      `fusion_ops_catlass_qsfa`, `fusion_ops_catlass_qsmla_csa`, and
+      `fusion_ops_catlass_qli` in `ascend_fusion_config` for the operators
+      you want to require.
+  - category: feature
+    text: >-
+      GLM-5.4 on Ascend 950 supports multi-request CATLASS verification with
+      MTP3 and MTP5, including PA128 QLI graph replay for uniform decode batches.
+  - category: performance
+    text: >-
+      GLM-5.4 PCP prefill on Ascend 950 can reuse sparse KV in L2 when the
+      combined KV footprint fits within 128 pages, reducing redundant memory reads.
