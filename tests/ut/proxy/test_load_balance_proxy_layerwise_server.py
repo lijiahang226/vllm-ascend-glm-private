@@ -72,14 +72,8 @@ class _FakeProxyState:
     def register_request_batch(self, *args, **kwargs) -> None:
         pass
 
-    def calculate_decode_scores(self, *args, **kwargs) -> float:
-        return 0.0
-
-    def select_decoder(self, *args, **kwargs) -> int:
-        return 0
-
-    def release_decoder(self, *args, **kwargs) -> None:
-        pass
+    def select_decoder(self, *args, **kwargs):
+        return self.decoders[0], None, lambda: None
 
     async def cleanup_request_batch(self, *args, **kwargs) -> None:
         pass

@@ -62,3 +62,53 @@ Affinity does not move a conversation away from a busy prefill endpoint, so it
 can trade load balance for cache reuse. It does not reserve cache space or
 guarantee hits after eviction, service restart or prompt-prefix changes. Decode
 requests still use the existing KV-transfer flow and load-based scheduler.
+
+## DP routing for the D-first layerwise proxy
+
+The layerwise proxy can choose a decode rank **before** Mooncake binds KV.
+Use one proxy process per synchronized DP group. Enable the policy by setting
+both `--decode-kv-capacity` and `--decode-graph-buckets`. With neither option,
+the proxy keeps its existing request-byte policy and does not poll metrics.
+
+For one HTTP port per rank, supply distinct decoder endpoints in rank order.
+This example uses two ranks and illustrative KV and graph settings.
+
+```bash
+python load_balance_proxy_layerwise_server_example.py \
+  --host 127.0.0.1 --port 9000 \
+  --prefiller-hosts 127.0.0.1 --prefiller-ports 8100 \
+  --decoder-hosts 127.0.0.1 127.0.0.1 --decoder-ports 8200 8201 \
+  --decode-kv-capacity 192276 --decode-kv-headroom 4096 --decode-block-size 128 \
+  --decode-graph-buckets 1 2 3 4 5 6 7 8 9 10 11 12 14 15 16
+```
+
+For one vLLM frontend managing all ranks, replace the decoder host and port
+arguments with `--decoder-hosts 127.0.0.1 --decoder-ports 8200 --decode-dp-size 2`.
+The proxy sends `X-Data-Parallel-Rank` only to that frontend. Use this mode only
+if it honors rank selection. Direct requests to fixed rank ports bypass the
+proxy. Retries stay on the original endpoint and rank.
+
+- Enter nominal KV tokens per rank from engine startup. Use the smallest
+  capacity in the group and leave room for speculative slots and transient
+  allocations with `--decode-kv-headroom` (default 0). Match the engine's
+  `--block-size` with `--decode-block-size` (default 128).
+- Supply the full list of captured uniform decode batch sizes in **sequences**,
+  increasing through the largest supported batch. For example, a batch of 12
+  corresponds to 48 query rows for MTP3 or 72 for MTP5. All ranks must use
+  the same speculative width and capture settings.
+- The proxy counts token IDs directly, estimates text and serialized chat
+  content at four UTF-8 bytes per token, and reserves output using
+  `max_completion_tokens`, then `max_tokens`, then one block. Supply token IDs
+  and an explicit output limit for reliable accounting. Each prompt and
+  parallel sample is rounded up to a whole KV block. A batch stays together.
+- The proxy polls each decoder's `/metrics` every two seconds for engine KV
+  utilization and running and waiting counts. Excess over local prompt load
+  supplements in-flight reservations. This can count generated tokens
+  conservatively. After six seconds without a valid sample, only local
+  reservations remain. Sampling does not block request admission.
+- The proxy first minimizes KV budget overflow and excess over the largest
+  batch, then the predicted group-wide graph bucket. Within the same bucket
+  it balances page traffic and length concentration using the sum and L2
+  norm of prompt page counts. The estimates do not model prefix sharing or
+  actual scheduler timing. If all ranks are full, the proxy selects the
+  smallest estimated overflow and leaves queuing to vLLM.

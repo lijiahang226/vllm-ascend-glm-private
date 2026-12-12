@@ -94,7 +94,7 @@ import json
 import os
 import sys
 import uuid
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable
 from contextlib import aclosing, asynccontextmanager
 from typing import NamedTuple
 
@@ -107,6 +107,11 @@ from vllm.logger import init_logger
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.protocol import (
     BATCH_KV_TRANSFER_PARAMS,
 )
+
+if __package__:
+    from .decode_router import METRICS_INTERVAL, DecodeRouter, estimate_load, parse_metrics
+else:  # Direct invocation from the examples directory.
+    from decode_router import METRICS_INTERVAL, DecodeRouter, estimate_load, parse_metrics
 
 SSE_FRAME_SEPARATOR = re.compile(rb"\r?\n\r?\n")
 
@@ -241,7 +246,9 @@ class ServerState:
 
 
 class ProxyState:
-    def __init__(self, prefiller_instances, decoder_instances):
+    def __init__(self, prefiller_instances, decoder_instances, router: DecodeRouter | None = None):
+        self.router = router
+        self.shared_endpoint = len(decoder_instances) == 1 and router is not None and len(router.ranks) > 1
         self.prefillers: list[ServerState] = [ServerState(h, p) for h, p in prefiller_instances]
         self.decoders: list[ServerState] = [ServerState(h, p) for h, p in decoder_instances]
         self.req_to_prefiller = {}
@@ -349,8 +356,19 @@ class ProxyState:
         # Update priority queue after releasing
         self._update_prefiller_priority(idx)
 
-    def select_decoder(self, token_count):  # Changed to synchronous
-        # No lock needed - entire function is atomic
+    def select_decoder(self, body: dict, request_length: int) -> tuple[ServerState, int | None, Callable[[], None]]:
+        if self.router is not None:
+            load = estimate_load(body, self.router.block_size)
+            rank = self.router.reserve(load)
+            endpoint = 0 if self.shared_endpoint else rank
+            logger.debug("Decode rank=%d sequences=%d reserved_pages=%d", rank, load.sequences, load.reserved)
+            return (
+                self.decoders[endpoint],
+                rank if self.shared_endpoint else None,
+                functools.partial(self.router.release, rank, load),
+            )
+
+        token_count = request_length
         if not self.decoder_heap:
             raise RuntimeError("No decoder servers available")
 
@@ -362,7 +380,7 @@ class ProxyState:
         # Update priority and re-add to heap
         self._update_decoder_priority(chosen)
 
-        return chosen
+        return server, None, functools.partial(self.release_decoder, chosen, token_count)
 
     def release_decoder(self, idx, token_count):  # Changed to synchronous
         # No lock needed - atomic operation
@@ -376,8 +394,23 @@ class ProxyState:
         input_score = length_score * 0.0345 + 120.0745
         return input_score
 
-    def calculate_decode_scores(self, request_length: int) -> float:
-        return request_length
+    async def poll_decoder(self, index: int):
+        assert self.router is not None
+        server = self.decoders[index]
+        url = server.client.base_url.copy_with(path="/metrics")
+        warned = False
+        while True:
+            try:
+                response = await server.client.get(url, timeout=METRICS_INTERVAL)
+                response.raise_for_status()
+                rows = await asyncio.to_thread(parse_metrics, response.text)
+                self.router.observe(rows, None if self.shared_endpoint else index)
+                warned = False
+            except (httpx.HTTPError, ValueError) as exc:
+                if not warned:
+                    logger.warning("Cannot refresh %s, using local reservations after metrics expire: %s", url, exc)
+                    warned = True
+            await asyncio.sleep(METRICS_INTERVAL)
 
 
 proxy_state = None
@@ -423,6 +456,11 @@ def parse_args():
     parser.add_argument("--prefiller-ports", type=int, nargs="+", default=[8001])
     parser.add_argument("--decoder-hosts", type=str, nargs="+", default=["localhost"])
     parser.add_argument("--decoder-ports", type=int, nargs="+", default=[8002])
+    parser.add_argument("--decode-kv-capacity", type=int, help="Nominal KV tokens per rank for DP routing")
+    parser.add_argument("--decode-kv-headroom", type=int, default=0, help="KV tokens to keep free on each rank")
+    parser.add_argument("--decode-block-size", type=int, default=128, help="Decode KV block size in tokens")
+    parser.add_argument("--decode-graph-buckets", type=int, nargs="+", help="Captured decode batch sizes in sequences")
+    parser.add_argument("--decode-dp-size", type=int, help="Rank count behind one shared vLLM decode endpoint")
     parser.add_argument("--max-retries", type=int, default=3, help="Maximum number of retries for HTTP requests")
     parser.add_argument(
         "--retry-delay", type=float, default=0.001, help="Base delay (seconds) for exponential backoff retries"
@@ -454,16 +492,42 @@ def parse_args():
     return args
 
 
+def make_decode_router(args) -> DecodeRouter | None:
+    if args.decode_kv_capacity is None and args.decode_graph_buckets is None:
+        if args.decode_dp_size is not None or args.decode_kv_headroom:
+            raise ValueError("DP routing requires --decode-kv-capacity and --decode-graph-buckets")
+        return None
+    if args.decode_kv_capacity is None or args.decode_graph_buckets is None:
+        raise ValueError("Specify --decode-kv-capacity and --decode-graph-buckets together")
+    ranks = len(args.decoder_instances)
+    if args.decode_dp_size is not None:
+        if ranks != 1:
+            raise ValueError("--decode-dp-size requires one shared decoder endpoint")
+        ranks = args.decode_dp_size
+    elif len(set(args.decoder_instances)) != ranks:
+        raise ValueError("Provide one distinct decoder endpoint per rank")
+    return DecodeRouter(
+        ranks, args.decode_graph_buckets, args.decode_kv_capacity, args.decode_block_size, args.decode_kv_headroom
+    )
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global proxy_state
-    proxy_state = ProxyState(global_args.prefiller_instances, global_args.decoder_instances)
+    router = make_decode_router(global_args)
+    proxy_state = ProxyState(global_args.prefiller_instances, global_args.decoder_instances, router)
     print(f"Initialized {len(proxy_state.prefillers)} prefill clients and {len(proxy_state.decoders)} decode clients.")
-    yield
-    for p in proxy_state.prefillers:
-        await p.client.aclose()
-    for d in proxy_state.decoders:
-        await d.client.aclose()
+    tasks = (
+        [asyncio.create_task(proxy_state.poll_decoder(i)) for i in range(len(proxy_state.decoders))] if router else []
+    )
+    try:
+        yield
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        for server in proxy_state.prefillers + proxy_state.decoders:
+            await server.client.aclose()
 
 
 async def listen_for_disconnect(request: Request) -> None:
@@ -538,8 +602,11 @@ async def stream_service_response_with_retry(
     request_id: str,
     max_retries: int = 3,
     base_delay: float = 0.2,
+    dp_rank: int | None = None,
 ):
     headers = {"Authorization": f"Bearer {os.environ.get('OPENAI_API_KEY')}", "X-Request-Id": request_id}
+    if dp_rank is not None:
+        headers["X-Data-Parallel-Rank"] = str(dp_rank)
     for attempt in range(1, max_retries + 1):
         try:
             async with client.stream("POST", endpoint, json=req_data, headers=headers) as response:
@@ -596,22 +663,6 @@ async def _handle_completions(api: str, request: Request):
         request_length = len(req_body)
         request_id = await proxy_state.next_req_id()
         request_ids_api = get_api_request_ids(api, request_id, req_data)
-        proxy_state.register_request_batch(request_id, request_ids_api, req_data, request_length, api)
-        req_data["kv_transfer_params"] = {
-            "do_remote_decode": False,
-            "do_remote_prefill": True,
-            "metaserver": f"http://{global_args.host}:{global_args.port}/v1/metaserver",
-        }
-        # Select decoder
-        decoder_score = proxy_state.calculate_decode_scores(request_length)
-        logger.debug("Decoder score: %f", decoder_score)
-        # Use the prefiller's kv_transfer_params to select decoder
-        decoder_idx = proxy_state.select_decoder(decoder_score)
-        decoder = proxy_state.decoders[decoder_idx]
-        # logger.debug("Using %s %s", prefiller.url, decoder.url)
-        # Stream response from decoder
-        released_kv = False
-
         # Record request info for recompute
         stream_flag = bool(req_data.get("stream", False))
         chat_flag = "messages" in req_data
@@ -630,13 +681,20 @@ async def _handle_completions(api: str, request: Request):
         origin_max_tokens = req_data.get("max_tokens", 16)
 
         async def generate_stream():
-            nonlocal released_kv
+            # Reserve only when the response is consumed. Retries and
+            # recompute rounds must keep the original KV destination.
+            decoder, dp_rank, release = proxy_state.select_decoder(req_data, request_length)
             generated_token = ""
-            released_kv = False
             retry_count = 0
             retry = True
             completion_tokens = 0
             try:
+                proxy_state.register_request_batch(request_id, request_ids_api, req_data, request_length, api)
+                req_data["kv_transfer_params"] = {
+                    "do_remote_decode": False,
+                    "do_remote_prefill": True,
+                    "metaserver": f"http://{global_args.host}:{global_args.port}/v1/metaserver",
+                }
                 while retry:
                     retry = False
                     gen = stream_service_response_with_retry(
@@ -644,6 +702,7 @@ async def _handle_completions(api: str, request: Request):
                         api,
                         req_data,
                         request_id=request_id,
+                        dp_rank=dp_rank,
                         max_retries=global_args.max_retries,
                         base_delay=global_args.retry_delay,
                     )
@@ -731,7 +790,7 @@ async def _handle_completions(api: str, request: Request):
                     request_id,
                     retry_count,
                 )
-                proxy_state.release_decoder(decoder_idx, decoder_score)
+                release()
                 await proxy_state.cleanup_request_batch(request_id)
 
         if stream_flag:
