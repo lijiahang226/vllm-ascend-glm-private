@@ -183,7 +183,11 @@ def install_prefix_cache_adapters() -> bool:
         if not self.enable_caching or not checkpoint or num_tokens < checkpoint.stop * self.block_size:
             return
         blocks = self.req_to_blocks.get(request.request_id, ())
-        for index in checkpoint:
+        # P may receive only the matched D prefix, ending exactly at the
+        # checkpoint. Transfer its KV, but wait for MTP's lookahead before
+        # publishing a hash for the final block.
+        hashed_blocks = len(request.block_hashes) * self.block_pool.hash_block_size // self.block_size
+        for index in range(checkpoint.start, min(checkpoint.stop, hashed_blocks)):
             if index >= len(blocks) or blocks[index].is_null or blocks[index].block_hash is not None:
                 continue
             # Publish exactly the extra connector checkpoint, without rewinding

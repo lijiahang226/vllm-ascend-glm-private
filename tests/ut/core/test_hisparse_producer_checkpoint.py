@@ -46,3 +46,36 @@ def test_producer_checkpoint_is_published_when_request_finishes(retention_interv
     manager.free(request.request_id)
     _, hit = manager.find_longest_cache_hit(request.block_hashes, 12, [0], pool, 4, layer.manager_config, 4)
     assert hit == 12
+
+
+def test_producer_checkpoint_at_hash_lookahead_boundary():
+    assert install_prefix_cache_adapters()
+    layer = SlidingWindowManager.layer_config(
+        AttentionSpec(block_size=8, num_kv_heads=1, head_size=1, dtype=torch.float32), sliding_window=8
+    )
+    pool = BlockPool(num_gpu_blocks=32, enable_caching=True, hash_block_size=4)
+    manager = SlidingWindowManager(
+        KVCacheGroup({"window": layer.spec}, layer.manager_config, 8, False),
+        block_pool=pool,
+        enable_caching=True,
+        kv_cache_group_id=0,
+        scheduler_block_size=8,
+    )
+    init_none_hash(sha256)
+    request = Request(
+        request_id="producer-no-lookahead",
+        prompt_token_ids=list(range(16)),
+        sampling_params=SamplingParams(max_tokens=1),
+        pooling_params=None,
+        block_hasher=get_request_block_hasher(4, sha256, num_hash_lookahead_tokens=1),
+    )
+    manager.set_prefix_cache_checkpoint(request.request_id, 16)
+    manager.allocate_new_blocks(request.request_id, 16, 16)
+    request.num_computed_tokens = 16
+    window = manager.req_to_blocks[request.request_id][1]
+    assert not window.is_null
+    manager.cache_blocks_on_free(request)
+    assert window.block_hash is None
+    request.append_output_token_ids(16)
+    manager.cache_blocks_on_free(request)
+    assert window.block_hash is not None
