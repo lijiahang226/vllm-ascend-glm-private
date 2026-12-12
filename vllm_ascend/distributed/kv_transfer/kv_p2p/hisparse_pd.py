@@ -815,7 +815,14 @@ class _HiSparsePushWorker(_HiSparseDestinationCaches, _MemFabricPushWorker):
                     base = cache.data_ptr()
                     resident[name.removesuffix(HISPARSE_RESIDENT_SUFFIX)] = (base, stride, index, width)
                     register_caches[name] = cache
-            self._resident_regions = collect_configured_register_regions(config, register_caches)
+            tensors = []
+            for tensor in config.kv_cache_tensors:
+                layers = [name for name in get_kv_cache_tensor_layers(tensor) if name in register_caches]
+                if layers:
+                    tensors.append(replace(tensor, layers=layers))
+            self._resident_regions = collect_configured_register_regions(
+                replace(config, kv_cache_tensors=tensors), register_caches
+            )
         try:
             super().register_kv_caches(kv_caches)
         finally:
