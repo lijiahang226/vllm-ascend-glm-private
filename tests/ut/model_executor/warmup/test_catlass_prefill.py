@@ -216,3 +216,14 @@ def test_unsupported_qli_layout_keeps_lazy_fallback(monkeypatch, fake_torch):
     key = SimpleNamespace(shape=(16, 128, 1, 128), device="npu:0")
     assert warmup._warmup_qli((key, object()), 128, 131072) is False
     planner.assert_called_once()
+
+
+@pytest.mark.parametrize("limit", [1, 8, 16, 32, 64, 128, 511, 512, 768, 769, 2048, 8192])
+def test_mla_prefill_prepares_one_representative_per_schedule(limit):
+    def schedule(t):
+        return t <= 8, 16 < t <= 128, t <= 32, t <= 64, t >= 512, t > 768
+
+    rows = warmup._mla_prefill_rows(limit)
+    assert all(0 < t <= limit for t in rows)
+    assert len(rows) == len(set(map(schedule, rows)))
+    assert set(map(schedule, rows)) == {schedule(t) for t in range(1, limit + 1)}

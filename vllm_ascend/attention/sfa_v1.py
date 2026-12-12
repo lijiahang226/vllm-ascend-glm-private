@@ -1274,6 +1274,7 @@ class AscendSFAImpl(MLAAttentionImpl):
         return dense.T.contiguous().to(weight.device)
 
     def process_weights_after_loading(self, act_dtype: torch.dtype):
+        self._catlass_mla_prolog_prepared = None
         kv_b_proj_weight = self._kv_b_proj_for_absorption(act_dtype)
         assert kv_b_proj_weight.shape == (
             self.kv_lora_rank,
@@ -2052,7 +2053,7 @@ class AscendSFAImpl(MLAAttentionImpl):
             and self.sfa_qsfa_k_nope_clip_alpha is None
         ):
             catlass_output = try_glm54_mla_prolog(
-                self.vllm_config, token_x, sin, cos, cache_index, kv_cache_nope, common, branch
+                self.vllm_config, token_x, sin, cos, cache_index, kv_cache_nope, common, branch, owner=self
             )
         if catlass_output is None:
             ql_nope, q_pe, _, q_c, q_c_scale = self._prolog_v3_op(

@@ -37,8 +37,9 @@ from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.pcp_manager import PCPManager
 from vllm.v1.worker.utils import AttentionGroup
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
-from vllm_ascend.attention.glm54_sparse_decode import require_catlass_p_attention
+from vllm_ascend.attention.glm54_sparse_decode import supports_glm54_sparse_decode
 from vllm_ascend.attention.utils import apply_prefill_as_decode_mask, has_requests_to_run_as_prefill
 from vllm_ascend.ops.rotary_embedding import update_cos_sin
 from vllm_ascend.utils import get_max_replicated_pcp_prefill
@@ -245,6 +246,20 @@ class AscendPCPManager(PCPManager):
     # TODO(vllm-project/vllm#69512): Remove the local short-prefill
     # classification, dispatch sizing, and PCP partitioning overrides
     # once all supported vLLM versions provide equivalent behavior.
+    def _uses_catlass_pcp_prefill(self) -> bool:
+        config = self.vllm_config
+        transfer = config.kv_transfer_config
+        if (
+            transfer is None
+            or transfer.kv_role != "kv_producer"
+            or config.parallel_config.prefill_context_parallel_size <= 1
+            or not supports_glm54_sparse_decode(config, allow_pcp=True)
+        ):
+            return False
+        # Match the CATLASS backend choices in AscendSFAMetadataBuilder.
+        fusion = get_ascend_config().ascend_fusion_config
+        return fusion.fusion_ops_catlass_qsfa is True or fusion.fusion_ops_catlass_qsmla_csa is True
+
     def prepare_pcp_batch_req_state(self, batch_state):
         """Classify cached one-token prompt tails as PCP decode work.
 
@@ -265,12 +280,7 @@ class AscendPCPManager(PCPManager):
         if not prefill_runs_as_decode.any():
             return batch_state
         decode_graph_eligible = bool((prefill_runs_as_decode | ~batch_state.is_prefilling_np).all())
-        if (
-            not decode_graph_eligible
-            and batch_state.is_prefilling_np.all()
-            and require_catlass_p_attention(self.vllm_config)
-        ):
-            # Strict CATLASS P requires pure prefill or pure decode metadata.
+        if not decode_graph_eligible and batch_state.is_prefilling_np.all() and self._uses_catlass_pcp_prefill():
             # Keep the cached tails in prefill when they share a step with other prompt work.
             return batch_state
         return batch_state._replace(

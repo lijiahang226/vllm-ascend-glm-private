@@ -128,6 +128,67 @@ def _warmup_attention(cache, width: int, scale: float, max_rows: int, fusion) ->
     return fusion.fusion_ops_catlass_qsfa or fusion.fusion_ops_catlass_qsmla_csa
 
 
+def _mla_prefill_rows(max_rows: int) -> tuple[int, ...]:
+    # First row of each D192 schedule: split Cq, generic, three decode
+    # schedules, generic prefill, then M256 without/with early Cq publication.
+    return tuple(t for t in (1, 9, 17, 33, 65, 129, 512, 769) if t <= max_rows)
+
+
+def _warmup_mla_prolog(impl, cache, max_rows: int) -> bool:
+    weight_uk = getattr(impl, "W_UK_T", None)
+    if weight_uk is None or tuple(weight_uk.shape) != (64, 192, 512):
+        return False
+
+    import torch
+
+    from vllm_ascend.attention.glm54_mla_prolog import _load_kernel
+
+    if (
+        getattr(impl.vllm_config.model_config.hf_text_config, "model_type", None) != "glm_loop_text"
+        or not impl.use_rope
+        or impl.sfa_qsfa_tile_size != 128
+        or impl.sfa_qsfa_k_nope_clip_alpha is not None
+        or not hasattr(impl, "weight_dq_scale")
+        or impl.weight_dq.dtype != torch.float8_e4m3fn
+        or tuple(impl.weight_dq.shape) != (6144, 2048)
+        or not cache.is_contiguous()
+    ):
+        return False
+    run = _load_kernel()
+    if run is None:
+        return False
+    device = cache.device
+    # Reuse the live NZ weights and actual cache capacity. No launch, no
+    # cache updates and no dummy forward or host/device synchronization.
+    for rows in _mla_prefill_rows(max_rows):
+        trig = torch.empty((rows, 64), dtype=torch.bfloat16, device=device)
+        run(
+            torch.empty((rows, 6144), dtype=torch.float8_e4m3fn, device=device),
+            impl.weight_dq,
+            impl.weight_uq_qr,
+            weight_uk,
+            impl.weight_dkv_kr,
+            impl.q_a_layernorm.weight.data,
+            impl.kv_a_layernorm.weight.data,
+            trig,
+            trig,
+            cache,
+            torch.empty(rows, dtype=torch.int32, device=device),
+            torch.empty((rows, 192), dtype=torch.float8_e8m0fnu, device=device),
+            impl.weight_dq_scale.view(torch.float8_e8m0fnu),
+            impl.weight_uq_qr_scale.view(torch.float8_e8m0fnu),
+            impl.weight_dkv_kr_scale.view(torch.float8_e8m0fnu),
+            impl.q_a_layernorm.variance_epsilon,
+            impl.kv_a_layernorm.variance_epsilon,
+            owner=None if impl.rl_weight_update_enabled else impl,
+            compile_only=True,
+        )
+    logger.info(
+        "CATLASS MLA Prolog prepared for local rows %s, cache=%s", _mla_prefill_rows(max_rows), tuple(cache.shape)
+    )
+    return True
+
+
 def warmup_catlass_prefill(worker) -> None:
     runner = worker.model_runner
     config = getattr(runner, "ascend_config", None)
@@ -156,6 +217,7 @@ def warmup_catlass_prefill(worker) -> None:
 
     layers = worker.vllm_config.compilation_config.static_forward_context
     seen = set()
+    prolog_caches = set()
     warmed = 0
     start = perf_counter()
     for groups in runner.attn_groups:
@@ -171,6 +233,9 @@ def warmup_catlass_prefill(worker) -> None:
                 cache = layers[name].kv_cache[0]
                 if tuple(cache.shape[1:]) != (128, 1, 656) or cache.dtype != torch.float8_e4m3fn:
                     continue
+                layout = (cache.device, tuple(cache.shape))
+                if layout not in prolog_caches and _warmup_mla_prolog(impl, cache, runner.max_num_tokens):
+                    prolog_caches.add(layout)
                 indexer_cache = impl.indexer.k_cache.kv_cache if impl.runtime_has_indexer else None
                 if (
                     not (fusion.fusion_ops_catlass_qsfa or fusion.fusion_ops_catlass_qsmla_csa)
