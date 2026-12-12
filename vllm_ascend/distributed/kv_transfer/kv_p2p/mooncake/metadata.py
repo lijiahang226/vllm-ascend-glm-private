@@ -3,7 +3,7 @@
 """Metadata types for Mooncake KV transfer connectors."""
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from vllm.distributed.kv_transfer.kv_connector.utils import BlockIds
@@ -43,6 +43,7 @@ class MooncakeTransferMetadata(KVConnectorHandshakeMetadata):
     handshake_port: int = 0
     hisparse_host_layers: tuple[str, ...] = ()
     hisparse_shared_host: bool = False
+    hisparse_resident: dict[str, tuple[int, int, int, int]] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if self.cp_kv_cache_interleave_size <= 0:
@@ -97,6 +98,7 @@ class MooncakeTPTransferMetadata:
     kv_caches_base_addr: list[list[int]]
     local_ip: str
     handshake_port: int
+    hisparse_resident: dict[str, tuple[int, int, int, int]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -169,6 +171,7 @@ class PushReqMeta:
     num_computed_tokens: int
     num_external_tokens: int
     do_virtual: bool = False
+    resident_page_count: int = 0
 
 
 @dataclass(frozen=True)
@@ -194,6 +197,7 @@ class PushSendReqMeta:
     remote_worker_addresses: tuple[tuple[int, int, int, str], ...]
     # External prefix adopted on P, distinct from D's requested transfer range.
     num_external_tokens: int = 0
+    remote_resident_pages: tuple[tuple[int, ...], ...] = ()
 
 
 class MooncakeConnectorMetadata(KVConnectorMetadata):
@@ -247,6 +251,7 @@ class MooncakeConnectorMetadata(KVConnectorMetadata):
             num_computed_tokens=kv_transfer_params["num_computed_tokens"],
             num_external_tokens=num_external_tokens,
             do_virtual=kv_transfer_params.get("do_virtual", False),
+            resident_page_count=len(kv_transfer_params.get("remote_resident_pages", ())),
         )
 
     def add_new_push_send_req(
@@ -273,6 +278,7 @@ class MooncakeConnectorMetadata(KVConnectorMetadata):
             remote_block_ids=tuple(tuple(group) for group in kv_transfer_params["remote_block_ids"]),
             remote_num_computed_tokens=kv_transfer_params["remote_num_computed_tokens"],
             remote_num_external_tokens=kv_transfer_params["remote_num_external_tokens"],
+            remote_resident_pages=tuple(tuple(page) for page in kv_transfer_params.get("remote_resident_pages", ())),
             remote_worker_addresses=tuple(tuple(worker) for worker in kv_transfer_params["remote_worker_addresses"]),
         )
 

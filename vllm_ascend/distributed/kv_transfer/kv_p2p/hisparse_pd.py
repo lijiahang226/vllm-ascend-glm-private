@@ -7,6 +7,7 @@ import threading
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import replace
 from functools import partial
+from itertools import groupby
 from typing import Any
 
 import numpy as np
@@ -37,6 +38,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.push_worker import (
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.transport import _MemFabricTransport
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     as_kv_cache_tensors,
+    collect_configured_register_regions,
 )
 from vllm_ascend.distributed.kv_transfer.utils.utils import as_uint64_transfer_array
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
@@ -281,6 +283,94 @@ def _mla_components(
     return row_offset, components
 
 
+class _PushResidentImport:
+    """Reserve request-owned GPU pages before the proxy dispatches P."""
+
+    def __init__(self, coordinator) -> None:
+        self.coordinator = coordinator
+        self._pending: dict[str, set[int]] = {}
+        self._completing: tuple[str, set[int]] | None = None
+        self._finish = coordinator.finish_host_import
+        self._plan = coordinator._plan_page_transfer
+        self._promote = getattr(coordinator, "_promote_imported_pages", None)
+        coordinator.finish_host_import = self.finish
+        coordinator._plan_page_transfer = self.plan
+        if self._promote is not None:
+            coordinator._promote_imported_pages = self.promote
+
+    def reserve(self, request_id: str, start: int, count: int) -> tuple[tuple[int, ...], ...]:
+        coordinator = self.coordinator
+        managers = coordinator.resident_managers
+        pool = coordinator.gpu_pool
+        tokens = managers[0].block_size
+        host_blocks = coordinator.host_manager.req_to_blocks[request_id]
+        state = coordinator._get_request_state(request_id)
+        spare = max(0, pool.get_num_free_blocks() - coordinator.transition_watermark)
+        # Keep the full row contents of any locally cached partial prefix.
+        first = (start + tokens - 1) // tokens
+        last = min(
+            (start + count + tokens - 1) // tokens,
+            len(host_blocks),
+            *(len(manager.req_to_blocks.get(request_id, ())) for manager in managers),
+        )
+        pages = []
+        for index in range(last - 1, first - 1, -1):
+            if host_blocks[index].is_null or index in state.pending_pages:
+                continue
+            blocks = [manager.get_resident_page(request_id, index) for manager in managers]
+            needed = blocks.count(None)
+            if needed > spare:
+                continue
+            new_blocks = iter(pool.get_new_blocks(needed)) if needed else iter(())
+            resident_ids = []
+            for manager, block in zip(managers, blocks, strict=True):
+                if block is None:
+                    block = next(new_blocks)
+                    adopted = manager.adopt_resident_page(request_id, index, block)
+                    assert adopted
+                resident_ids.append(block.block_id)
+            spare -= needed
+            if index < state.synced_pages:
+                state.stale_pages.add(index)
+            pages.append((index, *resident_ids))
+        self._pending[request_id] = {page[0] for page in pages}
+        return tuple(pages)
+
+    def finish(self, request_id: str, *, failed: bool, **kwargs) -> None:
+        pages = self._pending.pop(request_id, None)
+        if (
+            pages is not None
+            and not failed
+            and kwargs.get("restore", True)
+            and request_id in self.coordinator._pending_imports
+        ):
+            self._completing = request_id, pages
+        try:
+            self._finish(request_id, failed=failed, **kwargs)
+            if self._completing is not None and pages:
+                coordinator = self.coordinator
+                state = coordinator._get_request_state(request_id)
+                # Make fully populated GPU copies reclaimable like completed
+                # restores. A partial tail is still writable by Decode.
+                for page in sorted(pages & state.valid_pages):
+                    coordinator._page_became_clean(request_id, state, page)
+        finally:
+            self._completing = None
+
+    def plan(self, request_id: str, page_idx: int, **kwargs) -> bool:
+        if kwargs.get("restore") and self._completing is not None:
+            importing, pages = self._completing
+            if importing == request_id and page_idx in pages:
+                return False
+        return self._plan(request_id, page_idx, **kwargs)
+
+    def promote(self, request_id: str, num_pages: int) -> list[int]:
+        if self._completing is not None and self._completing[0] == request_id:
+            return []
+        assert self._promote is not None
+        return self._promote(request_id, num_pages)
+
+
 class _HiSparseDestinationCaches(MooncakeBaseConnectorWorker):
     def _register_transfer_buffers(self, ptrs: list[int], lengths: list[int]) -> None:
         # URMA is communication-based: both P sources and D Host/Indexer destinations need MRs.
@@ -450,6 +540,39 @@ class _MemFabricPushWorker(_MemFabricTransport, MooncakePushConnectorWorker):
             src, dst, sizes = self._host_write_addresses(
                 batch.requests, tokens, components, row_bytes, remote_bases[0], pp.block_strides[remote_index][0]
             )
+            if any(req.resident_pages for req in batch.requests):
+                if self.dcp_size != 1 or batch.remote_metadata.dcp_size != 1:
+                    raise ValueError("HiSparse Resident Push requires unsharded KV rows")
+                base, stride, group, page_bytes = worker.hisparse_resident[batch.layer_name]
+                if page_bytes != tokens * row_bytes:
+                    raise ValueError("HiSparse Push Host and Resident page shapes differ")
+                resident_requests = []
+                for req in batch.requests:
+                    first = req.start_token // tokens
+                    selected = (
+                        (offset, blocks[group])
+                        for offset in range(len(req.local_block_ids))
+                        if (blocks := req.resident_pages.get(first + offset)) is not None
+                    )
+                    for _, span in groupby(enumerate(selected), key=lambda item: item[1][0] - item[0]):
+                        offsets, blocks = zip(*(entry for _, entry in span), strict=True)
+                        start, stop = offsets[0], offsets[-1] + 1
+                        resident_requests.append(
+                            replace(
+                                req,
+                                local_block_ids=req.local_block_ids[start:stop],
+                                remote_block_ids=blocks,
+                                start_token=max(req.start_token, (first + start) * tokens),
+                                end_token=min(req.end_token, (first + stop) * tokens),
+                            )
+                        )
+                # A single synchronous WRITE must finish both destinations before DONE.
+                for addresses, extra in zip(
+                    (src, dst, sizes),
+                    self._host_write_addresses(resident_requests, tokens, components, row_bytes, base, stride),
+                    strict=True,
+                ):
+                    addresses.extend(extra)
         return np.asarray(src, dtype=np.uint64), np.asarray(dst, dtype=np.uint64), np.asarray(sizes, dtype=np.uint64)
 
     @staticmethod
@@ -633,12 +756,52 @@ def _append_page_writes(
 
 
 class _HiSparsePushWorker(_HiSparseDestinationCaches, _MemFabricPushWorker):
-    """Publish only the D Host Source owner and each rank's NPU Indexer."""
+    """Publish Host Source and the device destinations for layerwise Push."""
+
+    def _register_transfer_buffers(self, ptrs: list[int], lengths: list[int]) -> None:
+        if self._resident_regions is not None:
+            ptrs, lengths = self._resident_regions.ptrs, self._resident_regions.lengths
+        super()._register_transfer_buffers(ptrs, lengths)
 
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor | list[torch.Tensor]]) -> None:
+        from vllm.v1.hisparse.layout import HISPARSE_RESIDENT_SUFFIX
+        from vllm.v1.kv_cache_interface import HiSparseResidentSpec
+
         validate_hisparse_pd_config(self.kv_transfer_config, self.kv_cache_config)
-        super().register_kv_caches(kv_caches)
+        resident = {}
+        self._resident_regions = None
+        config = self.kv_cache_config
+        if self.dcp_size == self.pcp_size == self.pp_size == 1 and (
+            self.tp_size == 1 or not config.hisparse_shared_host_pool
+        ):
+            groups = [
+                group for group in config.kv_cache_groups if isinstance(get_group_layout(group), HiSparseResidentSpec)
+            ]
+            register_caches = {
+                name: kv_caches[name]
+                for group_id in config.transfer_group_ids
+                for name in config.kv_cache_groups[group_id].layer_names
+            }
+            for index, group in enumerate(groups):
+                for name in group.layer_names:
+                    (cache,) = as_kv_cache_tensors(kv_caches[name])
+                    page = cache[0]
+                    if not page.is_contiguous():
+                        raise ValueError("HiSparse Resident Push needs contiguous rows within each page")
+                    width = page.numel() * cache.element_size()
+                    stride = cache.stride(0) * cache.element_size()
+                    base = cache.data_ptr()
+                    resident[name.removesuffix(HISPARSE_RESIDENT_SUFFIX)] = (base, stride, index, width)
+                    register_caches[name] = cache
+            self._resident_regions = collect_configured_register_regions(config, register_caches)
+        try:
+            super().register_kv_caches(kv_caches)
+        finally:
+            self._resident_regions = None
         self._set_host_handshake_layout()
+        metadata = self.xfer_handshake_metadata
+        assert isinstance(metadata, MooncakeTransferMetadata)
+        self.xfer_handshake_metadata = replace(metadata, hisparse_resident=resident)
 
 
 def validate_hisparse_pd_config(transfer, kv_cache_config: KVCacheConfig) -> None:

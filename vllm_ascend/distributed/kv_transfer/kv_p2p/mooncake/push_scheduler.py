@@ -32,6 +32,8 @@ if TYPE_CHECKING:
     from vllm.v1.outputs import KVConnectorOutput
     from vllm.v1.request import Request
 
+    from vllm_ascend.distributed.kv_transfer.kv_p2p.hisparse_pd import _PushResidentImport
+
 
 class MooncakePushMetadataThread(MooncakeMetadataThread):
     """D metadata service with startup confirmation and engine validation."""
@@ -52,6 +54,8 @@ class MooncakePushMetadataThread(MooncakeMetadataThread):
 
 class MooncakePushConnectorScheduler(MooncakeBaseConnectorScheduler):
     """Publish D allocations through the layerwise proxy; track P sends."""
+
+    hisparse_resident_import: "_PushResidentImport | None" = None
 
     def __init__(self, vllm_config: VllmConfig, engine_id: str, kv_cache_config: "KVCacheConfig") -> None:
         super().__init__(vllm_config, engine_id, kv_cache_config)
@@ -127,6 +131,11 @@ class MooncakePushConnectorScheduler(MooncakeBaseConnectorScheduler):
                 remote_num_external_tokens=num_external_tokens,
                 remote_worker_addresses=self._remote_worker_addresses,
             )
+            if self.hisparse_resident_import is not None and num_external_tokens:
+                pages = self.hisparse_resident_import.reserve(
+                    request.request_id, params["num_computed_tokens"], num_external_tokens
+                )
+                message["remote_resident_pages"] = params["remote_resident_pages"] = pages
             assert self.metaserver_client is not None
             self.metaserver_client.submit(request.request_id, params.get("metaserver"), message)
 

@@ -142,6 +142,18 @@ def test_completion_before_or_after_allocation_and_duplicates(worker, early):
     assert not worker._reqs_recv_state
 
 
+@pytest.mark.parametrize("confirmed_pages", [None, 0, 1])
+def test_resident_push_requires_write_confirmation(worker, confirmed_pages):
+    meta = MooncakeConnectorMetadata()
+    meta.add_new_push_req("d-request", ([1, 2],), 32, {"num_computed_tokens": 0, "remote_resident_pages": [(1, 7)]})
+    worker.start_load_kv(meta)
+    extra = {} if confirmed_pages is None else {"resident_page_count": confirmed_pages}
+    assert send(worker, completion(**extra)) == {"kind": "done_ack", "request_id": "d-request"}
+    result = finish(worker)
+    assert result.finished_recving == {"d-request"}
+    assert result.failed_recving == (set() if confirmed_pages == 1 else {"d-request"})
+
+
 def test_all_sources_required_and_error_is_reported(worker):
     worker.start_load_kv(metadata())
     first = dict(completion(), producer_sizes=[1, 1, 2], status="error")

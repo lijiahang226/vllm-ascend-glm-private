@@ -68,6 +68,7 @@ class _ReceiveState:
     expected_ranks: set[WorkerRank] = field(default_factory=set)
     finished_ranks: set[WorkerRank] = field(default_factory=set)
     failed: bool = False
+    resident_page_count: int = 0
 
 
 class MooncakeDecodeListenerThread(threading.Thread):
@@ -174,6 +175,7 @@ class LayerTransferRequest:
     remote_block_ids: tuple[int, ...]
     start_token: int
     end_token: int
+    resident_pages: dict[int, tuple[int, ...]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -345,7 +347,9 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                     or recv_request.request_id in self._reqs_recv_state
                 ):
                     continue
-                self._reqs_recv_state[recv_request.request_id] = _ReceiveState(request_id, time.monotonic())
+                self._reqs_recv_state[recv_request.request_id] = _ReceiveState(
+                    request_id, time.monotonic(), resident_page_count=recv_request.resident_page_count
+                )
                 if recv_request.do_virtual:
                     self._pending_completions.pop(recv_request.request_id, None)
                     self._result_queue.put(("virtual", recv_request.request_id, None))
@@ -408,6 +412,8 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
             )
             if error:
                 message["error"] = error
+            elif params.get("resident_pages"):
+                message["resident_page_count"] = len(params["resident_pages"])
             ensure_zmq_send(sock, msgspec.msgpack.encode(message), path)
             reply = msgspec.msgpack.decode(ensure_zmq_recv(sock, path))
             if reply != {"kind": "done_ack", "request_id": params["request_id"]}:
@@ -432,6 +438,7 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
             block_ids=request.remote_block_ids,
             num_computed_tokens=request.remote_num_computed_tokens,
             num_external_tokens=request.remote_num_external_tokens,
+            resident_pages={page[0]: page[1:] for page in request.remote_resident_pages},
         )
         key = (request.remote_engine_id, path)
         future = self._remote_metadata.get(key)
@@ -642,7 +649,12 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                 remote_ids.append(remote_block * remote_scale + remote_kernel_index % remote_scale)
         # An empty DCP stripe still advances this destination's processed range.
         # Keep its event/future so completion follows the same WRITE ordering.
-        return LayerTransferRequest(request_id, tuple(local_ids), tuple(remote_ids), start, end), event
+        return (
+            LayerTransferRequest(
+                request_id, tuple(local_ids), tuple(remote_ids), start, end, params.get("resident_pages", {})
+            ),
+            event,
+        )
 
     def _build_attention_transfer_arrays(
         self,
@@ -1040,6 +1052,9 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                     }
                 source = tuple(payload["producer_rank"])
                 state.failed |= payload["status"] == "error"
+                if state.resident_page_count and payload.get("resident_page_count") != state.resident_page_count:
+                    logger.error("Missing Resident WRITE confirmation for request %s from %s", request_id, source)
+                    state.failed = True
                 if source in state.finished_ranks:
                     continue
                 state.finished_ranks.add(source)

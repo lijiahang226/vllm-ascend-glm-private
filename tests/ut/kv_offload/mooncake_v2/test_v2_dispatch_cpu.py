@@ -3,7 +3,7 @@
 
 import ast
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from types import MethodType, ModuleType, SimpleNamespace
 from typing import Any
@@ -131,6 +131,7 @@ def test_push_retains_source_blocks_and_prefix_origin(chosen, num_external_token
             remote_request_id="d",
             remote_num_external_tokens=64,
             remote_num_computed_tokens=0,
+            remote_resident_pages=[[7, 13, 19]],
             remote_engine_id="d-engine",
             remote_host="127.0.0.1",
             remote_port=9000,
@@ -150,6 +151,7 @@ def test_push_retains_source_blocks_and_prefix_origin(chosen, num_external_token
         {
             "__name__": __name__,
             "dataclass": dataclass,
+            "field": field,
             "KVConnectorHandshakeMetadata": type("Handshake", (), {}),
             "KVConnectorMetadata": type("Metadata", (), {}),
         },
@@ -177,6 +179,7 @@ def test_push_retains_source_blocks_and_prefix_origin(chosen, num_external_token
     meta = scope["build_connector_meta"](scheduler, output).push_send_requests["p"]
     assert meta.num_external_tokens == num_external_tokens
     assert meta.remote_num_external_tokens == 64
+    assert meta.remote_resident_pages == ((7, 13, 19),)
     # A later chunk appends allocations without losing the prefix's origin.
     output.scheduled_new_reqs = []
     cached.req_ids, cached.num_computed_tokens, cached.new_block_ids = ["p"], [48], [([4], [10])]

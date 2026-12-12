@@ -60,7 +60,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.stats import (
 if TYPE_CHECKING:
     from vllm.forward_context import ForwardContext
     from vllm.v1.attention.backend import AttentionMetadata
-    from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+    from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.request import Request
 
@@ -313,6 +313,23 @@ class MooncakePushConnector(MooncakeBaseConnector):
         if transfer.is_kv_consumer and kv_cache_config.hisparse_host_num_blocks is not None:
             return _HiSparsePushWorker(vllm_config, str(self.engine_id), kv_cache_config)
         return _MemFabricPushWorker(vllm_config, str(self.engine_id), kv_cache_config)
+
+    def bind_kv_cache_manager(self, kv_cache_manager: "KVCacheManager") -> None:
+        super().bind_kv_cache_manager(kv_cache_manager)
+        scheduler = self.connector_scheduler
+        if (
+            isinstance(scheduler, MooncakePushConnectorScheduler)
+            and scheduler.kv_transfer_config.is_kv_consumer
+            and _uses_memfabric(scheduler.kv_transfer_config)
+            and getattr(kv_cache_manager.kv_cache_config, "hisparse_host_num_blocks", None) is not None
+            and scheduler.dcp_size == scheduler.pcp_size == scheduler.pp_size == 1
+            and (scheduler.tp_size == 1 or not kv_cache_manager.kv_cache_config.hisparse_shared_host_pool)
+        ):
+            from vllm.v1.hisparse.coordinator import get_hisparse_coordinator
+
+            from vllm_ascend.distributed.kv_transfer.kv_p2p.hisparse_pd import _PushResidentImport
+
+            scheduler.hisparse_resident_import = _PushResidentImport(get_hisparse_coordinator(kv_cache_manager))
 
     @property
     def supports_layerwise_buffer_reuse(self) -> bool:

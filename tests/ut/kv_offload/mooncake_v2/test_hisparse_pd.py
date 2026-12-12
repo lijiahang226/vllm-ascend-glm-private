@@ -17,6 +17,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.hisparse_pd import (
     _HiSparsePDWorker,
     _HiSparsePullThread,
     _MemFabricPushWorker,
+    _PushResidentImport,
     validate_hisparse_pd_config,
 )
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import transport
@@ -489,11 +490,13 @@ def test_pull_unpacks_flat_component_major_mla_slot():
 
 
 @pytest.mark.parametrize("packed", [False, True])
-def test_push_writes_only_valid_host_rows(packed):
+@pytest.mark.parametrize("dual_write", [False, True])
+def test_push_writes_only_valid_rows(packed, dual_write):
     worker = _MemFabricPushWorker.__new__(_MemFabricPushWorker)
     width = 3
     tokens = 4
     target = ctypes.create_string_buffer(bytes([255]) * 48)
+    resident = ctypes.create_string_buffer(bytes([255]) * 48)
     nope = bytes(range(16))
     rope = bytes(range(80, 88))
     rows = [nope[2 * i : 2 * i + 2] + rope[i : i + 1] for i in range(8)]
@@ -515,17 +518,72 @@ def test_push_writes_only_valid_host_rows(packed):
         block_size_scales=[[1]],
     )
     pp = NS(layer_names=["main"], hisparse_host_layers=("main",), block_lens=[[12]], block_strides=[[16]])
-    dest = NS(kv_caches_base_addr=[[ctypes.addressof(target)]])
-    req = NS(local_block_ids=(1, 0), remote_block_ids=(2, 1), start_token=2, end_token=5)
-    addresses = worker._build_attention_transfer_arrays(
-        NS(layer_name="main", requests=[req]), 0, 0, pp, dest, worker.kv_cache_specs[0]
+    dest = NS(
+        kv_caches_base_addr=[[ctypes.addressof(target)]],
+        hisparse_resident={"main": (ctypes.addressof(resident), 16, 0, 12)},
     )
+    worker.dcp_size = 1
+    req = LayerTransferRequest("request", (1, 0), (2, 1), 2, 5, {1: (2,)} if dual_write else {})
+    batch = NS(layer_name="main", requests=[req], remote_metadata=NS(dcp_size=1))
+    addresses = worker._build_attention_transfer_arrays(batch, 0, 0, pp, dest, worker.kv_cache_specs[0])
     for src, dst, size in zip(*addresses, strict=True):
         ctypes.memmove(int(dst), int(src), int(size))
     expected = bytearray([255] * 48)
     expected[32 + 2 * width : 32 + 4 * width] = rows[6] + rows[7]
     expected[16 : 16 + width] = rows[0]
     assert target.raw[:48] == expected
+    expected_resident = bytearray([255] * 48)
+    if dual_write:
+        expected_resident[32:35] = rows[0]
+    assert resident.raw[:48] == expected_resident
+
+
+@pytest.mark.parametrize("failed", [False, True])
+def test_push_resident_reservation_reuses_watermark_and_core_completion(failed):
+    request_id = "request"
+    state = NS(pending_pages={}, synced_pages=2, stale_pages=set(), valid_pages=set())
+    resident = {3: NS(block_id=9)}
+    manager = NS(
+        block_size=4,
+        req_to_blocks={request_id: [None] * 4},
+        get_resident_page=lambda _, page: resident.get(page),
+        adopt_resident_page=lambda _, page, block: resident.setdefault(page, block),
+    )
+    pool = NS(get_num_free_blocks=lambda: 3, get_new_blocks=MagicMock(return_value=[NS(block_id=8)]))
+    coordinator = NS(
+        resident_managers=[manager],
+        host_manager=NS(req_to_blocks={request_id: [NS(is_null=False)] * 4}),
+        gpu_pool=pool,
+        transition_watermark=2,
+        _get_request_state=lambda _: state,
+        _pending_imports={request_id: 13},
+        _plan_page_transfer=MagicMock(return_value=True),
+        _promote_imported_pages=MagicMock(return_value=[0]),
+        _page_became_clean=MagicMock(),
+    )
+    original_plan = coordinator._plan_page_transfer
+    original_promote = coordinator._promote_imported_pages
+
+    def finish(req_id, *, failed):
+        if not failed:
+            state.valid_pages = {0, 1, 2}
+            for page in (3, *coordinator._promote_imported_pages(req_id, 3)):
+                coordinator._plan_page_transfer(req_id, page, restore=True)
+
+    coordinator.finish_host_import = finish
+    importer = _PushResidentImport(coordinator)
+    assert importer.reserve(request_id, 1, 12) == ((3, 9), (2, 8))
+    pool.get_new_blocks.assert_called_once_with(1)
+    coordinator._page_became_clean.assert_not_called()
+    coordinator.finish_host_import(request_id, failed=failed)
+    original_plan.assert_not_called()
+    original_promote.assert_not_called()
+    if failed:
+        coordinator._page_became_clean.assert_not_called()
+    else:
+        coordinator._page_became_clean.assert_called_once_with(request_id, state, 2)
+    assert coordinator._plan_page_transfer("pull", 0, restore=True)
+    assert coordinator._promote_imported_pages("pull", 1) == [0]
 
 
 @pytest.mark.parametrize("dtype,scale_dtype", [(torch.int8, torch.float16), (torch.float8_e4m3fn, torch.float32)])
