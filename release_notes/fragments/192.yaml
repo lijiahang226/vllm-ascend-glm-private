@@ -1,0 +1,9 @@
+pr: 192
+entries:
+  - category: performance
+    text: >-
+      The layerwise D-first proxy can now steer mixed-length decode traffic
+      toward ranks with enough KV space and avoid unnecessary increases in
+      the graph batch size across the DP group. Enable this policy with
+      `--decode-kv-capacity` and `--decode-graph-buckets`. Existing deployments
+      retain request-byte routing by default.
