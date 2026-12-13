@@ -32,6 +32,7 @@ from vllm_ascend.core.recompute_scheduler import (
     _normalize_encoder_schedule_result,
 )
 from vllm_ascend.ec_manager.score_ec_manager import ScoreEncoderCacheManager
+from vllm_ascend.utils import vllm_version_is
 
 
 @pytest.fixture(autouse=True)
@@ -503,7 +504,7 @@ def _make_tail_scheduler(draft=3, *, asynchronous=False, long_context=False):
             num_blocks=config.cache_config.num_gpu_blocks, kv_cache_tensors=[], kv_cache_groups=groups
         ),
         block_size=128,
-        collect_stats=True,
+        **{"log_stats" if vllm_version_is("0.34.0") else "collect_stats": True},
         structured_output_manager=StructuredOutputManager(config),
     )
     config.kv_transfer_config = SimpleNamespace(kv_role="kv_consumer")

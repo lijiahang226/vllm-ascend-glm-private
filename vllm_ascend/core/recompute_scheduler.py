@@ -143,7 +143,11 @@ class RecomputeScheduler(Scheduler):
             or any(
                 manager.block_size != self.block_size
                 or type(manager) not in (FullAttentionManager, SlidingWindowManager)
-                or not manager.prefix_cacheable(manager.manager_config)
+                or not (
+                    manager.kv_cache_spec.prefix_cacheable
+                    if vllm_version_is("0.34.0")
+                    else manager.prefix_cacheable(manager.manager_config)
+                )
                 for manager in cache.coordinator.single_type_managers
             )
         ):
