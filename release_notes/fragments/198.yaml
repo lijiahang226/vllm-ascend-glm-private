@@ -1,0 +1,7 @@
+pr: 198
+entries:
+  - category: performance
+    text: >-
+      GLM-5.4 INT8 HiSparse on Ascend A3 can decode faster when each rank
+      serves one request with five speculative tokens. Eligible single-bank
+      Target layers use paged sparse attention automatically.
