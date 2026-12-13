@@ -9,6 +9,7 @@ from typing import cast
 
 import torch
 from torch.overrides import TorchFunctionMode
+from vllm import envs
 from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed import get_pcp_group
 from vllm.forward_context import get_forward_context
@@ -34,7 +35,7 @@ from vllm_ascend.attention.sfa_v1 import (
     AscendSFAMetadataBuilder,
     needs_pcp_kv_gather,
 )
-from vllm_ascend.device.device_config import is_950
+from vllm_ascend.device.device_config import AscendDeviceType, get_ascend_device_type, is_950
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.hisparse import cache_ops
 from vllm_ascend.hisparse.binding import PA_BLOCK_ALIGNMENT
@@ -906,9 +907,17 @@ class AscendHiSparseImpl(AscendSFAImpl):
                     self.scale,
                     indices_are_mapped=mapped,
                     workspace=workspace,
+                    target_query_end=(
+                        lengths[0]
+                        if not cache.draft_layer
+                        and ops.logical_attention_capacity
+                        and get_ascend_device_type() == AscendDeviceType.A3
+                        and not envs.VLLM_BATCH_INVARIANT
+                        else None
+                    ),
                 )
                 if decoded is not None:
-                    logger.info_once("HiSparse Decode is using A3 INT8 QSMLA for sparse attention")
+                    logger.info_once("HiSparse Decode is using paged INT8 sparse attention")
             if (
                 decoded is None
                 and lengths is not None

@@ -3,13 +3,14 @@
 import ctypes
 import itertools
 from importlib.resources import files
+from unittest.mock import Mock
 
 import pytest
 import torch
-import torch_npu  # noqa: F401
+import torch_npu
 
 from vllm_ascend.device.device_config import AscendDeviceType, get_ascend_device_type
-from vllm_ascend.models.glm54.qsmla import a3_qsmla_available, run_a3_qsmla_csa
+from vllm_ascend.models.glm54.qsmla import a3_qsmla_available, run_a3_qsmla_csa, try_a3_qsmla_hisparse_decode
 from vllm_ascend.utils import bootstrap_custom_op_env
 
 
@@ -136,3 +137,44 @@ def test_glm54_a3_qsmla_matches_joint_softmax(
         assert not output[rows:].count_nonzero().item()
         if return_lse:
             assert lse[:, rows:].isneginf().all().item()
+
+
+def test_a3_hisparse_single_bank_target(monkeypatch):
+    if get_ascend_device_type() != AscendDeviceType.A3:
+        pytest.skip("requires A3")
+    if not hasattr(torch.ops._C_ascend, "npu_mixed_quant_sparse_flash_mla_a3"):
+        bootstrap_custom_op_env()
+        import vllm_ascend.vllm_ascend_C  # noqa: F401
+
+    rng = torch.Generator().manual_seed(71)
+    packed, _, _ = _make_bank([384], rng)
+    # The three logical pages live at physical pages 0, 65 and 130.
+    cache = torch.zeros((131, 128, 656), dtype=torch.int8, device="npu")[::65]
+    cache.copy_(packed.squeeze(2))
+    query = torch.randn((6, 64, 576), generator=rng, dtype=torch.bfloat16).npu()
+    indices = torch.full((6, 2048), -1, dtype=torch.int32)
+    indices[:4, :5] = torch.tensor([0, 127, 128, 128, 383])
+    args = (
+        query[..., :512],
+        query[..., 512:],
+        cache,
+        indices.npu(),
+        torch.tensor([0, 4], dtype=torch.int32).npu(),
+        576**-0.5,
+    )
+    workspace = {}
+    qsfa = Mock(wraps=torch_npu.npu_kv_quant_sparse_flash_attention)
+    monkeypatch.setattr(torch_npu, "npu_kv_quant_sparse_flash_attention", qsfa)
+    # A six-row Draft still uses QSMLA. Only the Target supplies a query end.
+    reference = try_a3_qsmla_hisparse_decode(*args, indices_are_mapped=False, workspace=workspace)
+    qsfa.assert_not_called()
+    query_end = torch.arange(7, dtype=torch.int32, device="npu")[6:7]
+    output = try_a3_qsmla_hisparse_decode(
+        *args, indices_are_mapped=False, workspace=workspace, target_query_end=query_end
+    )
+    qsfa.assert_called_once()
+    torch.testing.assert_close(
+        qsfa.call_args.kwargs["block_table"].cpu(), torch.tensor([[0, 65, 130]], dtype=torch.int32)
+    )
+    torch.testing.assert_close(output.float(), reference.float(), atol=0.006, rtol=0.02)
+    assert not output[4:].count_nonzero().item()
