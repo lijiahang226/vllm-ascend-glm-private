@@ -599,6 +599,29 @@ def test_glm54_partial_page_promotion_while_decoding(monkeypatch, draft):
     assert len(out.kv_cache_block_copies) == 2
 
 
+@pytest.mark.parametrize("draft,asynchronous,length", [(3, False, 256), (3, True, 512), (5, True, 256)])
+def test_glm54_tail_preserves_sliding_window_hit_under_eviction(monkeypatch, draft, asynchronous, length):
+    monkeypatch.setattr("vllm_ascend.core.recompute_scheduler.is_glm54_model", lambda _: True)
+    scheduler = _make_tail_scheduler(draft, asynchronous=asynchronous)
+    pool = scheduler.kv_cache_manager.block_pool
+    # Keep the hot prefix much smaller than the available space, but cycle
+    # through enough private CoW pages to evict any stale lookup dependency.
+    available = 48
+    reserved = pool.get_new_blocks(pool.get_num_free_blocks() - available)
+    try:
+        for i in range(available + 1):
+            req = _tail_request(scheduler, f"repeat-{i}", length)
+            scheduler.add_request(req)
+            step = scheduler.schedule()
+            assert len(step.scheduled_new_reqs) == 1
+            assert step.scheduled_new_reqs[0].num_computed_tokens == (length - 1 if i else 0)
+            scheduler.update_from_output(step, create_model_runner_output([req], use_eos=True))
+            assert pool.get_num_free_blocks() == available
+    finally:
+        pool.free_blocks(reserved)
+    assert all(b.ref_cnt == 0 for b in pool.blocks if not b.is_null)
+
+
 @pytest.mark.parametrize("draft,length", [(3, 16384), (5, 131072), (3, 131072)])
 def test_glm54_tail_chunked_warmup(monkeypatch, draft, length):
     monkeypatch.setattr("vllm_ascend.core.recompute_scheduler.is_glm54_model", lambda _: True)

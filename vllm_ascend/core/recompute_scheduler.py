@@ -239,6 +239,20 @@ class RecomputeScheduler(Scheduler):
         if not pages:
             return blocks, num_cached
 
+        # The aligned lookup needs the leading SWA page again on the next
+        # request. Advancing into the tail can move that page outside the
+        # window, so allocate_slots skips it before touching the other hits.
+        # Refresh its LRU position without pinning it or extending attention.
+        for manager, group in zip(cache.coordinator.single_type_managers, blocks.blocks, strict=True):
+            if not isinstance(manager, SlidingWindowManager):
+                continue
+            first = manager.get_num_skipped_tokens(num_cached) // self.block_size
+            if first < manager.get_num_skipped_tokens(boundary) // self.block_size:
+                block = group[first]
+                if not block.is_null and block.ref_cnt == 0:
+                    cache.block_pool.touch([block])
+                    cache.block_pool.free_blocks([block])
+
         # allocate_slots retains both ends of each CoW until the V2 worker
         # has copied them. Never write a new token into a shared page.
         groups = tuple([*group, last] for group, last in zip(blocks.blocks, pages, strict=True))
