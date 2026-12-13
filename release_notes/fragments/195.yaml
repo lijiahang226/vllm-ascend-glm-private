@@ -1,0 +1,9 @@
+pr: 195
+entries:
+  - category: performance
+    text: >
+      On Ascend A5, GLM-5.4 Decode can reuse the last page of a repeated
+      text prompt when the entire prompt is cached locally. With one token
+      of draft lookahead, Decode recomputes only the final input token
+      even across repeated requests that put pressure on the cache.
+      No configuration changes are required.
