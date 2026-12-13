@@ -25,7 +25,9 @@ from typing import Any
 from vllm.config import SchedulerConfig, VllmConfig
 from vllm.distributed.ec_transfer.ec_connector.base import ECConnectorMetadata
 from vllm.logger import logger
+from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+from vllm.v1.core.kv_cache_utils import BlockHash, make_block_hash_with_group_id
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.interface import PauseState
 from vllm.v1.core.sched.output import KVConnectorBlockState, NewRequestData, SchedulerOutput
@@ -33,6 +35,7 @@ from vllm.v1.core.sched.request_queue import (
     SchedulingPolicy,
 )
 from vllm.v1.core.sched.scheduler import Scheduler
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
 from vllm.v1.engine import (
     EngineCoreEventType,
     EngineCoreOutput,
@@ -48,6 +51,7 @@ from vllm_ascend.core.dyntra_lb_scheduler import (
     print_scheduler_summary,
 )
 from vllm_ascend.core.scheduler_output import make_cached_request_data
+from vllm_ascend.models.glm54.cache_config import is_glm54_model
 from vllm_ascend.utils import get_ascend_config, scheduler_collects_stats, vllm_version_is
 
 if not vllm_version_is("0.34.0"):
@@ -106,6 +110,164 @@ class RecomputeScheduler(Scheduler):
     """
 
     prefill_capacity_bound: bool
+
+    def _local_prompt_tail(self, request: Request) -> tuple[int, BlockHash] | None:
+        """Identify a reusable sub-page boundary, including the draft model's dependencies."""
+        transfer = self.vllm_config.kv_transfer_config
+        cache = self.kv_cache_manager
+        if (
+            transfer is None
+            or transfer.kv_role != "kv_consumer"
+            or request.kv_transfer_params
+            or request.resumable
+            or request.prefix_cache_hit_limit is not None
+            or request.mm_features
+            or request.prompt_embeds is not None
+            or request.lora_request is not None
+            or self.block_size <= 1
+            or not is_glm54_model(self.vllm_config)
+            or not cache.prefix_cache_lookup_enabled(request)
+        ):
+            return None
+
+        pool = cache.block_pool
+        lookahead = pool.num_hash_lookahead_tokens
+        length = request.num_prompt_tokens
+        # Logits need the last token. A draft KV at i can also depend on
+        # tokens through i + lookahead, regardless of speculative batch width.
+        boundary = length - max(1, lookahead)
+        if (
+            boundary <= 0
+            or boundary % self.block_size == 0
+            or self.block_size % self.hash_block_size
+            or any(
+                manager.block_size != self.block_size
+                or type(manager) not in (FullAttentionManager, SlidingWindowManager)
+                or not (
+                    manager.kv_cache_spec.prefix_cacheable
+                    if vllm_version_is("0.34.0")
+                    else manager.prefix_cacheable(manager.manager_config)
+                )
+                for manager in cache.coordinator.single_type_managers
+            )
+        ):
+            return None
+
+        start = boundary // self.block_size * self.block_size
+        parent_idx = start // self.hash_block_size
+        if len(request.block_hashes) < parent_idx:
+            return None
+        if not lookahead and length % self.block_size == 0:
+            # A complete native hash already exists, even on an initial lookup.
+            end = length // self.hash_block_size
+            if len(request.block_hashes) >= end:
+                return boundary, request.block_hashes[end - 1]
+            return None
+
+        # A page-aligned MTP prompt has no final full-page hash until it
+        # samples the next token. Use a local, disjoint key covering the
+        # entire prompt, including the last token needed by the draft KV.
+        # Never advertise these sub-page entries to external cache clients.
+        if pool.enable_kv_cache_events or not hasattr(pool, "_insert_block_hash"):
+            return None
+        parent = request.block_hashes[parent_idx - 1] if parent_idx else None
+        suffix = tuple(request.all_token_ids[start:length])
+        digest = sha256((parent, request.cache_salt, length, lookahead, suffix))
+        return boundary, BlockHash(b"glm54-tail:" + digest)
+
+    def _update_request_with_output(
+        self, request: Request, new_token_ids: list[int], is_stale: bool = False
+    ) -> tuple[list[int], bool]:
+        publish = not is_stale and request.status == RequestStatus.RUNNING
+        accepted, stopped = super()._update_request_with_output(request, new_token_ids, is_stale=is_stale)
+        if publish and accepted and not request.kv_transfer_params:
+            self._cache_local_prompt_tail(request, len(accepted))
+        return accepted, stopped
+
+    def _cache_local_prompt_tail(self, request: Request, accepted: int) -> None:
+        # Register only after the worker has returned real output. A partial
+        # page promoted to a full one loses its earlier aliases, so restore
+        # the prompt boundary once at that transition, too.
+        length = request.num_prompt_tokens
+        lookahead = self.kv_cache_manager.block_pool.num_hash_lookahead_tokens
+        if not lookahead and length % self.block_size == 0:
+            return
+        boundary = length - max(1, lookahead)
+        idx = boundary // self.block_size
+        promotion = (idx + 1) * self.block_size + max(1, lookahead)
+        if request.num_output_tokens != accepted and not (
+            request.num_tokens - accepted < promotion <= request.num_tokens
+        ):
+            return
+        confirmed = request.num_computed_tokens - request.num_in_flight_tokens
+        if confirmed < length:
+            return
+        tail = self._local_prompt_tail(request)
+        if tail is None:
+            return
+        boundary, key = tail
+        cache = self.kv_cache_manager
+        if request.num_tokens >= promotion:
+            # Publish the regular hash first. The scheduler's later call
+            # for the same confirmed frontier is idempotent.
+            cache.cache_blocks(request, confirmed)
+        groups = cache.get_blocks(request.request_id).blocks
+        if any(idx >= len(group) or group[idx].is_null for group in groups):
+            return
+        # Use the block pool's own secondary-key bookkeeping. Eviction,
+        # cache reset and block reuse remove the alias along with the page.
+        for group_id, group in enumerate(groups):
+            cache.block_pool._insert_block_hash(
+                make_block_hash_with_group_id(key, group_id), group[idx], num_tokens=boundary
+            )
+
+    def _reuse_local_prompt_tail(
+        self, request: Request, blocks: KVCacheBlocks, num_cached: int
+    ) -> tuple[KVCacheBlocks, int]:
+        """Extend a verified local hit by one private, partially reused page."""
+        if request.status != RequestStatus.WAITING or request.num_tokens != request.num_prompt_tokens:
+            return blocks, num_cached
+        tail = self._local_prompt_tail(request)
+        if tail is None:
+            return blocks, num_cached
+        boundary, key = tail
+        cache = self.kv_cache_manager
+        idx = boundary // self.block_size
+        if (
+            num_cached != idx * self.block_size
+            or len(blocks.blocks) != cache.num_kv_cache_groups
+            or any(len(group) != idx for group in blocks.blocks)
+        ):
+            return blocks, num_cached
+        pages = cache.block_pool.get_cached_block(key, list(range(cache.num_kv_cache_groups)))
+        if not pages:
+            return blocks, num_cached
+
+        # The aligned lookup needs the leading SWA page again on the next
+        # request. Advancing into the tail can move that page outside the
+        # window, so allocate_slots skips it before touching the other hits.
+        # Refresh its LRU position without pinning it or extending attention.
+        for manager, group in zip(cache.coordinator.single_type_managers, blocks.blocks, strict=True):
+            if not isinstance(manager, SlidingWindowManager):
+                continue
+            first = manager.get_num_skipped_tokens(num_cached) // self.block_size
+            if first < manager.get_num_skipped_tokens(boundary) // self.block_size:
+                block = group[first]
+                if not block.is_null and block.ref_cnt == 0:
+                    cache.block_pool.touch([block])
+                    cache.block_pool.free_blocks([block])
+
+        # allocate_slots retains both ends of each CoW until the V2 worker
+        # has copied them. Never write a new token into a shared page.
+        groups = tuple([*group, last] for group, last in zip(blocks.blocks, pages, strict=True))
+        logger.debug(
+            "GLM-5.4 local tail CoW prompt=%d local_hit=%d replay=%d groups=%d",
+            request.num_prompt_tokens,
+            boundary,
+            request.num_prompt_tokens - boundary,
+            len(groups),
+        )
+        return cache.create_kv_cache_blocks(groups), boundary
 
     def _allocate_encoder_inputs(self, request: Request, input_ids: list[int], duplicate_input_ids: list[int]) -> None:
         allocate = getattr(super(), "_allocate_encoder_inputs", None)
@@ -635,6 +797,15 @@ class RecomputeScheduler(Scheduler):
                         connector_prefix_cache_queries = request.num_tokens - num_new_local_computed_tokens
                         connector_prefix_cache_hits = num_external_computed_tokens
 
+                    if not (
+                        load_kv_async or num_external_computed_tokens or request.shared_prefix_boundary or hit_diverged
+                    ):
+                        new_computed_blocks, num_new_local_computed_tokens = self._reuse_local_prompt_tail(
+                            request, new_computed_blocks, num_new_local_computed_tokens
+                        )
+                        if self.connector is not None:
+                            connector_prefix_cache_queries = request.num_tokens - num_new_local_computed_tokens
+
                     # Total computed tokens (local + external).
                     num_computed_tokens = num_new_local_computed_tokens + num_external_computed_tokens
                     assert num_computed_tokens <= request.num_tokens
@@ -875,6 +1046,7 @@ class RecomputeScheduler(Scheduler):
                         self.vllm_config.kv_transfer_config is not None
                         and self.vllm_config.kv_transfer_config.kv_role == "kv_consumer"
                         and not request.kv_transfer_params
+                        and num_computed_tokens < request.num_tokens - 1
                     ):
                         logger.warning(
                             "[D_NO_KV_TRANSFER_PARAMS] dp=%s request_id=%s prompt_len=%d: "
