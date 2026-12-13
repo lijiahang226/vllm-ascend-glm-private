@@ -30,7 +30,10 @@ class TestDeepInferMegaMoE(unittest.TestCase):
             "sys.modules",
             {
                 "torch_npu": self.npu,
-                "vllm_ascend.third_party.deepgemm": SimpleNamespace(load_deepgemm=self.loader),
+                "vllm.logger": SimpleNamespace(logger=MagicMock()),
+                "vllm_ascend.third_party.deepgemm": SimpleNamespace(
+                    load_deepgemm=self.loader, get_megamoe_num_cores=lambda: 28
+                ),
                 "vllm_ascend.distributed.parallel_state": SimpleNamespace(
                     get_mc2_group=lambda: SimpleNamespace(device_group=0)
                 ),
@@ -66,6 +69,7 @@ class TestDeepInferMegaMoE(unittest.TestCase):
             x_sf=torch.empty((capacity, hidden // 64), dtype=torch.int16),
             topk_idx=torch.empty((capacity, topk), dtype=torch.int64),
             topk_weights=torch.empty((capacity, topk), dtype=torch.float32),
+            num_ai_cores=kw["num_ai_cores"],
             expert_recv_count=torch.tensor([[3, 1], [2, 0]], dtype=torch.int32),
         )
 
@@ -93,6 +97,7 @@ class TestDeepInferMegaMoE(unittest.TestCase):
         self.assertIs(call.kwargs["shared_l1_weights"], self.layer.deepinfer_shared_weights[0])
         self.assertIs(call.kwargs["shared_l2_weights"], self.layer.deepinfer_shared_weights[1])
         self.assertTrue(call.kwargs["cann_compatible"])
+        self.assertEqual(self.native.SymmBuffer.call_args.kwargs["num_ai_cores"], 28)
         self.assertEqual(self.native.SymmBuffer.call_args.kwargs["num_shared_experts"], 1)
         self.assertEqual(self.native.SymmBuffer.call_args.kwargs["mma_type"], "fp8xfp8")
         torch.testing.assert_close(call.args[3].topk_weights[:2], self.inp.topk_weights * 2.5)

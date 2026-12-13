@@ -7,9 +7,10 @@ Both expert GEMMs use FP8 activations. Shared experts run inside the kernel.
 
 import torch
 import torch_npu
+from vllm.logger import logger
 
 from vllm_ascend.distributed.parallel_state import get_mc2_group
-from vllm_ascend.third_party.deepgemm import load_deepgemm
+from vllm_ascend.third_party.deepgemm import get_megamoe_num_cores, load_deepgemm
 
 
 def prepare_weights(layer):
@@ -98,8 +99,13 @@ def run_megamoe(dispatcher, inp, weights):
     deep_gemm = load_deepgemm()
     if not hasattr(dispatcher, "deepinfer_symm_buffer"):
         dispatcher.deepinfer_symm_buffer = deep_gemm.SymmBuffer(
-            get_mc2_group().device_group, *shape[:5], num_shared_experts=num_shared, mma_type="fp8xfp8"
+            get_mc2_group().device_group,
+            *shape[:5],
+            num_shared_experts=num_shared,
+            mma_type="fp8xfp8",
+            num_ai_cores=get_megamoe_num_cores(),
         )
+        logger.info("DeepInfer MegaMoE EP group AI cores=%d", dispatcher.deepinfer_symm_buffer.num_ai_cores)
         dispatcher.deepinfer_buffer_shape = shape
     elif dispatcher.deepinfer_buffer_shape != shape:
         raise ValueError("Sequential DeepInfer layers must use the same registered buffer configuration")
