@@ -640,9 +640,11 @@ def _mx_tiles(
     pinned_a=False,
     bulk_q=None,
     decode_absorb_slot=0,
+    rotary=None,
 ):
     """One MXFP8 GEMM. Two L1 buffers let the next K tile load during L1 to L0."""
     ab0, ab1, l0_ready, l1_0, l1_1, l0_avail = flags
+    unit_sync = chain is None and rotary is None
     sa_rows = gm_sa.origin_shape[0]
     sa_groups = gm_sa.origin_shape[1]
     sb_groups = gm_sb.origin_shape[0]
@@ -848,7 +850,7 @@ def _mx_tiles(
                             full_sa,
                             tile_k,
                             tile_n,
-                            chain is None,
+                            unit_sync,
                             first_k,
                             tile_m,
                             inner_k,
@@ -884,7 +886,7 @@ def _mx_tiles(
                             full_sa,
                             tile_k,
                             tile_n,
-                            chain is None,
+                            unit_sync,
                             first_k,
                             tile_m,
                             inner_k,
@@ -956,7 +958,7 @@ def _mx_tiles(
                                 full_sa,
                                 tile_k,
                                 tile_n,
-                                chain is None,
+                                unit_sync,
                                 first_k,
                                 tile_m,
                                 inner_k,
@@ -992,7 +994,7 @@ def _mx_tiles(
                                 full_sa,
                                 tile_k,
                                 tile_n,
-                                chain is None,
+                                unit_sync,
                                 first_k,
                                 tile_m,
                                 inner_k,
@@ -1028,7 +1030,7 @@ def _mx_tiles(
                             full_sa,
                             tile_k,
                             tile_n,
-                            chain is None,
+                            unit_sync,
                             first_k,
                             tile_m,
                             inner_k,
@@ -1043,7 +1045,26 @@ def _mx_tiles(
             tla.wait_flag(l0_avail)
             if tla.const_expr(pair_free is not None):
                 tla.wait_flag(pair_free)
-            if tla.const_expr(chain is None):
+            if tla.const_expr(chain is None and rotary is not None):
+                # One 256-column head spans one or two tiles. Keep only its
+                # rotary tail in FP32 and release L0C after both writes.
+                qr, projection_ready, projection_free = rotary
+                m = gm_c_t.origin_shape[0]
+                head = block_col // (256 // tile_n)
+                tla.set_flag(projection_ready)
+                tla.wait_flag(projection_ready)
+                if tile_n == 256 or block_col % 2 == 1:
+                    qc_cols = tile_n - _KR
+                    qc_shape = tla.make_shape(m, qc_cols)
+                    qc_dst = tla.get_tile(gm_c_t, tla.make_coord(0, 0), qc_shape)
+                    qr_dst = tla.tile_view(qr, tla.make_shape(tile_m, _KR), tla.make_coord(block_row, head))
+                    tla.copy(qc_dst, tla.get_tile(acc, tla.make_coord(0, 0), qc_shape))
+                    tla.copy(qr_dst, tla.get_tile(acc, tla.make_coord(0, qc_cols), tla.make_shape(m, _KR)))
+                else:
+                    tla.copy(gm_c_t, acc)
+                tla.set_flag(projection_free)
+                tla.wait_flag(projection_free)
+            elif tla.const_expr(chain is None):
                 tla.copy(gm_c_t, acc, tla.params.CopyL0C2DstParams(unit_flag=0b11))
             else:
                 # Each Cube produces three heads. Distinct events let its AIVs
@@ -1068,7 +1089,10 @@ def _mx_tiles(
                 qc = tla.make_tensor(a1, tla.make_layout_with_tag((m, head_dim), tla.BFloat16, tla.arch.zN))
                 qc_acc = tla.get_tile(acc, tla.make_coord(0, 0), tla.make_shape(m, head_dim))
                 qr_acc = tla.get_tile(acc, tla.make_coord(0, head_dim), tla.make_shape(m, _KR))
-                qr_gm = tla.get_tile(gm_c_t, tla.make_coord(0, head_dim), tla.make_shape(m, _KR))
+                if tla.const_expr(rotary is not None):
+                    qr_gm = tla.tile_view(rotary[0], tla.make_shape(tile_m, _KR), tla.make_coord(block_row, block_col))
+                else:
+                    qr_gm = tla.get_tile(gm_c_t, tla.make_coord(0, head_dim), tla.make_shape(m, _KR))
                 tla.set_flag(mad_done)
                 tla.wait_flag(mad_done)
                 tla.copy(qr_gm, qr_acc)
@@ -1671,6 +1695,7 @@ def _simd_query_quant(
     partial,
     vectors,
     combine_groups,
+    round_query,
 ):
     """RMSNorm and MX quant of one query row, held in UB."""
     aiv = tla.arch.block_idx() * vectors + tla.arch.sub_block_idx()
@@ -1723,6 +1748,16 @@ def _simd_query_quant(
                     raw = tla.add(raw, _lane64(partial, chunk_w).load(), mask=mask)
                 weight = _lane64(gamma, chunk_w).load()
                 scaled = tla.mul(tla.mul(tla.mul(raw, rstd, mask=mask), weight, mask=mask), alpha_v, mask=mask)
+                if tla.const_expr(round_query):
+                    # Prolog V3 rounds QueryNorm to BF16 before deriving both the MX
+                    # exponents and the FP8 payload. Keep the round-trip in registers.
+                    narrow = tla.params.CastParams(
+                        reg_slot=tla.params.RegSlot.ZERO,
+                        sat_mode=tla.params.SatMode.NOSAT,
+                        round_mode=tla.params.RoundMode.CAST_RINT,
+                    )
+                    widen = tla.params.CastParams(reg_slot=tla.params.RegSlot.ZERO)
+                    scaled = scaled.to(tla.BFloat16, narrow, mask=mask).to(tla.Float32, widen)
                 absl = tla.abs(scaled)
                 amax0 = tla.full(absl.reduce(tla.ReductionOp.MAX, mask=half), dtype=tla.Float32)
                 high = tla.gather(absl, rotate)
@@ -1894,6 +1929,7 @@ def _norm_quant_query(
     partial,
     vectors,
     combine_groups,
+    round_query,
 ):
     rows = mm1.origin_shape[0]
     width = query_u8.origin_shape[1]
@@ -1922,26 +1958,26 @@ def _norm_quant_query(
         partial,
         vectors,
         combine_groups,
+        round_query,
     )
 
 
 @tla.jit
-def _store_rope_d192(mm3, sin, cos, query_rope, ub_fp, ub_trig):
-    """Read the rotary columns only, with one 32-lane group per head."""
+def _store_rope_d192(rotary, sin, cos, query_rope, ub_fp, ub_trig):
+    """Rotate packed FP32 columns with one 32-lane group per head."""
     aiv = tla.arch.block_idx() * 2 + tla.arch.sub_block_idx()
     nav = tla.arch.block_num() * 2
-    rows, width = mm3.origin_shape
+    rows, width = rotary.origin_shape
     packed = tla.make_tensor(
-        tla.recast_ptr(ub_fp.ptr, dtype=tla.BFloat16),
-        tla.make_layout(tla.make_shape(64, 64), tla.make_stride(64, 1), layoutTag=tla.arch.RowMajor),
+        ub_fp.ptr,
+        tla.make_layout(tla.make_shape(64, _KR), tla.make_stride(_KR, 1), layoutTag=tla.arch.RowMajor),
     )
     for row in tla.range(aiv, rows, nav):
         rope_row = _simt_row(query_rope, row)
-        rotary = tla.make_tensor(
-            mm3.ptr + row * width + 192,
-            tla.make_layout(tla.make_shape(64, 64), tla.make_stride(256, 1), layoutTag=tla.arch.RowMajor),
+        tla.copy(
+            tla.get_tile(ub_fp, tla.make_coord(0, 0), tla.make_shape(1, width)),
+            tla.get_tile(rotary, tla.make_coord(row, 0), tla.make_shape(1, width)),
         )
-        tla.copy(packed, rotary)
         tla.copy(
             tla.get_tile(ub_trig, tla.make_coord(0, 0), tla.make_shape(1, _KR)),
             tla.get_tile(sin, tla.make_coord(row, 0), tla.make_shape(1, _KR)),
@@ -1957,8 +1993,8 @@ def _store_rope_d192(mm3, sin, cos, query_rope, ub_fp, ub_trig):
             for first_head in tla.range(0, 64, 4):
                 head = first_head + tid // _HALF
                 dst = head * _KR + lane
-                even = packed[head, lane * 2].to(tla.Float32)
-                odd = packed[head, lane * 2 + 1].to(tla.Float32)
+                even = packed[head, lane * 2]
+                odd = packed[head, lane * 2 + 1]
                 lower = even * ub_trig[0, _KR + lane].to(tla.Float32) - odd * ub_trig[0, lane].to(tla.Float32)
                 upper = even * ub_trig[0, lane + _HALF].to(tla.Float32) + odd * ub_trig[0, _KR + _HALF + lane].to(
                     tla.Float32
@@ -2050,15 +2086,21 @@ def _rotate_owned_head(
         ub = tla.make_tensor(tla.recast_ptr(ub_fp.ptr, dtype=tla.BFloat16), tla.make_layout(shape, stride))
         sin_ub = tla.make_tensor(ub_trig.ptr, tla.make_layout(shape, stride))
         cos_ub = tla.make_tensor(ub_trig.ptr + trig_rows * _KR, tla.make_layout(shape, stride))
+        if tla.const_expr(head_dim == 192):
+            src_ptr = mm3.ptr + first * width + head * _KR
+            values_ub = tla.make_tensor(ub_fp.ptr + trig_rows * _KR, tla.make_layout(shape, stride))
+        else:
+            src_ptr = mm3.ptr + first * width + head * (head_dim + _KR) + head_dim
+            values_ub = ub
         src = tla.make_tensor(
-            mm3.ptr + first * width + head * (head_dim + _KR) + head_dim,
+            src_ptr,
             tla.make_layout(shape, tla.make_stride(width, 1), layoutTag=tla.arch.RowMajor),
         )
         dst = tla.make_tensor(
             query_rope.ptr + (first * out_width + head * span + span - _KR),
             tla.make_layout(shape, tla.make_stride(out_width, 1), layoutTag=tla.arch.RowMajor),
         )
-        tla.copy(ub, src)
+        tla.copy(values_ub, src)
         tla.copy(sin_ub, tla.get_tile(sin, tla.make_coord(first, 0), shape))
         tla.copy(cos_ub, tla.get_tile(cos, tla.make_coord(first, 0), shape))
         tla.pipe_barrier(tla.pipes.ALL)
@@ -2088,9 +2130,15 @@ def _rotate_owned_head(
                 )
                 sin_high = tla.gather(sin_low, upper_lanes)
                 cos_high = tla.gather(cos_low, upper_lanes)
-                values = tla.get_tile(ub, tla.make_coord(row, 0), tla.make_shape(1, _KR)).load()
-                even = values.to(tla.Float32, even_slot)
-                odd = values.to(tla.Float32, odd_slot)
+                values = tla.get_tile(values_ub, tla.make_coord(row, 0), tla.make_shape(1, _KR)).load()
+                if tla.const_expr(head_dim == 192):
+                    lanes = tla.arange(dtype=tla.Int32)
+                    pairs = tla.add(lanes, lanes)
+                    even = tla.gather(values, pairs, mask=active)
+                    odd = tla.gather(values, tla.add(pairs, tla.full(1, dtype=tla.Int32)), mask=active)
+                else:
+                    even = values.to(tla.Float32, even_slot)
+                    odd = values.to(tla.Float32, odd_slot)
                 low = tla.sub(tla.mul(even, cos_low, mask=active), tla.mul(odd, sin_low, mask=active), mask=active)
                 high = tla.add(tla.mul(even, sin_high, mask=active), tla.mul(odd, cos_high, mask=active), mask=active)
                 dst_low = tla.get_tile(ub, tla.make_coord(row, 0), tla.make_shape(1, _HALF))
@@ -2143,6 +2191,7 @@ def _mla_prolog_kernel(
     scale_mx: tla.Tensor,
     query_u8: tla.Tensor,
     cache: tla.Tensor,
+    rotary_workspace: tla.Tensor,
     staged_heads: tla.Constexpr[bool],
     split_cq: tla.Constexpr[bool],
     dcp_m: tla.Constexpr[int],
@@ -2168,11 +2217,16 @@ def _mla_prolog_kernel(
     # The views share the input row count and alias existing dense storage.
     if tla.const_expr(dynamic):
         rows = token_x.origin_shape[0]
+        projection_ready = tla.flag("projection_ready", tla.pipes.CUBE, tla.pipes.FIX)
+        projection_free = tla.flag("projection_free", tla.pipes.FIX, tla.pipes.CUBE)
+        rotary = (rotary_workspace, projection_ready, projection_free)
         mm3 = _dense_rows(mm3, rows, 64 * 256)
         query_rope = _dense_rows(query_rope, rows, 64 * _KR)
         scale_u8 = _dense_rows(scale_u8, rows, 2048 // 32)
         sin = _dense_rows(sin, rows, _KR)
         cos = _dense_rows(cos, rows, _KR)
+    else:
+        rotary = None
     reuse_d192 = long_d192 or decode_d192
     decode_tuned = decode_d192 and ltp_m > 64
     wide_input = (input_m == 256) and ((dcp_m != 0) or (staged_heads and ltp_m == 256 and not ltp_ring))
@@ -2649,6 +2703,7 @@ def _mla_prolog_kernel(
                 tile_m=16,
                 c1v1=True,
                 next_head_weight=next_head_weight,
+                rotary=rotary,
             )
         elif tla.const_expr(staged_heads):
             pin_q = publish_cq and ltp_m == 32 and mm1.origin_shape[0] == 32
@@ -2865,6 +2920,7 @@ def _mla_prolog_kernel(
                 ),
                 tile_m=_TM,
                 c1v1=c1v1,
+                rotary=rotary,
             )
         else:
             if tla.const_expr(long_d192):
@@ -2896,6 +2952,7 @@ def _mla_prolog_kernel(
                     pair_ready=up_second,
                     pair_free=up_second_free,
                     cache_first_panels=3,
+                    rotary=rotary,
                 )
             elif (
                 query_norm.origin_shape[0] <= 64
@@ -2925,6 +2982,7 @@ def _mla_prolog_kernel(
                     small_q,
                     small_q_scale,
                     256,
+                    rotary=rotary,
                 )
             else:
                 _mx_tiles(
@@ -2950,6 +3008,7 @@ def _mla_prolog_kernel(
                     small_q,
                     small_q_scale,
                     256,
+                    rotary=rotary,
                 )
             tla.sync_all()
             if tla.const_expr(long_d192):
@@ -2963,6 +3022,8 @@ def _mla_prolog_kernel(
             else:
                 _bf16_tiles(mm3, weight_uk, query, l1a_f, l1b_f, l0a_f, l0b_f, l0c, bf)
     with tla.vector():
+        if tla.const_expr(dynamic):
+            rotary_fp32 = _dense_rows(rotary_workspace, token_x.origin_shape[0], 64 * _KR)
         if not c1v1 or tla.arch.block_idx() < query_u8.origin_shape[0]:
             _prepare_norm_params(
                 gamma_q,
@@ -2998,6 +3059,7 @@ def _mla_prolog_kernel(
             or (staged_heads and ltp_m == 128)
             or absorb_m64
             or reuse_d192,
+            dynamic,
         )
         tla.pipe_barrier(tla.pipes.ALL)
         tla.sync_all()
@@ -3046,20 +3108,32 @@ def _mla_prolog_kernel(
         elif tla.const_expr(short_d192):
             head = tla.arch.block_idx()
             _wait_head(ready[0], True)
-            _rotate_owned_head(mm3, sin, cos, query_rope, rope_fp, rope_trig, head, 1, 64, trig_rows=8, head_dim=192)
+            _rotate_owned_head(
+                rotary_fp32, sin, cos, query_rope, rope_fp, rope_trig, head, 1, 64, trig_rows=8, head_dim=192
+            )
             _wait_head(ready[1], True)
             _rotate_owned_head(
-                mm3, sin, cos, query_rope, rope_fp, rope_trig, head + 32, 1, 64, trig_rows=8, head_dim=192
+                rotary_fp32, sin, cos, query_rope, rope_fp, rope_trig, head + 32, 1, 64, trig_rows=8, head_dim=192
             )
         elif tla.const_expr(decode_d192):
             head = tla.arch.block_idx()
             _wait_head(ready[0], c1v1)
             _rotate_owned_head(
-                mm3, sin, cos, query_rope, rope_fp, rope_trig, head, vectors, 64, trig_rows=64, head_dim=192
+                rotary_fp32, sin, cos, query_rope, rope_fp, rope_trig, head, vectors, 64, trig_rows=64, head_dim=192
             )
             _wait_head(ready[1], c1v1)
             _rotate_owned_head(
-                mm3, sin, cos, query_rope, rope_fp, rope_trig, head + 32, vectors, 64, trig_rows=64, head_dim=192
+                rotary_fp32,
+                sin,
+                cos,
+                query_rope,
+                rope_fp,
+                rope_trig,
+                head + 32,
+                vectors,
+                64,
+                trig_rows=64,
+                head_dim=192,
             )
         elif tla.const_expr(staged_heads):
             head = tla.arch.block_idx()
@@ -3130,8 +3204,8 @@ def _mla_prolog_kernel(
                 )
         else:
             tla.sync_all()
-            if tla.const_expr(long_d192):
-                _store_rope_d192(mm3, sin, cos, query_rope, rope_fp, rope_trig)
+            if tla.const_expr(dynamic):
+                _store_rope_d192(rotary_fp32, sin, cos, query_rope, rope_fp, rope_trig)
             else:
                 _store_rope(mm3, sin, cos, weight_uk, query_rope, rope_fp, rope_trig)
 
@@ -3170,7 +3244,7 @@ class _PreparedInputs:
 def _dynamic_rows(bound):
     # Keep weights, layer constants and the packed cache static. Rebind every
     # alias of QueryNorm and its scales, including the byte views used by SIMT.
-    for tensor in (bound[0], bound[5], *bound[11:14], *bound[15:24]):
+    for tensor in (bound[0], bound[5], *bound[11:14], *bound[15:24], bound[25]):
         tensor.mark_compact_shape_dynamic(mode=0)
 
 
@@ -3230,6 +3304,9 @@ def run(
     mm1 = torch.empty((tokens, low_rank * (2 if split_cq or short_d192 else 1)), dtype=torch.float32, device=device)
     mm2 = torch.empty((tokens, (_KV + _KR) * (2 if split_cq else 1)), dtype=torch.float32, device=device)
     mm3 = torch.empty((tokens, heads * (head_dim + _KR)), dtype=torch.bfloat16, device=device)
+    # Only D192 needs a separate rotary projection. Other specializations
+    # ignore this binding, so avoid allocating a dummy workspace for them.
+    rotary_workspace = torch.empty((tokens, heads * _KR), device=device, dtype=torch.float32) if dynamic else mm1
     query_norm = torch.empty((tokens, low_rank), dtype=torch.float8_e4m3fn, device=device)
     norm_scale = torch.empty((tokens, low_rank // 32), dtype=torch.float8_e8m0fnu, device=device)
     query = torch.empty((tokens, heads, kv_dim), dtype=torch.bfloat16, device=device)
@@ -3267,6 +3344,7 @@ def run(
         _bind_scale_inplace(norm_scale),
         _static(query_norm.view(torch.uint8)),
         _static(cache_bytes),
+        _static(rotary_workspace),
     )
     # The head-local absorb tile is 32 by 512, and three ready events
     # cover the 96 heads distributed across exactly 32 Cube cores.
