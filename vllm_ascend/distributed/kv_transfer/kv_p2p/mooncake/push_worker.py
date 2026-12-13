@@ -610,6 +610,11 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
             ):
                 if size > 1 and (interleave <= 0 or interleave % block_size or page_size % interleave):
                     raise ValueError(f"Push DCP interleave must align to kernel blocks and divide the {side} page size")
+            if stream_window:
+                # Nothing before P's replay history can be requested. Skip
+                # early chunks without scheduling an empty WRITE or event wait.
+                earliest = max(0, params["retained_window_start"] - (spec.sliding_window - 1))
+                start = max(start, earliest // block_size * block_size)
             if not final:
                 end = end // block_size * block_size
             if end <= start:

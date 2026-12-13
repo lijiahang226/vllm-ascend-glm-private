@@ -381,6 +381,45 @@ def test_swa_push_streams_backed_windows_before_source_retirement(worker, comput
     assert worker.engine.batch_transfer_sync_write.call_args.args[1:] == ([1160, 1192], [10448, 10480], [32, 32])
 
 
+@pytest.mark.parametrize("origin", ["local", "pool", "missing"])
+def test_push_reuses_checkpoint_page_and_skips_unrequested_window(worker, origin):
+    spec = Mock(spec=push_worker.SlidingWindowSpec)
+    spec.sliding_window = 4
+    spec.num_retained_tokens = 3
+    spec.is_circular = False
+    worker.kv_cache_specs = [spec]
+    # P resumes at 12. Its cached page 2 backs the checkpoint. D only
+    # requests this page and the two live pages around position 21.
+    params = target_params()
+    params.update(
+        remote_block_ids=[[0, 0, 12, 0, 14, 15]],
+        remote_num_computed_tokens=0,
+        remote_num_external_tokens=21,
+        retained_window_start=12,
+    )
+    meta = MooncakeConnectorMetadata()
+    meta.add_new_push_send_req(
+        "p-request",
+        ([0, 0, 0 if origin == "missing" else 3, 0, 5, 6],),
+        21,
+        12,
+        9,
+        params,
+        num_external_tokens=12 if origin == "pool" else 0,
+    )
+    worker.start_load_kv(meta)
+    worker.wait_for_save()
+    drive(worker, lambda: worker._send_done.called)
+    done, error = worker._send_done.call_args.args
+    if origin == "missing":
+        assert "not resident" in error
+        return
+    assert error is None and done["retained_window_start"] == 12
+    writes = worker.engine.batch_transfer_sync_write.call_args_list
+    assert [address for call in writes for address in call.args[1]] == [1096, 1160, 1192]
+    assert [address for call in writes for address in call.args[2]] == [10384, 10448, 10480]
+
+
 def test_tp_head_slices_and_replicas(worker):
     assert worker._get_transfer_partition("model.layers.0.attn", remote_metadata(tp_size=2, heads=1), (0, 0, 1)) == (
         1,

@@ -20,8 +20,8 @@ class LayerwiseOffloadSchedulerMixin:
             params.get("retained_window_start") if isinstance(params, dict) and params.get("do_remote_decode") else None
         )
         if type(start) is int and start >= 0:
-            # A local or pool hit must leave all newly allocated D Window
-            # pages to be produced during this request's prefill.
+            # A hit at the advertised boundary supplies the history needed
+            # there. Prefill produces the remaining requested Window pages.
             max_cache_hit_length = start if max_cache_hit_length is None else min(max_cache_hit_length, start)
         prepare = getattr(type(self.connector), "get_local_cache_hit_limit", None)
         limit = prepare(self.connector, request, max_cache_hit_length) if prepare is not None else None

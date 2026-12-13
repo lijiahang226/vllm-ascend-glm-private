@@ -84,10 +84,12 @@ def test_push_checkpoint_reaches_pool_worker_metadata(producer_pool):
 
 
 @pytest.mark.parametrize("checkpoint,missing", [(0, False), (1536, False), (1536, True)])
-def test_pool_save_keeps_both_push_checkpoint_and_current_window(producer_pool, checkpoint, missing):
+@pytest.mark.parametrize("block_key", [False, True])
+def test_pool_save_keeps_both_push_checkpoint_and_current_window(producer_pool, checkpoint, missing, block_key):
     worker, _ = producer_pool
     worker.layerwise_offload = True
     worker.can_put = True
+    worker.block_key_hybrid = block_key
     worker._reused_layers_by_group = {1: (1,)}
     # The existing sparse-retention policy selects the ordinary prompt tail.
     # Exercise the real continuation-window range and mask merge on that input.
@@ -105,4 +107,8 @@ def test_pool_save_keeps_both_push_checkpoint_and_current_window(producer_pool, 
     )
     mask = worker._compute_reachable_store_masks(metadata)[1]
     selected = {i for i, value in enumerate(mask) if value}
-    assert selected == ({11, 21, 22} if checkpoint and not missing else {21, 22})
+    # Block-key handles its private continuation separately from the public mask.
+    expected = {21} if block_key else {21, 22}
+    if checkpoint and not missing:
+        expected.add(11)
+    assert selected == expected
