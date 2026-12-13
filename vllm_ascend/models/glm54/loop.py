@@ -394,6 +394,18 @@ def two_bank_mla(
     return output
 
 
+def _scale_window_slots(slots: torch.Tensor, page: int, stride: int, step_cache: dict | None = None) -> torch.Tensor:
+    if step_cache is not None:
+        stream = torch.npu.current_stream(slots.device) if slots.device.type == "npu" else None
+        key = ("slots", stream, slots.device, slots.data_ptr(), slots.shape, slots.stride(), slots.dtype, page, stride)
+        if key in step_cache:
+            return step_cache[key][1]
+    scaled = torch.where(slots >= 0, slots // page * (page * stride) + slots % page, -1)
+    if step_cache is not None:
+        step_cache[key] = slots, scaled
+    return scaled
+
+
 class LoopAttentionImpl:
     """Slot-local execution with projections prepared by the first-cycle owner."""
 
@@ -597,8 +609,13 @@ class LoopKVCache(AscendMLAAttention):
         stride = self.hisparse_block_stride
         if hisparse and stride != 1:
             page = local_cache[0].shape[1]
-            slots = torch.where(slots >= 0, slots // page * (page * stride) + slots % page, -1)
-            if int8_hisparse:
+            step_cache = None
+            if int8_hisparse and not impl.pcp_enabled and not metadata.num_prefills:
+                step_cache = get_forward_context().additional_kwargs.setdefault("glm54_window_tables", {})
+            slots = _scale_window_slots(slots, page, stride, step_cache)
+            if step_cache is not None:
+                window_table = scaled_window_table(window_table, stride, step_cache)
+            elif int8_hisparse:
                 window_table = window_table * stride
             else:
                 cache = get_forward_context().additional_kwargs.setdefault("glm54_window_tables", {})
