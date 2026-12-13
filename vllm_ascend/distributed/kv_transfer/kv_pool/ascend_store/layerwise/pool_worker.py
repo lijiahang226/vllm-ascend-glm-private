@@ -1367,6 +1367,18 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
             if request.can_save and self.can_put
             else []
         )
+        checkpoint = getattr(request, "prefix_cache_checkpoint_tokens", 0)
+        if request.can_save and self.can_put and type(checkpoint) is int and 0 < checkpoint <= request.target_token_len:
+            # Save the replay window while its pages are backed. Native Window
+            # reclamation may retire them in the next chunk. Missing pages
+            # must not be published as pool hits.
+            backed = [
+                (group, block_size, ids, window)
+                for group, block_size, ids, window in self._get_continuation_window_pages(request, checkpoint)
+                if window.stop <= len(ids) and all(ids[window])
+            ]
+            # Merge the live tail last so its private partial page survives.
+            windows = backed + windows
         if not windows and not any(align_groups):
             return masks
         result: list[Sequence[bool] | None] = list(masks) if masks is not None else [None] * self.num_kv_cache_groups

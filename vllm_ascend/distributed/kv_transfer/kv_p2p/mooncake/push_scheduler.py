@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
 """Layerwise proxy dispatch and scheduler metadata service for Mooncake Push."""
 
+import math
 import threading
 import time
 from collections.abc import Mapping
@@ -55,6 +56,7 @@ class MooncakePushConnectorScheduler(MooncakeBaseConnectorScheduler):
 
     def __init__(self, vllm_config: VllmConfig, engine_id: str, kv_cache_config: "KVCacheConfig") -> None:
         super().__init__(vllm_config, engine_id, kv_cache_config)
+        self._window_alignment, self._retained_window_groups = self._resolve_retained_window_groups()
         self._metadata_thread: MooncakePushMetadataThread | None = None
         self._reqs_pending_recv: dict[str, tuple[Request, BlockIds, int]] = {}
         self._reqs_need_send_layerwise: dict[str, tuple[Request, BlockIds, int]] = {}
@@ -77,6 +79,74 @@ class MooncakePushConnectorScheduler(MooncakeBaseConnectorScheduler):
                 finally:
                     self._metadata_thread = None
 
+    def on_new_request(self, request: "Request") -> None:
+        super().on_new_request(request)
+        params = request.kv_transfer_params
+        if not params or not params.get("do_remote_decode"):
+            return
+        start = params.get("retained_window_start")
+        if start is None:
+            return
+        if type(start) is not int or not 0 <= start <= request.num_prompt_tokens:
+            raise ValueError("Invalid Push retained Window start")
+        scheduler_cls = self.vllm_config.scheduler_config.get_scheduler_cls()
+        if getattr(scheduler_cls, "supports_layerwise_offload_prefix", False):
+            # The scheduler bounds both local reuse and pool recovery together.
+            return
+        # Core's request cap bounds local reuse and suppresses external prefix
+        # reads. Recompute from the safe endpoint without selecting a different
+        # scheduler for the whole prefill engine.
+        limit = request.prefix_cache_hit_limit
+        request.prefix_cache_hit_limit = start if limit is None else min(start, limit)
+
+    def _resolve_retained_window_groups(self) -> tuple[int, tuple[tuple[int, int], ...]]:
+        """Identify prefix-cacheable Window groups expanded across a coarser alignment."""
+        cache_config = getattr(self.vllm_config, "cache_config", None)
+        if not (self.kv_transfer_config.is_kv_consumer and getattr(cache_config, "enable_prefix_caching", False)):
+            return 0, ()
+        cacheable_sizes = [
+            size * (self.dcp_size if getattr(specs[0], "dcp_sharded", False) else 1)
+            for group, size, specs in zip(
+                self.kv_cache_groups, self.group_block_size, self.group_unique_specs, strict=True
+            )
+            if specs and getattr(group, "prefix_cacheable", getattr(specs[0], "prefix_cacheable", True))
+        ]
+        if not cacheable_sizes:
+            return 0, ()
+        alignment = math.lcm(*cacheable_sizes)
+        retained = tuple(
+            (index, size)
+            for index, (group, size, specs) in enumerate(
+                zip(self.kv_cache_groups, self.group_block_size, self.group_unique_specs, strict=True)
+            )
+            if specs
+            and size * (self.dcp_size if getattr(specs[0], "dcp_sharded", False) else 1) < alignment
+            and getattr(group, "prefix_cacheable", getattr(specs[0], "prefix_cacheable", True))
+            and all(
+                getattr(spec, "sliding_window", None) is not None
+                and getattr(spec, "extra_retained_tokens", 0) >= alignment
+                for spec in specs
+            )
+        )
+        return (alignment, retained) if retained else (0, ())
+
+    def _retained_window_transfer_start(
+        self, block_ids: BlockIds, num_local_tokens: int, num_external_tokens: int
+    ) -> int | None:
+        """Earliest Window page that D allocated for P to populate."""
+        if not self._retained_window_groups or not num_external_tokens:
+            return None
+        end = num_local_tokens + num_external_tokens
+        start = end
+        for group, size in self._retained_window_groups:
+            for index in range(num_local_tokens // size, (end + size - 1) // size):
+                if block_ids[group][index]:
+                    start = min(start, index * size)
+                    break
+        if start == end:
+            raise ValueError("Retained Window has no destination pages for a Push import")
+        return start
+
     def update_state_after_alloc(self, request: "Request", blocks: "KVCacheBlocks", num_external_tokens: int) -> None:
         """Track P source allocations or queue D receives for worker metadata."""
         params = request.kv_transfer_params
@@ -93,12 +163,22 @@ class MooncakePushConnectorScheduler(MooncakeBaseConnectorScheduler):
         else:
             if not params or not params.get("do_remote_prefill"):
                 return
+            block_ids = tuple(list(group) for group in blocks.get_block_ids())
+            params.pop("retained_window_start", None)
+            params.pop("prefix_cache_checkpoint_tokens", None)
             if num_external_tokens > 0:
-                self._reqs_pending_recv[request.request_id] = (
-                    request,
-                    tuple(list(group) for group in blocks.get_block_ids()),
-                    num_external_tokens,
-                )
+                window_start = None
+                if not params.get("do_virtual", False):
+                    window_start = self._retained_window_transfer_start(
+                        block_ids, params["num_computed_tokens"], num_external_tokens
+                    )
+                if window_start is not None:
+                    params["retained_window_start"] = window_start
+                    lookahead = max(1, getattr(self.vllm_config, "num_hash_lookahead_tokens", 0))
+                    params["prefix_cache_checkpoint_tokens"] = (
+                        max(request.num_prompt_tokens - lookahead, 0) // self._window_alignment * self._window_alignment
+                    )
+                self._reqs_pending_recv[request.request_id] = (request, block_ids, num_external_tokens)
             params["do_remote_prefill"] = False
             if params.get("do_virtual", False):
                 # Health probes complete locally without dispatching P through the proxy.
@@ -112,8 +192,7 @@ class MooncakePushConnectorScheduler(MooncakeBaseConnectorScheduler):
                 do_remote_prefill=False,
                 do_remote_decode=True,
                 remote_block_ids=tuple(
-                    tuple(group)
-                    for group in self._get_transfer_block_ids(blocks.get_block_ids(), request.num_prompt_tokens)
+                    tuple(group) for group in self._get_transfer_block_ids(block_ids, request.num_prompt_tokens)
                 ),
                 remote_block_size=self.group_block_size,
                 remote_engine_id=self.engine_id,
@@ -125,6 +204,8 @@ class MooncakePushConnectorScheduler(MooncakeBaseConnectorScheduler):
                 remote_dcp_size=self.dcp_size,
                 remote_num_computed_tokens=params["num_computed_tokens"],
                 remote_num_external_tokens=num_external_tokens,
+                retained_window_start=params.get("retained_window_start"),
+                prefix_cache_checkpoint_tokens=params.get("prefix_cache_checkpoint_tokens", 0),
                 remote_worker_addresses=self._remote_worker_addresses,
             )
             assert self.metaserver_client is not None

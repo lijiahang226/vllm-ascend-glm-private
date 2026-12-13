@@ -72,6 +72,7 @@ def scheduler():
     obj.metaserver_client = None
     obj._remote_worker_addresses = ()
     obj.group_block_size = [16, 16]
+    obj._retained_window_groups = ()
     obj.group_unique_specs = [[Mock(spec=FullAttentionSpec, is_circular=False)] for _ in range(2)]
     obj.num_speculative_tokens = 0
     obj._reqs_pending_recv = {}
@@ -104,6 +105,66 @@ def query(thread, message):
         sock.connect(thread.address)
         sock.send(msgspec.msgpack.encode(message))
         return sock.recv()
+
+
+@pytest.mark.parametrize(
+    "start,uses_offload_scheduler,original,expected",
+    [(None, False, None, None), (0, False, None, 0), (16, False, 8, 8), (16, True, None, None)],
+)
+def test_push_window_preserves_scheduler_choice_and_caps_native_requests(
+    scheduler, start, uses_offload_scheduler, original, expected
+):
+    scheduler.need_truncate = False
+    scheduler.vllm_config.scheduler_config = SimpleNamespace(
+        get_scheduler_cls=lambda: SimpleNamespace(supports_layerwise_offload_prefix=uses_offload_scheduler),
+    )
+    request = SimpleNamespace(
+        kv_transfer_params={"do_remote_decode": True, "retained_window_start": start},
+        num_prompt_tokens=32,
+        prefix_cache_hit_limit=original,
+    )
+    scheduler.on_new_request(request)
+    assert request.prefix_cache_hit_limit == expected
+
+
+@pytest.mark.parametrize("local,expected", [(0, 8), (12, 12)])
+def test_window_import_reports_first_new_backed_page(scheduler, local, expected):
+    scheduler._retained_window_groups = ((1, 4),)
+    assert scheduler._retained_window_transfer_start(([1, 2], [0, 0, 12, 13, 14, 15]), local, 21 - local) == expected
+
+
+@pytest.mark.parametrize(
+    "is_consumer,coarse_size,extra_retained,expected",
+    [
+        (True, 1792, 1796, (1792, ((1, 128),))),
+        (True, 1792, 0, (0, ())),
+        (False, 1792, 1796, (0, ())),
+        (True, 128, 1796, (0, ())),
+    ],
+)
+def test_resolve_retained_window_groups_uses_generic_spec_retention(
+    scheduler, is_consumer, coarse_size, extra_retained, expected
+):
+    scheduler.kv_transfer_config = SimpleNamespace(is_kv_consumer=is_consumer)
+    scheduler.vllm_config.cache_config = SimpleNamespace(enable_prefix_caching=True)
+    scheduler.dcp_size = 1
+    scheduler.kv_cache_groups = [
+        SimpleNamespace(prefix_cacheable=True),
+        SimpleNamespace(prefix_cacheable=True),
+    ]
+    scheduler.group_block_size = [coarse_size, 128]
+    scheduler.group_unique_specs = [
+        [SimpleNamespace(dcp_sharded=False, prefix_cacheable=True)],
+        [
+            SimpleNamespace(
+                dcp_sharded=False,
+                prefix_cacheable=True,
+                sliding_window=128,
+                extra_retained_tokens=extra_retained,
+            )
+        ],
+    ]
+    assert scheduler._resolve_retained_window_groups() == expected
 
 
 def test_d_serves_all_ranks_and_snapshot_is_stable(scheduler):

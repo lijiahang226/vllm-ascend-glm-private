@@ -345,6 +345,42 @@ def test_swa_is_final_chunk_only_and_pcp_replicated(worker):
     assert worker.engine.batch_transfer_sync_write.call_args.args[1:] == ([1064], [10352], [32])
 
 
+@pytest.mark.parametrize("computed,prefill_start", [(0, 8), (12, 12)])
+def test_swa_push_streams_backed_windows_before_source_retirement(worker, computed, prefill_start):
+    spec = Mock(spec=push_worker.SlidingWindowSpec)
+    spec.sliding_window = 4
+    spec.num_retained_tokens = 3
+    spec.is_circular = False
+    worker.kv_cache_specs = [spec]
+    params = target_params()
+    params.update(
+        remote_block_ids=[[0, 0, 12, 13, 14, 15]],
+        remote_num_computed_tokens=computed,
+        remote_num_external_tokens=21 - computed,
+        retained_window_start=prefill_start,
+    )
+
+    first = MooncakeConnectorMetadata()
+    first.add_new_push_send_req("p-request", ([0, 0, 3, 4],), 21, prefill_start, 16 - prefill_start, params)
+    worker.start_load_kv(first)
+    worker.wait_for_save()
+    assert not worker._send_done.called
+    transferred_pages = range(prefill_start // 4, 16 // 4)
+    assert worker.engine.batch_transfer_sync_write.call_args.args[1:] == (
+        [1000 + (page + 1) * 32 for page in transferred_pages],
+        [10000 + (page + 10) * 32 for page in transferred_pages],
+        [32] * len(transferred_pages),
+    )
+
+    final = MooncakeConnectorMetadata()
+    # The earlier source pages have now been reclaimed. Only 4 and 5 are live.
+    final.add_new_push_send_req("p-request", ([0, 0, 0, 0, 5, 6],), 21, 16, 5, params)
+    worker.start_load_kv(final)
+    worker.wait_for_save()
+    drive(worker, lambda: worker._send_done.called)
+    assert worker.engine.batch_transfer_sync_write.call_args.args[1:] == ([1160, 1192], [10448, 10480], [32, 32])
+
+
 def test_tp_head_slices_and_replicas(worker):
     assert worker._get_transfer_partition("model.layers.0.attn", remote_metadata(tp_size=2, heads=1), (0, 0, 1)) == (
         1,
