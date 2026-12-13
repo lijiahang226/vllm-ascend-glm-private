@@ -1062,6 +1062,23 @@ def test_physical_slots_match_original_kernel_addressing(explicit_positions):
             assert got == want
 
 
+def test_int8_window_slots_reuse_within_forward():
+    slots = torch.tensor([-1, 0, 127, 128, 129, 255], dtype=torch.int32)
+    step = {}
+    scale = loop_module._scale_window_slots
+    out = scale(slots, 128, 65, step)
+    assert out.tolist() == [-1, 0, 127, 8320, 8321, 8447]
+    assert scale(slots[:], 128, 65, step) is out
+    assert scale(slots.clone(), 128, 65, step) is not out
+    assert scale(slots[:-1], 128, 65, step).tolist() == out.tolist()[:-1]
+    assert scale(slots[::2], 128, 65, step).tolist() == [-1, 127, 8321]
+    assert scale(slots, 128, 2, step)[3].item() == 256
+    assert scale(slots, 64, 65, step)[2].item() == 4223
+    slots.fill_(256)
+    assert scale(slots, 128, 65, {}).tolist() == [16640] * 6
+    assert torch.equal(scale(slots, 128, 65), scale(slots, 128, 65, {}))
+
+
 def test_physical_window_cache_lifetime(monkeypatch):
     c8._fixed_slot_index_cache.cache_clear()
     slots = torch.tensor([[7, -1]], dtype=torch.int32)
