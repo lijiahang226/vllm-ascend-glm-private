@@ -156,8 +156,4 @@ jobs:
 
       - name: Run CPU unit tests
         working-directory: vllm-ascend
-        run: |
-          # Keep offline caches accessible, but write ~/ascend/log under the job's temporary directory.
-          export XDG_CACHE_HOME="${XDG_CACHE_HOME:-$HOME/.cache}"
-          HOME="$(mktemp -d "$RUNNER_TEMP/cpu-ut-home.XXXXXX")"
-          .github/workflows/scripts/run_selected_tests.sh cpu 0 without-device tests/ut
+        run: .github/workflows/scripts/run_selected_tests.sh cpu 0 without-device tests/ut
