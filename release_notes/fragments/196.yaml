@@ -1,0 +1,9 @@
+pr: 196
+entries:
+  - category: feature
+    text: >-
+      On Ascend 950, experimental GLM-5.4 DeepInfer W8A8 MegaMoE prefill now
+      detects the available AI Core count and uses the lowest count in each
+      expert parallel group. Rebuild the A5 extension and restart all workers.
+      Leave VLLM_ASCEND_DEEPINFER_NUM_AICORES at its default of auto or set a
+      positive integer to limit the local core count.
