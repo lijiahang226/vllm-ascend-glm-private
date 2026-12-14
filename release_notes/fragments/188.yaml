@@ -7,3 +7,5 @@ entries:
       draft layer on PCP prefill producers with TP1 and DCP1. Compatible token counts
       reuse compiled kernels. Eager PCP prefill workers prepare these kernels
       during CATLASS startup warmup to reduce first-request latency.
+      Improved numerical precision also reduces first-token mismatches
+      on long GLM-5.4 MXFP8 prompts.
