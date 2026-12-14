@@ -1,0 +1,4 @@
+pr: 203
+entries:
+  - category: feature
+    text: GLM-5.4 native block-FP8 checkpoints with MXFP8-compatible expert weights can use dynamic expert load balancing with --enable-eplb. Expert layouts that require BF16 fallback are rejected when EPLB is enabled.
