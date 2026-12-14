@@ -117,11 +117,12 @@ def test_hisparse_decode_prepares_physical_layouts_without_spec(worker, monkeypa
         impl.hisparse_cache = SimpleNamespace(
             runtime=runtime,
             prolog_slots=torch.empty(1),
-            view=SimpleNamespace(cache=hot[::2], attention_cache=hot[i // 2 :]),
+            view=SimpleNamespace(cache=hot[i // 2 :: 2], attention_cache=hot[i // 2 :]),
         )
     catlass_decode.warmup_catlass_decode(worker)
-    assert [x.args[1].shape[0] for x in prepare_mla.call_args_list] == [4, 3]
-    assert all(x.kwargs["prepare_owner"] is False for x in prepare_mla.call_args_list)
+    prepare_mla.assert_called_once()
+    assert prepare_mla.call_args.args[1].shape == (3, 128, 1, 656)
+    assert prepare_mla.call_args.kwargs["prepare_owner"] is False
     ops.host_mapping.address_of.assert_called_once_with(host)
     assert [x.args[0].shape[0] for x in gather.call_args_list] == [1, 2, 33, 65]
     for x in gather.call_args_list:

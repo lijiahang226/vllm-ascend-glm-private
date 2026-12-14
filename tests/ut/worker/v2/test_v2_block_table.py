@@ -227,11 +227,12 @@ def test_init_block_table_layout_tensors_keeps_main_contract():
 
 def test_hisparse_prolog_shares_physical_slots_without_replacing_logical_slots():
     from vllm_ascend.hisparse.binding import bind_hisparse_prolog_slots
+    from vllm_ascend.hisparse.c8 import prolog_cache_view
 
     tables = _init_tables([128, 128], 2, 8, [4, 4], torch.device("cpu"))
     slab = torch.empty(4, 33, 128, 656, dtype=torch.float8_e4m3fn)
     layers = []
-    for offset in (0, 1):
+    for offset in (0, 32):
         view = SimpleNamespace(
             cache=slab[:, offset],
             attention_cache=slab.flatten(0, 1)[offset:],
@@ -247,6 +248,14 @@ def test_hisparse_prolog_shares_physical_slots_without_replacing_logical_slots()
     a, b = (layer.hisparse_cache for layer in layers)
     assert a.prolog_slots.data_ptr() == b.prolog_slots.data_ptr()
     assert a.prolog_slots.data_ptr() != a.slot_mapping.data_ptr()
+    # The first and last layers have different slab tails but share a compile key.
+    assert a.view.attention_cache.shape != b.view.attention_cache.shape
+    for handle in (a, b):
+        target = prolog_cache_view(handle)
+        assert target.shape == (3 * 33 + 1, 128, 656)
+        assert target.is_contiguous() and target.data_ptr() == handle.view.cache.data_ptr()
+        last_slot = 3 * handle.view.attention_block_stride + 127
+        assert target.flatten(0, 1)[last_slot].data_ptr() == handle.view.cache[-1, -1].data_ptr()
     tables.prolog_slots.fill_(42)
     tables.get_dummy_slot_mappings(4)
     assert (tables.prolog_slots == PAD_SLOT_ID).all()
@@ -255,6 +264,7 @@ def test_hisparse_prolog_shares_physical_slots_without_replacing_logical_slots()
     bind_hisparse_prolog_slots(tables, layers)
     assert tables.prolog_slots is tables.prolog_strides is None
     assert a.prolog_slots is b.prolog_slots is None
+    assert prolog_cache_view(a) is a.view.cache
 
     tables.cp_size = 1
     a.view.cache = a.view.cache.view(torch.int8)
@@ -263,3 +273,4 @@ def test_hisparse_prolog_shares_physical_slots_without_replacing_logical_slots()
     bind_hisparse_prolog_slots(tables, layers)
     assert a.prolog_slots.data_ptr() == tables.prolog_slots[1].data_ptr()
     assert b.prolog_slots is None
+    assert prolog_cache_view(a) is a.view.attention_cache

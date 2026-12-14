@@ -1941,7 +1941,7 @@ class TestAscendSFAImpl(TestBase):
         physical = torch.tensor([127, 256, 257], dtype=torch.int32)
         rope = torch.ones(3, 16)
         sparse.hisparse_cache = SimpleNamespace(
-            view=SimpleNamespace(attention_cache=flat), prolog_slots=physical, write_target=MagicMock()
+            view=SimpleNamespace(cache=resident, attention_cache=flat), prolog_slots=physical, write_target=MagicMock()
         )
         with (
             patch("torch_npu.npu_dynamic_mx_quant", create=True, return_value=(token_x, mx_scale)),
@@ -1954,7 +1954,10 @@ class TestAscendSFAImpl(TestBase):
                 sparse.hisparse_cache.write_target.return_value = (resident, slots[:count], count)
                 sparse._sfa_preprocess_prolog_v3(hidden, (), rope, rope, slots, attn_metadata=SimpleNamespace())
                 padding = [-1] * (3 - count)
-                self.assertEqual(attempt.call_args.args[5].stride(), flat.unsqueeze(2).stride())
+                target = attempt.call_args.args[5]
+                self.assertEqual(target.shape, (3, 128, 1, 656))
+                self.assertEqual(target.data_ptr(), resident.data_ptr())
+                self.assertEqual(target.stride(), flat.unsqueeze(2).stride())
                 self.assertEqual(attempt.call_args.args[4].tolist(), physical[:count].tolist() + padding)
                 native = sparse._prolog_v3_op.call_args.kwargs
                 self.assertEqual(native["kv_cache"].stride(), resident.unsqueeze(2).stride())

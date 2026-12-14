@@ -38,7 +38,7 @@ from vllm_ascend.device.device_config import is_950
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.hisparse import cache_ops
 from vllm_ascend.hisparse.binding import PA_BLOCK_ALIGNMENT
-from vllm_ascend.hisparse.c8 import C8_ROW_BYTES, c8_storage_view
+from vllm_ascend.hisparse.c8 import C8_ROW_BYTES, c8_storage_view, prolog_cache_view
 from vllm_ascend.hisparse.pcp import hisparse_write_target, prepare_pcp_query_metadata, prepare_pcp_query_states
 from vllm_ascend.models.glm54.qsmla import try_a3_qsmla_hisparse_decode
 from vllm_ascend.ops.triton.hisparse import _TRITON_SCATTER_MIN_REPRESENTATIVES, scatter_min_representatives
@@ -420,7 +420,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
         if physical is not None:
             # CATLASS accepts int32 directly. Pad only when Core caps the writable prefix.
             indices = physical[:count] if count == rows else self._prolog_slot_mapping(physical[:count], rows)
-            catlass_target = (cache.view.attention_cache.unsqueeze(2), indices)
+            catlass_target = (prolog_cache_view(cache).unsqueeze(2), indices)
         result = super()._sfa_preprocess_prolog_v3(
             hidden_states,
             (destination.unsqueeze(2),),

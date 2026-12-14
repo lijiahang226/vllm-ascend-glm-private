@@ -95,17 +95,14 @@ def _prepare_csa(history, scale):
 def _warmup_hisparse(impl, fusion, max_rows, seen):
     import torch
 
-    from vllm_ascend.hisparse.c8 import c8_storage_view
+    from vllm_ascend.hisparse.c8 import c8_storage_view, prolog_cache_view
     from vllm_ascend.model_executor.warmup.catlass_prefill import _warmup_mla_prolog
 
     handle = impl.hisparse_cache
     runtime = handle.runtime
     ops = runtime.cache_ops
-    view = handle.view
-    if view is not None:
-        # Match AscendHiSparseImpl._sfa_preprocess_prolog_v3. Only the
-        # physical-slot path may address the contiguous slab across gaps.
-        cache = view.attention_cache if getattr(handle, "prolog_slots", None) is not None else view.cache
+    if handle.view is not None:
+        cache = prolog_cache_view(handle)
         key = ("prolog", cache.device, cache.numel())
         if cache.dtype == torch.float8_e4m3fn and cache.is_contiguous() and key not in seen:
             if _warmup_mla_prolog(impl, cache.unsqueeze(2), max_rows, prepare_owner=False):
