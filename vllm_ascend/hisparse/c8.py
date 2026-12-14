@@ -69,6 +69,21 @@ def c8_storage_view(cache: torch.Tensor) -> tuple[torch.Tensor, int, int, int]:
     return view, block, stride // width, logical_capacity
 
 
+def prolog_cache_view(handle) -> torch.Tensor:
+    """Use the same Resident extent for CATLASS warmup and physical slot writes."""
+    view = handle.view
+    if getattr(handle, "prolog_slots", None) is None:
+        return view.cache
+    flat = view.attention_cache
+    if flat.dtype != torch.float8_e4m3fn or flat.shape[-1] != C8_ROW_BYTES or flat.numel() // C8_ROW_BYTES > _INT32_MAX:
+        return flat
+    # Core's flat view runs to the end of the slab, so its length depends on
+    # the layer offset. Keep the gaps between blocks but end at this layer's
+    # last writable row. The static MLA cache shape then depends only on layout.
+    rows, block, _, _ = c8_storage_view(view.cache)
+    return rows.view(-1, block, C8_ROW_BYTES)
+
+
 def map_c8_physical_indices(indices: torch.Tensor, block: int, stride_rows: int, capacity: int) -> torch.Tensor:
     """Map virtual page rows to native contiguous-row addresses on device."""
     if indices.ndim != 2 or indices.dtype != torch.int32 or block <= 0 or stride_rows < block:

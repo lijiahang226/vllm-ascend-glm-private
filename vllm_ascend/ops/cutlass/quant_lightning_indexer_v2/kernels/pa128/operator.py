@@ -15,7 +15,7 @@ from vllm.logger import logger
 from vllm_ascend.ops.cutlass.compiler import compile_with_cache_lock
 
 from ..launch import bind_launch
-from . import CONTEXT_BUCKETS, decode_plan
+from . import CONTEXT_BUCKETS, decode_plan, host_variant
 from .topk_radix import MAX_SHARE, N_BINS
 
 HEADS = 32
@@ -151,44 +151,96 @@ def score_columns(context):
     return (bucket + PAGE - 1) // PAGE * PAGE
 
 
+def _pipeline_variants(s1, batch, max_k, ragged, strided, *, decode):
+    """Share kernel and constexpr selection between startup and live binds."""
+    rows = batch * s1
+    long_context = max_k > 131072
+    six_row_decode = decode and s1 == 6
+    if six_row_decode and not ragged and not strided and not long_context and batch <= 2:
+        return "decode_128k_small", None, ()
+
+    if decode:
+        score = "score_decode"
+        if six_row_decode:
+            uneven = AIC % batch != 0 if batch < AIC else batch % AIC != 0
+            if long_context and batch >= 2:
+                score += "_prefetch"
+            score += "_ragged" if ragged else "_balanced" if uneven else ""
+        topk = "topk_decode_long_context" if long_context and batch >= 5 else "topk_radix"
+    else:
+        score = "score_prefill"
+        topk = "topk_prefill_long_context"
+
+    if topk == "topk_radix":
+        filter_min_keys = 65536 if max_k == 131072 and 3 <= batch <= 10 else 262144
+        topk_extra = (filter_min_keys, True, rows >= 64)
+    elif topk == "topk_prefill_long_context":
+        topk_extra = (True, rows >= 4096)
+    else:
+        topk_extra = (True, rows >= 64)
+    return score, topk, topk_extra
+
+
+def decode_warmup_lengths(query_len: int, max_batch: int, capacity: int, *, strided: bool):
+    """Cover host decode specializations for one device and K/scale stride pair."""
+    packed = query_len + query_len % 2
+    candidates = []
+    for bucket in CONTEXT_BUCKETS:
+        length = min(bucket, capacity)
+        if length < query_len:
+            break
+        columns = score_columns(length)
+        for batch in range(1, max_batch + 1):
+            # Stop at the same host dispatch limit as live requests.
+            keys = (length,) * batch
+            if host_variant((query_len,) * batch, keys) != "decode":
+                break
+            for ragged in (False, True):
+                if ragged and (batch == 1 or length == query_len):
+                    continue
+                score, topk, extra = _pipeline_variants(packed, batch, columns, ragged, strided, decode=True)
+                # Only the fused small-batch score specializes on the KV bucket.
+                variants = {(score, columns if topk is None else None)}
+                if topk is not None:
+                    variants.add((topk, columns, extra))
+                candidates.append((variants, (*keys[:-1], length - 1) if ragged else keys))
+        if length == capacity:
+            break
+    # A score variant may be shared across KV buckets. Prefer representatives
+    # covering two new artifacts, keeping the smaller buckets and batches first.
+    seen = set()
+    while candidates:
+        variants, keys = max(candidates, key=lambda case: len(case[0] - seen))
+        if variants <= seen:
+            break
+        seen.update(variants)
+        yield keys
+
+
 def _bind_pipeline(inp, s1, key_lengths, visible, output, *, decode):
     """Bind the launches for a pure decode or split prefill batch."""
     batch = len(key_lengths)
     rows = batch * s1
     max_k = inp["scores"].size(1)
-    long_context = max_k > 131072
     device = inp["q"].device
     ragged = len(set(key_lengths)) > 1
-    uneven = AIC % batch != 0 if batch < AIC else batch % AIC != 0
     tile = _decode_tile_rows(s1) if decode else 8
     shape = (PAGE, s1 if decode else None, HEADS, DIM, tile, None)
-    six_row_decode = decode and s1 == 6
     key_page_stride = inp.get("key_page_stride", 0)
     scale_page_stride = inp.get("scale_page_stride", 0)
-    prefetch = long_context and batch >= 2 and six_row_decode
-    plan = six_row_decode and ragged
+    score, topk, topk_extra = _pipeline_variants(s1, batch, max_k, ragged, bool(key_page_stride), decode=decode)
+    plan = decode and s1 == 6 and ragged
     partial = torch.empty((AIC, 2 * MAX_SHARE * N_BINS), dtype=torch.int32, device=device)
     lengths = (
         _partition_pages(key_lengths, device) if plan else torch.tensor(key_lengths, dtype=torch.int32, device=device)
     )
 
-    if six_row_decode and not ragged and not key_page_stride:
-        if not long_context and batch <= 2:
-            offsets = torch.zeros(rows, dtype=torch.int32, device=device)
-            candidates = torch.empty((rows, MAX_SHARE * (3 * TOPK + 8)), dtype=torch.int32, device=device)
-            views = (*_views(inp, lengths), *(_view(t) for t in (visible, offsets, partial, candidates, *output)))
-            launch = _bind(_kernel("decode_128k_small", "qli_scores"), views, (*shape, max_k), AIC, device)
-            return (launch,)
-
-    if decode:
-        score = "score_decode"
-        if six_row_decode:
-            score = "score_decode_prefetch" if prefetch else score
-            score += "_ragged" if plan else "_balanced" if uneven else ""
-        topk = "topk_decode_long_context" if long_context and batch >= 5 else "topk_radix"
-    else:
-        score = "score_prefill"
-        topk = "topk_prefill_long_context"
+    if topk is None:
+        offsets = torch.zeros(rows, dtype=torch.int32, device=device)
+        candidates = torch.empty((rows, MAX_SHARE * (3 * TOPK + 8)), dtype=torch.int32, device=device)
+        views = (*_views(inp, lengths), *(_view(t) for t in (visible, offsets, partial, candidates, *output)))
+        launch = _bind(_kernel(score, "qli_scores"), views, (*shape, max_k), AIC, device)
+        return (launch,)
 
     score_config = (*shape, key_page_stride, scale_page_stride) if key_page_stride else shape
     score_launch = _bind(_kernel(score, "qli_scores"), _views(inp, lengths), score_config, AIC, device)
@@ -200,13 +252,6 @@ def _bind_pipeline(inp, s1, key_lengths, visible, output, *, decode):
         _view(inp["scores"]).mark_layout_dynamic(),
         *(_view(t) for t in (visible, offsets, partial, candidates, *output)),
     )
-    if topk == "topk_radix":
-        filter_min_keys = 65536 if max_k == 131072 and 3 <= batch <= 10 else 262144
-        topk_extra = (filter_min_keys, True, rows >= 64)
-    elif topk == "topk_prefill_long_context":
-        topk_extra = (True, rows >= 4096)
-    else:
-        topk_extra = (True, rows >= 64)
     topk_launch = _bind(_kernel(topk, "qli_topk"), views, (None, max_k, TOPK), aiv, device, topk_extra)
     return score_launch, topk_launch
 

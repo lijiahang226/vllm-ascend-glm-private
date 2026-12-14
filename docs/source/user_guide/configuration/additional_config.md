@@ -194,6 +194,23 @@ Early NZ warmup runs during weight loading and joins before memory profiling.
 | `enable_early_kernel_warmup` | bool | `False` | Deprecated no-op; Triton preparation uses the JIT warmup registry. |
 | `enable_early_nz_warmup` | bool | `False` | Pay the one-time lazy initialization of the first NZ format cast while weights load. Independent of the quantization scheme. |
 
+**Automatic CATLASS decode preparation**
+
+On Ascend 950, GLM-5.4 KV consumers with TP, PCP and DCP all set to 1
+and `ascend_fusion_config.fusion_ops_catlass_qli` enabled prepare the
+host-length MXFP8 PA128 speculative decode kernels before graph capture.
+This covers eager execution with contiguous and HiSparse strided caches.
+Startup may take longer and use temporary score buffers. No extra
+configuration is required. Graph capture still warms its stream-specific
+bindings. Device-length fallback kernels keep their existing behavior.
+
+For FP8 HiSparse decode on these consumers, the enabled CATLASS attention
+paths are also prepared before capture, independently of speculative QLI.
+Gather + QSFA uses the mapped Host and Hot layouts and prepares one
+representative per scheduling variant. The GLM loop uses prebuilt physical
+rows for CSA. MLA Prolog reuses the active packed cache capacities.
+Preparation compiles these kernels without launching attention or refilling KV.
+
 **Automatic CATLASS prefill preparation**
 
 Eager GLM-5.4 PCP producers with TP=DCP=1 automatically prepare enabled

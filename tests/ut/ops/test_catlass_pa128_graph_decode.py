@@ -232,3 +232,63 @@ def test_failed_plan_warmup_keeps_regular_scorer_during_capture(graph_decode, fa
     assert compile_kernel.call_count == 3 + int(fail_score)
     assert launches[-2].call_count == 2
     assert launches[-2].call_args.args[6].tensor.shape == (2,)
+
+
+@pytest.mark.parametrize("query_len, strided, expected", [(4, True, 12), (6, True, 17), (6, False, 19), (5, True, 17)])
+def test_host_warmup_covers_live_artifacts_without_launch(graph_decode, monkeypatch, query_len, strided, expected):
+    operator, _, compile_kernel, _, _, launches = graph_decode
+    kernels = {}
+    monkeypatch.setattr(operator, "_kernel", lambda module, entry: kernels.setdefault(module, object()))
+    packed = query_len + query_len % 2
+
+    def bind(keys):
+        rows = len(keys) * packed
+        columns = operator.score_columns(max(keys))
+        stub = torch.empty(1)
+        # Only descriptor shapes are inspected by the mock compiler.
+        inp = dict.fromkeys(("q", "k", "sq", "sk", "table"), stub)
+        inp.update(w=torch.empty((rows, 32)), scores=stub.expand(rows, columns))
+        if strided:
+            inp.update(key_page_stride=16896, scale_page_stride=16896)
+        operator._bind_pipeline(inp, packed, keys, stub, (stub, stub), decode=True)
+
+    cases = list(operator.decode_warmup_lengths(query_len, 60, 1048576, strided=strided))
+    for keys in cases:
+        bind(keys)
+    assert compile_kernel.call_count == expected
+    assert max(map(len, cases)) <= 20
+    assert len(cases) == (11 if strided else 13)
+    for length in (16384, 16385, 131071, 131072, 131073, 262144, 262145, 1048576):
+        for batch in range(1, 21):
+            bind((length,) * batch)
+            if batch > 1:
+                bind((length,) * (batch - 1) + (length - 1,))
+    assert compile_kernel.call_count == expected
+    assert all(not launch.called for launch in launches)
+    assert not operator._GRAPH_DECODE_KERNELS
+
+
+def test_host_warmup_respects_limits_and_prefill_dispatch(graph_decode):
+    operator = graph_decode[0]
+    cases = list(operator.decode_warmup_lengths(6, 2, 131073, strided=False))
+    assert {max(keys) for keys in cases} == {16384, 131072, 131073}
+    assert max(map(len, cases)) <= 2
+    assert not list(operator.decode_warmup_lengths(6, 1, 5, strided=True))
+    assert operator._pipeline_variants(256, 16, 262144, False, False, decode=False) == (
+        "score_prefill",
+        "topk_prefill_long_context",
+        (True, True),
+    )
+
+
+def test_host_and_graph_decode_reuse_identical_dynamic_artifacts(graph_decode, monkeypatch):
+    operator, _, compile_kernel, score, topk, _ = graph_decode
+    # Match the real radix filter and score binding for a four-row query.
+    monkeypatch.setattr(sys.modules[operator.__package__ + ".topk_radix"], "FILTER_MIN_KEYS", 262144)
+    _run(operator, 2, pages=128, query_len=4)
+    assert [call.args[0] for call in compile_kernel.call_args_list] == [score, topk]
+    stub = torch.empty(1)
+    inp = dict.fromkeys(("q", "k", "sq", "sk", "table"), stub)
+    inp.update(w=torch.empty((12, 32)), scores=stub.expand(12, 16384))
+    operator._bind_pipeline(inp, 4, (16384,) * 3, stub, (stub, stub), decode=True)
+    assert compile_kernel.call_count == 2
