@@ -157,7 +157,6 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         if windows and len(windows) < len(layers):
             sparse = {name: layer for name, layer in layers.items() if name not in windows}
             groups = get_groups(vllm_config, sparse) + get_groups(vllm_config, windows)
-            groups = _pack_glm54_draft_pages(groups, sparse)
         else:
             groups = get_groups(vllm_config, layers)
         groups = _adapt_hisparse_groups(vllm_config, groups, specs)
@@ -357,44 +356,11 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         return super()._get_pool_bytes_per_block(vllm_config, native_groups)
 
 
-def _pack_glm54_draft_pages(groups, layers):
-    """Fit a standalone MTP page beside L0/L1 without reordering Host Source or Indexer."""
-    from vllm.v1.hisparse.layout import HISPARSE_HOT_SUFFIX, HISPARSE_RESIDENT_SUFFIX
-
-    source = next((g.layer_names for g in groups if g.host_resident), ())
-    drafts = [name for name in source if layers[name].is_draft]
-    if len(drafts) != 1 or drafts[0] in source[:2]:
-        return groups
-
-    indexer = next(g for g in groups if g.role is KVCacheGroupRole.HISPARSE_INDEXER)
-    capacity = sum(spec.page_size_bytes for spec in get_group_layer_layouts(indexer).values())
-    packed = {tuple(g.layer_names): g for g in groups}
-    # Resident and Hot must give each layer the same byte offset. Merge both or neither.
-    for suffix in (HISPARSE_RESIDENT_SUFFIX, HISPARSE_HOT_SUFFIX):
-        names = tuple(name + suffix for name in source[:2])
-        first = packed.get(names)
-        draft = packed.pop((drafts[0] + suffix,), None)
-        if first is None or draft is None:
-            return groups
-        layouts = {**get_group_layer_layouts(first), **get_group_layer_layouts(draft)}
-        if len(set(layouts.values())) != 1 or sum(spec.page_size_bytes for spec in layouts.values()) > capacity:
-            return groups
-        if isinstance(first, KVCacheGroupSpec):
-            packed[names] = replace(first, layer_names=list(layouts))
-        else:
-            if first.manager_config != draft.manager_config:
-                return groups
-            packed[names] = replace(first, kv_cache_specs=layouts)
-    return list(packed.values())
-
-
 def _adapt_hisparse_groups(vllm_config, groups, specs):
-    from vllm_ascend.hisparse.binding import adapt_hisparse_window_retention, use_expanded_hisparse_indexer
+    from vllm_ascend.hisparse.binding import adapt_hisparse_window_retention
 
-    expand_indexer = use_expanded_hisparse_indexer(vllm_config)
-    # The non-Push paths continue to use the native Indexer page size.
     for i, group in enumerate(groups):
-        if expand_indexer or group.role is not KVCacheGroupRole.HISPARSE_INDEXER:
+        if group.role is not KVCacheGroupRole.HISPARSE_INDEXER:
             continue
         layers = {name: specs[name] for name in group.layer_names}
         block_size = next(iter(layers.values())).block_size

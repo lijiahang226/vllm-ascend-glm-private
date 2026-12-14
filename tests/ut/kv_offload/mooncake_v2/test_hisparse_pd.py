@@ -529,7 +529,7 @@ def test_push_writes_only_valid_host_rows(packed):
 
 
 @pytest.mark.parametrize("dtype,scale_dtype", [(torch.int8, torch.float16), (torch.float8_e4m3fn, torch.float32)])
-def test_push_writes_k_and_scale_across_expanded_indexer_pages(dtype, scale_dtype):
+def test_push_writes_k_and_scale_across_strided_indexer_pages(dtype, scale_dtype):
     worker = _MemFabricPushWorker.__new__(_MemFabricPushWorker)
     tokens = 128
     spec = replace(make_sfa_indexer_spec(tokens, 1), head_size=128, dtype=dtype, scale_dim=1, scale_dtype=scale_dtype)
@@ -543,13 +543,13 @@ def test_push_writes_k_and_scale_across_expanded_indexer_pages(dtype, scale_dtyp
         block_lens=[sizes],
         block_strides=[sizes],
     )
-    peer = NS(block_lens=[sizes], block_strides=[[5 * page_bytes] * 2], block_size_scales=[[2, 2]])
+    peer = NS(block_lens=[sizes], block_strides=[[3 * page_bytes] * 2], block_size_scales=[[1, 1]])
     request = LayerTransferRequest("cross-page", (0, 1, 2), (0, 1, 2), 127, 257)
     writes = worker._indexer_write_addresses((request,), tokens, spec, 0, peer, 0, [base, base + sizes[0]])
     for src, dst, moved in zip(*writes, strict=True):
         ctypes.memmove(int(dst), int(src), int(moved))
     expected = bytearray([255]) * (7 * page_bytes)
-    for page, start, stop in ((0, 127, 128), (1, 0, 128), (5, 0, 1)):
+    for page, start, stop in ((0, 127, 128), (3, 0, 128), (6, 0, 1)):
         offset = page * page_bytes
         for i, size in enumerate(sizes):
             width = size // tokens

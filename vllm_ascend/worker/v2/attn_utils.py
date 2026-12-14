@@ -341,7 +341,7 @@ def _collect_cache_layouts(vllm_config: VllmConfig):
     if vllm_config.attention_config.hisparse_config is not None:
         from vllm.v1.hisparse.binding import resolve_hisparse_specs
 
-        from vllm_ascend.hisparse.binding import align_hisparse_indexer_specs, use_expanded_hisparse_indexer
+        from vllm_ascend.hisparse.binding import align_hisparse_indexer_specs
 
         packed_row_bytes = None
         if get_ascend_config().enable_sparse_sfa_c8:
@@ -357,11 +357,7 @@ def _collect_cache_layouts(vllm_config: VllmConfig):
                 attn_layers,
             )
             kv_cache_spec = {name: config.spec for name, config in configs.items()}
-        kv_cache_spec = align_hisparse_indexer_specs(
-            kv_cache_spec,
-            packed_row_bytes=packed_row_bytes,
-            expand_indexer_pages=use_expanded_hisparse_indexer(vllm_config),
-        )
+        kv_cache_spec = align_hisparse_indexer_specs(kv_cache_spec, packed_row_bytes=packed_row_bytes)
     return kv_cache_spec, configs
 
 

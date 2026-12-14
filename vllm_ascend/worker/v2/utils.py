@@ -18,7 +18,6 @@ from vllm_ascend.compilation.acl_graph import (
 from vllm_ascend.compilation.updatable_graph import UpdatableGraph
 from vllm_ascend.core.kv_cache_compat import get_group_layout
 from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
-from vllm_ascend.hisparse.binding import hisparse_indexer_zero_views
 from vllm_ascend.utils import super_kernel_scope, weak_ref_tensor, weak_ref_tensors
 from vllm_ascend.worker.v2.attn_utils import ring_state_update_skipped
 
@@ -54,16 +53,11 @@ class AscendV2KVBlockZeroer(KVBlockZeroer):
         # The 4th component of an mxfp8 tuple is the static checkpoint V
         # scale: clearing a recycled block must preserve it.
         layer_caches: dict[str, Any] = {}
-        manager_indexers: set[str] = set()
         for group in groups:
             for layer_name in group.layer_names:
                 if layer_name in runner_only_attn_layers:
                     continue
-                layer = static_forward_context[layer_name]
-                kv_cache = layer.kv_cache
-                if getattr(layer, "hisparse_manager_block_size", 0) > 128:
-                    kv_cache = hisparse_indexer_zero_views(kv_cache, layer)
-                    manager_indexers.add(layer_name)
+                kv_cache = static_forward_context[layer_name].kv_cache
                 if cache_dtype == "mxfp8" and isinstance(kv_cache, tuple) and len(kv_cache) == 4:
                     kv_cache = kv_cache[:3]
                 layer_caches[layer_name] = kv_cache
@@ -95,10 +89,7 @@ class AscendV2KVBlockZeroer(KVBlockZeroer):
                         layer_names.append(layer_name)
                         component_context[layer_name] = SimpleNamespace(kv_cache=component)
                 if layer_names:
-                    zero_group = replace(group, layer_names=layer_names)
-                    if manager_indexers.intersection(layer_names):
-                        zero_group.kernel_block_stride = None
-                    component_groups.append(zero_group)
+                    component_groups.append(replace(group, layer_names=layer_names))
 
             if not component_groups:
                 continue

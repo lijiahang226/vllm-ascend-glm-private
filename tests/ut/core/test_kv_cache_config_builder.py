@@ -173,7 +173,7 @@ def test_glm52_uses_core_grouping(use_hisparse):
 
 
 @pytest.mark.parametrize("is_consumer", [False, True])
-def test_glm54_push_expands_window_retention_without_changing_page_layout(is_consumer):
+def test_glm54_keeps_native_indexer_and_window_pages(is_consumer):
     runtime = make_runtime()
     runtime.model_config.hf_config.model_type = "glm_loop_text"
     runtime.parallel_config = SimpleNamespace(decode_context_parallel_size=1)
@@ -208,18 +208,14 @@ def test_glm54_push_expands_window_retention_without_changing_page_layout(is_con
             KVCacheGroup.from_layers(make_layer_cache_configs({"window": specs["window"]})),
         ]
 
-    _, window = builder_module._adapt_hisparse_groups(runtime, groups, specs)
+    indexer, window = builder_module._adapt_hisparse_groups(runtime, groups, specs)
+    assert get_group_layer_layouts(indexer)["indexer"].block_size == 128
     layout = get_group_layer_layouts(window)["window"]
     assert layout.sliding_window == layout.block_size == 128
     assert layout.page_size_bytes == specs["window"].page_size_bytes
-    assert layout.extra_retained_tokens == (1796 if is_consumer else specs["window"].extra_retained_tokens)
+    assert layout.extra_retained_tokens == specs["window"].extra_retained_tokens
     if not vllm_version_is("0.34.0"):
         assert window.manager_config.params.extra_retained_tokens == layout.extra_retained_tokens
-    if is_consumer:
-        from vllm_ascend.hisparse.binding import get_hisparse_push_window_alignment
-
-        runtime.kv_transfer_config.kv_connector_extra_config = {"transfer_backend": "memfabric", "use_layerwise": True}
-        assert get_hisparse_push_window_alignment(runtime, groups) == 1792
 
 
 @pytest.mark.parametrize(
