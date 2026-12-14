@@ -9,6 +9,7 @@ from vllm.logger import logger
 
 from vllm_ascend.attention.glm54_sparse_decode import _is_eager_npu, _is_npu
 from vllm_ascend.device.device_config import is_950
+from vllm_ascend.hisparse.c8 import c8_storage_view, map_c8_physical_indices
 from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ
 
 _KV_DIM = 512
@@ -30,17 +31,15 @@ def try_glm54_mla_prolog(config, token_x, sin, cos, cache_index, cache, common, 
     """Use graph capture only after immutable layer inputs have been prepared."""
     model_type = getattr(config.model_config.hf_text_config, "model_type", None)
     is_mtp = model_type == "glm_loop_mtp"
+    decode_mtp = False
     if is_mtp:
-        # The PCP producer's draft layer uses the same packed D192 layout as the target.
         transfer = config.kv_transfer_config
         parallel = config.parallel_config
-        if (
-            transfer is None
-            or transfer.kv_role != "kv_producer"
-            or parallel.prefill_context_parallel_size <= 1
-            or parallel.tensor_parallel_size != 1
-            or parallel.decode_context_parallel_size != 1
-        ):
+        if transfer is None or parallel.tensor_parallel_size != 1 or parallel.decode_context_parallel_size != 1:
+            return None
+        pcp = parallel.prefill_context_parallel_size
+        decode_mtp = transfer.kv_role == "kv_consumer" and pcp == 1
+        if not decode_mtp and not (transfer.kv_role == "kv_producer" and pcp > 1):
             return None
     elif model_type != "glm_loop_text":
         return None
@@ -57,7 +56,7 @@ def try_glm54_mla_prolog(config, token_x, sin, cos, cache_index, cache, common, 
         or cache.ndim != 4
         or cache.shape[2:] != (1, _PACKED_BYTES)
         or cache.dtype != torch.float8_e4m3fn
-        or not cache.is_contiguous()
+        or (not decode_mtp and not cache.is_contiguous())
         or cache.numel() // _PACKED_BYTES >= 2**31
     ):
         return None
@@ -131,6 +130,16 @@ def try_glm54_mla_prolog(config, token_x, sin, cos, cache_index, cache, common, 
     run = _load_kernel()
     if run is None:
         return None
+    if decode_mtp and not cache.is_contiguous():
+        # HMA interleaves pages from multiple layers. Alias the draft layer's
+        # storage, including gaps, and translate its live slots on every replay.
+        try:
+            cache, block, stride, capacity = c8_storage_view(cache.squeeze(2))
+        except ValueError:
+            return None
+        # Bound int64 slots before narrowing so invalid rows cannot wrap into a valid page.
+        slots = cache_index.clamp(-1, capacity).to(torch.int32).unsqueeze(1)
+        cache_index = map_c8_physical_indices(slots, block, stride, capacity).squeeze(1)
     q_nope, q_rope, q_norm, q_scale = run(
         token_x,
         weights[0],
