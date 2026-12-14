@@ -160,6 +160,11 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         vllm_config: VllmConfig,
         kv_cache_spec: dict[str, KVCacheSpec],
     ) -> list[KVCacheGroupSpec]:
+        if _is_hisparse_enabled(vllm_config) and _has_glm54_windows(kv_cache_spec):
+            # Group the loop windows before the release planner promotes mixed pages.
+            groups = super().get_kv_cache_groups(vllm_config, kv_cache_spec)
+            groups = _adapt_hisparse_groups(vllm_config, groups, kv_cache_spec)
+            return _apply_hisparse_ascendstore_admission(vllm_config, groups)
         if is_glm54_model(vllm_config) and not _is_hisparse_enabled(vllm_config):
             return glm54_cache_groups(vllm_config, kv_cache_spec)
         hisparse_groups = get_hybrid_sfa_hisparse_groups(vllm_config, kv_cache_spec)
@@ -197,8 +202,6 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
 
         if groups is None:
             groups = super().get_kv_cache_groups(vllm_config, kv_cache_spec)
-            if _is_hisparse_enabled(vllm_config):
-                groups = _adapt_hisparse_groups(vllm_config, groups, kv_cache_spec)
         elif hisparse_groups is None:
             # A release-specific model planner supplied its own groups.
             return groups
@@ -209,7 +212,9 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
             groups = get_hybrid_sfa_hisparse_groups(vllm_config, configs)
             if groups is None:
                 groups = super().get_kv_cache_groups(vllm_config, configs)
-                groups = _adapt_hisparse_groups(vllm_config, groups, {n: cfg.spec for n, cfg in configs.items()})
+                specs = {name: config.spec for name, config in configs.items()}
+                if _has_glm54_windows(specs):
+                    groups = _adapt_hisparse_groups(vllm_config, groups, specs)
             return _apply_hisparse_ascendstore_admission(vllm_config, groups)
         specs = {name: config.spec for name, config in configs.items()}
         if is_deepseek_v41_cache(specs):
@@ -360,6 +365,10 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
                 return deepseek_v4_pool_bytes_per_block(kv_cache_groups)
             return _deepseek_v4_pool_bytes_per_block(kv_cache_groups)
         return super()._get_pool_bytes_per_block(vllm_config, native_groups)
+
+
+def _has_glm54_windows(specs):
+    return any(isinstance(spec, Glm54WindowCacheSpec) for spec in specs.values())
 
 
 def _adapt_hisparse_groups(vllm_config, groups, specs):

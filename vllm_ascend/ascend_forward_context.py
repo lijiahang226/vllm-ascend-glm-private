@@ -637,6 +637,7 @@ class _ExtraForwardContextProxy:
 # usage: from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 _EXTRA_CTX = _ExtraForwardContextProxy()
 
+
 # Loop ("recurrent-depth") models replay one block of layers several times per
 # forward. Model implementations publish the replay in progress, so consumers
 # such as EPLB load recording can reason about passes without importing a
