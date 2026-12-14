@@ -347,7 +347,7 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
 
 
 def _adapt_hisparse_groups(vllm_config, groups, specs):
-    from vllm_ascend.hisparse.binding import use_expanded_hisparse_indexer
+    from vllm_ascend.hisparse.binding import adapt_hisparse_window_retention, use_expanded_hisparse_indexer
 
     expand_indexer = use_expanded_hisparse_indexer(vllm_config)
     # The non-Push paths continue to use the native Indexer page size.
@@ -387,7 +387,7 @@ def _adapt_hisparse_groups(vllm_config, groups, specs):
                 result.append(replace(group, kv_cache_specs={name: group.kv_cache_specs[name] for name in names}))
             else:
                 result.append(replace(group, layer_names=names))
-    return result
+    return adapt_hisparse_window_retention(vllm_config, result)
 
 
 def _apply_hisparse_ascendstore_admission(vllm_config, groups):

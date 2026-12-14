@@ -142,6 +142,17 @@ def test_completion_before_or_after_allocation_and_duplicates(worker, early):
     assert not worker._reqs_recv_state
 
 
+@pytest.mark.parametrize("confirmed", [None, 0, 12])
+def test_retained_window_receive_requires_producer_confirmation(worker, confirmed):
+    meta = MooncakeConnectorMetadata()
+    meta.add_new_push_req("d-request", ([1, 2],), 32, {"num_computed_tokens": 0, "retained_window_start": 0})
+    worker.start_load_kv(meta)
+    send(worker, completion(retained_window_start=confirmed))
+    result = finish(worker)
+    assert result.finished_recving == {"d-request"}
+    assert result.failed_recving == (set() if confirmed == 0 else {"d-request"})
+
+
 def test_all_sources_required_and_error_is_reported(worker):
     worker.start_load_kv(metadata())
     first = dict(completion(), producer_sizes=[1, 1, 2], status="error")

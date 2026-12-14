@@ -1,0 +1,9 @@
+pr: 194
+entries:
+  - category: bugfix
+    text: >-
+      Fixed missed Decode prefix reuse for repeated long prompts in GLM-5.4
+      HiSparse disaggregated serving. Upgrade both Prefill and Decode peers to
+      enable the retained Window transfer.
+    model: glm-5.4
+    hardware: [A3]

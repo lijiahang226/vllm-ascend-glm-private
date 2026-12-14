@@ -9,7 +9,7 @@ from typing import Any
 
 import torch
 from vllm.v1.attention.backend import MultipleOf
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec, MLAAttentionSpec, SparseCacheRole
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroupRole, KVCacheSpec, MLAAttentionSpec, SparseCacheRole
 
 from vllm_ascend.core.kv_cache_compat import get_group_layer_layouts, get_group_layout
 from vllm_ascend.core.kv_cache_interface import AlignedKVCacheTensor, AscendSFAIndexerCacheSpec
@@ -100,6 +100,72 @@ def use_expanded_hisparse_indexer(vllm_config: Any) -> bool:
         ):
             return True
     return False
+
+
+def get_hisparse_push_window_alignment(vllm_config, groups) -> int:
+    """Return the prefix alignment of a HiSparse Push consumer."""
+    cache = getattr(vllm_config, "cache_config", None)
+    transfer = getattr(vllm_config, "kv_transfer_config", None)
+    # Push sees a child transfer config. The resolved cache groups, rather
+    # than that config's connector list, carry the Indexer page geometry.
+    if not (
+        getattr(cache, "enable_prefix_caching", False)
+        and getattr(transfer, "is_kv_consumer", False)
+        and any(group.role is KVCacheGroupRole.HISPARSE_INDEXER for group in groups)
+    ):
+        return 0
+    dcp = vllm_config.parallel_config.decode_context_parallel_size
+    sizes = []
+    for group in groups:
+        spec = get_group_layout(group)
+        if getattr(group, "prefix_cacheable", getattr(spec, "prefix_cacheable", True)):
+            sizes.append(spec.block_size * (dcp if spec.dcp_sharded else 1))
+    return math.lcm(*sizes)
+
+
+def adapt_hisparse_window_retention(vllm_config: Any, groups: list[Any]) -> list[Any]:
+    """Extend Window retention across HiSparse's coarse prefix alignment."""
+    from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec, UniformTypeKVCacheSpecs
+    from vllm_ascend.models.glm54.cache_config import Glm54WindowCacheSpec, is_glm54_model
+
+    if not (use_expanded_hisparse_indexer(vllm_config) and is_glm54_model(vllm_config)):
+        return groups
+    alignment = get_hisparse_push_window_alignment(vllm_config, groups)
+    if not alignment:
+        return groups
+    lookahead = max(0, getattr(vllm_config, "num_hash_lookahead_tokens", 0) - 1)
+    result = []
+    for group in groups:
+        layouts = get_group_layer_layouts(group)
+        if not all(isinstance(spec, Glm54WindowCacheSpec) for spec in layouts.values()):
+            result.append(group)
+            continue
+        block_size = next(iter(layouts.values())).block_size
+        if alignment <= block_size:
+            result.append(group)
+            continue
+        # Keep the last reusable Window across the possible distance to the
+        # coarse boundary, including Core's existing lookahead allowance.
+        updated_layouts = {
+            name: replace(spec, extra_retained_tokens=alignment + max(spec.extra_retained_tokens, lookahead))
+            for name, spec in layouts.items()
+        }
+        if not isinstance(group, KVCacheGroupSpec):
+            params = group.manager_config.params
+            manager_config = replace(
+                group.manager_config,
+                params=replace(params, extra_retained_tokens=alignment + max(params.extra_retained_tokens, lookahead)),
+            )
+            result.append(replace(group, kv_cache_specs=updated_layouts, manager_config=manager_config))
+        else:
+            spec = group.kv_cache_spec
+            if isinstance(spec, UniformTypeKVCacheSpecs):
+                spec = UniformTypeKVCacheSpecs.from_specs(updated_layouts)
+                assert spec is not None
+            else:
+                spec = next(iter(updated_layouts.values()))
+            result.append(replace(group, kv_cache_spec=spec))
+    return result
 
 
 def align_hisparse_indexer_specs(
