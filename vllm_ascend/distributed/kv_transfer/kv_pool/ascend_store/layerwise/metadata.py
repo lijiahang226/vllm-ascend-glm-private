@@ -92,10 +92,8 @@ def masked_block_runs(
     if start_block >= mask_len:
         return [(start_block, end_block)]
     scan_end = min(end_block, mask_len)
-    # True/False map to b"\x01"/b"\x00"; bytes.find scans at C speed and
-    # never raises (unlike list.index), so both dense and holey masks skip
-    # the per-block Python loop.
-    bits = bytes(mask[start_block:scan_end])
+    # Normalize mixed bool/np.bool_ lists to 0/1 bytes before scanning with bytes.find.
+    bits = np.asarray(mask[start_block:scan_end], dtype=np.uint8).tobytes()
     runs: list[tuple[int, int]] = []
     pos = 0
     while True:

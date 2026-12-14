@@ -23,6 +23,7 @@ from unittest.mock import MagicMock, patch
 import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401, E402
 
 # isort: split
+import numpy as np
 import torch
 
 from vllm_ascend.core.kv_cache_compat import (
@@ -138,6 +139,10 @@ class TestMaskedBlockRuns(unittest.TestCase):
     def test_sparse_mask_splits_into_runs(self):
         mask = [False, True, False, True, True]
         self.assertEqual(masked_block_runs(mask, 0, 5), [(1, 2), (3, 5)])
+
+    def test_mixed_numpy_and_python_bools(self):
+        mask = [np.bool_(True), False, np.bool_(True), True, np.bool_(False)]
+        self.assertEqual(masked_block_runs(mask, 1, 5), [(2, 4)])
 
     def test_empty_range_returns_no_runs(self):
         self.assertEqual(masked_block_runs([True, True], 2, 2), [])
