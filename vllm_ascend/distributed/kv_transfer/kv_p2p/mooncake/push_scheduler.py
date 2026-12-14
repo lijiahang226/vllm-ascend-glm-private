@@ -104,7 +104,7 @@ class MooncakePushConnectorScheduler(MooncakeBaseConnectorScheduler):
         request.prefix_cache_hit_limit = start if limit is None else min(start, limit)
 
     def _resolve_retained_window_groups(self) -> tuple[int, tuple[tuple[int, int], ...]]:
-        """Identify HiSparse Window groups expanded across a coarser prefix alignment."""
+        """Identify HiSparse Window groups retaining a full prefix alignment."""
         cache_config = getattr(self.vllm_config, "cache_config", None)
         if not (
             self.kv_transfer_config.is_kv_consumer
@@ -123,7 +123,7 @@ class MooncakePushConnectorScheduler(MooncakeBaseConnectorScheduler):
             if all(getattr(spec, "sliding_window", None) is not None for spec in specs):
                 extra = min(getattr(spec, "extra_retained_tokens", 0) for spec in specs)
                 windows.append((index, size, effective_size, extra))
-        retained = tuple((index, size) for index, size, effective, extra in windows if effective < alignment <= extra)
+        retained = tuple((index, size) for index, size, effective, extra in windows if effective <= alignment <= extra)
         return (alignment, retained) if retained else (0, ())
 
     @cached_property

@@ -167,6 +167,8 @@ def window_scheduler(scheduler):
 @pytest.mark.parametrize(
     "alignment,length,local,expected_limit,pages",
     [
+        (128, 4096, 0, 3968, {30, 31}),
+        (128, 4096, 3968, 3968, {31}),
         (1792, 131074, 0, 130816, {1021, 1023, 1024}),
         (1792, 131074, 130816, 130816, {1023, 1024}),
         (4096, 131072, 0, 126976, {991, 1023}),
@@ -305,7 +307,8 @@ def test_window_import_reports_first_new_backed_page(scheduler, local, expected)
         (True, 1792, 1796, (1792, ((1, 128),))),
         (True, 1792, 0, (0, ())),
         (False, 1792, 1796, (0, ())),
-        (True, 128, 1796, (0, ())),
+        (True, 128, 128, (128, ((1, 128),))),
+        (True, 128, 0, (0, ())),
     ],
 )
 def test_resolve_retained_window_groups_uses_generic_spec_retention(

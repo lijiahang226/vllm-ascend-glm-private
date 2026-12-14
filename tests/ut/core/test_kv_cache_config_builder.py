@@ -213,7 +213,7 @@ def test_glm54_keeps_native_indexer_and_window_pages(is_consumer):
     layout = get_group_layer_layouts(window)["window"]
     assert layout.sliding_window == layout.block_size == 128
     assert layout.page_size_bytes == specs["window"].page_size_bytes
-    assert layout.extra_retained_tokens == specs["window"].extra_retained_tokens
+    assert layout.extra_retained_tokens == (128 + 4 if is_consumer else 0)
     if not vllm_version_is("0.34.0"):
         assert window.manager_config.params.extra_retained_tokens == layout.extra_retained_tokens
 

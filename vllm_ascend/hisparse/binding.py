@@ -124,7 +124,7 @@ def get_hisparse_push_window_alignment(vllm_config, groups) -> int:
 
 
 def adapt_hisparse_window_retention(vllm_config: Any, groups: list[Any]) -> list[Any]:
-    """Extend Window retention across HiSparse's coarse prefix alignment."""
+    """Keep the Window needed to replay the last aligned prefix."""
     from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec, UniformTypeKVCacheSpecs
     from vllm_ascend.models.glm54.cache_config import Glm54WindowCacheSpec, is_glm54_model
 
@@ -141,11 +141,11 @@ def adapt_hisparse_window_retention(vllm_config: Any, groups: list[Any]) -> list
             result.append(group)
             continue
         block_size = next(iter(layouts.values())).block_size
-        if alignment <= block_size:
+        if alignment < block_size:
             result.append(group)
             continue
-        # Keep the last reusable Window across the possible distance to the
-        # coarse boundary, including Core's existing lookahead allowance.
+        # Even with equal page sizes, recomputing the last prompt token
+        # can move the reusable prefix back by one full page.
         updated_layouts = {
             name: replace(spec, extra_retained_tokens=alignment + max(spec.extra_retained_tokens, lookahead))
             for name, spec in layouts.items()
