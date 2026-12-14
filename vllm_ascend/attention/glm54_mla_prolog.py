@@ -9,7 +9,7 @@ from vllm.logger import logger
 
 from vllm_ascend.attention.glm54_sparse_decode import _is_eager_npu, _is_npu
 from vllm_ascend.device.device_config import is_950
-from vllm_ascend.hisparse.c8 import c8_storage_view, map_c8_physical_indices
+from vllm_ascend.hisparse.c8 import c8_storage_view
 from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ
 
 _KV_DIM = 512
@@ -130,16 +130,18 @@ def try_glm54_mla_prolog(config, token_x, sin, cos, cache_index, cache, common, 
     run = _load_kernel()
     if run is None:
         return None
-    if decode_mtp and not cache.is_contiguous():
-        # HMA interleaves pages from multiple layers. Alias the draft layer's
-        # storage, including gaps, and translate its live slots on every replay.
-        try:
-            cache, block, stride, capacity = c8_storage_view(cache.squeeze(2))
-        except ValueError:
-            return None
-        # Bound int64 slots before narrowing so invalid rows cannot wrap into a valid page.
-        slots = cache_index.clamp(-1, capacity).to(torch.int32).unsqueeze(1)
-        cache_index = map_c8_physical_indices(slots, block, stride, capacity).squeeze(1)
+    draft_layout = None
+    if decode_mtp:
+        # HMA pages can be interleaved. Keep the layer offset in the alias and
+        # pass the live logical indices to the kernel, including on graph replay.
+        if cache.is_contiguous():
+            draft_layout = (cache.shape[1], cache.shape[1], cache.shape[0] * cache.shape[1])
+        else:
+            try:
+                cache, block, stride, capacity = c8_storage_view(cache.squeeze(2))
+            except ValueError:
+                return None
+            draft_layout = (block, stride, capacity)
     q_nope, q_rope, q_norm, q_scale = run(
         token_x,
         weights[0],
@@ -159,6 +161,7 @@ def try_glm54_mla_prolog(config, token_x, sin, cos, cache_index, cache, common, 
         common["rmsnorm_epsilon_cq"],
         common["rmsnorm_epsilon_ckv"],
         owner=owner if full_d192 and allow_prepare else None,
+        draft_layout=draft_layout,
     )
     logger.info_once("CATLASS MLA Prolog executed for GLM-5.4 (tokens=%d, heads=%d)", rows, heads)
     return q_nope, q_rope, q_norm, q_scale

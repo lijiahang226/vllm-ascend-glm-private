@@ -1,0 +1,8 @@
+pr: 207
+entries:
+  - category: feature
+    text: >
+      On Ascend 950, GLM-5.4 decode workers now use CATLASS MLA Prolog
+      for eligible MXFP8 MTP draft steps, including interleaved HiSparse
+      caches. On 28-Cube devices, draft batches of up to 64 rows use a
+      dedicated schedule. No configuration changes are required.

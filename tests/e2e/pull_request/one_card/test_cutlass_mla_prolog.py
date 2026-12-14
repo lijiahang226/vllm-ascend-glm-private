@@ -85,6 +85,57 @@ def test_d192_mla_prolog_query_precision():
             error = _relative_error(got, ref[:m])
             assert error < 1e-3, (m, name, error)
 
+    # The MTP draft layer shares HMA pages. Compare draft outputs with V3
+    # and verify every byte of the slab after changing the live slot tensor.
+    from vllm_ascend.hisparse.c8 import c8_storage_view
+
+    slab = torch.empty((3, 33, 128, 656), dtype=torch.uint8, device="npu")
+    view, block, stride, capacity = c8_storage_view(slab[:, 7].view(fp8))
+
+    def check_draft(m, dtype):
+        execute(m)
+        packed = cache.view(torch.uint8).cpu().view(-1, 656)[:m]
+        indices = torch.arange(m, device="npu", dtype=dtype)
+
+        def draft():
+            return run(
+                *inputs(m)[:-1],
+                view,
+                indices,
+                sx[:m],
+                sq,
+                su,
+                sk,
+                eps,
+                eps,
+                owner=owner,
+                draft_layout=(block, stride, capacity),
+            )
+
+        draft()
+        torch.npu.synchronize()
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph):
+            outputs = draft()
+        for offset in (0, 128):
+            dest = torch.arange(m) + offset
+            dest[:5] = torch.tensor([-1, 383, 255, 127, capacity])
+            if dtype == torch.int64:
+                dest[5] = 2**32
+            valid = (dest >= 0) & (dest < capacity)
+            slab.fill_(103)
+            indices.copy_(dest.to(dtype))
+            graph.replay()
+            target = torch.full(slab.shape, 103, dtype=torch.uint8)
+            target[dest[valid] // block, 7, dest[valid] % block] = packed[valid]
+            assert torch.equal(slab.cpu(), target)
+            for got, ref in zip(outputs, expected):
+                actual = got.view(torch.uint8).cpu().view(got.dtype).reshape(m, -1)
+                assert _relative_error(actual, ref[:m]) < 1e-3
+
+    for m in (10, 16, 17, 60, 64, 65):
+        check_draft(m, torch.int32 if m == 16 else torch.int64)
+
     # Decode graph replay must use the new input and its live rotary workspace.
     torch.npu.synchronize()
     graph = torch.npu.NPUGraph()

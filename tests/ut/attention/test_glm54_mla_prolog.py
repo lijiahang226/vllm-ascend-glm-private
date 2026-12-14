@@ -115,6 +115,7 @@ def test_pcp_mtp_uses_own_weights_and_cache(route, rows):
     assert call.args[1] is inputs["common"]["weight_dq"]
     assert call.args[9] is inputs["cache"]
     assert call.args[10] is inputs["cache_index"]
+    assert call.kwargs["draft_layout"] is None
 
 
 @pytest.mark.parametrize("rows", [60, 10])
@@ -123,6 +124,7 @@ def test_decode_mtp_dense_cache_keeps_original_slots(route, rows):
     assert prolog.try_glm54_mla_prolog(**inputs) == route.outputs
     assert route.kernel.call_args.args[9] is inputs["cache"]
     assert route.kernel.call_args.args[10] is inputs["cache_index"]
+    assert route.kernel.call_args.kwargs["draft_layout"] == (128, 128, 1024)
 
 
 @pytest.mark.parametrize("capture", [False, True])
@@ -136,10 +138,11 @@ def test_decode_mtp_interleaved_cache(route, monkeypatch, capture):
     monkeypatch.setattr(prolog, "_is_npu", lambda _: True)
     owner = SimpleNamespace(_catlass_mla_prolog_prepared=object())
     assert prolog.try_glm54_mla_prolog(**inputs, owner=owner) == route.outputs
-    view, mapped = route.kernel.call_args.args[9:11]
+    view, logical = route.kernel.call_args.args[9:11]
     assert view.is_contiguous() and view.data_ptr() == cache.data_ptr()
-    assert mapped.tolist() == [-1, 0, 127, 4224, 8448, 8575, -1, -1]
-    view.view(torch.uint8)[mapped[3]].fill_(1)
+    assert logical is slots
+    assert route.kernel.call_args.kwargs["draft_layout"] == (128, 4224, 384)
+    view.view(torch.uint8)[4224].fill_(1)
     assert slab[1, 2, 0].sum() == slab.sum() == 656
     assert slots.tolist() == [-1, 0, 127, 128, 256, 383, 384, 2**32]
 
