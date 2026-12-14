@@ -49,13 +49,13 @@ def _launch_prebuilt(query, window_cache, history, desc, scale):
     try:
         import catlass.tla as tla
 
-        from vllm_ascend.ops.cutlass import qsmla_csa
+        from vllm_ascend.ops.cutlass.qsmla_csa_updated import glm_attention as csa
     except ImportError:
         return None
 
     # Use the Day0 attention stage directly. Its resolver is only needed when
     # the caller starts with logical TopK and request page tables.
-    base = qsmla_csa.base
+    base = csa.base
     rows, heads, _ = query.shape
     if heads != 64:
         query = F.pad(query, (0, 0, 0, 64 - heads))
@@ -70,22 +70,16 @@ def _launch_prebuilt(query, window_cache, history, desc, scale):
         base._dummy(query.device, torch.float32),
     )
     tiles = desc.shape[1] // _WINDOW
-    if tiles == 17:
-        kernel = qsmla_csa.csa_fixed_kernel
-        tensors += (query.new_empty((blocks, 16), dtype=torch.float32),)
-        constants = (False, False)
-    else:
-        kernel = qsmla_csa.csa_kernel
-        constants = (False,)
-    executor, args = qsmla_csa.launch_args(
+    # Match r4's GLM FP32 scales and non-causal launch. Both banks are already masked.
+    constants = (False, False, base._MODE2_GLM_FP32)
+    executor, args = csa.launch_args(
         base._EXECUTOR_CACHE,
-        (id(kernel), str(query.device), *constants),
-        kernel,
+        (id(csa.csa_kernel), str(query.device), constants),
+        csa.csa_kernel,
         tensors,
-        (tla.Float32(scale), tla.Int32(rows), tla.Int32(tiles)),
+        (tla.Float32(scale), *map(tla.Int32, (rows, tiles, 0, 1, 0))),
         constants,
         base.NPU_ARCH,
-        base._EXECUTOR_CACHE_LIMIT,
     )
     executor(*args, block_num=blocks)
     return output[:, :heads]
