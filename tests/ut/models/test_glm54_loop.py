@@ -421,7 +421,7 @@ def test_hisparse_packed_refill_is_shared_by_group_followers():
             torch.testing.assert_close(consumed, produced)
 
 
-@pytest.mark.parametrize(("heads", "slots"), [(8, 2048), (64, 128)])
+@pytest.mark.parametrize(("heads", "slots"), [(8, 2048), (64, 128), (64, 2048)])
 def test_day0_csa_launches_with_prebuilt_physical_rows(monkeypatch, heads, slots):
     from vllm_ascend.models.glm54.qsmla_csa import _launch_prebuilt
 
@@ -429,20 +429,19 @@ def test_day0_csa_launches_with_prebuilt_physical_rows(monkeypatch, heads, slots
     launch = Mock(return_value=(executor, ()))
     kernels = SimpleNamespace(
         csa_kernel=object(),
-        csa_fixed_kernel=object(),
         launch_args=launch,
         base=SimpleNamespace(
             _cube_cores=lambda device: 16,
             _dummy=lambda device, dtype: torch.empty(1, dtype=dtype, device=device),
             _EXECUTOR_CACHE={},
-            _EXECUTOR_CACHE_LIMIT=16,
+            _MODE2_GLM_FP32=3,
             NPU_ARCH="3510",
         ),
     )
     tla = SimpleNamespace(Float32=float, Int32=int)
     monkeypatch.setitem(sys.modules, "catlass", SimpleNamespace(tla=tla))
     monkeypatch.setitem(sys.modules, "catlass.tla", tla)
-    monkeypatch.setitem(sys.modules, "vllm_ascend.ops.cutlass.qsmla_csa", kernels)
+    monkeypatch.setitem(sys.modules, "vllm_ascend.ops.cutlass.qsmla_csa_updated.glm_attention", kernels)
     q = torch.ones(2, heads, 576, dtype=torch.bfloat16)
     window = torch.empty((1, 128, 656), dtype=torch.float8_e4m3fn)
     history = torch.empty((257, 1, 656), dtype=torch.float8_e4m3fn)
@@ -451,9 +450,9 @@ def test_day0_csa_launches_with_prebuilt_physical_rows(monkeypatch, heads, slots
     output = _launch_prebuilt(q, window, history, desc, 0.0625)
     _, _, kernel, tensors, scalars, constants, *_ = launch.call_args.args
 
-    assert kernel is (kernels.csa_fixed_kernel if slots == 2048 else kernels.csa_kernel)
-    assert constants == ((False, False) if slots == 2048 else (False,))
-    assert scalars == (0.0625, 2, 1 + slots // 128)
+    assert kernel is kernels.csa_kernel
+    assert constants == (False, False, kernels.base._MODE2_GLM_FP32)
+    assert scalars == (0.0625, 2, 1 + slots // 128, 0, 1, 0)
     assert tensors[0].shape == (2, 64, 576)
     torch.testing.assert_close(tensors[0][:, :heads], q)
     assert tensors[0][:, heads:].count_nonzero() == 0
