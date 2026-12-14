@@ -30,16 +30,24 @@ def _compute_slot_mappings_kernel(
     dcp_sharded,
     slot_mapping_enabled=None,
     HAS_SLOT_MAPPING_ENABLED: tl.constexpr = False,
+    prolog_slots=None,
+    prolog_strides=None,
 ):
     group_id = tl.program_id(0)
     batch_idx = tl.program_id(1)
     slot_mapping_ptr = slot_mappings_ptr + group_id * slot_mappings_stride
+
+    if prolog_slots is not None:
+        row_stride = tl.load(prolog_strides + group_id)
+        prolog_ptr = prolog_slots + group_id * slot_mappings_stride
 
     if batch_idx == tl.num_programs(1) - 1:
         actual_num_tokens = tl.load(query_start_loc + batch_idx)
         for i in range(actual_num_tokens, max_num_tokens, TRITON_BLOCK_SIZE):
             offset = i + tl.arange(0, TRITON_BLOCK_SIZE)
             tl.store(slot_mapping_ptr + offset, PAD_ID, mask=offset < max_num_tokens)
+            if prolog_slots is not None:
+                tl.store(prolog_ptr + offset, PAD_ID, mask=offset < max_num_tokens)
         return
 
     if HAS_SLOT_MAPPING_ENABLED:
@@ -115,3 +123,7 @@ def _compute_slot_mappings_kernel(
         slot_ids = tl.where(is_real_req, slot_ids, PAD_ID)
 
         tl.store(slot_mapping_ptr + offset, slot_ids, mask=valid)
+        if prolog_slots is not None:
+            if row_stride > 0:
+                physical = block_numbers * row_stride + block_offsets
+                tl.store(prolog_ptr + offset, tl.where(slot_ids >= 0, physical, PAD_ID), mask=valid)

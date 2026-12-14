@@ -413,7 +413,11 @@ class AscendHiSparseImpl(AscendSFAImpl):
                 attn_metadata=attn_metadata,
             )
         cache = self.hisparse_cache
-        destination, mapping, _ = hisparse_write_target(cache, attn_metadata, rows, slot_mapping.numel())
+        destination, mapping, count = hisparse_write_target(cache, attn_metadata, rows, slot_mapping.numel())
+        physical = getattr(cache, "prolog_slots", None)
+        if physical is not None:
+            destination = cache.view.attention_cache
+            mapping = physical[:count]
         result = super()._sfa_preprocess_prolog_v3(
             hidden_states,
             (destination.unsqueeze(2),),

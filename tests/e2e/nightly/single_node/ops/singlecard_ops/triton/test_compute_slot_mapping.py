@@ -165,13 +165,14 @@ def test_ascend_block_tables_compute_slot_mappings_out() -> None:
     block_tables.dcp_sharded = torch.tensor([True], dtype=torch.bool, device=device)
 
     out = torch.full((1, 12), 777, dtype=torch.int32, device=device)
-    result = block_tables.compute_slot_mappings(
+    block_tables.prolog_slots = torch.full_like(out, -1)
+    block_tables.prolog_strides = torch.tensor([132], dtype=torch.int32, device=device)
+    args = (
         torch.tensor([2, 0], dtype=torch.int32, device=device),
         torch.tensor([0, 3, 6], dtype=torch.int32, device=device),
         torch.tensor([0, 3, 4, 0, 4, 7], dtype=torch.int64, device=device),
-        num_tokens_padded=8,
-        out=out,
     )
+    result = block_tables.compute_slot_mappings(*args, num_tokens_padded=8, out=out)
 
     assert result.data_ptr() == out.data_ptr()
     torch.testing.assert_close(
@@ -179,6 +180,12 @@ def test_ascend_block_tables_compute_slot_mappings_out() -> None:
         torch.tensor([[120, 123, 124, 40, 44, 47, -1, -1]], dtype=torch.int32),
     )
     torch.testing.assert_close(out[:, 8:].cpu(), torch.full((1, 4), -1, dtype=torch.int32))
+    assert block_tables.prolog_slots.cpu().eq(-1).all()
+
+    # The shared slab has 33 physical pages per logical page.
+    logical = block_tables.compute_slot_mappings(*args, num_tokens_padded=8)
+    torch.testing.assert_close(logical, result)
+    assert block_tables.prolog_slots[0].tolist() == [3960, 3963, 4092, 1320, 1452, 1455] + [-1] * 6
 
 
 @pytest.mark.skipif(

@@ -33,6 +33,8 @@ class AscendBlockTables(BlockTables):
     # granularity and kernel-block mapping belongs to AttentionGroup.
 
     block_sizes_tensor: torch.Tensor
+    prolog_slots: torch.Tensor | None = None
+    prolog_strides: torch.Tensor | None = None
 
     def __init__(
         self,
@@ -101,6 +103,11 @@ class AscendBlockTables(BlockTables):
         with async_pageable_uva_copies():
             super().apply_staged_writes()
 
+    def get_dummy_slot_mappings(self, num_tokens: int) -> torch.Tensor:
+        if self.prolog_slots is not None:
+            self.prolog_slots.fill_(PAD_SLOT_ID)
+        return super().get_dummy_slot_mappings(num_tokens)
+
     def compute_slot_mappings(
         self,
         idx_mapping: torch.Tensor,
@@ -134,5 +141,7 @@ class AscendBlockTables(BlockTables):
             slot_mapping_enabled=slot_mapping_enabled,
             HAS_SLOT_MAPPING_ENABLED=True,
             dcp_sharded=self.dcp_sharded,
+            prolog_slots=self.prolog_slots if slot_mappings is self.slot_mappings else None,
+            prolog_strides=self.prolog_strides if slot_mappings is self.slot_mappings else None,
         )
         return slot_mappings[:, :num_tokens_padded]
