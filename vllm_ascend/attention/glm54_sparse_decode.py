@@ -281,6 +281,7 @@ class _GatherQSFAOptions(NamedTuple):
     for_graph: bool
     run_fused: Callable
     refill_inputs: tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+    valid_counts: torch.Tensor | None
 
 
 @wrap
@@ -313,6 +314,7 @@ def _run_hisparse_gather_qsfa(query, rope, cache, physical, plan, ops, options):
         source,
         destination,
         miss_counts=miss_counts,
+        valid_counts=options.valid_counts,
         softmax_scale=options.scale,
         sparse_mode=0,
         decode_batch=True,
@@ -334,7 +336,19 @@ def compile_hisparse_gather_qsfa():
 
 
 def try_hisparse_qsfa_gather(
-    query, rope, cache, physical, plan, ops, attention, lengths, scale, *, refill_inputs, for_graph=False
+    query,
+    rope,
+    cache,
+    physical,
+    plan,
+    ops,
+    attention,
+    lengths,
+    scale,
+    *,
+    refill_inputs,
+    for_graph=False,
+    valid_counts=None,
 ):
     if (
         rope is None
@@ -359,7 +373,7 @@ def try_hisparse_qsfa_gather(
     except ImportError:
         return None
 
-    options = _GatherQSFAOptions(attention, lengths, scale, for_graph, run_full_miss_fused, refill_inputs)
+    options = _GatherQSFAOptions(attention, lengths, scale, for_graph, run_full_miss_fused, refill_inputs, valid_counts)
     return compile_hisparse_gather_qsfa()(query, rope, cache, physical, plan, ops, options)
 
 

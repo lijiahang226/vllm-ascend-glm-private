@@ -41,6 +41,10 @@ def test_d192_mla_prolog_query_precision():
     uk = random(64, 192, 512, scale=192**-0.5)
     gamma_q, gamma_k = random(2048), random(512)
     angles = torch.randn(rows, 32, generator=rng).repeat(1, 2)
+    # Mix short, non-aligned, 16K, 128K and near-1M positions even for small drafts.
+    positions = torch.tensor([0, 126, 2048, 16383, 131071, 1048570], dtype=torch.float64)
+    frequencies = 10000.0 ** (-torch.arange(32, dtype=torch.float64) / 32)
+    angles[:6] = (positions[:, None] * frequencies).repeat(1, 2)
     sin, cos = angles.sin().bfloat16().npu(), angles.cos().bfloat16().npu()
     slots = torch.arange(rows).npu()
     cache = torch.empty((7, 128, 1, 656), dtype=fp8, device="npu")
@@ -89,7 +93,7 @@ def test_d192_mla_prolog_query_precision():
     # and verify every byte of the slab after changing the live slot tensor.
     from vllm_ascend.hisparse.c8 import c8_storage_view
 
-    slab = torch.empty((3, 33, 128, 656), dtype=torch.uint8, device="npu")
+    slab = torch.empty((5, 33, 128, 656), dtype=torch.uint8, device="npu")
     view, block, stride, capacity = c8_storage_view(slab[:, 7].view(fp8))
 
     def check_draft(m, dtype):
@@ -119,7 +123,9 @@ def test_d192_mla_prolog_query_precision():
             outputs = draft()
         for offset in (0, 128):
             dest = torch.arange(m) + offset
-            dest[:5] = torch.tensor([-1, 383, 255, 127, capacity])
+            # Reserve page tails for the explicit edge slots, with no duplicate writers.
+            dest += dest // 127
+            dest[:5] = torch.tensor([-1, capacity - 1, 255, 127, capacity])
             if dtype == torch.int64:
                 dest[5] = 2**32
             valid = (dest >= 0) & (dest < capacity)
@@ -133,7 +139,7 @@ def test_d192_mla_prolog_query_precision():
                 actual = got.view(torch.uint8).cpu().view(got.dtype).reshape(m, -1)
                 assert _relative_error(actual, ref[:m]) < 1e-3
 
-    for m in (10, 16, 17, 60, 64, 65):
+    for m in (6, 10, 16, 17, 36, 60, 64, 65, 66, 96, 192, 360):
         check_draft(m, torch.int32 if m == 16 else torch.int64)
 
     # Decode graph replay must use the new input and its live rotary workspace.

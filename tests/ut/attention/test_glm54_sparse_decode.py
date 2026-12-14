@@ -749,6 +749,7 @@ def test_hisparse_qsfa_gather_fuses_the_deferred_refill(monkeypatch, for_graph):
     packed_target = torch.full_like(physical, -1)
     packed_target[0, 0] = 256
     packed_counts = torch.tensor([1, 1], dtype=torch.int32)
+    valid_counts = torch.tensor([127, 2048], dtype=torch.int32) if for_graph else None
     ops = Mock(host_mapping=host_mapping)
     native_attention = Mock()
     query = torch.empty((2, 8, 512), dtype=torch.bfloat16)
@@ -767,6 +768,7 @@ def test_hisparse_qsfa_gather_fuses_the_deferred_refill(monkeypatch, for_graph):
             0.0625,
             refill_inputs=(packed_source, packed_target, packed_counts),
             for_graph=for_graph,
+            valid_counts=valid_counts,
         )
         is result
     )
@@ -777,6 +779,7 @@ def test_hisparse_qsfa_gather_fuses_the_deferred_refill(monkeypatch, for_graph):
     assert args[1:3] == (12345, 512)
     host_mapping.address_of.assert_called_once_with(host)
     assert kwargs["fast_launch"] is not for_graph
+    assert kwargs["valid_counts"] is valid_counts
     assert args[3].shape == (3, 128, 1, 656)
     assert args[3].is_contiguous() and args[3].data_ptr() == hot.data_ptr()
     assert args[4][:, 0].tolist() == [71, 71]

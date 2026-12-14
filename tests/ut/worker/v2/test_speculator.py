@@ -27,6 +27,7 @@ from vllm_ascend.attention.mla_v1 import AscendMLABackend, AscendMLAMetadata
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend, AscendSFAMetadata
 from vllm_ascend.distributed.eplb.tensor_ops import make_allgather_mask
 from vllm_ascend.utils import pad_num_tokens
+from vllm_ascend.worker.v2.aclgraph_utils import model_capture_wrapper
 from vllm_ascend.worker.v2.input_batch import AscendInputBuffers
 from vllm_ascend.worker.v2.spec_decode.target_dependent_ar.speculator import (
     AscendTargetDependentARSpeculator,
@@ -441,6 +442,53 @@ def test_build_attn_metadata_sets_decode_only():
         1,
         2,
     )
+
+
+@pytest.mark.parametrize(
+    ("step", "gather", "prefills", "pcp", "model_type", "capture"),
+    [
+        (1, True, 0, 1, "glm_loop_mtp", True),
+        (4, True, 0, 1, "glm_loop_mtp", True),
+        (0, True, 0, 1, "glm_loop_mtp", False),
+        (1, False, 0, 1, "glm_loop_mtp", False),
+        (1, True, 1, 1, "glm_loop_mtp", False),
+        (1, True, 0, 2, "glm_loop_mtp", False),
+        (1, True, 0, 1, "glm_loop_text", False),
+    ],
+)
+def test_mtp_hisparse_decode_capture(step, gather, prefills, pcp, model_type, capture):
+    speculator = AscendTargetDependentARSpeculator.__new__(AscendTargetDependentARSpeculator)
+    speculator.attn_architecture = "SFA"
+    speculator.model = torch.nn.Identity()
+    speculator.model_state = object()
+    speculator.draft_model_config = SimpleNamespace(hf_text_config=SimpleNamespace(model_type=model_type))
+    speculator.draft_vllm_config = SimpleNamespace(parallel_config=SimpleNamespace(prefill_context_parallel_size=pcp))
+    speculator.use_dcp = False
+    speculator._sparse_kv_offload_metadata = SimpleNamespace(build_kwargs=MagicMock(return_value=None))
+    speculator.input_batch = SimpleNamespace(is_prefilling_np=np.zeros(10, dtype=bool))
+    speculator.input_buffers = SimpleNamespace(positions=torch.arange(10))
+    speculator._update_decode_attn_metadata = MagicMock()
+    desc = SimpleNamespace(num_tokens=10, num_reqs=10, cg_mode=CUDAGraphMode.NONE)
+    fusion = SimpleNamespace(fusion_ops_catlass_qsfa=True)
+
+    def build(*args, **kwargs):
+        metadata = SimpleNamespace(use_qsfa_gather=gather, num_prefills=prefills, mtp_qsfa_for_capture=False)
+        return {"draft": metadata, "indexer": SimpleNamespace()}
+
+    def run():
+        result = speculator._build_attn_metadata(10, desc, np.arange(11, dtype=np.int32), torch.arange(10), step)
+        assert not hasattr(result["indexer"], "mtp_qsfa_for_capture")
+        return result["draft"].mtp_qsfa_for_capture
+
+    module = "vllm_ascend.worker.v2.spec_decode.target_dependent_ar.speculator"
+    with (
+        patch(f"{module}.get_ascend_config", return_value=SimpleNamespace(ascend_fusion_config=fusion)),
+        patch.object(TargetDependentARSpeculator, "_build_attn_metadata", side_effect=build),
+    ):
+        with model_capture_wrapper(speculator, is_draft_model_prefill=False):
+            assert run() is capture  # warmup
+            assert run() is capture  # fresh metadata while recording
+        assert run() is False  # eager after capture
 
 
 def test_build_attn_metadata_delegates_offload_kwargs_once():

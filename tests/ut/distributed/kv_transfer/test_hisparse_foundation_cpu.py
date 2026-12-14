@@ -1056,9 +1056,11 @@ def test_prefill_mask_is_reused_without_mutating_layer_topk(
 
 
 @pytest.mark.parametrize("fused_succeeds", [False, True])
-@pytest.mark.parametrize("capture", [False, True])
+@pytest.mark.parametrize(("capture", "mtp"), [(False, False), (True, False), (False, True)])
 @pytest.mark.parametrize(("num_reqs", "query_len"), [(2, 1), (2, 4), (3, 6)])
-def test_hisparse_catlass_qsfa_falls_back_to_separate_refill(monkeypatch, fused_succeeds, capture, num_reqs, query_len):
+def test_hisparse_catlass_qsfa_falls_back_to_separate_refill(
+    monkeypatch, fused_succeeds, capture, mtp, num_reqs, query_len
+):
     rows = num_reqs * query_len
     query = torch.zeros(rows, 1, 4)
     physical = torch.zeros(rows, 4, dtype=torch.int32)
@@ -1070,8 +1072,13 @@ def test_hisparse_catlass_qsfa_falls_back_to_separate_refill(monkeypatch, fused_
         num_decode_tokens=rows,
         use_qsfa_gather=True,
         hisparse_for_capture=capture,
+        mtp_qsfa_for_capture=mtp,
         block_size=128,
     )
+    valid_counts = torch.arange(1, rows + 1, dtype=torch.int32) if mtp else None
+    if mtp:
+        metadata.query_start_loc[-1] -= 1
+        valid_counts[-1] = 0
     refill_plan = (object(),)
     refill_inputs = (object(),)
     ops = NS(
@@ -1091,8 +1098,8 @@ def test_hisparse_catlass_qsfa_falls_back_to_separate_refill(monkeypatch, fused_
     impl.hisparse_cache = NS(
         source_block_table=torch.zeros(num_reqs, 1, dtype=torch.int32),
         prefetch_decode_group=True,
-        swap_in=Mock(return_value=physical),
-        runtime=NS(cache_ops=ops),
+        swap_in=Mock(return_value=(physical, valid_counts) if mtp else physical),
+        runtime=NS(cache_ops=ops, is_group_leader=True),
     )
     impl._attention_physical = Mock(return_value=query)
     fallback_order = Mock()
@@ -1100,15 +1107,23 @@ def test_hisparse_catlass_qsfa_falls_back_to_separate_refill(monkeypatch, fused_
     fallback_order.attach_mock(impl._attention_physical, "attend")
     warning = Mock()
     monkeypatch.setattr(sfa_hisparse.logger, "warning_once", warning)
-    fused = Mock(return_value=query if fused_succeeds else None)
+    fused_output = torch.ones_like(query)
+    if mtp:
+        fused_output[-1] = 0
+    fused = Mock(return_value=fused_output if fused_succeeds else None)
     monkeypatch.setattr(sfa_hisparse, "try_hisparse_qsfa_gather", fused)
 
     result = impl._execute_sparse_flash_attention_process(query, query, (), physical, metadata, None, None)
-    torch.testing.assert_close(result, query)
+    expected = torch.ones_like(query) if fused_succeeds else query
+    if mtp and fused_succeeds:
+        expected[-1] = 0
+    torch.testing.assert_close(result, expected)
     fused.assert_called_once()
     torch.testing.assert_close(impl.hisparse_cache.swap_in.call_args.args[0], metadata.req_id_per_token)
     assert fused.call_args.args[4] is refill_plan
-    assert fused.call_args.kwargs["for_graph"] is capture
+    assert fused.call_args.kwargs["for_graph"] is (capture or mtp)
+    assert fused.call_args.kwargs.get("valid_counts") is valid_counts
+    assert impl.hisparse_cache.swap_in.call_args.kwargs.get("return_valid_counts", False) is mtp
     assert impl.hisparse_cache.prefetch_decode_group
     assert [call[0] for call in fallback_order.mock_calls] == ([] if fused_succeeds else ["refill", "attend"])
     assert warning.call_count == int(not fused_succeeds)

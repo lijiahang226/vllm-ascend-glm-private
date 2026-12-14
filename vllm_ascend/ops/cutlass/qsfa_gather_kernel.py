@@ -3207,10 +3207,12 @@ def _mode2_query_range(
         slot_base = ((task - first_task) // core_count * (_MODE2_TOPK // KV_BLOCK)) % KV_SLOTS if stream_tiles else 0
         count = tla.as_numeric(_MODE2_TOPK)
         if has_topk_length:
-            count = _clamp_row_count(topk[task], _MODE2_TOPK)
+            # Noncausal physical decode binds the resolver's compact lengths
+            # as used_kv. The topk operand still carries independent miss counts.
+            count = _clamp_row_count(used_kv[task] if physical_indices else topk[task], _MODE2_TOPK)
         # Partial refill: the plan's first ``miss`` columns are Host misses and
         # get written back; the rest are Hot hits and must stay untouched.  The
-        # attention span is always the full TOPK, so only MTE3 is gated.
+        # attention span is independent of the number of misses.
         miss = count
         if tla.const_expr(refill_counts is not None):
             miss = _clamp_row_count(refill_counts[task], _MODE2_TOPK)
@@ -3909,6 +3911,7 @@ def run_full_miss_fused(
     *,
     softmax_scale=None,
     miss_counts=None,
+    valid_counts=None,
     sparse_mode=3,
     compile_only=False,
     contiguous_refill=False,
@@ -3928,8 +3931,8 @@ def run_full_miss_fused(
     ``miss_counts`` is HiSparse's per-query live-miss count.  When supplied,
     only plan columns ``< miss_counts[r]`` are copied into Hot; the columns at
     or past it are Hot-resident hits whose bytes must survive untouched.  The
-    attention span is always the full TOPK, so a partial plan changes refill
-    traffic only. Omitting it keeps full-refill behaviour.
+    optional valid_counts tensor limits attention to the compact live prefix
+    on each replay, including both Host misses and Hot hits.
     """
     _check_tensor("q", q, torch.bfloat16, 3)
     heads = int(q.shape[1])
@@ -3961,6 +3964,13 @@ def run_full_miss_fused(
         raise ValueError("q/hot/index tensors must be contiguous on one NPU")
     device = q.device
     table, cu_q, used = _full_miss_metadata(device, rows, int(host_rows), decode_batch)
+    if valid_counts is not None:
+        _check_tensor("valid_counts", valid_counts, torch.int32, 1)
+        if not decode_batch or sparse_mode != 0 or not gated_refill:
+            raise ValueError("valid_counts requires noncausal decode with a compact refill plan")
+        if valid_counts.device != device or valid_counts.numel() != rows:
+            raise ValueError("valid_counts must have one entry per query on the query device")
+        used = valid_counts
     if rows == 0:
         return torch.empty((0, q_rows, HEAD_DIM), dtype=torch.bfloat16, device=device)
     scale = HEAD_DIM**-0.5 if softmax_scale is None else float(softmax_scale)
@@ -3983,6 +3993,11 @@ def run_full_miss_fused(
             waves = (rows + blocks - 1) // blocks
     if block_num is not None:
         blocks = max(1, min(int(block_num), rows))
+    if valid_counts is not None:
+        # The persistent loop carries tile state across rows. A partial
+        # last tile must not seed a different request on the next wave.
+        # Give every compact row a fresh block, even above the core count.
+        blocks = rows
     # B=1 cannot hide the cache round trip or descriptor setup behind another
     # query. Read Host KV directly and resolve two descriptors per operation.
     # Every multi-query specialization remains byte-for-byte unchanged.
@@ -3992,7 +4007,8 @@ def run_full_miss_fused(
     masked_cast = False
     # Paired descriptors cannot span Host and Hot memory.
     pair_descriptors = False
-    stream_queries = bool(enable_streaming) and waves >= 2
+    # Cross-query prefetch assumes every row has all TOPK tiles.
+    stream_queries = bool(enable_streaming) and waves >= 2 and valid_counts is None
     # Use the same normalization order for streamed and non-streamed queries.
     column_sums = False
     bypass_kv_cache = tune_b1 or (stream_queries and waves >= 3)
@@ -4014,7 +4030,7 @@ def run_full_miss_fused(
     constants = (
         int(sparse_mode) == 3,
         False,
-        False,
+        valid_counts is not None,
         False,
         stream_queries,
         early_guard,
@@ -4056,6 +4072,7 @@ def run_full_miss_fused(
         miss_host_physical_rows.data_ptr(),
         miss_device_physical_rows.data_ptr(),
         0 if miss_counts is None else miss_counts.data_ptr(),
+        0 if valid_counts is None else valid_counts.data_ptr(),
     )
     prepared = _FULL_MISS_RUN_CACHE.get(run_key)
     if prepared is not None:

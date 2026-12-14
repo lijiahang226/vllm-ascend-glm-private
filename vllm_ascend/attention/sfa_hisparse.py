@@ -144,6 +144,7 @@ class AscendHiSparseMetadata(AscendSFAMetadata):
     prefill_valid_token_mask: torch.Tensor | None = None
     hisparse_for_capture: bool = False
     use_qsfa_gather: bool = False
+    mtp_qsfa_for_capture: bool = False
 
 
 class AscendHiSparseMetadataBuilder(AscendSFAMetadataBuilder):
@@ -828,11 +829,14 @@ class AscendHiSparseImpl(AscendSFAImpl):
             # index converter when a batch also contains prefill tokens.
             ops = cache.runtime.cache_ops
             mapped = ops.attention_indices_are_physical
+            mtp_capture = getattr(metadata, "mtp_qsfa_for_capture", False)
             fused_refill = (
                 mapped
                 and not metadata.num_prefills
                 and getattr(metadata, "use_qsfa_gather", False)
                 and ops.supports_fused_refill
+                # A follower can inherit a plan built without valid counts.
+                and (not mtp_capture or cache.runtime.is_group_leader)
             )
             swap_args = dict(
                 block_table=cache.source_block_table,
@@ -842,13 +846,19 @@ class AscendHiSparseImpl(AscendSFAImpl):
             )
             request_ids = metadata.req_id_per_token[:num_decode]
             refill_plans = ()
+            valid_counts = None
             if fused_refill:
                 # The fusion needs this layer's query. Do not stage follower copies here.
                 prefetch = cache.prefetch_decode_group
                 cache.prefetch_decode_group = False
                 try:
                     with ops.defer_compact_refill(swap_args["logical_topk_indices"]) as (refill_plans, refill_inputs):
-                        decode_indices = cache.swap_in(request_ids, **swap_args)
+                        if mtp_capture:
+                            decode_indices, valid_counts = cache.swap_in(
+                                request_ids, return_valid_counts=True, **swap_args
+                            )
+                        else:
+                            decode_indices = cache.swap_in(request_ids, **swap_args)
                 finally:
                     cache.prefetch_decode_group = prefetch
             else:
@@ -865,6 +875,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
             decoded = None
             if refill_plans:
                 (refill_plan,) = refill_plans
+                for_graph = metadata.hisparse_for_capture or mtp_capture
                 decoded = try_hisparse_qsfa_gather(
                     ql_nope[:num_decode],
                     q_pe[:num_decode] if q_pe is not None else None,
@@ -876,11 +887,13 @@ class AscendHiSparseImpl(AscendSFAImpl):
                     lengths,
                     self.scale,
                     refill_inputs=refill_inputs,
-                    for_graph=metadata.hisparse_for_capture,
+                    for_graph=for_graph,
+                    **({"valid_counts": valid_counts} if valid_counts is not None else {}),
                 )
                 if decoded is None:
                     ops.hisparse_gather_compact(*refill_plan)
-                elif metadata.hisparse_for_capture:
+                elif for_graph and valid_counts is None:
+                    # Compact MTP lengths already mask padding in the kernel.
                     rows = torch.arange(num_decode, device=decoded.device)
                     decoded = decoded.masked_fill((rows >= metadata.query_start_loc[-1])[:, None, None], 0)
             if catlass_requested and not metadata.num_prefills and decoded is None:

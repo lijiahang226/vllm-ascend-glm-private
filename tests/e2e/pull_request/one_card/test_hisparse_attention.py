@@ -465,3 +465,71 @@ def test_c8_prolog_keeps_parent_outputs_and_hisparse_destination(rows, capture, 
         torch.npu.synchronize()
         if graph is not None:
             graph.reset()
+
+
+@pytest.mark.usefixtures("_require_npu_sfa")
+def test_mtp_qsfa_replay_uses_per_row_lengths():
+    """Reuse the same graph across short and full TopK rows, including a second wave."""
+    from vllm_ascend.device.device_config import is_950
+
+    if not is_950():
+        pytest.skip("CATLASS FP8 QSFA requires Ascend 950")
+    pytest.importorskip("catlass.tla")
+    from vllm_ascend.hisparse.c8 import pack_c8_components
+    from vllm_ascend.hisparse.host_pool import allocate_mapped_host
+    from vllm_ascend.ops.cutlass.qsfa_gather_kernel import run_full_miss_fused
+
+    rows, topk, heads = 60, 2048, 64
+    device = torch.device("npu:0")
+    fp8 = torch.float8_e4m3fn
+    host = allocate_mapped_host((topk, 656), fp8)
+    mapping = host._hisparse_registration
+    # Uniform scores make the expected result the mean of each live prefix.
+    # Distinct payloads detect both stale lengths and stale output rows.
+    values = (torch.arange(topk) // 128).float().add_(1)
+    values[0] = 6
+    packed = pack_c8_components(
+        values[:, None].expand(-1, 512).contiguous().to(fp8),
+        torch.zeros(topk, 64, dtype=torch.bfloat16),
+        torch.ones(topk, 4),
+    )
+    host.view(torch.uint8).copy_(packed)
+    hot = packed.reshape(-1, 128, 1, 656).to(device)
+    query = torch.zeros(rows, heads, 576, device=device, dtype=torch.bfloat16)
+    indices = torch.arange(topk, device=device, dtype=torch.int32).expand(rows, -1).contiguous()
+    misses = torch.zeros(rows, dtype=torch.int32, device=device)
+    lengths = torch.full_like(misses, topk)
+
+    def forward():
+        return run_full_miss_fused(
+            query,
+            mapping.address_of(host),
+            topk,
+            hot,
+            indices,
+            indices,
+            miss_counts=misses,
+            valid_counts=lengths,
+            sparse_mode=0,
+            decode_batch=True,
+            fast_launch=False,
+        )
+
+    graph = torch.npu.NPUGraph()
+    try:
+        forward()
+        torch.npu.synchronize()
+        with torch.npu.graph(graph):
+            actual = forward()
+        counts = torch.tensor([0, 1, 127, 128, 129, 1024, 2047, 2048], dtype=torch.int32).repeat(9)[:rows]
+        for live in (counts, counts.roll(3), counts.flip(0)):
+            lengths.copy_(live)
+            graph.replay()
+            expected = torch.cat((torch.zeros(1), values.cumsum(0)))[live.long()] / live.clamp_min(1).float()
+            torch.testing.assert_close(
+                actual.float().cpu(), expected[:, None, None].expand_as(actual), atol=0.04, rtol=0
+            )
+    finally:
+        torch.npu.synchronize()
+        graph.reset()
+        mapping.close()
