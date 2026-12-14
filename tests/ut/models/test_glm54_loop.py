@@ -447,7 +447,11 @@ def test_day0_csa_launches_with_prebuilt_physical_rows(monkeypatch, heads, slots
     history = torch.empty((257, 1, 656), dtype=torch.float8_e4m3fn)
     desc = torch.full((2, 128 + slots), -1, dtype=torch.int32)
     desc[0, 128] = 256
+    _launch_prebuilt(q, window, history, desc, 0.0625, compile_only=True)
+    executor.assert_not_called()
+    warm_key = launch.call_args.args[1]
     output = _launch_prebuilt(q, window, history, desc, 0.0625)
+    assert launch.call_args.args[1] == warm_key
     _, _, kernel, tensors, scalars, constants, *_ = launch.call_args.args
 
     assert kernel is kernels.csa_kernel

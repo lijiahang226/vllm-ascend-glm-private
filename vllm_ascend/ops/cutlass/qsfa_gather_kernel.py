@@ -4122,12 +4122,14 @@ def run_full_miss_fused(
         if len(_EXECUTOR_CACHE) >= _EXECUTOR_CACHE_LIMIT:
             _EXECUTOR_CACHE.pop(next(iter(_EXECUTOR_CACHE)), None)
         _EXECUTOR_CACHE[executor_key] = executor
+    # Warmup needs only the dynamic executor. Do not retain synthetic
+    # launch buffers, mapped addresses or a reference to the Hot cache.
+    if compile_only:
+        return _truncate_heads(out, padded_from)
     if len(_FULL_MISS_RUN_CACHE) >= _EXECUTOR_CACHE_LIMIT:
         _FULL_MISS_RUN_CACHE.pop(next(iter(_FULL_MISS_RUN_CACHE)), None)
     launcher = None
     _FULL_MISS_RUN_CACHE[run_key] = (launcher, executor, args, out, torch_inputs)
-    if compile_only:
-        return _truncate_heads(out, padded_from)
     if use_fast_launch:
         launcher = _make_prepacked_launcher(executor, args, blocks, use_direct_c)
         _FULL_MISS_RUN_CACHE[run_key] = (launcher, executor, args, out, torch_inputs)

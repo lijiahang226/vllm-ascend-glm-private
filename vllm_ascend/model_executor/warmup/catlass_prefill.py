@@ -134,7 +134,7 @@ def _mla_prefill_rows(max_rows: int) -> tuple[int, ...]:
     return tuple(t for t in (1, 9, 17, 33, 65, 129, 512, 769) if t <= max_rows)
 
 
-def _warmup_mla_prolog(impl, cache, max_rows: int) -> bool:
+def _warmup_mla_prolog(impl, cache, max_rows: int, *, prepare_owner: bool = True) -> bool:
     weight_uk = getattr(impl, "W_UK_T", None)
     if weight_uk is None or tuple(weight_uk.shape) != (64, 192, 512):
         return False
@@ -180,7 +180,7 @@ def _warmup_mla_prolog(impl, cache, max_rows: int) -> bool:
             impl.weight_dkv_kr_scale.view(torch.float8_e8m0fnu),
             impl.q_a_layernorm.variance_epsilon,
             impl.kv_a_layernorm.variance_epsilon,
-            owner=None if impl.rl_weight_update_enabled else impl,
+            owner=impl if prepare_owner and not impl.rl_weight_update_enabled else None,
             compile_only=True,
         )
     logger.info(

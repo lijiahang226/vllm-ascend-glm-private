@@ -45,7 +45,7 @@ def _window_rows(table, metadata, tokens, cache, *, num_pages):
     return cache[key][1:]
 
 
-def _launch_prebuilt(query, window_cache, history, desc, scale):
+def _launch_prebuilt(query, window_cache, history, desc, scale, *, compile_only=False):
     try:
         import catlass.tla as tla
 
@@ -81,7 +81,8 @@ def _launch_prebuilt(query, window_cache, history, desc, scale):
         constants,
         base.NPU_ARCH,
     )
-    executor(*args, block_num=blocks)
+    if not compile_only:
+        executor(*args, block_num=blocks)
     return output[:, :heads]
 
 
