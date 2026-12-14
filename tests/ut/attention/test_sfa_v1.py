@@ -1858,9 +1858,7 @@ class TestAscendSFAImpl(TestBase):
 
     # ============ _sfa_preprocess_prolog_v3: MXFP runtime ============
 
-    def test_sfa_preprocess_prolog_v3_mxfp(self):
-        """MXFP branch: npu_dynamic_mx_quant + q_c scale wrapping."""
-        impl = AscendSFAImpl.__new__(AscendSFAImpl)
+    def _setup_mxfp_prolog(self, impl):
         impl._quant_type = AscendW8A8MXFP8DynamicLinearMethod
         impl.enable_sparse_sfa_c8 = False
         impl.enable_sparse_sfa_turboquant = False
@@ -1893,6 +1891,12 @@ class TestAscendSFAImpl(TestBase):
         query_norm = torch.empty(3, 8, dtype=torch.float8_e4m3fn)
         query_scale = torch.ones(3, 1, dtype=torch.uint8).view(torch.float8_e8m0fnu)
         impl._prolog_v3_op = MagicMock(return_value=(query, tail, None, query_norm, query_scale))
+        return hidden, token_x, mx_scale, query, tail, query_norm, query_scale
+
+    def test_sfa_preprocess_prolog_v3_mxfp(self):
+        """MXFP branch: npu_dynamic_mx_quant + q_c scale wrapping."""
+        impl = AscendSFAImpl.__new__(AscendSFAImpl)
+        hidden, token_x, mx_scale, query, tail, query_norm, query_scale = self._setup_mxfp_prolog(impl)
         slots = torch.tensor([127, -1, 128], dtype=torch.int32)
         metadata = SimpleNamespace()
         cache = (torch.empty(2, 128, 1, 128), torch.empty(2, 128, 1, 16))
@@ -1919,6 +1923,42 @@ class TestAscendSFAImpl(TestBase):
                 torch.testing.assert_close(result[2], tail)
                 self.assertEqual(result[3][0].data_ptr(), query_norm.data_ptr())
                 self.assertEqual(result[3][1].data_ptr(), query_scale.data_ptr())
+
+    def test_hisparse_catlass_fallback_preserves_native_write_target(self):
+        from vllm_ascend.attention.sfa_hisparse import AscendHiSparseImpl
+
+        sparse = AscendHiSparseImpl.__new__(AscendHiSparseImpl)
+        hidden, token_x, mx_scale, *_ = self._setup_mxfp_prolog(sparse)
+        sparse.use_rope = True
+        sparse.pcp_enabled = False
+        sparse.enable_sparse_sfa_c8 = True
+        sparse.sfa_qsfa_tile_size = 128
+        sparse.sfa_qsfa_k_nope_clip_alpha = None
+        sparse.vllm_config = MagicMock()
+        flat = torch.empty(4, 128, 656, dtype=torch.float8_e4m3fn)
+        resident = flat[::2]
+        slots = torch.tensor([127, 128, 129], dtype=torch.int32)
+        physical = torch.tensor([127, 256, 257], dtype=torch.int32)
+        rope = torch.ones(3, 16)
+        sparse.hisparse_cache = SimpleNamespace(
+            view=SimpleNamespace(attention_cache=flat), prolog_slots=physical, write_target=MagicMock()
+        )
+        with (
+            patch("torch_npu.npu_dynamic_mx_quant", create=True, return_value=(token_x, mx_scale)),
+            patch("vllm_ascend.attention.sfa_hisparse.get_forward_context", return_value=SimpleNamespace()),
+            patch("torch.npu.current_stream", return_value=MagicMock()),
+            patch("vllm_ascend.attention.sfa_hisparse.finish_hisparse_kv_update"),
+            patch("vllm_ascend.attention.sfa_v1.try_glm54_mla_prolog", return_value=None) as attempt,
+        ):
+            for count in (3, 2):
+                sparse.hisparse_cache.write_target.return_value = (resident, slots[:count], count)
+                sparse._sfa_preprocess_prolog_v3(hidden, (), rope, rope, slots, attn_metadata=SimpleNamespace())
+                padding = [-1] * (3 - count)
+                self.assertEqual(attempt.call_args.args[5].stride(), flat.unsqueeze(2).stride())
+                self.assertEqual(attempt.call_args.args[4].tolist(), physical[:count].tolist() + padding)
+                native = sparse._prolog_v3_op.call_args.kwargs
+                self.assertEqual(native["kv_cache"].stride(), resident.unsqueeze(2).stride())
+                self.assertEqual(native["cache_index"].tolist(), slots[:count].tolist() + padding)
 
     # (MLAPO runtime path requires NPU hardware; covered by integration tests.)
 

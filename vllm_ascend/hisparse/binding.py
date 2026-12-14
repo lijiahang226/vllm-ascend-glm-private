@@ -88,8 +88,6 @@ def prepare_hisparse_cache_views(
 
 def bind_hisparse_prolog_slots(tables, layers) -> None:
     """Pair Core's flat Resident views with per-group physical write slots."""
-    from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
-
     tables.prolog_slots = tables.prolog_strides = None
     slots = tables.slot_mappings
     groups = {row.data_ptr(): i for i, row in enumerate(slots)}
@@ -104,13 +102,7 @@ def bind_hisparse_prolog_slots(tables, layers) -> None:
             continue
         view = handle.view
         flat = view.attention_cache
-        if (
-            view.cache.dtype != torch.float8_e4m3fn
-            or view.cache.is_contiguous()
-            or not flat.is_contiguous()
-            or flat.shape[-1] != C8_ROW_BYTES
-            or flat.shape[0] * flat.shape[1] >= 2**31
-        ):
+        if view.cache.dtype != torch.float8_e4m3fn or view.cache.is_contiguous() or not flat.is_contiguous():
             continue
         group = groups.get(handle.slot_mapping.data_ptr())
         if group is None or strides[group] not in (0, view.attention_block_stride):

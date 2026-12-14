@@ -415,9 +415,11 @@ class AscendHiSparseImpl(AscendSFAImpl):
         cache = self.hisparse_cache
         destination, mapping, count = hisparse_write_target(cache, attn_metadata, rows, slot_mapping.numel())
         physical = getattr(cache, "prolog_slots", None)
+        catlass_target = None
         if physical is not None:
-            destination = cache.view.attention_cache
-            mapping = physical[:count]
+            # CATLASS accepts int32 directly. Pad only when Core caps the writable prefix.
+            indices = physical[:count] if count == rows else self._prolog_slot_mapping(physical[:count], rows)
+            catlass_target = (cache.view.attention_cache.unsqueeze(2), indices)
         result = super()._sfa_preprocess_prolog_v3(
             hidden_states,
             (destination.unsqueeze(2),),
@@ -425,6 +427,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
             sin,
             self._prolog_slot_mapping(mapping, rows),
             attn_metadata=attn_metadata,
+            catlass_target=catlass_target,
         )
         finish_hisparse_kv_update(cache, attn_metadata)
         return result
