@@ -217,16 +217,18 @@ def test_hisparse_groups_keep_loop_windows_on_device(monkeypatch, use_ascend_sto
 
 
 @pytest.mark.parametrize(
-    "model_type,dtype,scale_dtype,expand",
+    "model_type,dtype,scale_dtype,expand,with_mtp",
     [
-        ("glm_loop_text", torch.float8_e4m3fn, torch.float32, False),
-        ("glm_moe_dsa", torch.float8_e4m3fn, torch.float32, False),
-        ("glm_moe_dsa", torch.float8_e4m3fn, torch.float32, True),
-        ("glm_loop_text", torch.float8_e4m3fn, torch.float32, True),
-        ("glm_loop_text", torch.int8, torch.float16, True),
+        ("glm_loop_text", torch.float8_e4m3fn, torch.float32, False, False),
+        ("glm_moe_dsa", torch.float8_e4m3fn, torch.float32, False, False),
+        ("glm_moe_dsa", torch.float8_e4m3fn, torch.float32, True, False),
+        ("glm_loop_text", torch.float8_e4m3fn, torch.float32, True, False),
+        ("glm_loop_text", torch.int8, torch.float16, True, False),
+        ("glm_loop_text", torch.float8_e4m3fn, torch.float32, True, True),
+        ("glm_loop_text", torch.int8, torch.float16, True, True),
     ],
 )
-def test_c8_hisparse_slab_preserves_whole_indexer_pages(monkeypatch, model_type, dtype, scale_dtype, expand):
+def test_c8_hisparse_slab_preserves_whole_indexer_pages(monkeypatch, model_type, dtype, scale_dtype, expand, with_mtp):
     register_all_kvcache_specs(None)
     register_ascend_kv_cache_specs()
     specs = {}
@@ -302,6 +304,9 @@ def test_c8_hisparse_slab_preserves_whole_indexer_pages(monkeypatch, model_type,
     expanded = use_expanded_hisparse_indexer(config)
     assert expanded == expand
     inputs = builder_inputs(align_hisparse_indexer_specs(specs, packed_row_bytes=656, expand_indexer_pages=expanded))
+    if with_mtp:
+        for kind in ("attn", "indexer"):
+            inputs[f"model.layers.106.{kind}"] = replace(inputs[f"model.layers.0.{kind}"], is_draft=True)
     expected_manager_size = specs["model.layers.0.indexer"].block_size
     if expand and model_type != "glm_loop_text":
         core_groups = DefaultKVCacheConfigBuilder().get_kv_cache_groups(config, inputs.copy())
@@ -310,6 +315,12 @@ def test_c8_hisparse_slab_preserves_whole_indexer_pages(monkeypatch, model_type,
 
     groups = builder.get_kv_cache_groups(config, inputs)
     (indexer,) = [group for group in groups if group.role is KVCacheGroupRole.HISPARSE_INDEXER]
+    if with_mtp:
+        assert indexer.layer_names[-1] == "model.layers.106.indexer"
+        assert next(g for g in groups if g.host_resident).layer_names[-1] == "model.layers.106.attn"
+        for suffix in ("hisparse_resident", "hisparse_hot"):
+            names = [f"model.layers.{i}.attn.{suffix}" for i in (0, 1, 106)]
+            assert [g.layer_names for g in groups if names[-1] in g.layer_names] == [names]
     manager_size = get_group_layout(indexer).block_size
     assert manager_size == expected_manager_size
     window_names = {name for name in specs if name.endswith(".loop")}
@@ -325,7 +336,7 @@ def test_c8_hisparse_slab_preserves_whole_indexer_pages(monkeypatch, model_type,
     if window_names:
         # Round the Indexer group up to whole SWA pages, not their LCM.
         window_bytes = specs["model.layers.26.loop"].page_size_bytes
-        assert stride < len(indexers) * spec.page_size_bytes + window_bytes
+        assert stride < len(indexer.layer_names) * spec.page_size_bytes + window_bytes
     if manager_size > spec.block_size:
         assert stride % spec.page_size_bytes == 0
     placement = builder.get_kv_cache_config_from_groups(config, groups, num_blocks=32)
