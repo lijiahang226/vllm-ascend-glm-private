@@ -160,8 +160,8 @@ class TestCoverage:
 
         def fake_gh_api(endpoint, **params):
             if endpoint.endswith("/files"):
-                return [{"filename": ".github/CODEOWNERS", "status": "modified"}]
-            if endpoint.endswith("/contents/.github/CODEOWNERS"):
+                return [{"filename": ".github/path-owners.txt", "status": "modified"}]
+            if endpoint.endswith("/contents/.github/path-owners.txt"):
                 return {"content": base64.b64encode(b"/kept.py @bob\n").decode()}
             assert endpoint.endswith("/pulls/{pr}")
             return {"head": {"sha": "headsha"}}

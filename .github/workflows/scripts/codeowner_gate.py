@@ -291,7 +291,7 @@ def get_pr_deleted_files(pr_number: int) -> tuple[list[str], list[str]]:
 
 def fetch_codeowners_at(ref: str) -> str:
     """CODEOWNERS content at ``ref`` (a PR head SHA) via the contents API."""
-    data = gh_api("repos/{owner}/{repo}/contents/.github/CODEOWNERS", ref=ref)
+    data = gh_api("repos/{owner}/{repo}/contents/" + CODEOWNERS_PATH, ref=ref)
     return base64.b64decode(data["content"]).decode()
 
 
