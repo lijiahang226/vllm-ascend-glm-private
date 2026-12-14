@@ -26,6 +26,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes.gva import GvaDataPlane
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_worker import LayerwiseKVPoolWorker
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import LoadSpec
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.transfer_metadata import RequestTransferState
 from vllm_ascend.models.glm54.cache_config import (
     Glm54WindowCacheSpec,
     allocate_glm54_cache,
@@ -118,7 +119,7 @@ def test_bind_reuses_prefix_and_local_save_addresses(replica):
         save_start_token=128,
         load_spec=LoadSpec(145, 145, True, layerwise_previous_step=True),
         target_token_len=259,
-        block_ids_by_group_np=[np.array([2, 7, 9])],
+        get_block_ids_array=lambda group: np.array([2, 7, 9]),
     )
     loaded = SharedBlockData(np.array([2, 7]), np.array([1000, 1500]), [], [])
     w.layer_load_tasks[26].append(LayerTransferTask(26, [], loaded))
@@ -185,7 +186,7 @@ def test_already_committed_address_is_leased_without_allocating(snapshot_end):
         req_id="r",
         target_token_len=128,
         block_hashes=[b"same"] if snapshot_end is None else [],
-        block_ids_by_group_np=[np.array([2])],
+        get_block_ids_array=lambda group: np.array([2]),
         load_block_gvas_by_group_np=None,
     )
     load_task = None
@@ -228,7 +229,7 @@ def test_temporary_saves_finish_before_removal(monkeypatch):
     worker.m_store.batch_write_finish.side_effect = finish
     worker.m_store.store.remove_batch.return_value = [0]
 
-    worker.get_finished(set(), SimpleNamespace(preempted_req_ids=set()))
+    worker.get_finished(set(), SimpleNamespace(preempted_req_ids=set(), scheduler_gva_read_lease=None))
 
     assert worker.m_store.mock_calls == [
         call.batch_write_finish(["temporary"], [0]),
@@ -265,8 +266,9 @@ def test_temporary_save_plan_failure_discards_only_owned_pages():
         can_save=True,
         save_start_token=0,
         load_spec=None,
+        transfer=RequestTransferState(),
         target_token_len=129,
-        block_ids_by_group_np=[np.array([2, 7])],
+        get_block_ids_array=lambda group: np.array([2, 7]),
     )
 
     with pytest.raises(RuntimeError, match="could not allocate temporary KV pages"):
@@ -279,6 +281,7 @@ def test_temporary_save_plan_failure_discards_only_owned_pages():
 
 def test_prefetch_is_submitted_at_52_and_copies_both_inputs_after_release(monkeypatch):
     worker = LayerwiseKVPoolWorker.__new__(LayerwiseKVPoolWorker)
+    worker._uses_scheduler_lease = False
     worker.current_layer, worker.next_layer_to_submit = 52, 54
     worker.num_prefetch_layers, worker.num_layers = 2, 106
     worker.prefetch_layer_map = {54: (26, 52)}

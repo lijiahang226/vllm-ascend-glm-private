@@ -151,7 +151,7 @@ jobs:
             --find-links "$nightly/memfabric-hybrid/" \
             --find-links "$nightly/memcache-hybrid/" \
             --find-links "$nightly/mindie-motor-coord/"
-          uv pip install --no-deps flash-linear-attention-npu-a3==26.11.0.dev20261126
+          uv pip install --no-deps flash-linear-attention-npu-a3==26.11.0.dev20261210
           uv pip install --no-deps --no-build-isolation -e .
 
       - name: Run CPU unit tests

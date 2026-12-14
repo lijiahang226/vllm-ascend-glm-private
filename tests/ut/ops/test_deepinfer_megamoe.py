@@ -30,7 +30,7 @@ class TestDeepInferMegaMoE(unittest.TestCase):
             "sys.modules",
             {
                 "torch_npu": self.npu,
-                "vllm_ascend.third_party.deepgemm": SimpleNamespace(load_deepgemm=self.loader),
+                "vllm_ascend.third_party.deepgemm": SimpleNamespace(load_bundled_deepgemm=self.loader),
                 "vllm_ascend.distributed.parallel_state": SimpleNamespace(
                     get_mc2_group=lambda: SimpleNamespace(device_group=0)
                 ),

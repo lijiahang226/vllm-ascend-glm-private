@@ -13,7 +13,7 @@ from vllm.v1.kv_cache_interface import KVCacheConfig
 
 from tests.ut.distributed.ascend_store.cache_config_helpers import make_resolved_cache_config
 from tests.ut.distributed.ascend_store.test_pool_scheduler import make_config
-from tests.ut.kv_offload.utils import create_request
+from tests.ut.distributed.kv_transfer.kv_connector_utils import create_request
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec, SlidingWindowSpec
 from vllm_ascend.core.layerwise_offload_scheduler import LayerwiseOffloadScheduler
 from vllm_ascend.distributed.kv_transfer.ascend_multi_connector import AscendMultiConnector
@@ -226,6 +226,7 @@ def test_offload_gva_mask_uses_effective_hit_not_save_skip_boundary():
     )
     request = SimpleNamespace(
         req_id="B",
+        transfer=SimpleNamespace(load_masks=None),
         load_spec=SimpleNamespace(kvpool_cached_tokens=48, pool_hit_tokens=64, layerwise_previous_step=False),
         block_hashes=[],
     )
