@@ -257,8 +257,9 @@ def test_hisparse_prolog_shares_physical_slots_without_replacing_logical_slots()
     assert a.prolog_slots is b.prolog_slots is None
 
     tables.cp_size = 1
-    bind_hisparse_prolog_slots(tables, layers)
     a.view.cache = a.view.cache.view(torch.int8)
+    a.view.attention_cache = a.view.attention_cache.view(torch.int8)
     b.draft_layer = True
     bind_hisparse_prolog_slots(tables, layers)
-    assert a.prolog_slots is b.prolog_slots is None
+    assert a.prolog_slots.data_ptr() == tables.prolog_slots[1].data_ptr()
+    assert b.prolog_slots is None

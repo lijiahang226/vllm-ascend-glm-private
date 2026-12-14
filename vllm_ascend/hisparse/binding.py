@@ -102,7 +102,7 @@ def bind_hisparse_prolog_slots(tables, layers) -> None:
             continue
         view = handle.view
         flat = view.attention_cache
-        if view.cache.dtype != torch.float8_e4m3fn or view.cache.is_contiguous() or not flat.is_contiguous():
+        if view.cache.is_contiguous() or not flat.is_contiguous():
             continue
         group = groups.get(handle.slot_mapping.data_ptr())
         if group is None or strides[group] not in (0, view.attention_block_stride):
