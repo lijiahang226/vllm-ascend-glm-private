@@ -2434,7 +2434,7 @@ class TestTopLevelSwitchTypeValidation(TestBase):
             architectures=[],
             enforce_eager=True,
         )
-        vc.kv_transfer_config = SimpleNamespace(is_kv_consumer=True)
+        vc.kv_transfer_config = SimpleNamespace(is_kv_consumer=True, is_kv_producer=False)
         vc.additional_config = {"enable_kv_nz": "true"}
 
         config = init_ascend_config(vc)

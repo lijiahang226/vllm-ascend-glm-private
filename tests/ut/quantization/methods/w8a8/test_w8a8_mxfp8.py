@@ -492,6 +492,12 @@ class TestAscendW8A8MXFP8MoEMethod(TestBase):
         format_cast = patch("torch_npu.npu_format_cast", side_effect=lambda weight, fmt, **kwargs: weight.clone())
         self.addCleanup(format_cast.stop)
         format_cast.start()
+        backend = patch(
+            "vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8.get_ascend_config",
+            return_value=SimpleNamespace(megamoe_backend="cann"),
+        )
+        self.addCleanup(backend.stop)
+        backend.start()
         mega_moe = patch("vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8.use_cann_megamoe", return_value=False)
         self.addCleanup(mega_moe.stop)
         mega_moe.start()
