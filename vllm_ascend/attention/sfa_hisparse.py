@@ -419,7 +419,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
         if physical is not None:
             # CATLASS accepts int32 directly. Pad only when Core caps the writable prefix.
             indices = physical[:count] if count == rows else self._prolog_slot_mapping(physical[:count], rows)
-            catlass_target = (cache.view.attention_cache.unsqueeze(2), indices)
+            catlass_target = (cache.prolog_cache, indices)
         result = super()._sfa_preprocess_prolog_v3(
             hidden_states,
             (destination.unsqueeze(2),),

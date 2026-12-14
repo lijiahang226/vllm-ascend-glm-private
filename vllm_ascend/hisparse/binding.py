@@ -97,7 +97,7 @@ def bind_hisparse_prolog_slots(tables, layers) -> None:
         if handle is None:
             continue
         # A cache handle can survive a rebind with a different slab layout.
-        handle.prolog_slots = None
+        handle.prolog_slots = handle.prolog_cache = None
         if tables.cp_size != 1 or handle.draft_layer or handle.view is None:
             continue
         view = handle.view
@@ -110,6 +110,10 @@ def bind_hisparse_prolog_slots(tables, layers) -> None:
         strides[group] = view.attention_block_stride
         if tables.prolog_slots is None:
             tables.prolog_slots = torch.full_like(slots, -1)
+        # Stop at this layer's last page so slab offsets don't specialize CATLASS kernels.
+        blocks, block_size = view.cache.shape[:2]
+        pages = (blocks - 1) * (view.attention_block_stride // block_size) + 1
+        handle.prolog_cache = flat[:pages].unsqueeze(2)
         handle.prolog_slots = tables.prolog_slots[group]
     if any(strides):
         tables.prolog_strides = torch.tensor(strides, dtype=torch.int32, device=slots.device)

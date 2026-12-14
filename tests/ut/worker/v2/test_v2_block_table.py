@@ -231,7 +231,7 @@ def test_hisparse_prolog_shares_physical_slots_without_replacing_logical_slots()
     tables = _init_tables([128, 128], 2, 8, [4, 4], torch.device("cpu"))
     slab = torch.empty(4, 33, 128, 656, dtype=torch.float8_e4m3fn)
     layers = []
-    for offset in (0, 1):
+    for offset in range(33):
         view = SimpleNamespace(
             cache=slab[:, offset],
             attention_cache=slab.flatten(0, 1)[offset:],
@@ -244,7 +244,13 @@ def test_hisparse_prolog_shares_physical_slots_without_replacing_logical_slots()
         )
     bind_hisparse_prolog_slots(tables, layers)
     assert tables.prolog_strides.tolist() == [0, 4224]
-    a, b = (layer.hisparse_cache for layer in layers)
+    for offset, layer in enumerate(layers):
+        handle = layer.hisparse_cache
+        assert handle.view.attention_cache.shape[0] == 132 - offset
+        assert handle.prolog_cache.shape == (100, 128, 1, 656)
+        assert handle.prolog_cache.data_ptr() == handle.view.cache.data_ptr()
+        assert handle.prolog_cache[-1, -1, 0].data_ptr() == slab[-1, offset, -1].data_ptr()
+    a, b = (layer.hisparse_cache for layer in layers[:2])
     assert a.prolog_slots.data_ptr() == b.prolog_slots.data_ptr()
     assert a.prolog_slots.data_ptr() != a.slot_mapping.data_ptr()
     tables.prolog_slots.fill_(42)
@@ -255,6 +261,7 @@ def test_hisparse_prolog_shares_physical_slots_without_replacing_logical_slots()
     bind_hisparse_prolog_slots(tables, layers)
     assert tables.prolog_slots is tables.prolog_strides is None
     assert a.prolog_slots is b.prolog_slots is None
+    assert a.prolog_cache is b.prolog_cache is None
 
     tables.cp_size = 1
     a.view.cache = a.view.cache.view(torch.int8)

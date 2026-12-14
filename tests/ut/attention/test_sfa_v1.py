@@ -1941,7 +1941,7 @@ class TestAscendSFAImpl(TestBase):
         physical = torch.tensor([127, 256, 257], dtype=torch.int32)
         rope = torch.ones(3, 16)
         sparse.hisparse_cache = SimpleNamespace(
-            view=SimpleNamespace(attention_cache=flat), prolog_slots=physical, write_target=MagicMock()
+            prolog_cache=flat.unsqueeze(2), prolog_slots=physical, write_target=MagicMock()
         )
         with (
             patch("torch_npu.npu_dynamic_mx_quant", create=True, return_value=(token_x, mx_scale)),
