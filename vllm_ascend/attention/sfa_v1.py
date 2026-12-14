@@ -1960,6 +1960,7 @@ class AscendSFAImpl(MLAAttentionImpl):
         attn_metadata: M | None = None,
         weight_uk: torch.Tensor | None = None,
         use_indexer: bool = True,
+        catlass_target: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> tuple[
         torch.Tensor,
         torch.Tensor,
@@ -2061,8 +2062,9 @@ class AscendSFAImpl(MLAAttentionImpl):
             and self.sfa_qsfa_tile_size == 128
             and self.sfa_qsfa_k_nope_clip_alpha is None
         ):
+            catlass_cache, catlass_index = catlass_target or (kv_cache_nope, cache_index)
             catlass_output = try_glm54_mla_prolog(
-                self.vllm_config, token_x, sin, cos, cache_index, kv_cache_nope, common, branch, owner=self
+                self.vllm_config, token_x, sin, cos, catlass_index, catlass_cache, common, branch, owner=self
             )
         if catlass_output is None:
             ql_nope, q_pe, _, q_c, q_c_scale = self._prolog_v3_op(

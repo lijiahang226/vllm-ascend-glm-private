@@ -223,3 +223,43 @@ def test_init_block_table_layout_tensors_keeps_main_contract():
 
     assert tables.block_sizes_tensor is original
     assert not hasattr(tables, "kernel_block_sizes_tensor")
+
+
+def test_hisparse_prolog_shares_physical_slots_without_replacing_logical_slots():
+    from vllm_ascend.hisparse.binding import bind_hisparse_prolog_slots
+
+    tables = _init_tables([128, 128], 2, 8, [4, 4], torch.device("cpu"))
+    slab = torch.empty(4, 33, 128, 656, dtype=torch.float8_e4m3fn)
+    layers = []
+    for offset in (0, 1):
+        view = SimpleNamespace(
+            cache=slab[:, offset],
+            attention_cache=slab.flatten(0, 1)[offset:],
+            attention_block_stride=4224,
+        )
+        layers.append(
+            SimpleNamespace(
+                hisparse_cache=SimpleNamespace(view=view, slot_mapping=tables.slot_mappings[1], draft_layer=False)
+            )
+        )
+    bind_hisparse_prolog_slots(tables, layers)
+    assert tables.prolog_strides.tolist() == [0, 4224]
+    a, b = (layer.hisparse_cache for layer in layers)
+    assert a.prolog_slots.data_ptr() == b.prolog_slots.data_ptr()
+    assert a.prolog_slots.data_ptr() != a.slot_mapping.data_ptr()
+    tables.prolog_slots.fill_(42)
+    tables.get_dummy_slot_mappings(4)
+    assert (tables.prolog_slots == PAD_SLOT_ID).all()
+
+    tables.cp_size = 2
+    bind_hisparse_prolog_slots(tables, layers)
+    assert tables.prolog_slots is tables.prolog_strides is None
+    assert a.prolog_slots is b.prolog_slots is None
+
+    tables.cp_size = 1
+    a.view.cache = a.view.cache.view(torch.int8)
+    a.view.attention_cache = a.view.attention_cache.view(torch.int8)
+    b.draft_layer = True
+    bind_hisparse_prolog_slots(tables, layers)
+    assert a.prolog_slots.data_ptr() == tables.prolog_slots[1].data_ptr()
+    assert b.prolog_slots is None

@@ -86,6 +86,35 @@ def prepare_hisparse_cache_views(
         tensor.size = tensor.logical_size
 
 
+def bind_hisparse_prolog_slots(tables, layers) -> None:
+    """Pair Core's flat Resident views with per-group physical write slots."""
+    tables.prolog_slots = tables.prolog_strides = None
+    slots = tables.slot_mappings
+    groups = {row.data_ptr(): i for i, row in enumerate(slots)}
+    strides = [0] * len(groups)
+    for layer in layers:
+        handle = getattr(layer, "hisparse_cache", None)
+        if handle is None:
+            continue
+        # A cache handle can survive a rebind with a different slab layout.
+        handle.prolog_slots = None
+        if tables.cp_size != 1 or handle.draft_layer or handle.view is None:
+            continue
+        view = handle.view
+        flat = view.attention_cache
+        if view.cache.is_contiguous() or not flat.is_contiguous():
+            continue
+        group = groups.get(handle.slot_mapping.data_ptr())
+        if group is None or strides[group] not in (0, view.attention_block_stride):
+            continue
+        strides[group] = view.attention_block_stride
+        if tables.prolog_slots is None:
+            tables.prolog_slots = torch.full_like(slots, -1)
+        handle.prolog_slots = tables.prolog_slots[group]
+    if any(strides):
+        tables.prolog_strides = torch.tensor(strides, dtype=torch.int32, device=slots.device)
+
+
 def use_expanded_hisparse_indexer(vllm_config: Any) -> bool:
     transfer = getattr(vllm_config, "kv_transfer_config", None)
     if not getattr(transfer, "is_kv_consumer", False):
