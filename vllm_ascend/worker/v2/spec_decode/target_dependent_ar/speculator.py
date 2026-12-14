@@ -50,7 +50,7 @@ from vllm_ascend.attention.sfa_v1 import AscendSFABackend
 from vllm_ascend.compilation.updatable_graph import ContextSource, SharedSource
 from vllm_ascend.utils import model_supports_dcp, vllm_version_is
 from vllm_ascend.worker.dcp_utils import DCPManager
-from vllm_ascend.worker.v2.aclgraph_utils import _get_graph_update_backend
+from vllm_ascend.worker.v2.aclgraph_utils import ModelWithContext, _get_graph_update_backend
 from vllm_ascend.worker.v2.attn_utils import (
     build_attn_metadata_factory,
     build_attn_metadata_wrapper,
@@ -630,6 +630,20 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
                 if metadata is None:
                     continue
                 metadata.attn_state = AscendAttentionState.DecodeOnly
+                # The merged MTP graph rebuilds step metadata with runtime mode
+                # NONE to avoid replay. The capture wrapper spans both warmup
+                # and recording. Use the graph launcher and mask padded rows.
+                if (
+                    catlass_draft_decode
+                    and getattr(metadata, "use_qsfa_gather", False)
+                    and isinstance(self.model, ModelWithContext)
+                    and not self.model.is_draft_model_prefill
+                    and getattr(self.draft_model_config.hf_text_config, "model_type", None) == "glm_loop_mtp"
+                    and self.draft_vllm_config.parallel_config.prefill_context_parallel_size == 1
+                    and not self.use_dcp
+                    and not metadata.num_prefills
+                ):
+                    metadata.mtp_qsfa_for_capture = True
             # Only draft decode steps (step > 0) update CPU-side lengths.
             # Step 0 is draft prefill and skips this decode update.
             if step > 0:

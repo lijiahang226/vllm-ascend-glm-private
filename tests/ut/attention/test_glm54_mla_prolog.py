@@ -22,12 +22,12 @@ def route(monkeypatch):
     return SimpleNamespace(eager=eager, loader=loader, kernel=kernel, outputs=outputs)
 
 
-def _inputs(rows, heads):
+def _inputs(rows, heads, *, device="meta"):
     hidden, rank, head_dim = 6144, 2048, 192
     fp8, bf16, e8m0 = torch.float8_e4m3fn, torch.bfloat16, torch.float8_e8m0fnu
 
     def tensor(shape, dtype):
-        return torch.empty(shape, dtype=dtype, device="meta")
+        return torch.empty(shape, dtype=dtype, device=device)
 
     width = heads * (head_dim + 64)
     common = dict(
@@ -94,8 +94,8 @@ def test_unsupported_inputs_fall_back(route, reason):
     route.kernel.assert_not_called()
 
 
-def _mtp_inputs(rows, heads=64, *, role="kv_producer", pcp=8, tp=1, dcp=1):
-    inputs = _inputs(rows, heads)
+def _mtp_inputs(rows, heads=64, *, role="kv_producer", pcp=8, tp=1, dcp=1, device="meta"):
+    inputs = _inputs(rows, heads, device=device)
     config = inputs["config"]
     config.model_config.hf_text_config.model_type = "glm_loop_mtp"
     config.kv_transfer_config = SimpleNamespace(kv_role=role) if role else None
@@ -115,6 +115,48 @@ def test_pcp_mtp_uses_own_weights_and_cache(route, rows):
     assert call.args[1] is inputs["common"]["weight_dq"]
     assert call.args[9] is inputs["cache"]
     assert call.args[10] is inputs["cache_index"]
+    assert call.kwargs["draft_layout"] is None
+
+
+@pytest.mark.parametrize("rows", [60, 10])
+def test_decode_mtp_dense_cache_keeps_original_slots(route, rows):
+    inputs = _mtp_inputs(rows, role="kv_consumer", pcp=1)
+    assert prolog.try_glm54_mla_prolog(**inputs) == route.outputs
+    assert route.kernel.call_args.args[9] is inputs["cache"]
+    assert route.kernel.call_args.args[10] is inputs["cache_index"]
+    assert route.kernel.call_args.kwargs["draft_layout"] == (128, 128, 1024)
+
+
+@pytest.mark.parametrize("capture", [False, True])
+def test_decode_mtp_interleaved_cache(route, monkeypatch, capture):
+    inputs = _mtp_inputs(8, role="kv_consumer", pcp=1, device="cpu")
+    slab = torch.zeros((3, 33, 128, 1, 656), dtype=torch.uint8)
+    cache = slab[:, 2].view(torch.float8_e4m3fn)
+    slots = torch.tensor([-1, 0, 127, 128, 256, 383, 384, 2**32])
+    inputs.update(cache=cache, cache_index=slots)
+    route.eager.return_value = not capture
+    monkeypatch.setattr(prolog, "_is_npu", lambda _: True)
+    owner = SimpleNamespace(_catlass_mla_prolog_prepared=object())
+    assert prolog.try_glm54_mla_prolog(**inputs, owner=owner) == route.outputs
+    view, logical = route.kernel.call_args.args[9:11]
+    assert view.is_contiguous() and view.data_ptr() == cache.data_ptr()
+    assert logical is slots
+    assert route.kernel.call_args.kwargs["draft_layout"] == (128, 4224, 384)
+    view.view(torch.uint8)[4224].fill_(1)
+    assert slab[1, 2, 0].sum() == slab.sum() == 656
+    assert slots.tolist() == [-1, 0, 127, 128, 256, 383, 384, 2**32]
+
+
+@pytest.mark.parametrize("model", ["main", "producer", "bad_stride"])
+def test_unsupported_strided_caches_still_fall_back(route, model):
+    if model == "bad_stride":
+        inputs = _mtp_inputs(10, role="kv_consumer", pcp=1)
+        inputs["cache"] = inputs["cache"].transpose(0, 1)
+    else:
+        inputs = _inputs(10, 64) if model == "main" else _mtp_inputs(10)
+        inputs["cache"] = inputs["cache"][::2]
+    assert prolog.try_glm54_mla_prolog(**inputs) is None
+    route.kernel.assert_not_called()
 
 
 @pytest.mark.parametrize("mtp", [False, True])

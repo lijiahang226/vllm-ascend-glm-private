@@ -1802,7 +1802,24 @@ def _simd_query_quant(
 
 
 @tla.jit
-def _simd_kv_cache(mm2, sin, cos, index, cache, ub_row, ub_gamma, params, scratch, codes, pack, partial, vectors):
+def _simd_kv_cache(
+    mm2,
+    sin,
+    cos,
+    index,
+    cache,
+    ub_row,
+    ub_gamma,
+    params,
+    scratch,
+    codes,
+    pack,
+    partial,
+    vectors,
+    page,
+    stride,
+    capacity,
+):
     """RMSNorm, per-128 quant and the 656-byte cache pack from one UB row."""
     aiv = tla.arch.block_idx() * vectors + tla.arch.sub_block_idx()
     nav = tla.arch.block_num() * vectors
@@ -1820,7 +1837,16 @@ def _simd_kv_cache(mm2, sin, cos, index, cache, ub_row, ub_gamma, params, scratc
     for row_i in tla.range(aiv, rows, nav):
         sin_row = _simt_row(sin, row_i)
         cos_row = _simt_row(cos, row_i)
-        slot = index[row_i]
+        if tla.const_expr(page > 0):
+            # Keep the int64 bounds check ahead of narrowing to reject wrapped or padded slots.
+            logical = index[row_i].to(tla.Int64)
+            slot = tla.Int32(-1)
+            limit = tla.Int64(capacity)
+            if logical >= tla.Int64(0) and logical < limit:
+                row = logical.to(tla.Int32)
+                slot = row // page * stride + row % page
+        else:
+            slot = index[row_i]
         gm_f = tla.get_tile(mm2, tla.make_coord(row_i, 0), tla.make_shape(1, _KV + _KR))
         tla.copy(row_f, gm_f)
         if tla.const_expr(partial is not None):
@@ -2067,6 +2093,7 @@ def _rotate_owned_head(
     tile_rows=None,
     trig_rows=32,
     head_dim=128,
+    draft=False,
 ):
     """Rotate one produced head, with each AIV owning half the token rows."""
     rows, width = mm3.origin_shape
@@ -2134,8 +2161,14 @@ def _rotate_owned_head(
                 if tla.const_expr(head_dim == 192):
                     lanes = tla.arange(dtype=tla.Int32)
                     pairs = tla.add(lanes, lanes)
-                    even = tla.gather(values, pairs, mask=active)
-                    odd = tla.gather(values, tla.add(pairs, tla.full(1, dtype=tla.Int32)), mask=active)
+                    if tla.const_expr(draft):
+                        # Register gathers have no mask on this TLA backend. Only the
+                        # low 32 lanes feed the masked RoPE arithmetic and stores.
+                        even = tla.gather(values, pairs)
+                        odd = tla.gather(values, tla.add(pairs, tla.full(1, dtype=tla.Int32)))
+                    else:
+                        even = tla.gather(values, pairs, mask=active)
+                        odd = tla.gather(values, tla.add(pairs, tla.full(1, dtype=tla.Int32)), mask=active)
                 else:
                     even = values.to(tla.Float32, even_slot)
                     odd = values.to(tla.Float32, odd_slot)
@@ -2207,6 +2240,9 @@ def _mla_prolog_kernel(
     dynamic: tla.Constexpr[bool],
     long_d192: tla.Constexpr[bool],
     publish_long_cq: tla.Constexpr[bool],
+    page: tla.Constexpr[int],
+    stride: tla.Constexpr[int],
+    capacity: tla.Constexpr[int],
 ) -> None:
     if tla.const_expr(packed_nz):
         weight_dq = _nz_from_storage(weight_dq)
@@ -3077,6 +3113,9 @@ def _mla_prolog_kernel(
             pack,
             cq_partial if not short_d192 else None,
             vectors,
+            page,
+            stride,
+            capacity,
         )
         if tla.const_expr(ltp_ring):
             rows = mm3.origin_shape[0]
@@ -3105,6 +3144,30 @@ def _mla_prolog_kernel(
                         _head_ready_vector(released[1])
                     else:
                         _head_ready_vector(released[2])
+        elif tla.const_expr(page > 0 and (short_d192 or decode_d192)):
+            # Match the Cube producer's block-strided head order. Only Cubes
+            # with a third head publish ready[2]. Other vectors must not wait.
+            head = tla.arch.block_idx()
+            step = tla.arch.block_num()
+            trig = 16 if short_d192 else 64
+            for wave in (0, 1, 2):
+                owned = head + wave * step
+                if owned < 64:
+                    _wait_head(ready[wave], c1v1)
+                    _rotate_owned_head(
+                        rotary_fp32,
+                        sin,
+                        cos,
+                        query_rope,
+                        rope_fp,
+                        rope_trig,
+                        owned,
+                        vectors,
+                        64,
+                        trig_rows=trig,
+                        head_dim=192,
+                        draft=True,
+                    )
         elif tla.const_expr(short_d192):
             head = tla.arch.block_idx()
             _wait_head(ready[0], True)
@@ -3269,6 +3332,7 @@ def run(
     *,
     owner=None,
     compile_only=False,
+    draft_layout: tuple[int, int, int] | None = None,
 ):
     """Write packed KV in place and return split Query and MXFP8 QueryNorm."""
     device = token_x.device
@@ -3296,8 +3360,13 @@ def run(
     )
     dynamic = (hidden, low_rank, heads, head_dim, kv_dim) == (6144, 2048, 64, 192, 512)
     d192 = dynamic and block_num == 32
-    short_d192 = d192 and tokens <= 8
-    decode_d192 = d192 and 16 < tokens <= 128
+    # The 28-Cube draft schedule consumes two full waves and eight tail heads.
+    # The split-Cq microtile has room for 16 tokens, including typical MTP batches.
+    draft_28 = dynamic and draft_layout is not None and block_num == 28
+    short_d192 = (d192 and tokens <= 8) or (draft_28 and tokens <= 16)
+    # The draft schedule reuses the resident Q tile only through 64 rows.
+    decode_limit = 64 if draft_layout is not None else 128
+    decode_d192 = (d192 or draft_28) and 16 < tokens <= decode_limit
     # Per-call workspaces follow the PyTorch allocator on the current stream.
     # The asynchronous launch never shares a writable workspace across streams.
     # Short D192 splits only the Cq projection, leaving Ckv/Kr unsplit.
@@ -3321,7 +3390,7 @@ def run(
     else:
         prepared.wait_ready(device)
     scalars = prepared.scalars
-    index32 = cache_index.to(torch.int32).contiguous()
+    index = cache_index.contiguous() if draft_layout is not None else cache_index.to(torch.int32).contiguous()
     cache_bytes = kv_cache.view(torch.uint8).view(-1, _CACHE)
     bound = (
         _static_fp8(token_x),
@@ -3336,7 +3405,7 @@ def run(
                 *prepared.scales,
             )
         ),
-        *map(_static, (gamma_cq, gamma_ckv, rope_sin, rope_cos, index32, scalars, mm1, mm2, mm3)),
+        *map(_static, (gamma_cq, gamma_ckv, rope_sin, rope_cos, index, scalars, mm1, mm2, mm3)),
         _static(query.view(tokens, -1)),
         _static(query_rope.view(tokens, -1)),
         _static_fp8(query_norm),
@@ -3379,6 +3448,7 @@ def run(
         dynamic,
         dynamic and tokens >= 512,
         dynamic and tokens > 768,
+        *(draft_layout or (0, 0, 0)),
     )
     if dynamic:
         _dynamic_rows(bound)
@@ -3391,6 +3461,7 @@ def run(
         head_dim,
         kv_dim,
         cache_bytes.shape[0],
+        index.dtype,
         tiling,
     )
     with _COMPILE_LOCK:

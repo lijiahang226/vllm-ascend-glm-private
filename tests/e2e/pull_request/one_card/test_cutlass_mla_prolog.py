@@ -41,6 +41,10 @@ def test_d192_mla_prolog_query_precision():
     uk = random(64, 192, 512, scale=192**-0.5)
     gamma_q, gamma_k = random(2048), random(512)
     angles = torch.randn(rows, 32, generator=rng).repeat(1, 2)
+    # Mix short, non-aligned, 16K, 128K and near-1M positions even for small drafts.
+    positions = torch.tensor([0, 126, 2048, 16383, 131071, 1048570], dtype=torch.float64)
+    frequencies = 10000.0 ** (-torch.arange(32, dtype=torch.float64) / 32)
+    angles[:6] = (positions[:, None] * frequencies).repeat(1, 2)
     sin, cos = angles.sin().bfloat16().npu(), angles.cos().bfloat16().npu()
     slots = torch.arange(rows).npu()
     cache = torch.empty((7, 128, 1, 656), dtype=fp8, device="npu")
@@ -84,6 +88,59 @@ def test_d192_mla_prolog_query_precision():
         for name, got, ref in zip(("query", "rope", "norm", "scales"), actual, expected):
             error = _relative_error(got, ref[:m])
             assert error < 1e-3, (m, name, error)
+
+    # The MTP draft layer shares HMA pages. Compare draft outputs with V3
+    # and verify every byte of the slab after changing the live slot tensor.
+    from vllm_ascend.hisparse.c8 import c8_storage_view
+
+    slab = torch.empty((5, 33, 128, 656), dtype=torch.uint8, device="npu")
+    view, block, stride, capacity = c8_storage_view(slab[:, 7].view(fp8))
+
+    def check_draft(m, dtype):
+        execute(m)
+        packed = cache.view(torch.uint8).cpu().view(-1, 656)[:m]
+        indices = torch.arange(m, device="npu", dtype=dtype)
+
+        def draft():
+            return run(
+                *inputs(m)[:-1],
+                view,
+                indices,
+                sx[:m],
+                sq,
+                su,
+                sk,
+                eps,
+                eps,
+                owner=owner,
+                draft_layout=(block, stride, capacity),
+            )
+
+        draft()
+        torch.npu.synchronize()
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph):
+            outputs = draft()
+        for offset in (0, 128):
+            dest = torch.arange(m) + offset
+            # Reserve page tails for the explicit edge slots, with no duplicate writers.
+            dest += dest // 127
+            dest[:5] = torch.tensor([-1, capacity - 1, 255, 127, capacity])
+            if dtype == torch.int64:
+                dest[5] = 2**32
+            valid = (dest >= 0) & (dest < capacity)
+            slab.fill_(103)
+            indices.copy_(dest.to(dtype))
+            graph.replay()
+            target = torch.full(slab.shape, 103, dtype=torch.uint8)
+            target[dest[valid] // block, 7, dest[valid] % block] = packed[valid]
+            assert torch.equal(slab.cpu(), target)
+            for got, ref in zip(outputs, expected):
+                actual = got.view(torch.uint8).cpu().view(got.dtype).reshape(m, -1)
+                assert _relative_error(actual, ref[:m]) < 1e-3
+
+    for m in (6, 10, 16, 17, 36, 60, 64, 65, 66, 96, 192, 360):
+        check_draft(m, torch.int32 if m == 16 else torch.int64)
 
     # Decode graph replay must use the new input and its live rotary workspace.
     torch.npu.synchronize()
