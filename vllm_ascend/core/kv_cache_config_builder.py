@@ -148,15 +148,27 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
             adjust_dcp_kv_cache_interleave_size(vllm_config, groups)
         return groups
 
+    def _get_hisparse_groups(self, vllm_config, layers):
+        specs = layers if vllm_version_is("0.34.0") else {name: layer.spec for name, layer in layers.items()}
+        # Core sizes Indexer pages from regular groups. Plan SWA separately
+        # so its layers share the device pool without inflating Indexer pages.
+        windows = {name: layers[name] for name, spec in specs.items() if isinstance(spec, Glm54WindowCacheSpec)}
+        get_groups = super().get_kv_cache_groups
+        if windows and len(windows) < len(layers):
+            sparse = {name: layer for name, layer in layers.items() if name not in windows}
+            groups = get_groups(vllm_config, sparse) + get_groups(vllm_config, windows)
+        else:
+            groups = get_groups(vllm_config, layers)
+        groups = _adapt_hisparse_groups(vllm_config, groups, specs)
+        return _apply_hisparse_ascendstore_admission(vllm_config, groups)
+
     def _get_release_groups(
         self,
         vllm_config: VllmConfig,
         kv_cache_spec: dict[str, KVCacheSpec],
     ) -> list[KVCacheGroupSpec]:
         if getattr(getattr(vllm_config, "attention_config", None), "hisparse_config", None) is not None:
-            groups = super().get_kv_cache_groups(vllm_config, kv_cache_spec)
-            groups = _adapt_hisparse_groups(vllm_config, groups, kv_cache_spec)
-            return _apply_hisparse_ascendstore_admission(vllm_config, groups)
+            return self._get_hisparse_groups(vllm_config, kv_cache_spec)
         if is_glm54_model(vllm_config):
             return glm54_cache_groups(vllm_config, kv_cache_spec)
         if vllm_config.model_config.hf_config.model_type == "kimi_k31":
@@ -196,9 +208,7 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
     def _get_native_groups(self, vllm_config, configs):
         attention = getattr(vllm_config, "attention_config", None)
         if getattr(attention, "hisparse_config", None) is not None:
-            groups = super().get_kv_cache_groups(vllm_config, configs)
-            groups = _adapt_hisparse_groups(vllm_config, groups, {n: cfg.spec for n, cfg in configs.items()})
-            return _apply_hisparse_ascendstore_admission(vllm_config, groups)
+            return self._get_hisparse_groups(vllm_config, configs)
         specs = {name: config.spec for name, config in configs.items()}
         if is_deepseek_v41_cache(specs):
             return group_layer_configs(configs)

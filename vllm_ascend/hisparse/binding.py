@@ -180,10 +180,14 @@ def align_hisparse_indexer_specs(
     choosing the block count. Non-sparse source MLA specs and host layout stay
     intact.
     """
+    from vllm_ascend.models.glm54.cache_config import Glm54WindowCacheSpec
+
     if packed_row_bytes is not None and packed_row_bytes <= 0:
         raise ValueError("HiSparse packed row width must be positive")
+
+    # GLM-5.4 plans SWA separately, so Indexer pages use the native strided views.
     indexer_page_alignment = 1
-    if expand_indexer_pages:
+    if expand_indexer_pages and not any(isinstance(spec, Glm54WindowCacheSpec) for spec in specs.values()):
         indexer_page_alignment = math.lcm(
             *(spec.page_size_bytes for spec in specs.values() if isinstance(spec, AscendSFAIndexerCacheSpec))
         )
@@ -221,7 +225,7 @@ def align_hisparse_indexer_specs(
                     updates["block_stride_alignment"] = target
             else:
                 alignment = math.lcm(alignment, PA_BLOCK_ALIGNMENT * packed_row_bytes)
-        if expand_indexer_pages and getattr(spec, "uses_packed_sfa_main_cache", False):
+        if indexer_page_alignment > 1 and getattr(spec, "uses_packed_sfa_main_cache", False):
             alignment = math.lcm(alignment, indexer_page_alignment)
         if alignment != current:
             updates["block_stride_alignment"] = alignment

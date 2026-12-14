@@ -261,7 +261,7 @@ def test_c8_hisparse_slab_preserves_whole_indexer_pages(monkeypatch, model_type,
                 head_size=656,
                 dtype=dtype,
                 sliding_window=128,
-                block_stride_alignment=656,
+                block_stride_alignment=128 * 656,
                 uses_packed_sfa_main_cache=True,
             )
     config = make_config(specs)
@@ -303,7 +303,7 @@ def test_c8_hisparse_slab_preserves_whole_indexer_pages(monkeypatch, model_type,
     assert expanded == expand
     inputs = builder_inputs(align_hisparse_indexer_specs(specs, packed_row_bytes=656, expand_indexer_pages=expanded))
     expected_manager_size = specs["model.layers.0.indexer"].block_size
-    if expand:
+    if expand and model_type != "glm_loop_text":
         core_groups = DefaultKVCacheConfigBuilder().get_kv_cache_groups(config, inputs.copy())
         (core_indexer,) = [group for group in core_groups if group.role is KVCacheGroupRole.HISPARSE_INDEXER]
         expected_manager_size = get_group_layout(core_indexer).block_size
@@ -322,6 +322,10 @@ def test_c8_hisparse_slab_preserves_whole_indexer_pages(monkeypatch, model_type,
     spec = specs["model.layers.0.indexer"]
     assert stride % spec.head_size == 0
     assert stride % 656 == 0
+    if window_names:
+        # Round the Indexer group up to whole SWA pages, not their LCM.
+        window_bytes = specs["model.layers.26.loop"].page_size_bytes
+        assert stride < len(indexers) * spec.page_size_bytes + window_bytes
     if manager_size > spec.block_size:
         assert stride % spec.page_size_bytes == 0
     placement = builder.get_kv_cache_config_from_groups(config, groups, num_blocks=32)
