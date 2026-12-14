@@ -690,12 +690,9 @@ class NPUModelRunner(GPUModelRunner):
 
         self._fill_c8_mxfp_v_scale_caches()
         if self.vllm_config.attention_config.hisparse_config is not None:
-            from vllm_ascend.device.device_config import is_950
             from vllm_ascend.hisparse.binding import bind_hisparse_prolog_slots
-            from vllm_ascend.models.glm54.cache_config import is_glm54_model
 
-            if is_950() and self.block_tables.cp_size == 1 and is_glm54_model(self.vllm_config):
-                bind_hisparse_prolog_slots(self.block_tables, self.compilation_config.static_forward_context.values())
+            bind_hisparse_prolog_slots(self.block_tables, self.compilation_config.static_forward_context.values())
             self.kv_connector = adapt_pcp_hisparse_connector(self)
             self.kv_connector = overlap_target_host_mirror(self)
 

@@ -251,6 +251,13 @@ def test_hisparse_prolog_shares_physical_slots_without_replacing_logical_slots()
     tables.get_dummy_slot_mappings(4)
     assert (tables.prolog_slots == PAD_SLOT_ID).all()
 
+    tables.cp_size = 2
+    bind_hisparse_prolog_slots(tables, layers)
+    assert tables.prolog_slots is tables.prolog_strides is None
+    assert a.prolog_slots is b.prolog_slots is None
+
+    tables.cp_size = 1
+    bind_hisparse_prolog_slots(tables, layers)
     a.view.cache = a.view.cache.view(torch.int8)
     b.draft_layer = True
     bind_hisparse_prolog_slots(tables, layers)

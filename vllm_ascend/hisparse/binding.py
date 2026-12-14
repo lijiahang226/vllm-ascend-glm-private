@@ -100,7 +100,7 @@ def bind_hisparse_prolog_slots(tables, layers) -> None:
             continue
         # A cache handle can survive a rebind with a different slab layout.
         handle.prolog_slots = None
-        if handle.draft_layer or handle.view is None:
+        if tables.cp_size != 1 or handle.draft_layer or handle.view is None:
             continue
         view = handle.view
         flat = view.attention_cache
