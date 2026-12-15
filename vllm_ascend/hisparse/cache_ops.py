@@ -36,9 +36,7 @@ _BATCH_INVALIDATE_TILE = 2048
 
 def _load_resolver():
     namespace = torch.ops._C_ascend
-    if not all(
-        hasattr(namespace, name) for name in ("hisparse_resolver_validate_scratch", "hisparse_resolve_residency")
-    ):
+    if not all(hasattr(namespace, name) for name in ("hisparse_resolver_workspace_size", "hisparse_resolve_residency")):
         raise RuntimeError("HiSparse requires its compiled AscendC resolver. Rebuild vllm-ascend for this target.")
     return namespace
 
@@ -63,13 +61,8 @@ class ResolverWorkspace:
         self.supports_packed_refill = schema is not None and any(
             arg.name == "emit_packed_refill" for arg in schema.arguments
         )
-        self.aclnn_workspace = None
-        size_fn = getattr(self.native, "hisparse_resolver_workspace_size", None)
-        if size_fn is None or device.type != "npu" or is_950():
-            self.native.hisparse_resolver_validate_scratch(hot_size, max_union_rows)
-        else:
-            size = size_fn(hot_size, max_union_rows, max_rows)
-            self.aclnn_workspace = torch.empty(size, dtype=torch.uint8, device=device)
+        size = self.native.hisparse_resolver_workspace_size(hot_size, max_union_rows, max_rows)
+        self.aclnn_workspace = torch.empty(size, dtype=torch.uint8, device=device) if size else None
         # Invocation scratch for translated Host rows and copy entries.
         self.first_refs = torch.empty(max_rows * self.max_topk, dtype=torch.int32, device=device)
         self.packed_refill: torch.Tensor | None = None
@@ -291,10 +284,9 @@ class HiSparseNPUOps:
             # The resolver still compacts the output and plans swaps.
             attention_stride = arguments["hot_cache"].shape[1]
         packed = self._packed_refill_workspace if arguments["swap_counts"] is not None else None
-        # A fresh eager copy stream can reserve a full VA segment for either
-        # ACLNN scratch or the temporary inside the arch22 sum reduction.
-        scratch = workspace.aclnn_workspace
+        # Arch22 needs a separate reduction even when the resolver requires no scratch.
         stats = arguments["stats"]
+        reduce_stats = stats is not None and not is_950()
         workspace.native.hisparse_resolve_residency(
             arguments["global_indices"],
             arguments["hot_block_table"],
@@ -314,7 +306,7 @@ class HiSparseNPUOps:
             arguments["swap_device_physical_rows"],
             arguments["swap_counts"],
             packed,
-            stats if scratch is None else None,
+            None if reduce_stats else stats,
             arguments["host_cache"].shape[0],
             arguments["hot_cache"].shape[1],
             arguments["source_block_size"],
@@ -324,9 +316,9 @@ class HiSparseNPUOps:
             arguments["max_union_rows"],
             self.logical_attention_capacity or self.attention_capacity,
             **({"emit_packed_refill": True} if packed is not None else {}),
-            **({"workspace": scratch} if scratch is not None else {}),
+            workspace=workspace.aclnn_workspace,
         )
-        if scratch is not None and stats is not None and rows:
+        if reduce_stats:
             from vllm_ascend.ops.triton.hisparse import accumulate_resolver_stats
 
             accumulate_resolver_stats[(1,)](workspace.errors, stats, rows, BLOCK=256)
