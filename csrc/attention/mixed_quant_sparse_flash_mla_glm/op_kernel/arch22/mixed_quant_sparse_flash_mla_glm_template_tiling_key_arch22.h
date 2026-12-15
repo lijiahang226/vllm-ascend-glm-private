@@ -1,0 +1,58 @@
+/**
+ * Copyright (c) 2026 Huawei Technologies Co., Ltd.
+ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+ * CANN Open Software License Agreement Version 2.0 (the "License").
+ * Please refer to the License for details. You may not use this file except in compliance with the License.
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+ * See LICENSE in the root of the software repository for the full text of the License.
+ */
+
+/*!
+ * \file mixed_quant_sparse_flash_mla_glm_template_tiling_key_arch22.h
+ * \brief V6.0 A3 model-only tiling key: exactly one instantiation.
+ *
+ * The A3 (arch22 / NpuArch 2201) model contract is fixed:
+ *   layout_q = TND, layout_kv = PA_BSND (656B per-token interleaved),
+ *   quant_mode = 2 (FP8 E4M3FN NoPE + BF16 RoPE + 4 x FP32 scale, group=128),
+ *   CSA template, no Split-G, no batch consistency, topk_value_mode = 1.
+ * Anything else is rejected on the host, so a single selection is compiled.
+ */
+
+#ifndef MIXED_QUANT_SPARSE_FLASH_MLA_TEMPLATE_TILING_KEY_ARCH22_H
+#define MIXED_QUANT_SPARSE_FLASH_MLA_TEMPLATE_TILING_KEY_ARCH22_H
+
+#include "ascendc/host_api/tiling/template_argument.h"
+
+#define QSMLA_LAYOUT_TND 1
+#define QSMLA_LAYOUT_PA_BSND 2
+#define ASCENDC_TPL_4_BW 4
+#define CSA_TEMPLATE 2
+#define QUANT_NONCONTIGUOUS 2
+#define DTYPE_FP8_E4M3FN 0
+#define TOPK_INDEX 1
+
+ASCENDC_TPL_ARGS_DECL(
+    MixedQuantSparseFlashMlaGlm, ASCENDC_TPL_BOOL_DECL(FLASH_DECODE, 0),
+    ASCENDC_TPL_UINT_DECL(LAYOUT_T, ASCENDC_TPL_4_BW, ASCENDC_TPL_UI_LIST, QSMLA_LAYOUT_TND),
+    ASCENDC_TPL_UINT_DECL(KV_LAYOUT_T, ASCENDC_TPL_4_BW, ASCENDC_TPL_UI_LIST, QSMLA_LAYOUT_PA_BSND),
+    ASCENDC_TPL_UINT_DECL(TEMPLATE_MODE, ASCENDC_TPL_4_BW, ASCENDC_TPL_UI_LIST, CSA_TEMPLATE),
+    ASCENDC_TPL_BOOL_DECL(SPLIT_G, 0),
+    ASCENDC_TPL_UINT_DECL(QUANT_MODE, ASCENDC_TPL_4_BW, ASCENDC_TPL_UI_LIST, QUANT_NONCONTIGUOUS),
+    ASCENDC_TPL_UINT_DECL(KV_DTYPE, ASCENDC_TPL_4_BW, ASCENDC_TPL_UI_LIST, DTYPE_FP8_E4M3FN),
+    ASCENDC_TPL_BOOL_DECL(BATCH_CONSISTENCY, 0), ASCENDC_TPL_BOOL_DECL(IS_VEC_S2PHYADDR, 0),
+    ASCENDC_TPL_BOOL_DECL(HIGH_PERF, 0),
+    ASCENDC_TPL_UINT_DECL(TOPK_VALUE_MODE, ASCENDC_TPL_4_BW, ASCENDC_TPL_UI_LIST, TOPK_INDEX));
+
+ASCENDC_TPL_SEL(
+    ASCENDC_TPL_ARGS_SEL(
+        ASCENDC_TPL_BOOL_SEL(FLASH_DECODE, 0),
+        ASCENDC_TPL_UINT_SEL(LAYOUT_T, ASCENDC_TPL_UI_LIST, QSMLA_LAYOUT_TND),
+        ASCENDC_TPL_UINT_SEL(KV_LAYOUT_T, ASCENDC_TPL_UI_LIST, QSMLA_LAYOUT_PA_BSND),
+        ASCENDC_TPL_UINT_SEL(TEMPLATE_MODE, ASCENDC_TPL_UI_LIST, CSA_TEMPLATE), ASCENDC_TPL_BOOL_SEL(SPLIT_G, 0),
+        ASCENDC_TPL_UINT_SEL(QUANT_MODE, ASCENDC_TPL_UI_LIST, QUANT_NONCONTIGUOUS),
+        ASCENDC_TPL_UINT_SEL(KV_DTYPE, ASCENDC_TPL_UI_LIST, DTYPE_FP8_E4M3FN),
+        ASCENDC_TPL_BOOL_SEL(BATCH_CONSISTENCY, 0), ASCENDC_TPL_BOOL_SEL(IS_VEC_S2PHYADDR, 0),
+        ASCENDC_TPL_BOOL_SEL(HIGH_PERF, 0), ASCENDC_TPL_UINT_SEL(TOPK_VALUE_MODE, ASCENDC_TPL_UI_LIST, TOPK_INDEX)), );
+
+#endif // MIXED_QUANT_SPARSE_FLASH_MLA_TEMPLATE_TILING_KEY_ARCH22_H

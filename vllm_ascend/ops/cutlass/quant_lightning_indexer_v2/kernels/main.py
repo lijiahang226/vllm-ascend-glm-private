@@ -43,11 +43,6 @@ def qli_v2_single_init(
     idx_stage = tla.make_tensor(idx_ptr, tla.make_layout(tla.make_shape(INIT_STAGE), tla.make_stride(1)))
     val_stage = tla.make_tensor(val_ptr, tla.make_layout(tla.make_shape(INIT_STAGE), tla.make_stride(1)))
     pidx_stage = tla.make_tensor(pidx_ptr, tla.make_layout(tla.make_shape(INIT_STAGE), tla.make_stride(1)))
-    # Use signless scalar stores while preserving the BF16 bits passed to DMA.
-    pbits_fill = tla.make_tensor(
-        tla.recast_ptr(pbits_ptr, dtype=tla.Int16),
-        tla.make_layout(tla.make_shape(INIT_STAGE), tla.make_stride(1)),
-    )
     pbits_stage = tla.make_tensor(pbits_ptr, tla.make_layout(tla.make_shape(INIT_STAGE), tla.make_stride(1)))
 
     with tla.vec.func(mode="simt", thread_block_dim=256):
@@ -56,12 +51,14 @@ def qli_v2_single_init(
             idx_stage[fill_pos] = tla.Int32(-1)
             pidx_stage[fill_pos] = tla.Int32(-1)
             val_stage[fill_pos] = tla.Float32(float("-inf")).to(tla.BFloat16)
-            pbits_fill[fill_pos] = tla.Int16(-128)
+            pbits_stage[fill_pos] = tla.Int16(-128).bitcast(tla.UInt16)
     tla.pipe_barrier(tla.pipes.ALL)
 
-    sub_num = tla.Int32(2)
+    sub_num = tla.arch.sub_block_num().to(tla.Int32)
     aiv = tla.arch.block_idx() * sub_num + tla.arch.sub_block_idx()
     aiv_total = tla.arch.block_num() * sub_num
+    _aiv64 = aiv.to(tla.Int64)
+    _total64 = aiv_total.to(tla.Int64)
 
     for row in tla.range(aiv, rows, aiv_total):
         row64 = row.to(tla.Int64)
@@ -171,6 +168,7 @@ def qli_v2_single_main(
     direct_single: tla.Constexpr[bool],
     key_prefetch: tla.Constexpr[bool],
     implicit_pa: tla.Constexpr[bool],
+    quant_mode: tla.Constexpr[int],
     phase: tla.Constexpr[int],
     fp32_qk: tla.Constexpr[bool] = False,
 ) -> None:
@@ -251,6 +249,7 @@ def qli_v2_single_main(
                 implicit_pa,
                 direct_single,
                 key_prefetch,
+                quant_mode,
             )
         else:
             qli_v2_s1_6q256_arena_body(
@@ -294,6 +293,7 @@ def qli_v2_single_main(
                 local_topk,
                 data_stride,
                 implicit_pa,
+                quant_mode,
                 fp32_qk,
             )
 

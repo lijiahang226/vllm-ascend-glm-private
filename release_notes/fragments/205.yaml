@@ -1,0 +1,4 @@
+pr: 205
+entries:
+  - category: performance
+    text: Eligible GLM-5.4 decode workers on Ascend 950 now prepare CATLASS speculative QLI and FP8 HiSparse attention kernels before graph capture. Layers with the same FP8 HiSparse cache layout reuse MLA Prolog compilation during startup. Warmup may take longer and use temporary memory. No additional configuration is needed.

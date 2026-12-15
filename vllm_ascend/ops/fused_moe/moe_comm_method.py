@@ -20,11 +20,14 @@ from dataclasses import dataclass
 from typing import cast
 
 import torch
+from vllm.distributed import get_ep_group
 from vllm.logger import logger
 from vllm.model_executor.layers.fused_moe import FusedMoEConfig
+from vllm.model_executor.layers.fused_moe.all2all_utils import get_ep_all2all_manager
 
 from vllm_ascend.ascend_config import get_ascend_config, is_mega_moe_supported
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType
+from vllm_ascend.device.device_config import is_950
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.parallel_state import get_mc2_group
 from vllm_ascend.ops.fused_moe import moe_utils
@@ -282,6 +285,8 @@ class FusedMC2CommImpl(MoECommMethod):
     Communication and Computation parallelism on Ascend devices.
     """
 
+    token_dispatcher: TokenDispatcherWithMC2
+
     def __init__(self, moe_config):
         super().__init__(moe_config)
         self._mega_moe_hccl_state_stale = False
@@ -400,13 +405,28 @@ class FusedMC2CommImpl(MoECommMethod):
         is_decode_only_node: bool,
     ):
         params = self.mega_moe_buffer_params(dispatch_quant_mode, dispatch_quant_out_dtype)
-        return self.get_symm_buffer_for_mega_moe(
-            get_mc2_group().device_group,
+        mc2_group = get_mc2_group()
+        # A5 has no MegaMoe rank mask and fault-tolerant scale-down is blocked.
+        rank_mask_enabled = self.token_dispatcher.fault_tolerance_enabled and not is_950()
+        if rank_mask_enabled and mc2_group.ranks != get_ep_group().ranks:
+            raise ValueError("[FT] MegaMoe requires the EP and MC2 groups to have identical rank order.")
+        buffer = self.get_symm_buffer_for_mega_moe(
+            mc2_group.device_group,
             params.pop("num_experts"),
             params.pop("num_max_tokens_per_rank"),
             params.pop("num_topk"),
             **params,
         )
+        if rank_mask_enabled:
+            try:
+                get_ep_all2all_manager().bind_mega_moe_buffer(buffer)
+            except Exception:
+                try:
+                    buffer.destroy()
+                except Exception:
+                    logger.exception("Failed to release the MegaMoe buffer after fault-tolerance setup failed.")
+                raise
+        return buffer
 
     def mega_moe_buffer_params(self, dispatch_quant_mode, dispatch_quant_out_dtype):
         # FusedMC2CommImpl always builds a TokenDispatcherWithMC2 (see
@@ -507,6 +527,12 @@ class FusedMC2CommImpl(MoECommMethod):
         # TokenDispatcherWithMC2 carries global_bs (used below for the mc2_mask
         # branch); assert the subtype so mypy resolves it off the base class.
         assert isinstance(self.token_dispatcher, TokenDispatcherWithMC2)
+        if get_ascend_config().megamoe_backend == "deepinfer":
+            from vllm_ascend.ops.fused_moe.deepinfer_megamoe import run_megamoe
+
+            if is_decode_only_node:
+                raise ValueError("DeepInfer fused W8A8 is experimental and supports prefill nodes only")
+            return run_megamoe(self.token_dispatcher, fused_experts_input, weights)
         num_tokens = fused_experts_input.hidden_states.shape[0]
         num_max_tokens = self.token_dispatcher.max_num_tokens_per_rank
         if num_tokens > num_max_tokens:
@@ -543,11 +569,20 @@ class FusedMC2CommImpl(MoECommMethod):
             self.mega_moe_symm_buffer.dispatch_quant_mode = dispatch_quant_mode
             self.mega_moe_symm_buffer.dispatch_quant_out_dtype = dispatch_quant_out_dtype
 
+        topk_ids = fused_experts_input.topk_ids.to(torch.int32)
         x_active_mask = None
-        # Ascend 950 (A5) MegaMoe only support a null x_active_mask, and it
-        # must be passed as None. But on A2/A3 it must be valid.
         if get_current_hardware_profile().supports(HardwareCapability.CANN_MEGAMOE_MXFP):
-            x_active_mask = None
+            # A5 requires a null x_active_mask. Zero logits plus router bias can
+            # send every DP padding row to the same experts. CANN skips ID -1
+            # in both dispatch and combine. Keep the original dummy rows and
+            # collective shape, and leave the router's IDs intact for EPLB.
+            if not is_decode_only_node:
+                prepare = cast(PrepareAndFinalizeWithMC2, self.prepare_finalize)
+                # With TP=1 the rows added by prepare are exactly the suffix
+                # discarded by finalize. Split TP shards have a different layout.
+                if prepare.tp_size == 1 and prepare.num_tokens < num_tokens:
+                    pad_rows = num_tokens - prepare.num_tokens
+                    topk_ids = torch.nn.functional.pad(topk_ids[: prepare.num_tokens], (0, 0, 0, pad_rows), value=-1)
         else:
             if self.token_dispatcher.global_bs == 0 and fused_experts_input.routing.mc2_mask is not None:
                 # mc2_mask comes from the reserved bool buffer in
@@ -634,7 +669,7 @@ class FusedMC2CommImpl(MoECommMethod):
                 topk_weights = topk_weights * routed_scaling_factor
         out, expert_tokens = self.mega_moe(
             fused_experts_input.hidden_states,
-            fused_experts_input.topk_ids.to(torch.int32),
+            topk_ids,
             topk_weights,
             weight1,
             weight2,

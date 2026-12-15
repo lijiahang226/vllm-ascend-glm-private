@@ -24,6 +24,7 @@ from vllm_ascend.ops.linear import (
 from vllm_ascend.ops.linear_op import DCPGroupColumnParallelOp
 from vllm_ascend.quantization.method_adapters import AscendLinearMethod
 from vllm_ascend.quantization.methods.w8a8.w8a8_dynamic import AscendW8A8DynamicLinearMethod
+from vllm_ascend.quantization.prepared_linear_input import PreparedLinearInput
 from vllm_ascend.utils import vllm_version_is
 
 
@@ -67,6 +68,44 @@ class BaseLinearTest(unittest.TestCase):
         for p in self.patches:
             p.stop()
         parallel_state._MLP_TP, parallel_state._OTP = self.original_groups
+
+
+class TestPreparedLinearInputForward(unittest.TestCase):
+    def test_linear_wrappers_preserve_prepared_input_and_bias_contract(self):
+        prepared = PreparedLinearInput(torch.zeros(2, 4, dtype=torch.int8), torch.ones(2), torch.bfloat16)
+        output = torch.empty(2, 8, dtype=torch.bfloat16)
+        for layer_cls in (AscendReplicatedLinear, AscendMergedColumnParallelLinear, AscendRowParallelLinear):
+            for return_bias in (False, True):
+                for skip_bias_add in (False, True):
+                    with self.subTest(layer=layer_cls.__name__, return_bias=return_bias, skip_bias_add=skip_bias_add):
+                        layer = layer_cls.__new__(layer_cls)
+                        torch.nn.Module.__init__(layer)
+                        layer.custom_op = None
+                        layer.tp_rank, layer.tp_size = 0, 1
+                        layer.input_is_parallel = True
+                        layer.gather_output = False
+                        layer.reduce_results = False
+                        layer.return_bias = return_bias
+                        layer.skip_bias_add = skip_bias_add
+                        layer.bias = torch.nn.Parameter(torch.zeros(8))
+                        apply = MagicMock(return_value=output)
+                        layer.quant_method = SimpleNamespace(apply=apply)
+
+                        actual = layer(prepared)
+
+                        # Exercise the real upstream forward, not a mocked
+                        # flatten helper: the quantizer owns this opaque input.
+                        self.assertIs(apply.call_args.args[0], layer)
+                        self.assertIs(apply.call_args.args[1], prepared)
+                        passed_bias = apply.call_args.kwargs.get("bias")
+                        if len(apply.call_args.args) > 2:
+                            passed_bias = apply.call_args.args[2]
+                        self.assertIs(passed_bias, None if skip_bias_add else layer.bias)
+                        if return_bias:
+                            self.assertIs(actual[0], output)
+                            self.assertIs(actual[1], layer.bias if skip_bias_add else None)
+                        else:
+                            self.assertIs(actual, output)
 
 
 class TestAscendUnquantizedLinearMethod(TestBase):

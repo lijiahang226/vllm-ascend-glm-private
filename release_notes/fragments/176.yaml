@@ -1,0 +1,8 @@
+pr: 176
+entries:
+  - category: performance
+    model: glm-5.4
+    text: >-
+      GLM-5.4 prefill workers with speculative decoding and multi-rank prefill context
+      parallelism now initialize the draft-token broadcast at startup, removing its
+      cold initialization from the first request.

@@ -58,10 +58,10 @@ def qsfa_translate_groups(
             _signal_pipe(s2v)
 
 
-def resolve(indices, table, cu, lengths, q_span, pages, causal):
+def resolve(indices, table, cu, lengths, q_span, pages, causal, *, compile_only=False):
     rows = indices.shape[0]
     if q_span <= 0 or q_span % _GROUP or rows < 256:
-        return resolve_single(indices, table, cu, lengths, q_span, pages, causal)
+        return resolve_single(indices, table, cu, lengths, q_span, pages, causal, compile_only=compile_only)
     out = torch.empty_like(indices)
     scalars = tuple(map(tla.Int32, (rows, q_span, table.shape[1], pages)))
     executor, args = launch_args(
@@ -75,5 +75,6 @@ def resolve(indices, table, cu, lengths, q_span, pages, causal):
     )
     props = torch.npu.get_device_properties(indices.device)
     vector_cores = getattr(props, "vector_core_num", 2 * _cube_cores(indices.device))
-    executor(*args, block_num=min(rows // _GROUP, int(vector_cores)))
+    if not compile_only:
+        executor(*args, block_num=min(rows // _GROUP, int(vector_cores)))
     return out

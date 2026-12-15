@@ -1,0 +1,187 @@
+# SPDX-License-Identifier: Apache-2.0
+
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+import torch
+
+from vllm_ascend.attention import glm54_mla_prolog as prolog
+
+
+@pytest.fixture
+def route(monkeypatch):
+    eager = Mock(return_value=True)
+    outputs = tuple(object() for _ in range(4))
+    kernel = Mock(return_value=outputs)
+    loader = Mock(return_value=kernel)
+    monkeypatch.setattr(prolog, "_is_eager_npu", eager)
+    monkeypatch.setattr(prolog, "_load_kernel", loader)
+    monkeypatch.setattr(prolog, "is_950", lambda: True)
+    monkeypatch.setattr(prolog.torch_npu, "get_npu_format", lambda _: prolog.ACL_FORMAT_FRACTAL_NZ, raising=False)
+    return SimpleNamespace(eager=eager, loader=loader, kernel=kernel, outputs=outputs)
+
+
+def _inputs(rows, heads, *, device="meta"):
+    hidden, rank, head_dim = 6144, 2048, 192
+    fp8, bf16, e8m0 = torch.float8_e4m3fn, torch.bfloat16, torch.float8_e8m0fnu
+
+    def tensor(shape, dtype):
+        return torch.empty(shape, dtype=dtype, device=device)
+
+    width = heads * (head_dim + 64)
+    common = dict(
+        weight_dq=tensor((hidden, rank), fp8),
+        weight_dkv_kr=tensor((hidden, 576), fp8),
+        weight_uq_qr=tensor((rank, width), fp8),
+        weight_uk=tensor((heads, head_dim, 512), bf16),
+        rmsnorm_gamma_cq=tensor((rank,), bf16),
+        rmsnorm_gamma_ckv=tensor((512,), bf16),
+        rmsnorm_epsilon_cq=1e-6,
+        rmsnorm_epsilon_ckv=1e-6,
+    )
+    scales = dict(
+        dequant_scale_x=tensor((rows, hidden // 32), e8m0),
+        dequant_scale_w_dq=tensor((rank, hidden // 32), e8m0),
+        dequant_scale_w_dkv_kr=tensor((576, hidden // 32), e8m0),
+        dequant_scale_w_uq_qr=tensor((width, rank // 32), e8m0),
+    )
+    return dict(
+        config=SimpleNamespace(
+            model_config=SimpleNamespace(hf_text_config=SimpleNamespace(model_type="glm_loop_text"))
+        ),
+        token_x=tensor((rows, hidden), fp8),
+        sin=tensor((rows, 64), bf16),
+        cos=tensor((rows, 64), bf16),
+        cache_index=tensor((rows,), torch.int64),
+        cache=tensor((8, 128, 1, 656), fp8),
+        common=common,
+        scales=scales,
+    )
+
+
+@pytest.mark.parametrize(
+    ("rows", "heads"), [(1, 8), (1, 64), (512, 8), (512, 64), (513, 64), (2048, 64), (8192, 64), (8448, 64)]
+)
+def test_mxfp8_route_for_supported_batch_limits(route, rows, heads):
+    inputs = _inputs(rows, heads)
+    assert prolog.try_glm54_mla_prolog(**inputs) == route.outputs
+    route.kernel.assert_called_once()
+    args = route.kernel.call_args.args
+    assert args[9] is inputs["cache"]
+    assert args[10] is inputs["cache_index"]
+
+
+@pytest.mark.parametrize(("rows", "heads"), [(0, 8), (513, 8), (6, 16)])
+def test_unsupported_geometry_falls_back(route, rows, heads):
+    assert prolog.try_glm54_mla_prolog(**_inputs(rows, heads)) is None
+    route.loader.assert_not_called()
+
+
+@pytest.mark.parametrize("reason", ["graph", "strided_cache", "scale_shape", "missing_dsl"])
+def test_unsupported_inputs_fall_back(route, reason):
+    inputs = _inputs(6, 8)
+    if reason == "graph":
+        route.eager.return_value = False
+    elif reason == "strided_cache":
+        inputs["cache"] = inputs["cache"].transpose(0, 1)
+    elif reason == "scale_shape":
+        inputs["scales"]["dequant_scale_x"] = inputs["scales"]["dequant_scale_x"][:, :-1]
+    else:
+        route.loader.return_value = None
+
+    assert prolog.try_glm54_mla_prolog(**inputs) is None
+    route.kernel.assert_not_called()
+
+
+def _mtp_inputs(rows, heads=64, *, role="kv_producer", pcp=8, tp=1, dcp=1, device="meta"):
+    inputs = _inputs(rows, heads, device=device)
+    config = inputs["config"]
+    config.model_config.hf_text_config.model_type = "glm_loop_mtp"
+    config.kv_transfer_config = SimpleNamespace(kv_role=role) if role else None
+    config.parallel_config = SimpleNamespace(
+        prefill_context_parallel_size=pcp, tensor_parallel_size=tp, decode_context_parallel_size=dcp
+    )
+    return inputs
+
+
+@pytest.mark.parametrize("rows", [2, 512, 2048])
+def test_pcp_mtp_uses_own_weights_and_cache(route, rows):
+    inputs = _mtp_inputs(rows)
+    owner = SimpleNamespace()
+    assert prolog.try_glm54_mla_prolog(**inputs, owner=owner) == route.outputs
+    call = route.kernel.call_args
+    assert call.kwargs["owner"] is owner
+    assert call.args[1] is inputs["common"]["weight_dq"]
+    assert call.args[9] is inputs["cache"]
+    assert call.args[10] is inputs["cache_index"]
+    assert call.kwargs["draft_layout"] is None
+
+
+@pytest.mark.parametrize("rows", [60, 10])
+def test_decode_mtp_dense_cache_keeps_original_slots(route, rows):
+    inputs = _mtp_inputs(rows, role="kv_consumer", pcp=1)
+    assert prolog.try_glm54_mla_prolog(**inputs) == route.outputs
+    assert route.kernel.call_args.args[9] is inputs["cache"]
+    assert route.kernel.call_args.args[10] is inputs["cache_index"]
+    assert route.kernel.call_args.kwargs["draft_layout"] == (128, 128, 1024)
+
+
+@pytest.mark.parametrize("capture", [False, True])
+def test_decode_mtp_interleaved_cache(route, monkeypatch, capture):
+    inputs = _mtp_inputs(8, role="kv_consumer", pcp=1, device="cpu")
+    slab = torch.zeros((3, 33, 128, 1, 656), dtype=torch.uint8)
+    cache = slab[:, 2].view(torch.float8_e4m3fn)
+    slots = torch.tensor([-1, 0, 127, 128, 256, 383, 384, 2**32])
+    inputs.update(cache=cache, cache_index=slots)
+    route.eager.return_value = not capture
+    monkeypatch.setattr(prolog, "_is_npu", lambda _: True)
+    owner = SimpleNamespace(_catlass_mla_prolog_prepared=object())
+    assert prolog.try_glm54_mla_prolog(**inputs, owner=owner) == route.outputs
+    view, logical = route.kernel.call_args.args[9:11]
+    assert view.is_contiguous() and view.data_ptr() == cache.data_ptr()
+    assert logical is slots
+    assert route.kernel.call_args.kwargs["draft_layout"] == (128, 4224, 384)
+    view.view(torch.uint8)[4224].fill_(1)
+    assert slab[1, 2, 0].sum() == slab.sum() == 656
+    assert slots.tolist() == [-1, 0, 127, 128, 256, 383, 384, 2**32]
+
+
+@pytest.mark.parametrize("model", ["main", "producer", "bad_stride"])
+def test_unsupported_strided_caches_still_fall_back(route, model):
+    if model == "bad_stride":
+        inputs = _mtp_inputs(10, role="kv_consumer", pcp=1)
+        inputs["cache"] = inputs["cache"].transpose(0, 1)
+    else:
+        inputs = _inputs(10, 64) if model == "main" else _mtp_inputs(10)
+        inputs["cache"] = inputs["cache"][::2]
+    assert prolog.try_glm54_mla_prolog(**inputs) is None
+    route.kernel.assert_not_called()
+
+
+@pytest.mark.parametrize("mtp", [False, True])
+@pytest.mark.parametrize("ready, updating, expected", [(False, False, False), (True, False, True), (True, True, False)])
+def test_capture_requires_prepared_weights(route, monkeypatch, mtp, ready, updating, expected):
+    route.eager.return_value = False
+    monkeypatch.setattr(prolog, "_is_npu", lambda _: True)
+    owner = SimpleNamespace(rl_weight_update_enabled=updating, _catlass_mla_prolog_prepared=object() if ready else None)
+    inputs = _mtp_inputs(2048) if mtp else _inputs(32, 64)
+    result = prolog.try_glm54_mla_prolog(**inputs, owner=owner)
+    assert result == (route.outputs if expected else None)
+    assert route.kernel.called is expected
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [{"role": None}, {"role": "kv_consumer"}, {"role": "kv_both"}, {"pcp": 1}, {"tp": 8}, {"dcp": 8}, {"heads": 8}],
+)
+def test_mtp_other_deployments_and_geometries_fall_back(route, overrides):
+    assert prolog.try_glm54_mla_prolog(**_mtp_inputs(512, **overrides)) is None
+    route.loader.assert_not_called()
+
+
+def test_other_models_keep_their_existing_route(route):
+    inputs = _inputs(2048, 64)
+    inputs["config"].model_config.hf_text_config.model_type = "glm_moe_dsa"
+    assert prolog.try_glm54_mla_prolog(**inputs) is None
+    route.loader.assert_not_called()

@@ -20,19 +20,34 @@ def _query_partitions(offsets, rows, batch):
         or not batch
         or offsets[0] != 0
         or offsets[-1] != rows
-        or any(start >= stop for start, stop in zip(offsets, offsets[1:]))
+        or any(start > stop for start, stop in zip(offsets, offsets[1:]))
     ):
-        raise ValueError("CSA query offsets must cover every row with one nonempty span per request")
+        raise ValueError("CSA query offsets must cover every row in request order")
     span = offsets[1]
-    if all(offset == index * span for index, offset in enumerate(offsets)):
+    if span and all(offset == index * span for index, offset in enumerate(offsets)):
         yield 0, rows, 0, batch, span
     else:
         for index, (start, stop) in enumerate(zip(offsets, offsets[1:])):
-            yield start, stop, index, index + 1, stop - start
+            if start < stop:
+                yield start, stop, index, index + 1, stop - start
 
 
 def attention(
-    q, ori, cmp, ori_table, cmp_table, indices, ori_lengths, cmp_lengths, query_offsets, *, scale, want_lse=False
+    q,
+    ori,
+    cmp,
+    ori_table,
+    cmp_table,
+    indices,
+    ori_lengths,
+    cmp_lengths,
+    query_offsets,
+    *,
+    scale,
+    want_lse=False,
+    cmp_causal=True,
+    query_positions=None,
+    compile_only=False,
 ):
     rows, heads, _ = q.shape
     batch, ori_width = ori_table.shape
@@ -55,6 +70,9 @@ def attention(
     cores = base._cube_cores(q.device)
     dummy = None if want_lse else base._dummy(q.device, torch.float32)
     attention_options = (False, bool(want_lse), base._MODE2_GLM_FP32)
+    # PCP prefill rows can come from two noncontiguous spans of the same request.
+    explicit_positions = query_positions is not None
+    resolver_options = (*_RESOLVER_OPTIONS, cmp_causal, explicit_positions)
     for start, stop, first_request, last_request, span in partitions:
         request_slice = slice(first_request, last_request)
         for lo in range(start, stop, _CHUNK_ROWS):
@@ -69,6 +87,7 @@ def attention(
                 ori_lengths[request_slice],
                 cmp_lengths[request_slice],
                 cmp_bytes,
+                query_positions[lo:hi] if explicit_positions else ori_lengths,
             )
             resolver_values = (
                 size,
@@ -85,14 +104,15 @@ def attention(
             )
             executor, args = launch_args(
                 base._EXECUTOR_CACHE,
-                (id(resolve_model), str(q.device)),
+                (id(resolve_model), str(q.device), resolver_options),
                 resolve_model,
                 resolver_tensors,
                 tuple(map(tla.Int32, resolver_values)),
-                _RESOLVER_OPTIONS,
+                resolver_options,
                 base.NPU_ARCH,
             )
-            executor(*args, block_num=min(size, cores * 2))
+            if not compile_only:
+                executor(*args, block_num=min(size, cores * 2))
             aux = lse[0, lo:hi] if want_lse else dummy
             executor, args = launch_args(
                 base._EXECUTOR_CACHE,
@@ -103,7 +123,11 @@ def attention(
                 attention_options,
                 base.NPU_ARCH,
             )
-            executor(*args, block_num=min(size, cores))
-            if want_lse:
-                aux.masked_fill_((desc == -1).all(-1, keepdim=True), 0.0)
+            if not compile_only:
+                executor(*args, block_num=min(size, cores))
+            if want_lse and not compile_only:
+                empty = (desc == -1).all(-1, keepdim=True)
+                aux.masked_fill_(empty, 0.0 if cmp_causal else -torch.inf)
+                if not cmp_causal:
+                    output[lo:hi].masked_fill_(empty.unsqueeze(-1), 0)
     return output, lse

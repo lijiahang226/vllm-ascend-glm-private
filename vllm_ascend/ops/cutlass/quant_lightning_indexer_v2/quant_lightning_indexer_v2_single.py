@@ -1,19 +1,36 @@
-"""Launch the CATLASS MXFP8 indexer using device-resident sequence metadata."""
+"""QLI V2 entry points for PA128 and general device-length pipelines."""
 
 from __future__ import annotations
+
+from itertools import accumulate
+from threading import Lock
 
 import catlass.tla as tla
 import torch
 
 from vllm_ascend.ops.cutlass.compiler import compile_with_cache_lock
 
+from .kernels.launch import bind_launch
 from .kernels.ld_merge import choose_parts_per_round
-from .kernels.main import INIT, MERGE, SCORE, TOPK, qli_v2_single_main, single_arena_bytes
+from .kernels.main import (
+    INIT,
+    INIT_ARENA_BYTES,
+    MERGE,
+    SCORE,
+    TOPK,
+    qli_v2_single_init,
+    qli_v2_single_main,
+    single_arena_bytes,
+)
 from .kernels.metadata import (
-    QUERY_ROWS,
+    QliV2MetadataPlan,
     alloc_qli_v2_metadata_plan,
+    bind_qli_v2_metadata_plan,
     run_qli_v2_metadata_plan,
 )
+from .kernels.pa128 import FP32_PREFILL_TILE_ROWS, host_variant, supports_fp32_prefill_layout
+from .kernels.pa128 import operator as pa128
+from .kernels.prefill import PREFILL_TILE_ROWS, qli_v2_prefill_main
 from .kernels.s1 import (
     S1_EPI_MODE,
     S1_HAS_BF16_FMA,
@@ -23,6 +40,7 @@ from .kernels.s1 import (
 from .kernels.s1_role import (
     ROLE_S1_ARENA_BYTES,
 )
+from .kernels.scores_6q import _tensor
 from .kernels.topk import (
     LD_ARENA_BYTES,
     _coprime_row_stride,
@@ -37,7 +55,7 @@ def _view(tensor):
     return tla.from_dlpack(tensor, layout_tag=tla.arch.RowMajor)
 
 
-def _infer_batch(cu_seqlens_q, seqused_q):
+def _infer_batch(q, cu_seqlens_q, seqused_q):
     if cu_seqlens_q is not None:
         return int(cu_seqlens_q.numel()) - 1
     if seqused_q is not None:
@@ -61,8 +79,295 @@ def _align256(value: int) -> int:
     return (int(value) + 255) // 256 * 256
 
 
-_MAIN_CACHE: dict[tuple, tuple] = {}
+# Process-wide compile/plan caches. They are keyed by static shapes (and,
+# where needed, stream); call clear_qli_v2_single_caches() before unloading a
+# model or after destroying captured graphs. All caches are bounded so that
+# long-running services with changing shapes cannot grow them indefinitely.
+_MAIN_CACHE: dict[tuple, object] = {}
+_PREFILL_CACHE: dict[tuple, object] = {}
+_PREFILL_COMPILE_LOCK = Lock()
 _META_CACHE: dict[tuple, object] = {}
+_WORKSPACE_CACHE: dict[tuple, tuple] = {}
+_LAUNCH_CACHE: dict[tuple, tuple] = {}
+_PA128_LAUNCH_CACHE: dict[tuple, object] = {}
+_COMPILE_CACHE_LIMIT = 32
+_WORKSPACE_CACHE_LIMIT = 8
+
+
+def _prepared_plan_key(
+    batch, total_q, capacity, workers, topk, device, stream, layout_k, mask_mode, cmp_ratio, total_k
+):
+    meta_key = (batch, total_q, capacity, int(workers), int(topk), device, stream)
+    return meta_key, layout_k, int(mask_mode), int(cmp_ratio), total_k
+
+
+def prepare_qli_v2_paged_prefill_plan(
+    query_start_loc: torch.Tensor,
+    key_lengths: torch.Tensor,
+    block_table: torch.Tensor,
+    *,
+    total_q: int,
+    page_size: int,
+    topk: int,
+    workers: int = 32,
+) -> dict[tuple, QliV2MetadataPlan]:
+    """Enqueue the unsplit causal prefill plan before the first layer needs Q/K."""
+    device = query_start_loc.device
+    if device.type != "npu" or torch.npu.is_current_stream_capturing():
+        return {}
+    batch, pages = block_table.shape
+    if not pages or query_start_loc.shape != (batch + 1,) or key_lengths.shape != (batch,):
+        return {}
+    capacity = pages * page_size
+    query_start_loc = query_start_loc.to(torch.int32).contiguous()
+    key_lengths = key_lengths.to(torch.int32).contiguous()
+    # Get the raw handle after queuing casts so the CATLASS launch follows them.
+    stream = torch.npu.current_stream(device).npu_stream
+    key = _prepared_plan_key(batch, total_q, capacity, workers, topk, device, stream, "PA_BBND", 3, 1, None)
+    plan = alloc_qli_v2_metadata_plan(batch, total_q, capacity, workers=workers, topk=topk, device=device)
+    run_qli_v2_metadata_plan(
+        plan,
+        cu_seqlens_q=query_start_loc,
+        seqused_k=key_lengths,
+        mask_mode=3,
+        stream=stream,
+    )
+    return {key: plan}
+
+
+def _cache_put(cache: dict, key: tuple, value, limit: int) -> None:
+    """Insert with a FIFO bound; explicit clear_* still drops everything."""
+    if key in cache:
+        cache[key] = value
+        return
+    while len(cache) >= limit:
+        cache.pop(next(iter(cache)))
+    cache[key] = value
+
+
+def _host_lengths(name, values):
+    if isinstance(values, torch.Tensor):
+        raise TypeError(f"{name} must be a host sequence of ints, not a device tensor")
+    return tuple(int(x) for x in values)
+
+
+def _tensor_cache_key(tensor):
+    # A fresh view object over the same storage must hit the prepared cache.
+    return (
+        tensor.data_ptr(),
+        tensor.dtype,
+        tuple(tensor.shape),
+        tuple(tensor.stride()),
+    )
+
+
+def _prepare_pa128(q, k, w, sq, sk, table, queries, keys, *, decode, return_value, cache_launch):
+    device = q.device
+    if device.type != "npu" or device.index != torch.npu.current_device():
+        raise ValueError("prepare QLI on the current NPU")
+    stream = torch.npu.current_stream(device).npu_stream
+    launch_key = None
+    if cache_launch:
+        launch_key = (
+            queries,
+            keys,
+            str(device),
+            stream,
+            decode,
+            return_value,
+            *map(_tensor_cache_key, (q, k, w, sq, sk, table)),
+        )
+        prepared = _PA128_LAUNCH_CACHE.get(launch_key)
+        if prepared is not None:
+            return prepared
+    key_page_stride = 0
+    scale_page_stride = 0
+    if not k.is_contiguous() or not sk.is_contiguous():
+        if not decode:
+            raise ValueError("strided PA128 pages are supported only for uniform decode")
+        key_pages = k.shape[0]
+        key_bytes = k.view(torch.uint8).squeeze(2)
+        scale_bytes = sk.view(torch.uint8).reshape(key_pages, 128, 4)
+        key_page_stride = key_bytes.stride(0)
+        scale_page_stride = scale_bytes.stride(0)
+        key_storage_size = (key_pages - 1) * key_page_stride + 128 * 128
+        scale_storage_size = (key_pages - 1) * scale_page_stride + 128 * 4
+        k_rows = torch.as_strided(key_bytes, (key_storage_size,), (1,))
+        sk_rows = torch.as_strided(scale_bytes, (scale_storage_size,), (1,))
+    else:
+        k_rows = k.view(torch.uint8).reshape(-1, 128)
+        sk_rows = sk.view(torch.uint8).reshape(-1, 4)
+    prepared = pa128.prepare(
+        q.view(torch.uint8).reshape(-1, 128),
+        k_rows,
+        sq.view(torch.uint8).reshape(-1, 4),
+        sk_rows,
+        w,
+        table,
+        query_lengths=queries,
+        key_lengths=keys,
+        decode=decode,
+        key_page_stride=key_page_stride,
+        scale_page_stride=scale_page_stride,
+        physical_pages=k.shape[0] if key_page_stride else None,
+    )
+    launch = _PreparedPA128(prepared, return_value=return_value, device=device, stream=stream)
+    if launch_key is not None:
+        _cache_put(_PA128_LAUNCH_CACHE, launch_key, launch, _WORKSPACE_CACHE_LIMIT)
+    return launch
+
+
+def _valid_pa128_inputs(q, k, w, sq, sk, table, *, allow_strided_keys=False):
+    page_layout = (
+        k.ndim == 4
+        and sk.ndim == 5
+        and k.stride(-1) == 1
+        and k.stride(-2) == 128
+        and k.stride(-3) == 128
+        and sk.stride(-1) == 1
+        and sk.stride(-2) == 2
+        and sk.stride(-3) == 4
+        and k.stride(0) >= 128 * 128
+        and sk.stride(0) >= 128 * 4
+    )
+    return (
+        q.ndim == 3
+        and tuple(q.shape[1:]) == (32, 128)
+        and q.dtype in (torch.uint8, torch.float8_e4m3fn)
+        and k.ndim == 4
+        and tuple(k.shape[1:]) == (128, 1, 128)
+        and k.shape[0] > 0
+        and k.dtype == q.dtype
+        and q.device.type == "npu"
+        and table is not None
+        and table.ndim == 2
+        and table.dtype == torch.int32
+        and all(t.device == q.device and t.is_contiguous() for t in (q, w, sq, table))
+        and k.device == q.device
+        and sk.device == q.device
+        and (k.is_contiguous() and sk.is_contiguous() or allow_strided_keys and page_layout)
+        and w.dtype == torch.float32
+        and w.shape == q.shape[:2]
+        and sq.dtype in (torch.uint8, torch.float8_e8m0fnu)
+        and sk.dtype in (torch.uint8, torch.float8_e8m0fnu)
+        and sq.shape == (*q.shape[:-1], 2, 2)
+        and sk.shape == (*k.shape[:-1], 2, 2)
+    )
+
+
+def _decode_launch(q, k, w, descale_q, descale_k, block_table, key_lengths, *, return_value, use_cache):
+    keys = _host_lengths("key_lengths", key_lengths)
+    if not 1 <= len(keys) <= 20:
+        raise ValueError("decode requires B=1..20")
+    if q.ndim != 3 or not q.shape[0] or q.shape[0] % len(keys):
+        raise ValueError("decode Q must have the same positive number of rows per request")
+    query_len = q.shape[0] // len(keys)
+    if not all(query_len <= key <= pa128.CONTEXT_BUCKETS[-1] for key in keys):
+        raise ValueError(f"decode key lengths must be in [{query_len}, {pa128.CONTEXT_BUCKETS[-1]}]")
+    if not _valid_pa128_inputs(
+        q,
+        k,
+        w,
+        descale_q,
+        descale_k,
+        block_table,
+        allow_strided_keys=True,
+    ):
+        raise ValueError("decode requires valid MXFP8 PA128 inputs on the same NPU")
+    return _prepare_pa128(
+        q,
+        k,
+        w,
+        descale_q,
+        descale_k,
+        block_table[: len(keys)],
+        (query_len,) * len(keys),
+        keys,
+        decode=True,
+        return_value=return_value,
+        cache_launch=use_cache,
+    )
+
+
+def prepare_quant_lightning_indexer_v2_decode(
+    q,
+    k,
+    w,
+    descale_q,
+    descale_k,
+    block_table,
+    key_lengths,
+    *,
+    return_value=False,
+):
+    """Prepare causal MXFP8 PA128 decode with a uniform number of Q tokens per request.
+
+    Host key lengths are bound at preparation time. Reuse the compiled kernels
+    across batches; keep the callable alive during graph replay.
+    """
+    return _decode_launch(
+        q,
+        k,
+        w,
+        descale_q,
+        descale_k,
+        block_table,
+        key_lengths,
+        return_value=return_value,
+        use_cache=False,
+    )
+
+
+def quant_lightning_indexer_v2_decode(
+    q,
+    k,
+    w,
+    descale_q,
+    descale_k,
+    block_table,
+    key_lengths,
+    *,
+    return_value=False,
+):
+    """Run causal MXFP8 PA128 decode with a uniform query length and TopK=2048."""
+    return _decode_launch(
+        q,
+        k,
+        w,
+        descale_q,
+        descale_k,
+        block_table,
+        key_lengths,
+        return_value=return_value,
+        use_cache=True,
+    )()
+
+
+def _require_bound_context(device, stream, label):
+    if torch.npu.current_device() != device.index or torch.npu.current_stream(device).npu_stream != stream:
+        raise ValueError(f"prepared {label} must run on its original device and stream")
+
+
+class _PreparedPA128:
+    def __init__(self, prepared, *, return_value, device, stream):
+        self._device = device
+        self._stream = stream
+        self._prepared = prepared
+        self._indices = prepared.indices.unsqueeze(1)
+        self._values = prepared.values.unsqueeze(1) if return_value else prepared.values.reshape(-1)[:0]
+
+    @property
+    def indices(self):
+        return self._indices
+
+    @property
+    def values(self):
+        return self._values
+
+    def __call__(self):
+        _require_bound_context(self._device, self._stream, "PA128 QLI")
+        self._prepared()
+        return self._indices, self._values
 
 
 def quant_lightning_indexer_v2_single(
@@ -80,7 +385,7 @@ def quant_lightning_indexer_v2_single(
     block_table=None,
     output_idx_offset=None,
     topk: int,
-    quant_mode: int = 5,
+    quant_mode: int = 3,
     max_seqlen_q: int = -1,
     max_seqlen_k: int = -1,
     mask_mode: int = 0,
@@ -90,12 +395,19 @@ def quant_lightning_indexer_v2_single(
     return_value: bool = False,
     workers: int = 32,
     stream=None,
+    query_lengths=None,
+    key_lengths=None,
+    assume_uniform_lengths: bool = False,
     fp32_qk: bool = False,
+    prepared_plans: dict[tuple, QliV2MetadataPlan] | None = None,
+    _metadata: bool = True,
+    _reuse_workspace: bool = False,
+    _prepare_only: bool = False,
 ):
-    """Schedule selection from the current device tensors on the caller's stream."""
+    """Run the tuned PA128 pipeline or the general device-length path."""
     quant_mode = int(quant_mode)
     if (
-        quant_mode != 3
+        quant_mode not in (1, 3)
         or layout_q != "TND"
         or layout_k
         not in (
@@ -103,7 +415,9 @@ def quant_lightning_indexer_v2_single(
             "PA_BBND",
         )
     ):
-        raise ValueError("the single-kernel path supports only MXFP8 quant_mode=3, Q=TND, K=TND/PA_BBND")
+        raise ValueError(
+            "the single-kernel path supports MXFP8 quant_mode=3 and FP8 quant_mode=1, Q=TND, K=TND/PA_BBND"
+        )
     if not 1 <= int(topk) <= 8192:
         raise ValueError("topk must be in [1,8192]")
     # Task-local TopK is the fast path for topk=2048. The role split is
@@ -116,10 +430,11 @@ def quant_lightning_indexer_v2_single(
         raise ValueError("w must be FP32 [T1,32]")
     if not 1 <= int(workers) <= 36:
         raise ValueError("workers must be in [1,36]")
+    requested_stream = stream
     if stream is None:
         stream = torch.npu.current_stream(q.device).npu_stream
 
-    batch = _infer_batch(cu_seqlens_q, seqused_q)
+    batch = _infer_batch(q, cu_seqlens_q, seqused_q)
     total_q = int(q.shape[0])
     capacity, page = _capacity(k, block_table, layout_k, max_seqlen_k)
     role_pipeline = (
@@ -130,6 +445,22 @@ def quant_lightning_indexer_v2_single(
         and S1_HAS_BF16_FMA
         and S1_EPI_MODE == "dyn6"
     )
+    # With few 6-row requests, the split-K workers often have only one
+    # task. Using both AIVs for S1 and local TopK beats the role handoff.
+    if (
+        role_pipeline
+        and quant_mode == 3
+        and capacity == 131072
+        and max_seqlen_q == 6
+        and int(workers) == 32
+        and mask_mode == 3
+        and cmp_ratio == 1
+        and total_q == batch * 6
+        and 1 <= batch <= 20
+    ):
+        role_pipeline = False
+    if quant_mode == 1 and not role_pipeline:
+        raise ValueError("FP8 quant_mode=1 currently requires the PA128/topk=2048 role pipeline")
     implicit_pa = False
     if layout_k == "PA_BBND":
         implicit_pa = block_table is None
@@ -149,14 +480,90 @@ def quant_lightning_indexer_v2_single(
         offsets = output_idx_offset.reshape(-1)
         has_offset = True
     else:
-        offsets = torch.empty((total_q,), dtype=torch.int32, device=q.device)
+        offsets = None
         has_offset = False
 
+    if query_lengths is not None or key_lengths is not None or assume_uniform_lengths:
+        fast_options = dict(
+            _auto_query_lengths=query_lengths,
+            _auto_key_lengths=key_lengths,
+            _auto_uniform=assume_uniform_lengths,
+            quant_mode=quant_mode,
+            layout_q=layout_q,
+            layout_k=layout_k,
+            topk=topk,
+            mask_mode=mask_mode,
+            cmp_ratio=cmp_ratio,
+            cmp_residual_k=cmp_residual_k,
+            output_idx_offset=output_idx_offset,
+            cu_seqlens_q=cu_seqlens_q,
+            cu_seqlens_k=cu_seqlens_k,
+            seqused_q=seqused_q,
+            block_table=block_table,
+            workers=workers,
+            max_seqlen_q=max_seqlen_q,
+            max_seqlen_k=max_seqlen_k,
+            stream=requested_stream,
+        )
+        plan = _host_length_plan(q, k, w, descale_q, descale_k, fast_options, fp32_qk=fp32_qk)
+        if plan is not None:
+            queries, keys, variant = plan
+            table = block_table[: len(queries)]
+            prefill = variant == "prefill"
+            max_k = max(keys)
+            # Large uniform prefill benefits from distributing the TopK work
+            # after scoring. Bound the full score matrix for this split path.
+            split_prefill = (
+                prefill
+                and not fp32_qk
+                and max_k > 131072
+                and len(set(queries)) == 1
+                and total_q * pa128.score_columns(max_k) <= 16384 * 262144
+            )
+            if prefill and not split_prefill:
+                launch = _prepare_main_prefill(
+                    q,
+                    k,
+                    w,
+                    descale_q,
+                    descale_k,
+                    table,
+                    queries,
+                    keys,
+                    max_key_length=max_k,
+                    return_value=return_value,
+                    fp32_qk=fp32_qk,
+                )
+            else:
+                launch = _prepare_pa128(
+                    q,
+                    k,
+                    w,
+                    descale_q,
+                    descale_k,
+                    table,
+                    queries,
+                    keys,
+                    decode=not prefill,
+                    return_value=return_value,
+                    cache_launch=False,
+                )
+            return launch if _prepare_only else launch()
+
     capturing = q.device.type == "npu" and torch.npu.is_current_stream_capturing()
-    # Mutable metadata must belong to the captured call. Eager calls on one
-    # stream can reuse their plan because metadata and all phases are ordered.
-    meta_key = (batch, total_q, capacity, int(workers), int(topk), q.device, stream)
-    meta_plan = None if capturing else _META_CACHE.get(meta_key)
+    if capturing or _prepare_only:
+        prepared_plans = None
+    total_k = int(k.shape[0]) if layout_k == "TND" else None
+    prepared_key = _prepared_plan_key(
+        batch, total_q, capacity, workers, topk, q.device, stream, layout_k, mask_mode, cmp_ratio, total_k
+    )
+    meta_key = prepared_key[0]
+    if prepared_plans is None:
+        meta_plan = None if capturing or _prepare_only else _META_CACHE.get(meta_key)
+    else:
+        # Published prefill plans are read only and scoped to the caller's batch.
+        meta_plan = prepared_plans.get(prepared_key)
+    needs_metadata = (_metadata and prepared_plans is None) or meta_plan is None
     if meta_plan is None:
         meta_plan = alloc_qli_v2_metadata_plan(
             batch,
@@ -167,16 +574,40 @@ def quant_lightning_indexer_v2_single(
             topk=int(topk),
             device=q.device,
         )
-        if not capturing:
-            _META_CACHE[meta_key] = meta_plan
+        if not capturing and not _prepare_only and prepared_plans is None:
+            _cache_put(_META_CACHE, meta_key, meta_plan, _COMPILE_CACHE_LIMIT)
+    if not has_offset:
+        # Offset reads are compiled out; alias an existing int32 buffer.
+        offsets = meta_plan.s1_control
+    if capturing:
+        _reuse_workspace = False
     max_k = max(256, _align256(capacity))
     out_stride = row_stride(int(topk))
-    slot_rows = int(meta_plan.max_slots) * QUERY_ROWS
-    keys = torch.empty((total_q, max_k), dtype=torch.uint16, device=q.device)
-    out_idx = torch.empty((total_q, out_stride), dtype=torch.int32, device=q.device)
-    out_val = torch.empty((total_q, out_stride), dtype=torch.bfloat16, device=q.device)
-    part_idx = torch.empty((slot_rows, out_stride), dtype=torch.int32, device=q.device)
-    part_bits = torch.empty((slot_rows, out_stride), dtype=torch.uint16, device=q.device)
+    slot_rows = int(meta_plan.max_slots) * 6
+    workspace_key = (
+        total_q,
+        max_k,
+        out_stride,
+        slot_rows,
+        str(q.device),
+        str(stream),
+    )
+    workspace = None if _prepare_only or not _reuse_workspace else _WORKSPACE_CACHE.get(workspace_key)
+    if workspace is None:
+        keys = torch.empty((total_q, max_k), dtype=torch.uint16, device=q.device)
+        out_idx = torch.empty((total_q, out_stride), dtype=torch.int32, device=q.device)
+        out_val = torch.empty((total_q, out_stride), dtype=torch.bfloat16, device=q.device)
+        part_idx = torch.empty((slot_rows, out_stride), dtype=torch.int32, device=q.device)
+        part_bits = torch.empty((slot_rows, out_stride), dtype=torch.uint16, device=q.device)
+        if _reuse_workspace and not _prepare_only:
+            _cache_put(
+                _WORKSPACE_CACHE,
+                workspace_key,
+                (keys, out_idx, out_val, part_idx, part_bits),
+                _WORKSPACE_CACHE_LIMIT,
+            )
+    else:
+        keys, out_idx, out_val, part_idx, part_bits = workspace
 
     trunk = choose_local_trunk(int(topk))
     ppr = choose_parts_per_round(int(topk))
@@ -187,6 +618,7 @@ def quant_lightning_indexer_v2_single(
         ppr -= 1
     arena_bytes = single_arena_bytes(int(topk), trunk, ppr, fp32_qk=fp32_qk)
     local_trunk = 8192
+    key_prefetch = False
     if local_topk:
         s1_bytes = 0 if role_pipeline else s1_arena_bytes(fp32_qk)
         if role_pipeline:
@@ -200,21 +632,77 @@ def quant_lightning_indexer_v2_single(
     short_k = role_pipeline and max_k <= 16384
     k_prefetch = role_pipeline
     direct_single = False
-    key_prefetch = False
     if implicit_pa:
         # The physical page number is the logical page number. Reuse a real
         # descriptor for ABI shape validation; the compiled kernel never reads it.
         block_table = meta_plan.s1_tasks
 
+    if _reuse_workspace and not _prepare_only:
+        launch_key = (
+            workspace_key,
+            id(q),
+            id(k),
+            id(w),
+            id(descale_q),
+            id(descale_k),
+            id(cu_seqlens_q),
+            id(cu_seqlens_k),
+            id(seqused_q),
+            id(seqused_k),
+            id(cmp_residual_k),
+            id(block_table),
+            id(offsets),
+            id(meta_plan),
+            int(topk),
+            local_trunk,
+            bool(local_topk),
+            bool(role_pipeline),
+            k_prefetch,
+            short_k,
+            direct_single,
+            key_prefetch,
+            has_offset,
+            quant_mode,
+            fp32_qk,
+        )
+        cached_launch = _LAUNCH_CACHE.get(launch_key)
+        if cached_launch is not None:
+            cached_artifact, cached_views = cached_launch
+            if needs_metadata:
+                run_qli_v2_metadata_plan(
+                    meta_plan,
+                    cu_seqlens_q=cu_seqlens_q,
+                    cu_seqlens_k=cu_seqlens_k,
+                    seqused_q=seqused_q,
+                    seqused_k=seqused_k,
+                    cmp_residual_k=cmp_residual_k,
+                    mask_mode=mask_mode,
+                    cmp_ratio=cmp_ratio,
+                    layout_k=layout_k,
+                    total_k=int(k.shape[0]) if layout_k == "TND" else None,
+                    stream=stream,
+                )
+            if needs_metadata and prepared_plans is not None:
+                prepared_plans[prepared_key] = meta_plan
+            for artifact in cached_artifact:
+                artifact(*cached_views, block_num=int(workers), stream=stream)
+            indices = out_idx[:, : int(topk)].unsqueeze(1)
+            values = out_val[:, : int(topk)].unsqueeze(1) if return_value else out_val.reshape(-1)[:0]
+            return indices, values
+
     q_u8 = q if q.dtype == torch.uint8 else q.view(torch.uint8)
     k_u8 = k if k.dtype == torch.uint8 else k.view(torch.uint8)
-    sq_u8 = descale_q if descale_q.dtype == torch.uint8 else descale_q.view(torch.uint8)
-    sk_u8 = descale_k if descale_k.dtype == torch.uint8 else descale_k.view(torch.uint8)
+    if quant_mode == 3:
+        sq_arg = descale_q if descale_q.dtype == torch.uint8 else descale_q.view(torch.uint8)
+        sk_arg = descale_k if descale_k.dtype == torch.uint8 else descale_k.view(torch.uint8)
+    else:
+        sq_arg = descale_q
+        sk_arg = descale_k
     s1_views = _s1_6q256_keys_views(
         q_u8,
         k_u8,
-        sq_u8,
-        sk_u8,
+        sq_arg,
+        sk_arg,
         w,
         meta_plan.s1_tasks,
         keys,
@@ -278,8 +766,7 @@ def quant_lightning_indexer_v2_single(
     )
     artifacts = _MAIN_CACHE.get(main_key)
     if artifacts is None:
-        # Keep the graph-compatible device-metadata path ordered on the stream.
-        # The fused grid-barrier path can stall on Ascend 950DT with CATLASS 2.3.1.
+        # Separate phases avoid mixed-core whole-grid barriers on Ascend 950DT.
         phases = (INIT, SCORE, MERGE) if local_topk else (INIT, SCORE, TOPK, MERGE)
         artifacts = tuple(
             compile_with_cache_lock(
@@ -310,29 +797,54 @@ def quant_lightning_indexer_v2_single(
                 direct_single,
                 key_prefetch,
                 implicit_pa,
+                quant_mode,
                 phase,
                 fp32_qk,
                 options="--npu-arch 3510",
             )
             for phase in phases
         )
-        _MAIN_CACHE[main_key] = artifacts
+        _cache_put(_MAIN_CACHE, main_key, artifacts, _COMPILE_CACHE_LIMIT)
+    if _prepare_only:
+        metadata = bind_qli_v2_metadata_plan(
+            meta_plan,
+            stream=stream,
+            cu_seqlens_q=cu_seqlens_q,
+            cu_seqlens_k=cu_seqlens_k,
+            seqused_q=seqused_q,
+            seqused_k=seqused_k,
+            cmp_residual_k=cmp_residual_k,
+            mask_mode=mask_mode,
+            cmp_ratio=cmp_ratio,
+            layout_k=layout_k,
+            total_k=int(k.shape[0]) if layout_k == "TND" else None,
+        )
+        main = tuple(bind_launch(artifact, views, block_num=int(workers), stream=stream) for artifact in artifacts)
+        indices = out_idx[:, : int(topk)].unsqueeze(1)
+        values = out_val[:, : int(topk)].unsqueeze(1) if return_value else out_val.reshape(-1)[:0]
+        return _PreparedSingle(q.device, stream, metadata, main, (indices, values))
+
     # Preparing the main kernel above is host-only. Launch it immediately after
     # metadata on the same stream instead of preparing its descriptors in the
     # interval between the two device tasks.
-    run_qli_v2_metadata_plan(
-        meta_plan,
-        cu_seqlens_q=cu_seqlens_q,
-        cu_seqlens_k=cu_seqlens_k,
-        seqused_q=seqused_q,
-        seqused_k=seqused_k,
-        cmp_residual_k=cmp_residual_k,
-        mask_mode=mask_mode,
-        cmp_ratio=cmp_ratio,
-        layout_k=layout_k,
-        total_k=int(k.shape[0]) if layout_k == "TND" else None,
-        stream=stream,
-    )
+    if needs_metadata:
+        run_qli_v2_metadata_plan(
+            meta_plan,
+            cu_seqlens_q=cu_seqlens_q,
+            cu_seqlens_k=cu_seqlens_k,
+            seqused_q=seqused_q,
+            seqused_k=seqused_k,
+            cmp_residual_k=cmp_residual_k,
+            mask_mode=mask_mode,
+            cmp_ratio=cmp_ratio,
+            layout_k=layout_k,
+            total_k=int(k.shape[0]) if layout_k == "TND" else None,
+            stream=stream,
+        )
+    if _reuse_workspace:
+        _cache_put(_LAUNCH_CACHE, launch_key, (artifacts, views), _WORKSPACE_CACHE_LIMIT)
+    if needs_metadata and prepared_plans is not None:
+        prepared_plans[prepared_key] = meta_plan
     for artifact in artifacts:
         artifact(*views, block_num=int(workers), stream=stream)
 
@@ -341,182 +853,254 @@ def quant_lightning_indexer_v2_single(
     return indices, values
 
 
-def clear_qli_v2_single_caches() -> None:
-    _MAIN_CACHE.clear()
-    _META_CACHE.clear()
-
-
-def supports_quant_lightning_indexer_v2_external() -> bool:
-    return all(
-        callable(getattr(tla.arch, name, None)) for name in ("set_ctrl", "mul_inplace_add", "clear_ar", "get_ar")
-    ) and hasattr(tla.params.PostMode, "POST_MODE_UPDATE_NBYTES")
-
-
-def _check_external_inputs(q, k, topk):
-    if tuple(q.shape[1:]) != (32, 128) or tuple(k.shape[1:]) != (128, 1, 128):
-        raise ValueError("external backend requires MXFP8 Q[...,32,128] and PA K")
-    if topk != 2048:
-        raise ValueError("external backend requires topk=2048")
-    if not supports_quant_lightning_indexer_v2_external():
-        raise RuntimeError("external QLI requires CATLASS DSL with vector FMA, CTRL and AR support")
-
-
-def _prepare_external_backend(
-    q,
-    k,
-    w,
-    descale_q,
-    descale_k,
-    block_table,
-    *,
-    query_lengths,
-    key_lengths,
-):
-    queries = tuple(int(x) for x in query_lengths)
-    keys = tuple(int(x) for x in key_lengths)
-    if len(queries) != len(keys) or not queries:
-        raise ValueError("external backend requires equal nonempty query/key lengths")
-    if max(keys) <= 16384:
-        raise ValueError("external backend does not support S2=16K")
-    rows = sum(queries)
-    if rows > int(q.shape[0]):
-        raise ValueError("external query lengths exceed Q capacity")
-    pages = (max(keys) + 127) // 128
-    table = block_table[: len(queries)] if block_table is not None else None
-    if table is None or tuple(table.shape) != (len(queries), pages):
-        raise ValueError("external backend requires contiguous block_table[B,ceil(max_k/128)]")
-    width = int(q.shape[-1])
-    if width != 128:
-        raise ValueError("external backend currently requires MXFP8 width 128")
-    from .kernels.external import prepare as external_prepare
-
-    return external_prepare(
-        q[:rows].view(torch.uint8).reshape(rows * 32, width),
-        k.view(torch.uint8).reshape(-1, width),
-        descale_q[:rows].view(torch.uint8).reshape(rows * 32, 4),
-        descale_k.view(torch.uint8).reshape(-1, 4),
-        w[:rows],
-        table,
-        query_lengths=queries,
-        key_lengths=keys,
-    )
-
-
-class _PreparedExternal:
-    def __init__(self, prepared, *, return_value, device, stream):
+class _PreparedSingle:
+    def __init__(self, device, stream, metadata, main, output):
         self._device = device
         self._stream = stream
-        self._prepared = prepared
-        self._indices = prepared.indices.unsqueeze(1)
-        self._values = prepared.values.unsqueeze(1) if return_value else prepared.values.reshape(-1)[:0]
-
-    @property
-    def indices(self):
-        return self._indices
-
-    @property
-    def values(self):
-        return self._values
+        self._metadata = metadata
+        self._main = main
+        self._output = output
 
     def __call__(self):
-        if (
-            torch.npu.current_device() != self._device.index
-            or torch.npu.current_stream(self._device).npu_stream != self._stream
-        ):
-            raise ValueError("prepared external QLI must run on its original device and stream")
-        self._prepared()
-        return self._indices, self._values
+        _require_bound_context(self._device, self._stream, "QLI")
+        if self._metadata is not None:
+            self._metadata()
+        for launch in self._main:
+            launch()
+        return self._output
 
 
-def prepare_quant_lightning_indexer_v2_external(
-    q,
-    k,
-    w,
-    descale_q,
-    descale_k,
-    block_table,
-    query_lengths,
-    key_lengths,
-    *,
-    topk: int = 2048,
-    return_value: bool = True,
-):
-    """Prepare an external QLI launch on the current NPU stream.
+def prepare_quant_lightning_indexer_v2_single(q, k, w, descale_q, descale_k, **kwargs):
+    """Prepare a reusable launch on the current NPU stream without enqueueing.
 
-    The returned callable owns its inputs, workspaces and output buffers. It
-    does not enter the shared eager cache, so dropping it releases the whole
-    allocation set. Keep it alive through every graph replay that uses it.
+    Update input and page-table tensors in place. The metadata path also
+    accepts updates to device length tensors. Host lengths are bound at
+    preparation time. Each launch overwrites the same output buffers.
+    Keep the callable alive until its work, including any graph replays, ends.
     """
-    _check_external_inputs(q, k, topk)
-    if isinstance(key_lengths, torch.Tensor) or isinstance(query_lengths, torch.Tensor):
-        raise TypeError("prepared external QLI requires host query and KV lengths")
+    if any(key.startswith("_") or key == "stream" for key in kwargs):
+        raise TypeError("prepared QLI only accepts public options and uses the current stream")
     if q.device.type != "npu" or q.device.index != torch.npu.current_device():
-        raise ValueError("prepare external QLI on the current NPU device")
-    stream = torch.npu.current_stream(q.device).npu_stream
-    prepared = _prepare_external_backend(
+        raise ValueError("prepare QLI on the current NPU device")
+    return quant_lightning_indexer_v2_single(q, k, w, descale_q, descale_k, _prepare_only=True, **kwargs)
+
+
+def clear_qli_v2_single_caches() -> None:
+    """Drop all compiled/workspace caches; destroy captured graphs first."""
+    _MAIN_CACHE.clear()
+    with _PREFILL_COMPILE_LOCK:
+        _PREFILL_CACHE.clear()
+    pa128.clear_cache()
+    _META_CACHE.clear()
+    _WORKSPACE_CACHE.clear()
+    _LAUNCH_CACHE.clear()
+    _PA128_LAUNCH_CACHE.clear()
+
+
+def _host_length_plan(q, k, w, sq, sk, options, *, fp32_qk):
+    if (
+        options["quant_mode"] != 3
+        or options["topk"] != 2048
+        or options["layout_q"] != "TND"
+        or options["layout_k"] != "PA_BBND"
+        or options["mask_mode"] != 3
+        or options["cmp_ratio"] != 1
+        or options["cmp_residual_k"] is not None
+        or options["output_idx_offset"] is not None
+        or options["cu_seqlens_k"] is not None
+        or options["workers"] != 32
+        or options["stream"] is not None
+    ):
+        return None
+
+    queries = options["_auto_query_lengths"]
+    keys = options["_auto_key_lengths"]
+    if (queries is None) != (keys is None):
+        raise ValueError("query_lengths and key_lengths must be provided together")
+    if queries is None:
+        if not options["_auto_uniform"]:
+            return None
+        batch = _infer_batch(q, options["cu_seqlens_q"], options["seqused_q"])
+        queries = (int(options["max_seqlen_q"]),) * batch
+        keys = (int(options["max_seqlen_k"]),) * batch
+    else:
+        queries = _host_lengths("query_lengths", queries)
+        keys = _host_lengths("key_lengths", keys)
+    if not 1 <= len(queries) == len(keys) <= 100 or sum(queries) != q.shape[0]:
+        return None
+    max_k = max(keys)
+    if fp32_qk:
+        if (
+            not 1 <= max_k <= pa128.CONTEXT_BUCKETS[-1]
+            or any(kv < qv for qv, kv in zip(queries, keys))
+            or any(n < FP32_PREFILL_TILE_ROWS or n % FP32_PREFILL_TILE_ROWS for n in queries)
+        ):
+            return None
+        variant = "prefill"
+    else:
+        variant = host_variant(queries, keys)
+        if variant is None:
+            return None
+
+    table = options["block_table"]
+    if not _valid_pa128_inputs(q, k, w, sq, sk, table, allow_strided_keys=variant == "decode"):
+        return None
+    if table.shape[0] < len(queries) or table.shape[1] * 128 < max_k:
+        return None
+    return queries, keys, variant
+
+
+def prepare_qli_v2_pcp_prefill(q, k, w, sq, sk, table, starts, lengths, layout, *, return_value=False):
+    """Prepare aligned PCP spans using a host KV bound and live device lengths.
+
+    The host offsets prove tile alignment in local span order. The device
+    offsets and lengths must describe that same layout on the current stream.
+    """
+    offsets, max_key_length = layout
+    batch = len(offsets) - 1
+    if (
+        not supports_fp32_prefill_layout(offsets, max_key_length)
+        or offsets[-1] != q.shape[0]
+        or not _valid_pa128_inputs(q, k, w, sq, sk, table)
+        or table.shape[0] != batch
+        or table.shape[1] * 128 < max_key_length
+        or starts.shape != (batch + 1,)
+        or lengths.shape != (batch,)
+        or any(t.device != q.device or t.dtype != torch.int32 or not t.is_contiguous() for t in (starts, lengths))
+    ):
+        return None
+    # Keep the original table stride and bound the score ring independently.
+    return _prepare_main_prefill(
         q,
         k,
         w,
-        descale_q,
-        descale_k,
-        block_table,
-        query_lengths=query_lengths,
-        key_lengths=key_lengths,
+        sq,
+        sk,
+        table,
+        None,
+        lengths,
+        max_key_length=max_key_length,
+        return_value=return_value,
+        fp32_qk=True,
+        q_prefix=starts,
     )
-    return _PreparedExternal(prepared, return_value=return_value, device=q.device, stream=stream)
 
 
-def quant_lightning_indexer_v2_external(
+def _prepare_main_prefill(
+    q, k, w, sq, sk, table, queries, keys, *, max_key_length, return_value, fp32_qk, q_prefix=None
+):
+    rows = q.shape[0]
+    device = q.device
+    if torch.npu.current_device() != device.index:
+        raise ValueError("prepare QLI on the current NPU device")
+    stream = torch.npu.current_stream(device).npu_stream
+    # Whole DMA blocks can be read safely at the logical row tail.
+    cache_16k = max_key_length <= pa128.CONTEXT_BUCKETS[0]
+    score_cols = pa128.CONTEXT_BUCKETS[0] if cache_16k else (max_key_length + 32767) // 32768 * 32768
+    tile_rows = FP32_PREFILL_TILE_ROWS if fp32_qk else PREFILL_TILE_ROWS
+    scores = torch.empty((32 * tile_rows, score_cols), dtype=torch.bfloat16, device=device)
+    lengths = keys if isinstance(keys, torch.Tensor) else torch.tensor(keys, dtype=torch.int32, device=device)
+    if q_prefix is None:
+        q_prefix = torch.tensor(tuple(accumulate(queries, initial=0)), dtype=torch.int32, device=device)
+    indices = torch.empty((rows, 2048), dtype=torch.int32, device=device)
+    values = torch.empty((rows, 2048), dtype=torch.bfloat16, device=device)
+    key_rows = k.shape[0] * 128
+    views = (
+        _tensor(q.view(torch.uint8), tla.arch.RowMajor, (rows * 32, 128), tla.Float8E4M3FN),
+        _tensor(k.view(torch.uint8), tla.arch.ColumnMajor, (128, key_rows), tla.Float8E4M3FN),
+        _tensor(sq.view(torch.uint8).reshape(rows * 32, 4), tla.arch.RowMajorMxScaleA, (rows * 32, 4), tla.Float8E8M0),
+        _tensor(sk.view(torch.uint8).reshape(key_rows, 4), tla.arch.ColMajorMxScaleB, (4, key_rows), tla.Float8E8M0),
+        *(_tensor(t, tla.arch.RowMajor) for t in (w, table, lengths, scores, indices, values, q_prefix)),
+    )
+    # All tensor descriptors are dynamic. The same MXFP8/PA128 binary is
+    # valid for different query prefixes, KV extents and workspace strides.
+    cache_key = (str(device), cache_16k, fp32_qk)
+    with _PREFILL_COMPILE_LOCK:
+        artifact = _PREFILL_CACHE.get(cache_key)
+        if artifact is None:
+            artifact = compile_with_cache_lock(
+                qli_v2_prefill_main, *views, cache_16k, fp32_qk, options="--npu-arch 3510"
+            )
+            _cache_put(_PREFILL_CACHE, cache_key, artifact, _COMPILE_CACHE_LIMIT)
+    launch = bind_launch(artifact, views, block_num=32, stream=stream)
+    output = (indices.unsqueeze(1), values.unsqueeze(1) if return_value else values.reshape(-1)[:0])
+    return _PreparedSingle(device, stream, None, (launch,), output)
+
+
+def quant_lightning_indexer_v2(
     q,
     k,
     w,
     descale_q,
     descale_k,
-    block_table,
-    query_lengths,
-    key_lengths,
     *,
-    topk: int = 2048,
-    return_value: bool = True,
+    backend: str = "auto",
+    query_lengths=None,
+    key_lengths=None,
+    assume_uniform_lengths: bool = False,
+    **kwargs,
 ):
-    """Call the external QLI with host-known or live device key lengths.
+    """Unified QLI V2 entry with safe auto dispatch.
 
-    An NPU int32 key-length tensor selects the uniform six-query decode path.
-    Warm it on the capture stream before capturing it with the same shapes.
-    Replay reads the current key lengths and page table from their bound addresses.
-    Host key lengths continue to select the external eager implementation.
+    Known host lengths allow the tuned PA128 pipelines. If both Q and
+    KV lengths are uniform, callers can use ``assume_uniform_lengths=True``
+    with ``max_seqlen_q/max_seqlen_k``. The metadata path reads device lengths
+    when host lengths are unavailable.
     """
-    _check_external_inputs(q, k, topk)
-    if isinstance(key_lengths, torch.Tensor):
-        from .kernels.external.operator import GRAPH_DECODE_QUERY_LEN, run_graph_decode
-
-        rows = q.shape[0]
-        if (
-            key_lengths.device.type != "npu"
-            or tuple(query_lengths) != (GRAPH_DECODE_QUERY_LEN,) * key_lengths.numel()
-            or rows != GRAPH_DECODE_QUERY_LEN * key_lengths.numel()
-        ):
-            raise ValueError("external QLI graph decode requires six query tokens per request")
-        indices, values = run_graph_decode(
-            q.view(torch.uint8).reshape(rows * 32, 128),
-            k.view(torch.uint8).reshape(-1, 128),
-            descale_q.view(torch.uint8).reshape(rows * 32, 4),
-            descale_k.view(torch.uint8).reshape(-1, 4),
-            w,
-            block_table,
-            key_lengths,
-        )
-        return indices.unsqueeze(1), values.unsqueeze(1) if return_value else values.reshape(-1)[:0]
-    # vLLM creates fresh Q and weights on every layer. Keep its eager workspace per call.
-    prepared = _prepare_external_backend(
+    if backend not in ("auto", "single"):
+        raise ValueError("backend must be 'auto' or 'single'")
+    return quant_lightning_indexer_v2_single(
         q,
         k,
         w,
         descale_q,
         descale_k,
-        block_table,
         query_lengths=query_lengths,
         key_lengths=key_lengths,
+        assume_uniform_lengths=assume_uniform_lengths,
+        **kwargs,
     )
-    indices, values = prepared()
-    return indices.unsqueeze(1), values.unsqueeze(1) if return_value else values.reshape(-1)[:0]
+
+
+def prepare_quant_lightning_indexer_v2(
+    q,
+    k,
+    w,
+    descale_q,
+    descale_k,
+    *,
+    backend: str = "auto",
+    query_lengths=None,
+    key_lengths=None,
+    assume_uniform_lengths: bool = False,
+    **kwargs,
+):
+    """Prepared unified entry; auto dispatch has the same proof conditions."""
+    if backend not in ("auto", "single"):
+        raise ValueError("backend must be 'auto' or 'single'")
+    return prepare_quant_lightning_indexer_v2_single(
+        q,
+        k,
+        w,
+        descale_q,
+        descale_k,
+        query_lengths=query_lengths,
+        key_lengths=key_lengths,
+        assume_uniform_lengths=assume_uniform_lengths,
+        **kwargs,
+    )
+
+
+__all__ = [
+    "INIT_ARENA_BYTES",
+    "qli_v2_single_init",
+    "qli_v2_single_main",
+    "quant_lightning_indexer_v2",
+    "quant_lightning_indexer_v2_single",
+    "quant_lightning_indexer_v2_decode",
+    "prepare_quant_lightning_indexer_v2_decode",
+    "prepare_quant_lightning_indexer_v2",
+    "prepare_quant_lightning_indexer_v2_single",
+    "single_arena_bytes",
+    "clear_qli_v2_single_caches",
+]

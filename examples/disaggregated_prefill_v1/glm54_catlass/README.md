@@ -19,11 +19,14 @@ was 94.00% on 10 scored short prompts and 86.67% on 9 scored long prompts.
 The maximum absolute common-token logprob difference was 4.0139 and
 the formal GLM Verifier verdict was FAIL.
 
-Decode uses the external QLI for uniform six-token
-`FULL_DECODE_ONLY` captures on Ascend 950DT. For a batch of one, the
-`qli_scores` kernel computes scores and selects Top-2048 in the same launch.
-Larger captured batches launch the score and selection kernels separately.
-Warm up the external QLI on the capture stream before recording the graph.
+Decode uses the PA128 QLI score and TopK kernels for uniform
+FULL_DECODE_ONLY captures on Ascend 950DT. The decode width is one plus the
+configured number of speculative tokens. MTP3 and MTP5 use four and six
+queries per request, respectively, and support multiple requests per batch.
+Replay reads live KV lengths
+and page tables from device tensors. Warm up PA128 on the capture stream
+before recording the graph. Eager decode with known host lengths can use
+the PA128 host-length dispatcher.
 
 ## Runtime setup
 
@@ -40,10 +43,12 @@ Warm up the external QLI on the capture stream before recording the graph.
 
 Use an MXFP8 model, a 135,000-token context limit, FP8 KV cache, 128-token blocks and
 `--attention-config '{"indexer_kv_dtype":"mxfp8"}'` on both roles. Unset
-`VLLM_BATCH_INVARIANT` and set `GLM54_PD_PAGEABLE_STAGING=1` and
-`GLM54_REQUIRE_CATLASS_ATTENTION=1` to reproduce the measured configuration.
+`VLLM_BATCH_INVARIANT` and set `GLM54_PD_PAGEABLE_STAGING=1` to reproduce the
+measured configuration.
 
-Enable these three fusion options in `--additional-config` on both roles.
+Enable these three fusion options in `--additional-config` on both roles. Each
+option gives its CATLASS operator priority. An unsupported batch or
+configuration logs a warning and uses the existing backend.
 
 ```json
 {

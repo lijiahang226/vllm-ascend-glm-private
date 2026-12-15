@@ -1,0 +1,9 @@
+pr: 191
+entries:
+  - category: performance
+    text: >-
+      GLM-5.4 decode on Ascend 950 skips unused Indexer page addresses
+      for contiguous caches and computes page addresses and padding together
+      for strided caches. In a single-card MTP3 test with one 128K-token
+      request and contiguous caches, Indexer metadata preparation fell
+      from 166 to 93 microseconds. No configuration changes are required.

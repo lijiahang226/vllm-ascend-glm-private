@@ -1,9 +1,11 @@
 from collections.abc import Sequence
 from typing import Any
+from uuid import uuid4
 
 from vllm.config import VllmConfig
 from vllm.logger import logger
 from vllm.v1.core.kv_cache_utils import BlockHash
+from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.request import Request
 
@@ -16,6 +18,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwis
     get_layerwise_reuse_backing_bytes,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
+    AscendConnectorMetadata,
     LoadSpec,
     ReqMeta,
     RequestTracker,
@@ -54,9 +57,16 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
             KVPPConfig.from_vllm_config(vllm_config).size if getattr(vllm_config, "additional_config", None) else 1
         )
         self.load_async = False
-        self.layerwise_offload = (
-            self.use_layerwise_transfer and get_layerwise_reuse_backing_bytes(kv_cache_config) is not None
-        )
+        self._prepared_prefix_loads: dict[str, LoadSpec | None] = {}
+        self.layerwise_offload = self.use_layerwise and get_layerwise_reuse_backing_bytes(kv_cache_config) is not None
+        if self.layerwise_offload and not getattr(
+            vllm_config.scheduler_config.get_scheduler_cls(), "supports_layerwise_offload_prefix", False
+        ):
+            raise ValueError(
+                "Layerwise shared-buffer offload requires a scheduler that coordinates local prefix recovery. "
+                "Use the default scheduler, or integrate "
+                "LayerwiseOffloadSchedulerMixin into the custom class."
+            )
         self.block_key_hybrid = self.use_block_key_layerwise and self.use_hybrid
         self.layerwise_keys = (
             self.layerwise_backend.bind_layerwise_keys(
@@ -71,7 +81,6 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         )
         if self.use_block_key_layerwise and self.tp_mismatch:
             raise ValueError("Mooncake layerwise does not yet support prefill/decode TP mismatch")
-        self.layerwise_max_transfer_blocks = int(extra_config.get("layerwise_max_transfer_blocks", 0))
         cacheable_block_sizes = [self.original_block_size[i] for i in self.cacheable_group_ids]
         if (
             self.use_layerwise
@@ -83,6 +92,43 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
 
     def _process_hit_without_alloc(self, store_skip_tokens: int) -> bool:
         return store_skip_tokens > 0
+
+    def get_local_cache_hit_limit(self, request: Request, max_cache_hit_length: int | None = None) -> int | None:
+        """Bound initial APC adoption by this attempt's recoverable pool hit."""
+        self._prepared_prefix_loads.pop(request.request_id, None)
+        if not self.layerwise_offload or request.num_computed_tokens != 0:
+            return None
+        self.load_specs.pop(request.request_id, None)
+        self._prepared_prefix_loads[request.request_id] = None
+        # A local-only request cannot use displaced layer KV. Recompute it
+        # without changing Request's external-read/scoring contract.
+        if not self.enable_lookup or request.skip_reading_external_kv:
+            return 0
+        token_len = request.get_max_cache_hit_length(max_cache_hit_length)
+        result = self._lookup_external_hit_tokens_bounded(request, 0, token_len)
+        hit_tokens, _ = self._process_lookup_result(request, 0, result)
+        self._prepared_prefix_loads[request.request_id] = self.load_specs.pop(request.request_id, None)
+        return hit_tokens
+
+    def get_num_new_matched_tokens(self, request: Request, num_computed_tokens: int) -> tuple[int, bool]:
+        if request.request_id not in getattr(self, "_prepared_prefix_loads", {}):
+            return super().get_num_new_matched_tokens(request, num_computed_tokens)
+        load_spec = self._prepared_prefix_loads.pop(request.request_id)
+        self.load_specs.pop(request.request_id, None)
+        if load_spec is None:
+            return 0, False
+        if num_computed_tokens > load_spec.kvpool_cached_tokens:
+            raise RuntimeError("Local prefix exceeds the prepared layerwise offload recovery boundary")
+        load_spec.vllm_cached_tokens = num_computed_tokens
+        self.load_specs[request.request_id] = load_spec
+        # Zero external extension still needs reads for displaced layers.
+        return load_spec.kvpool_cached_tokens - num_computed_tokens, self.load_async
+
+    def discard_initial_prefix_load(self, request: Request) -> None:
+        """A sibling connector was selected to supply this initial prefix."""
+        if self.layerwise_offload:
+            self._prepared_prefix_loads.pop(request.request_id, None)
+            self.load_specs.pop(request.request_id, None)
 
     def _build_req_meta(
         self,
@@ -96,7 +142,12 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         if self.layerwise_offload and request_tuple is not None:
             # Verifier rows have no corresponding input KV or state to snapshot.
             request_tracker.token_len = min(request_tracker.token_len, len(request_tuple[0].all_token_ids))
-        return super()._build_req_meta(request_tracker, block_hashes, load_spec, prompt_token_ids, skip_save)
+        metadata = super()._build_req_meta(request_tracker, block_hashes, load_spec, prompt_token_ids, skip_save)
+        if metadata is not None and request_tuple is not None:
+            params = getattr(request_tuple[0], "kv_transfer_params", None)
+            if isinstance(params, dict) and params.get("do_remote_decode"):
+                metadata.prefix_cache_checkpoint_tokens = params.get("prefix_cache_checkpoint_tokens", 0)
+        return metadata
 
     def get_running_target_token_len(self, request: Request, num_new_tokens: int) -> int:
         target_token_len = request.num_computed_tokens + num_new_tokens
@@ -114,17 +165,46 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
             )
         return None
 
+    def build_connector_meta(self, scheduler_output: SchedulerOutput) -> AscendConnectorMetadata:
+        for req_id in scheduler_output.finished_req_ids | scheduler_output.preempted_req_ids:
+            getattr(self, "_prepared_prefix_loads", {}).pop(req_id, None)
+        metadata = super().build_connector_meta(scheduler_output)
+        if self.use_block_key_layerwise and self.layerwise_offload and metadata.requests:
+            # All ranks need the same keys, including ranks that share a writer.
+            metadata.snapshot_batch_id = uuid4().hex
+        return metadata
+
     def _use_hybrid(self, vllm_config: VllmConfig, kv_cache_groups: list[Any] | None) -> bool:
         return super()._use_hybrid(vllm_config, kv_cache_groups) or (
             self.use_block_key_layerwise and kv_cache_groups is not None and len(kv_cache_groups) > 1
         )
 
     def _lookup_external_hit_tokens(self, request: Request, num_computed_tokens: int) -> StoreLookupResult | None:
-        prompt_token_len = len(request.prompt_token_ids)
+        return self._lookup_external_hit_tokens_bounded(request, num_computed_tokens)
+
+    def _lookup_external_hit_tokens_bounded(
+        self, request: Request, num_computed_tokens: int, max_cache_hit_length: int | None = None
+    ) -> StoreLookupResult | None:
+        num_prompt_tokens = len(request.prompt_token_ids)
+        prompt_token_len = self._max_pool_prefix_tokens(num_prompt_tokens)
+        if max_cache_hit_length is not None:
+            prompt_token_len = min(prompt_token_len, max_cache_hit_length)
+        params = getattr(request, "kv_transfer_params", None)
+        if isinstance(params, dict) and params.get("do_remote_decode"):
+            limit = params.get("retained_window_start")
+            if type(limit) is int and limit >= 0:
+                prompt_token_len = min(prompt_token_len, limit)
+                if num_computed_tokens >= prompt_token_len:
+                    return None
         if self.use_block_key_layerwise:
+            if self.layerwise_offload and getattr(request, "skip_reading_external_kv", False):
+                return None
+            # Layerwise KDA needs a checkpoint before the final prompt token.
+            if self.layerwise_offload or (
+                not self.use_eagle and len(self.cacheable_group_ids) != len(self.original_block_size)
+            ):
+                prompt_token_len = min(prompt_token_len, max(num_prompt_tokens - 1, 0))
             token_len = self._floor_to_cache_transfer_granularity(prompt_token_len)
-            if not self.use_eagle and len(self.cacheable_group_ids) != len(self.original_block_size):
-                token_len = self._floor_to_cache_transfer_granularity(max(prompt_token_len - 1, 0))
             if token_len < self.cache_transfer_granularity:
                 return None
             return StoreLookupResult(self._get_block_key_layerwise_hit_tokens(request, token_len, num_computed_tokens))
@@ -353,19 +433,9 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         if not all_keys:
             return []
 
-        keys_per_block = max(len(block_keys) for block_keys in keys_by_block)
-        batch_size = (
-            self.layerwise_max_transfer_blocks * keys_per_block
-            if self.layerwise_max_transfer_blocks > 0
-            else len(all_keys)
-        )
-        readable: list[bool] = []
-        for start in range(0, len(all_keys), batch_size):
-            batch = all_keys[start : start + batch_size]
-            batch_readable = self.store_scheduler.batch_is_readable(batch)
-            if len(batch_readable) != len(batch) or any(type(state) is not bool for state in batch_readable):
-                raise RuntimeError("Layerwise readability probe returned invalid results")
-            readable.extend(batch_readable)
+        readable = self.store_scheduler.batch_is_readable(all_keys)
+        if len(readable) != len(all_keys) or any(type(state) is not bool for state in readable):
+            raise RuntimeError("Layerwise readability probe returned invalid results")
 
         block_hits = []
         offset = 0

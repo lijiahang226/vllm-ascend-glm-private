@@ -9,6 +9,13 @@ For GLM-5.4 serving, pass `--kv-cache-dtype fp8` and
 Pass1 decode supports eager execution and `FULL_DECODE_ONLY` with live query offsets,
 KV lengths and page tables. Use TP1 with DCP1, or TP8 with PCP1 and DCP1.
 
+For target decode with PCP1 and DCP1, layers that share the same TopK selection
+can reuse its physical KV row numbers. Each layer still reads its own KV cache.
+The model translates each new selection on every replay using the live request
+boundaries, KV lengths and page table. A different page layout or cache capacity
+requires a fresh translation. This works for single and batched requests,
+including MTP3 and MTP5, with no additional option.
+
 ```python
 from vllm_ascend.ops.cutlass.qsfa.qsfa import run
 
@@ -49,3 +56,9 @@ receive FP32 log-sum-exp values of shape `[1, T, 64]`.
 
 For capture and replay, use the fixed-shape buffer rules above. Each replay
 reads both banks' current sequence lengths and page tables from those buffers.
+
+## Standalone gather + QSFA
+
+[Gather + QSFA](qsfa_gather.md) provides the upstream CATLASS fused operator
+and independent launch/capture entry points. It has no model or HiSparse
+runtime dispatch in this repository.

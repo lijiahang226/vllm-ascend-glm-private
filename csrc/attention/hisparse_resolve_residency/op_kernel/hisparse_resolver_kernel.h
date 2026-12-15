@@ -113,13 +113,23 @@ __simt_callee__ inline void compact_attention(
     auto masks = (__ubuf__ uint32_t*)(values + topk);
     __ubuf__ int* offsets = (__ubuf__ int*)(masks + tiles);
     __ubuf__ int* sums = offsets + tiles;
-    // The old hash/LRU allocation covers topk + two warp tables + prefix sums.
+    const bool pack_refill = d[57] && already_mapped;
+    auto refill_ids = (__gm__ int32_t*)d[10];
+    __ubuf__ int* refill = sums + 64;
+    __ubuf__ int* owners = refill + topk;
+    // The retired hash/LRU scratch covers the staged values, masks and refill metadata.
     // Stage before scattering: neither aliasing nor thread order may lose a row.
     for (int base = 0; base < topk; base += kThreads) {
         const int col = base + tid;
         const int value = col < topk ? (already_mapped ? attention[target_row + col] :
             attention_row<kQualified>(d, physical[source_row + col])) : -1;
-        if (col < topk) values[col] = value;
+        if (col < topk) {
+            values[col] = value;
+            if (pack_refill) {
+                refill[col] = refill_ids[source_row + col];
+                owners[col] = d[56] ? ((__gm__ uint8_t*)d[15])[source_row + col] : ((__gm__ int32_t*)d[15])[source_row + col];
+            }
+        }
         const uint32_t mask = asc_ballot(int(value >= 0));
         if ((tid & 31) == 0 && col < topk) masks[col >> 5] = mask;
     }
@@ -145,10 +155,72 @@ __simt_callee__ inline void compact_attention(
             const uint32_t bit = uint32_t(1) << (col & 31);
             const int destination = offsets[col >> 5] + __popc(masks[col >> 5] & (bit - 1));
             attention[target_row + destination] = value;
+            if (pack_refill) {
+                refill_ids[source_row + destination] = refill[col];
+                store_miss(d, source_row + destination, owners[col]);
+            }
         }
     }
-    for (int col = total + tid; col < topk; col += kThreads) attention[target_row + col] = -1;
+    for (int col = total + tid; col < topk; col += kThreads) {
+        attention[target_row + col] = -1;
+        if (pack_refill) {
+            refill_ids[source_row + col] = -1;
+            store_miss(d, source_row + col, 0);
+        }
+    }
     if (tid == 0 && counts) counts[int64_t(row) * d[52]] = total;
+    asc_syncthreads();
+}
+
+// The first rows*TopK workspace entries are private ownership scratch.
+__simt_callee__ inline void pack_gather_refill(
+    __ubuf__ uint64_t* d, __ubuf__ int* scratch, int row, bool has_misses) {
+    const int tid = threadIdx.x;
+    const int topk = int(d[33]);
+    const int64_t elements = int64_t(d[32]) * topk;
+    const int64_t base = int64_t(row) * topk;
+    auto workspace = (__gm__ int32_t*)d[15];
+    auto source = workspace + elements;
+    auto target = source + elements;
+    auto counts = target + elements;
+    auto entries = (__gm__ int32_t*)d[10];
+    auto swap_host = (__gm__ int32_t*)d[12];
+    auto attention = (__gm__ int32_t*)d[9] + int64_t(row) * d[50];
+    auto masks = (__ubuf__ uint32_t*)scratch;
+    const int tiles = (topk + 31) / 32;
+    auto offsets = scratch + tiles;
+    auto sums = offsets + tiles;
+    int total = 0;
+    if (has_misses) {
+        for (int tile_base = 0; tile_base < topk; tile_base += kThreads) {
+            const int col = tile_base + tid;
+            const uint32_t mask = asc_ballot(int(col < topk && entries[base + col] >= 0));
+            if ((tid & 31) == 0 && col < topk) masks[col >> 5] = mask;
+        }
+        asc_syncthreads();
+        for (int tile_base = 0; tile_base < tiles; tile_base += kThreads) {
+            const int tile = tile_base + tid;
+            const int count = tile < tiles ? __popc(masks[tile]) : 0;
+            const int preceding = prefix(count, sums, tid);
+            const int tile_total = sums[kTotal];
+            if (tile < tiles) offsets[tile] = total + preceding - count;
+            asc_syncthreads();
+            total += tile_total;
+        }
+    }
+    for (int col = tid; col < topk; col += kThreads) {
+        const int entry = has_misses ? entries[base + col] : -1;
+        const int slot = attention[col];
+        int destination = col;
+        if (total) {
+            const uint32_t lower = (uint32_t(1) << (col & 31)) - 1;
+            const int preceding = offsets[col >> 5] + __popc(masks[col >> 5] & lower);
+            destination = entry >= 0 ? preceding : total + col - preceding;
+        }
+        source[base + destination] = entry >= 0 ? swap_host[entry] : (slot >= 0 ? 0 : -1);
+        target[base + destination] = entry >= 0 && !workspace[base + col] ? -1 : slot;
+    }
+    if (tid == 0) counts[row] = total;
     asc_syncthreads();
 }
 
@@ -179,6 +251,8 @@ __simt_vf__ __launch_bounds__(kThreads) inline void resolve_vf(
     const int hot = kQualified ? 10240 : int(d[34]);
     const int hash_size = kQualified ? 16384 : int(d[54]);
     const bool compact = d[55] != 0;
+    const bool emit_refill_indices = d[57] != 0;
+    const bool emit_packed_refill = d[57] == 2;
     const int valid_rows = num_valid_rows ? minimum(rows, maximum(0, num_valid_rows[0])) : rows;
     if (first >= valid_rows) {
         if (tid < 8 && errors) errors[first * 8 + tid] = 0;
@@ -192,6 +266,10 @@ __simt_vf__ __launch_bounds__(kThreads) inline void resolve_vf(
         if (tid == 0) {
             if (counts) counts[int64_t(first) * d[52]] = 0;
             if (swap_counts) swap_counts[first] = 0;
+        }
+        if (emit_packed_refill) {
+            asc_syncthreads();
+            pack_gather_refill(d, scratch, first, false);
         }
         return;
     }
@@ -242,7 +320,7 @@ __simt_vf__ __launch_bounds__(kThreads) inline void resolve_vf(
                         (device >= 0 ? device / 128 * int(d[51]) + device % 128 : -1);
                     attention[int64_t(first) * d[50] + i] = mapped;
                     attention_invalid |= mapped < 0;
-                    if (resolved) resolved[index] = host;
+                    if (resolved) resolved[index] = emit_refill_indices ? -1 : host;
                     store_miss(d, index, 0);
                     valid_count += device >= 0 || host >= 0;
                 }
@@ -260,6 +338,10 @@ __simt_vf__ __launch_bounds__(kThreads) inline void resolve_vf(
                     if (tid == 0) counts[int64_t(first) * d[52]] = scratch[kTotal];
                 }
                 if (tid == 0 && swap_counts) swap_counts[first] = 0;
+                if (emit_packed_refill) {
+                    asc_syncthreads();
+                    pack_gather_refill(d, scratch, first, false);
+                }
                 // Nonleader error rows were untouched by the original path.
                 if (errors && (first == 0 || requests[first - 1] != request) && tid < 8) errors[first * 8 + tid] = 0;
                 return;
@@ -322,6 +404,9 @@ __simt_vf__ __launch_bounds__(kThreads) inline void resolve_vf(
         if (compact) asc_syncthreads();
         for (int row = first; row < end; ++row) {
             if (tid == 0 && swap_counts) swap_counts[row] = 0;
+            if (emit_refill_indices) {
+                for (int i = tid; i < topk; i += kThreads) resolved[int64_t(row) * topk + i] = -1;
+            }
             if (compact) {
                 compact_attention<kQualified>(d, scratch, row);
             } else for (int i = tid; i < topk; i += kThreads) {
@@ -329,6 +414,10 @@ __simt_vf__ __launch_bounds__(kThreads) inline void resolve_vf(
                 if (attention) attention[int64_t(row) * d[50] + i] =
                     value >= 0 ? value / int(d[48]) * int(d[51]) + value % int(d[48]) : -1;
             }
+        }
+        if (emit_packed_refill) {
+            asc_syncthreads();
+            for (int row = first; row < end; ++row) pack_gather_refill(d, scratch, row, false);
         }
         if (tid == 0 && failed && errors) errors[first * 8] = -1;
         return;
@@ -372,6 +461,9 @@ __simt_vf__ __launch_bounds__(kThreads) inline void resolve_vf(
         if (compact) asc_syncthreads();
         for (int row = first; row < end; ++row) {
             if (tid == 0 && swap_counts) swap_counts[row] = 0;
+            if (emit_refill_indices) {
+                for (int i = tid; i < topk; i += kThreads) resolved[int64_t(row) * topk + i] = -1;
+            }
             if (compact) {
                 compact_attention<kQualified>(d, scratch, row);
             } else for (int i = tid; i < topk; i += kThreads) {
@@ -379,6 +471,10 @@ __simt_vf__ __launch_bounds__(kThreads) inline void resolve_vf(
                 if (attention) attention[int64_t(row) * d[50] + i] =
                     value >= 0 ? value / int(d[48]) * int(d[51]) + value % int(d[48]) : -1;
             }
+        }
+        if (emit_packed_refill) {
+            asc_syncthreads();
+            for (int row = first; row < end; ++row) pack_gather_refill(d, scratch, row, false);
         }
         return;
     }
@@ -444,9 +540,15 @@ __simt_vf__ __launch_bounds__(kThreads) inline void resolve_vf(
             if (tid == 0 && swap_counts) swap_counts[row] = 0;
             if (compact && tid == 0 && counts) counts[int64_t(row) * d[52]] = 0;
             for (int i = tid; i < topk; i += kThreads) {
-                output[int64_t(row) * topk + i] = -1;
+                const int64_t index = int64_t(row) * topk + i;
+                output[index] = -1;
+                if (emit_refill_indices) resolved[index] = -1;
                 if (attention) attention[int64_t(row) * d[50] + i] = -1;
             }
+        }
+        if (emit_packed_refill) {
+            asc_syncthreads();
+            for (int row = first; row < end; ++row) pack_gather_refill(d, scratch, row, false);
         }
         return;
     }
@@ -486,7 +588,7 @@ __simt_vf__ __launch_bounds__(kThreads) inline void resolve_vf(
                 int slot = temp[hot - 1 - rank];
                 int block = table[int64_t(request) * d[49] + slot / int(d[48])];
                 int physical = block * int(d[48]) + slot % int(d[48]);
-                values[h] = kMiss | slot;
+                values[h] = kMiss | (emit_refill_indices ? rank : slot);
                 dgi[int64_t(state) * hot + slot] = host;
                 if (swap_host) swap_host[int64_t(first) * topk + rank] = host;
                 if (swap_device) swap_device[int64_t(first) * topk + rank] = physical;
@@ -509,7 +611,7 @@ __simt_vf__ __launch_bounds__(kThreads) inline void resolve_vf(
             int slot = temp[hot - 1 - rank];
             int block = table[int64_t(request) * d[49] + slot / int(d[48])];
             int physical = block * int(d[48]) + slot % int(d[48]);
-            values[h] = kMiss | slot;
+            values[h] = kMiss | (emit_refill_indices ? rank : slot);
             dgi[int64_t(state) * hot + slot] = host;
             if (swap_host) swap_host[int64_t(first) * topk + rank] = host;
             if (swap_device) swap_device[int64_t(first) * topk + rank] = physical;
@@ -536,12 +638,20 @@ __simt_vf__ __launch_bounds__(kThreads) inline void resolve_vf(
             int64_t index = int64_t(row) * topk + i;
             int physical = output[index];
             int host = resolved[index];
+            int refill_index = -1;
             if (physical < 0 && host >= 0) {
                 int h = lookup(keys, host, hash_size);
-                int slot = values[h] & kSlotMask;
+                const int entry = values[h];
+                int slot = entry & kSlotMask;
+                if (emit_refill_indices && (entry & kMiss)) {
+                    // Every reference to this Host row uses the same compact entry.
+                    refill_index = first * topk + slot;
+                    slot = temp[hot - 1 - slot];
+                }
                 int block = table[int64_t(request) * d[49] + slot / int(d[48])];
                 physical = block * int(d[48]) + slot % int(d[48]);
             }
+            if (emit_refill_indices) resolved[index] = refill_index;
             output[index] = physical;
             if (attention) {
                 const int mapped = compact ? attention_row<kQualified>(d, physical) :
@@ -560,6 +670,10 @@ __simt_vf__ __launch_bounds__(kThreads) inline void resolve_vf(
         } else if (tid == 0 && counts) {
             for (int row = first; row < end; ++row) counts[int64_t(row) * d[52]] = topk;
         }
+    }
+    if (emit_packed_refill) {
+        asc_syncthreads();
+        for (int row = first; row < end; ++row) pack_gather_refill(d, scratch, row, total_misses > 0);
     }
     if (tid == 0 && stats) {
         asc_atomic_add(stats, int64_t(total_references - total_misses));

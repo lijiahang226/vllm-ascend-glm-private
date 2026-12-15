@@ -1,11 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
 from importlib.metadata import PackageNotFoundError, version
 from typing import TYPE_CHECKING
 
 import torch
+from packaging.version import InvalidVersion, Version
+from vllm.logger import logger
+from vllm.utils.torch_utils import async_tensor_h2d
 
 from vllm_ascend.attention.glm54_sparse_decode import (
     CATLASS_QSFA_HEADS,
@@ -35,6 +38,8 @@ CSA_RECORD_BYTES = 656
 class CatlassCsaBatch:
     query_offsets: tuple[int, ...]
     kv_lengths: tuple[int, ...] | None
+    # Pass1 and Pass2 can have separate buffers for the same logical batch.
+    device_kv_lengths: torch.Tensor | None = field(default=None, compare=False, repr=False)
 
 
 def get_catlass_csa_batch(
@@ -65,7 +70,7 @@ def get_catlass_csa_batch(
 
     batch_size = metadata.num_reqs
     offsets = pcp_prefill_offsets or tuple(metadata.query_start_loc_cpu[: batch_size + 1].tolist())
-    lengths = tuple(metadata.seq_lens_cpu[:batch_size].tolist())
+    lengths = metadata.seq_lens_cpu[:batch_size].tolist()
     if (
         len(offsets) != batch_size + 1
         or len(lengths) != batch_size
@@ -77,7 +82,12 @@ def get_catlass_csa_batch(
         )
     ):
         return None
-    return CatlassCsaBatch(offsets, lengths)
+    device_kv_lengths = None
+    if pcp_prefill_offsets is not None and _is_npu(metadata.seq_lens):
+        # Each local PCP span has its own causal end. Upload the validated
+        # snapshot once per metadata build, outside the per-layer launch path.
+        device_kv_lengths = async_tensor_h2d(lengths, metadata.seq_lens.device, torch.int32)
+    return CatlassCsaBatch(offsets, tuple(lengths), device_kv_lengths)
 
 
 def get_catlass_csa_decode_batch(
@@ -104,9 +114,16 @@ def _has_catlass_csa() -> bool:
             loaded_version = version("ascend-catlass-dsl")
     except (ImportError, PackageNotFoundError):
         loaded_version = None
-    if loaded_version not in {"2.2.1", "2.3.1", "2.3.1.dev20261201"}:
-        raise RuntimeError(f"Updated GLM-5.4 CATLASS QSMLA cannot use loaded DSL {loaded_version!r}")
-    return True
+    try:
+        if loaded_version and Version(loaded_version) >= Version("2.3.0"):
+            return True
+    except InvalidVersion:
+        pass
+    logger.warning_once(
+        "CATLASS QSMLA CSA needs DSL >= 2.3.0 (loaded %r); using the existing Pass2 attention backend.",
+        loaded_version,
+    )
+    return False
 
 
 def _supported_cache(cache: tuple[torch.Tensor, ...], device: torch.device) -> bool:
@@ -131,7 +148,10 @@ def try_catlass_csa(
     window: int,
     scale: float,
     quant_block_size: int | None,
-) -> torch.Tensor | None:
+    *,
+    dcp: bool = False,
+    sharded_main: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None:
     batch = main_metadata.catlass_csa_batch
     window_batch = window_metadata.catlass_csa_batch
     # Both model passes operate at the same logical position in each request.
@@ -141,7 +161,16 @@ def try_catlass_csa(
     rows = q_latent.shape[0]
     heads = q_latent.shape[1]
     device = q_latent.device
-    graph_decode = batch.kv_lengths is None
+    graph_decode = batch.kv_lengths is None and (
+        not dcp
+        or (
+            sharded_main
+            and all(
+                end - start == batch.query_offsets[1]
+                for start, end in zip(batch.query_offsets, batch.query_offsets[1:])
+            )
+        )
+    )
     if (
         batch.query_offsets[-1] != rows
         or window != PAGE_SIZE
@@ -177,10 +206,10 @@ def try_catlass_csa(
         main_metadata.block_table.contiguous(),
     )
     indices = first_indices.contiguous().view(rows, TOPK)
+    ori_lengths, cmp_lengths = window_metadata.seq_lens, main_metadata.seq_lens
     if graph_decode:
         from vllm_ascend.ops.cutlass.qsmla_csa_model_graph import attention
 
-        ori_lengths, cmp_lengths = window_metadata.seq_lens, main_metadata.seq_lens
         num_requests = len(batch.query_offsets) - 1
         if any(
             lengths.shape != (num_requests,) or lengths.device != device or lengths.dtype != torch.int32
@@ -190,7 +219,7 @@ def try_catlass_csa(
             for table in (banks[1], banks[3])
         ):
             return None
-        output, _ = attention(
+        output, lse = attention(
             pack_catlass_query(q_latent, q_rope),
             banks[0],
             banks[2],
@@ -200,21 +229,35 @@ def try_catlass_csa(
             ori_lengths.contiguous(),
             cmp_lengths.contiguous(),
             scale=scale,
+            lse=sharded_main,
+            cmp_causal=not sharded_main,
         )
     else:
         from vllm_ascend.ops.cutlass.qsmla_csa_updated.glm_attention import attention
 
-        lengths = torch.tensor(batch.kv_lengths, dtype=torch.int32, device=device)
-        output, _ = attention(
+        if not dcp:
+            shared_lengths = batch.device_kv_lengths
+            if shared_lengths is None or shared_lengths.device != device:
+                shared_lengths = torch.tensor(batch.kv_lengths, dtype=torch.int32, device=device)
+            ori_lengths = cmp_lengths = shared_lengths
+        output, lse = attention(
             pack_catlass_query(q_latent, q_rope),
             banks[0],
             banks[2],
             banks[1],
             banks[3],
             indices,
-            lengths,
-            lengths,
+            ori_lengths.contiguous(),
+            cmp_lengths.contiguous(),
             batch.query_offsets,
             scale=scale,
+            want_lse=sharded_main,
+            cmp_causal=not dcp,
+            query_positions=window_metadata.positions[:rows].to(torch.int32).contiguous()
+            if dcp and not sharded_main
+            else None,
         )
-    return output if heads == CATLASS_QSFA_HEADS else output[:, :heads].contiguous()
+    output = output if heads == CATLASS_QSFA_HEADS else output[:, :heads].contiguous()
+    if sharded_main:
+        return output, lse.transpose(0, 1).transpose(1, 2)[:, :heads].contiguous()
+    return output

@@ -1,0 +1,8 @@
+pr: 139
+entries:
+  - category: feature
+    text: >
+      Enable CATLASS QLI, QSFA, and QSMLA CSA for GLM-5.4 with DCP8 on Ascend A5.
+      Mooncake V2 layerwise push supports FP8 main KV and an MXFP8 indexer with matching producer and decoder DCP8 shards.
+    model: GLM-5.4
+    hardware: [A5]

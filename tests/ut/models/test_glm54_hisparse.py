@@ -7,12 +7,14 @@ import pytest
 import torch
 from vllm.config import KVTransferConfig
 from vllm.v1.core.kv_cache_planning import _pool_bytes_per_block
-from vllm.v1.kv_cache_interface import MLAAttentionSpec, SparseCacheRole, UniformTypeKVCacheSpecs
+from vllm.v1.kv_cache_interface import MLAAttentionSpec, SparseCacheRole
 
 from tests.ut.core.test_hisparse_admission import _cache_configs
+from tests.ut.core.test_kv_cache_config_builder import builder_inputs
 from tests.ut.models.test_glm54_model import config
 from vllm_ascend.attention.sfa_hisparse import AscendHiSparseImpl
 from vllm_ascend.attention.sfa_v1 import AscendSFAImpl
+from vllm_ascend.core.kv_cache_compat import get_group_layer_layouts, get_group_layout
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.hisparse.binding import _bind_glm54_window_views
@@ -65,7 +67,8 @@ def test_second_pass_uses_slot_local_forward_and_window_writes():
     assert LoopAttentionImpl._store_packed_kv_cache is AscendSFAImpl._store_packed_kv_cache
 
 
-def test_mixed_second_pass_reuses_decode_selection_and_restages_only_prefill(monkeypatch):
+@pytest.mark.parametrize("pcp_sharded", [False, True])
+def test_mixed_second_pass_reuses_decode_selection_and_restages_only_prefill(monkeypatch, pcp_sharded):
     q = torch.zeros(3, 2, 512, dtype=torch.bfloat16)
     qr = torch.zeros(3, 2, 64, dtype=torch.bfloat16)
 
@@ -92,6 +95,9 @@ def test_mixed_second_pass_reuses_decode_selection_and_restages_only_prefill(mon
     metadata = NS(
         num_decode_tokens=1,
         num_prefills=1,
+        req_id_per_token=torch.tensor([0, 1, 1], dtype=torch.int32),
+        uses_pcp_sharded_layout=pcp_sharded,
+        positions=torch.tensor([8, 120, 129]),
         block_size=128,
         prefill=NS(host_staging_plan=NS(block_size=128)),
         prefill_valid_token_mask=None,
@@ -120,12 +126,157 @@ def test_mixed_second_pass_reuses_decode_selection_and_restages_only_prefill(mon
     torch.testing.assert_close(physical_calls[0][1], saved)
     assert physical_calls[0][2]["indices_are_mapped"] is True
     assert all(call[2]["return_lse"] for call in physical_calls)
-    torch.testing.assert_close(physical_calls[1][1], torch.tensor([[128, 0, -1], [128, 1, -1]], dtype=torch.int32))
+    first_prefill = [128, -1, -1] if pcp_sharded else [128, 0, -1]
+    torch.testing.assert_close(physical_calls[1][1], torch.tensor([first_prefill, [128, 1, -1]], dtype=torch.int32))
+    if pcp_sharded:
+        local_indices = DeviceOperator.execute_sparse_flash_attention_process.call_args.args[4]
+        assert local_indices[1, 0, :3].tolist() == [118, 119, 120]
     cache.swap_in.assert_not_called()
     group.stage_prefill_rows.assert_called_once()
     args = group.stage_prefill_rows.call_args.args
     assert args[0] == 1 and args[2] is metadata
     assert args[1].data_ptr() == host.data_ptr()
+
+
+def test_fp8_decode_reuses_resolved_history_and_merges_banks(monkeypatch):
+    q = torch.zeros(2, 1, 512, dtype=torch.bfloat16)
+    rope = q[..., :64]
+    history = torch.zeros(2, 128, 656, dtype=torch.float8_e4m3fn)
+    window = (history.unsqueeze(2).clone(),)
+    slots = torch.tensor([[257, -1], [-1, -1]], dtype=torch.int32)
+    table = torch.tensor([[0, 1]], dtype=torch.int32)
+    starts = torch.tensor([0, 1], dtype=torch.int32)
+    lengths = torch.tensor([129], dtype=torch.int32)
+    metadata = NS(
+        num_decode_tokens=2,
+        num_prefills=0,
+        req_id_per_token=torch.zeros(2, dtype=torch.int32),
+        uses_pcp_sharded_layout=False,
+    )
+    maxima = torch.zeros(1, 2, 1)
+    sums = torch.tensor([[[1.0], [0.0]]])
+    native = Mock(return_value=(torch.full_like(q, 2), maxima, sums))
+    swa = Mock(return_value=(torch.full_like(q, 4), maxima, sums))
+    monkeypatch.setattr(DeviceOperator, "execute_sparse_flash_attention_process", swa)
+    output = two_bank_mla_hisparse(
+        q,
+        rope,
+        (),
+        window,
+        None,
+        None,
+        starts,
+        lengths,
+        128,
+        1.0,
+        local_block_table=table,
+        quant_block_size=128,
+        sfa_impl=NS(_c8_physical_attention=native),
+        metadata=metadata,
+        physical_selection=(slots, True),
+        physical_cache=history,
+        prefer_resident_prefill=True,
+    )
+    assert native.call_args.args[2] is history
+    assert native.call_args.args[3] is slots
+    assert native.call_args.kwargs == {"indices_are_mapped": True, "logical_indices_cache": None, "return_lse": True}
+    assert swa.call_args.kwargs["block_table"] is table
+    assert swa.call_args.args[4][0, 0].tolist() == list(range(1, 129))
+    assert swa.call_args.args[4][1, 0].tolist() == [-1] * 128
+    torch.testing.assert_close(output[0], torch.full_like(output[0], 3))
+    torch.testing.assert_close(output[1], torch.zeros_like(output[1]))
+
+
+@pytest.mark.parametrize("decode", [0, 1])
+@pytest.mark.parametrize("resident", [False, True])
+def test_fp8_prefill_preserves_resident_and_staging(monkeypatch, decode, resident):
+    q = torch.zeros(decode + 2, 1, 512, dtype=torch.bfloat16)
+    history = torch.zeros(2, 128, 656, dtype=torch.float8_e4m3fn)
+    logical = torch.tensor([[0, 128]] * len(q), dtype=torch.int32)
+    table = torch.tensor([[0, 1]], dtype=torch.int32)
+    starts = torch.tensor([0, 1, 3] if decode else [0, 2], dtype=torch.int32)
+    lengths = torch.tensor([1, 129] if decode else [129], dtype=torch.int32)
+    metadata = NS(
+        num_decode_tokens=decode,
+        num_decodes=decode,
+        num_prefills=1,
+        req_id_per_token=torch.tensor([0, 1, 1] if decode else [0, 0], dtype=torch.int32),
+        uses_pcp_sharded_layout=False,
+        prefill_valid_token_mask=None,
+    )
+
+    def bank(query, value):
+        maxima = torch.zeros(1, len(query), 1)
+        return torch.full_like(query, value), maxima, torch.ones_like(maxima)
+
+    def paged(*args, **kwargs):
+        return bank(args[1], 4 if kwargs["block_table"] is table else 2)
+
+    op = Mock(side_effect=paged)
+    monkeypatch.setattr(DeviceOperator, "execute_sparse_flash_attention_process", op)
+    native = Mock(side_effect=lambda query, *args, **kwargs: bank(query, 4))
+    stage = Mock(return_value=(history, logical[decode:]))
+    impl = NS(
+        _c8_physical_attention=native,
+        _c8_resident_prefill_view=Mock(return_value=(history, table) if resident else None),
+        _stage_prefill_topk=stage,
+    )
+    output = two_bank_mla_hisparse(
+        q,
+        q[..., :64],
+        (),
+        (history.unsqueeze(2),),
+        logical,
+        None,
+        starts,
+        lengths,
+        128,
+        1.0,
+        local_block_table=table.clone(),
+        quant_block_size=128,
+        sfa_impl=impl,
+        metadata=metadata,
+        physical_selection=(logical[:decode], True) if decode else None,
+        physical_cache=history,
+        prefer_resident_prefill=True,
+    )
+    torch.testing.assert_close(output, torch.full_like(output, 3))
+    assert native.call_count == decode + int(not resident)
+    if resident:
+        stage.assert_not_called()
+        args, kwargs = op.call_args
+        assert kwargs["block_table"] is table and kwargs["return_lse"]
+        assert args[3][0].data_ptr() == history.data_ptr()
+        assert args[6].tolist() == [2] and args[7].tolist() == [129]
+        assert args[4][:, 0].tolist() == [[0, -1], [0, 128]]
+    else:
+        stage.assert_called_once()
+
+
+@pytest.mark.parametrize("dtype", ["fp8", "int8"])
+def test_hisparse_accepts_pcp(dtype, monkeypatch):
+    from vllm_ascend.models.glm54 import config as config_module
+
+    monkeypatch.setattr(
+        config_module,
+        "get_current_hardware_profile",
+        lambda: NS(device_adaptor_family=config_module.DeviceAdaptorFamily.STANDARD),
+    )
+    value = config()
+    value.cache_config.cache_dtype = dtype
+    value.attention_config = NS(hisparse_config=NS())
+    value.parallel_config.prefill_context_parallel_size = 8
+    value.kv_transfer_config = KVTransferConfig(kv_connector="HiSparseConnector", kv_role="kv_both")
+    validate_glm54_config(value)
+
+    value.kv_transfer_config.kv_connector = "MultiConnector"
+    value.kv_transfer_config.kv_connector_extra_config = {
+        "connectors": [
+            {"kv_connector": "HiSparseConnector", "kv_role": "kv_consumer"},
+            {"kv_connector": "MooncakeConnectorV2", "kv_role": "kv_consumer"},
+        ]
+    }
+    validate_glm54_config(value)
 
 
 def test_hisparse_configuration_retains_transfer_boundary():
@@ -144,9 +295,8 @@ def test_hisparse_planner_keeps_source_hot_and_window_owners():
     value.model_config.hf_config.model_type = "glm_loop_text"
     specs = {}
     for group in original.kv_cache_groups:
-        for name in group.layer_names:
-            spec = group.kv_cache_spec
-            specs[name] = spec.kv_cache_specs[name] if isinstance(spec, UniformTypeKVCacheSpecs) else spec
+        if group.host_resident or group.role == "hisparse_indexer":
+            specs.update(get_group_layer_layouts(group))
     specs["window"] = Glm54WindowCacheSpec(
         block_size=128,
         num_kv_heads=1,
@@ -157,11 +307,12 @@ def test_hisparse_planner_keeps_source_hot_and_window_owners():
         block_stride_alignment=128 * 656,
     )
     builder = AscendKVCacheConfigBuilder()
-    groups = builder.get_kv_cache_groups(value, specs)
-    assert set(specs) == {name for group in groups for name in group.layer_names}
+    groups = builder.get_kv_cache_groups(value, builder_inputs(specs))
+    expected = {name for group in original.kv_cache_groups for name in group.layer_names} | {"window"}
+    assert expected == {name for group in groups for name in group.layer_names}
     window = next(group for group in groups if "window" in group.layer_names)
     assert not window.host_resident
-    assert window.kv_cache_spec.uses_packed_sfa_main_cache
+    assert get_group_layout(window).uses_packed_sfa_main_cache
     result = builder.get_kv_cache_config_from_groups(value, groups, num_blocks=14)
     assert any(t.host_resident for t in result.kv_cache_tensors)
     window_tensor = next(t for t in result.kv_cache_tensors if "window" in t.layers)
@@ -181,6 +332,7 @@ def test_window_layers_do_not_inflate_shared_hisparse_pages(dtype):
             head_size=656,
             dtype=dtype,
             is_index_group_leader=layer in leaders,
+            cache_role=SparseCacheRole.SPARSE,
         )
         for layer in range(78)
     }
@@ -211,13 +363,13 @@ def test_window_layers_do_not_inflate_shared_hisparse_pages(dtype):
         }
     )
     builder = AscendKVCacheConfigBuilder()
-    groups = builder.get_kv_cache_groups(value, specs)
-    windows = [group for group in groups if isinstance(group.kv_cache_spec, Glm54WindowCacheSpec)]
-    others = [group for group in groups if not isinstance(group.kv_cache_spec, Glm54WindowCacheSpec)]
+    groups = builder.get_kv_cache_groups(value, builder_inputs(specs))
+    windows = [group for group in groups if isinstance(get_group_layout(group), Glm54WindowCacheSpec)]
+    others = [group for group in groups if not isinstance(get_group_layout(group), Glm54WindowCacheSpec)]
     names = [name for group in windows for name in group.layer_names]
     assert len(names) == len(set(names)) == 28
     assert set(names) == {name for name in specs if name.endswith(".window")}
-    assert all(not group.host_resident and group.kv_cache_spec.uses_packed_sfa_main_cache for group in windows)
+    assert all(not group.host_resident and get_group_layout(group).uses_packed_sfa_main_cache for group in windows)
     # Window pages may add alignment, but must not multiply the page width
     # of the full-length Indexer or the existing Resident/Hot groups.
     assert _pool_bytes_per_block(value, groups) <= 2 * _pool_bytes_per_block(value, others)

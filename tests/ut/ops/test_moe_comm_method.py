@@ -67,6 +67,7 @@ class TestMoECommMethod(TestBase):
         comm_impl.token_dispatcher.max_num_tokens_per_rank = 128
         comm_impl.token_dispatcher.ep_world_size = 8
         comm_impl.token_dispatcher.ep_rank_id = 0
+        comm_impl.token_dispatcher.fault_tolerance_enabled = False
         comm_impl.get_symm_buffer_for_mega_moe = MagicMock(return_value="symm_buffer")
         comm_impl.mega_moe_symm_buffer = None
         return comm_impl
@@ -206,6 +207,58 @@ class TestMoECommMethod(TestBase):
         self.assertEqual(captured["glu_alpha"], 1.0)
         self.assertEqual(captured["glu_bias"], 0.0)
         self.assertIsNone(captured["activation_clamp"])
+
+    def test_cann_mega_moe_dp_padding_routes(self):
+        comm = object.__new__(FusedMC2CommImpl)
+        comm.token_dispatcher = object.__new__(TokenDispatcherWithMC2)
+        comm.token_dispatcher.max_num_tokens_per_rank = 128
+        comm.token_dispatcher.global_bs = 0
+        comm.mega_moe_symm_buffer = MagicMock()
+        comm.mega_moe = MagicMock(return_value=(torch.zeros(4, 8), torch.zeros(2)))
+        comm.prepare_finalize = MagicMock()
+        inp = MagicMock()
+        inp.hidden_states = torch.zeros(4, 8)
+        inp.topk_weights = torch.ones(4, 2)
+        inp.quant.quant_type = QuantType.W8A8MXFP
+        inp.layer.mega_moe_activation_kwargs = {}
+        inp.routing.mc2_mask = torch.tensor([True, True, False, False])
+        weights = MoEWeights(w1=[torch.empty(8, 8)], w2=[torch.empty(8, 8)])
+        ids = torch.tensor([[1, 2], [0, 3], [3, 1], [3, 1]], dtype=torch.int32)
+        for device, tp, rows, decode, skip in (
+            (AscendDeviceType.A5, 1, 2, False, True),
+            (AscendDeviceType.A5, 1, 4, False, False),
+            (AscendDeviceType.A5, 2, 2, False, False),
+            (AscendDeviceType.A5, 1, 2, True, False),
+            (AscendDeviceType.A3, 1, 2, False, False),
+        ):
+            comm.prepare_finalize.tp_size = tp
+            comm.prepare_finalize.num_tokens = rows
+            inp.topk_ids = ids.clone()
+            with (
+                self.subTest(device=device, tp=tp, rows=rows, decode=decode),
+                patch(
+                    "vllm_ascend.ops.fused_moe.moe_comm_method.moe_utils._get_cann_mega_moe_quant_settings",
+                    return_value=(0, None, None),
+                ),
+                patch(
+                    "vllm_ascend.ops.fused_moe.moe_comm_method.get_current_hardware_profile",
+                    return_value=get_hardware_profile(device),
+                ),
+            ):
+                comm._apply_cann_mega_moe(inp, weights, is_decode_only_node=decode)
+                sent = comm.mega_moe.call_args.args[1]
+                expected = ids.clone()
+                if skip:
+                    expected[rows:] = -1
+                else:
+                    self.assertIs(sent, inp.topk_ids)
+                torch.testing.assert_close(sent, expected)
+                torch.testing.assert_close(inp.topk_ids, ids)
+                mask = comm.mega_moe.call_args.kwargs["x_active_mask"]
+                if device == AscendDeviceType.A5:
+                    self.assertIsNone(mask)
+                else:
+                    torch.testing.assert_close(mask, inp.routing.mc2_mask.to(torch.int8))
 
     def test_situ_activation_is_bound_at_initialization(self):
         self.mock_ascend_config.enable_fused_mc2 = 1

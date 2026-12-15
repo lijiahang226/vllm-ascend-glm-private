@@ -1,0 +1,7 @@
+pr: 170
+entries:
+  - category: bugfix
+    text: >-
+      Fixed A3 HiSparse residency resolution for larger MTP5 and MTP7 workloads that could exceed the device's
+      unified-buffer capacity.
+    hardware: [A3]

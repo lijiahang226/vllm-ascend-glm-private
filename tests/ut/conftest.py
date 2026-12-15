@@ -27,8 +27,11 @@ run on CPU via mocks.
 """
 
 import importlib.util
+import logging
+import os
 import subprocess
 import sys
+import tempfile
 import types
 from unittest.mock import MagicMock
 
@@ -52,6 +55,7 @@ if not _npu_available:
     torch_npu.npu = MagicMock()  # type: ignore[attr-defined]
     torch_npu.npu_fusion_attention = MagicMock()  # type: ignore[attr-defined]
     torch_npu.npu_format_cast = MagicMock(side_effect=lambda weight, fmt, **kwargs: weight)  # type: ignore[attr-defined]
+    torch_npu.npu_top_k_top_p = MagicMock()  # type: ignore[attr-defined]
     torch_npu._C = MagicMock()  # type: ignore[attr-defined]
     torch_npu._C._NPUTaskGroupHandle = MagicMock
     # Note: Assign missing attributes with values from real scenarios
@@ -286,6 +290,16 @@ if not _npu_available:
     torch.npu.is_current_stream_capturing = MagicMock(return_value=False)
     sys.modules["torch.npu"] = torch.npu
 
+    # adapt_patch() skips worker.patch_triton when vllm.triton_utils
+    # resolves Triton to TritonPlaceholder (x86 cpu-ut: triton-ascend is
+    # installed but triton.backends fails to import), and the placeholder
+    # ships cdiv without the next_power_of_2 that the host-side launch math
+    # in ops/triton/dcp reads. The retired gumbel-patch test imported
+    # patch_triton as a side effect and xdist's full-suite collection
+    # carried that import into every worker; keep the helper present
+    # explicitly in cpu UT processes.
+    import vllm_ascend.patch.worker.patch_triton  # noqa: F401
+
 # Clean up any stale mock modules that may have been installed by
 # other test files (e.g., ascend_store/_mock_deps.py) which replace
 # real subpackages with MagicMock, breaking later imports.
@@ -326,7 +340,7 @@ def _reset_stream_globals_before_test():
 @pytest.fixture(autouse=True)
 def _mock_ascend_store_deps(request):
     # ascend_store code imports vllm_ascend helpers (AttentionLoadGate,
-    # get_attention_load_gate, reset_attention_gates, ...) which _mock_deps.py no longer
+    # get_attention_load_gate, reset_attention_load_gate, ...) which _mock_deps.py no longer
     # mocks globally (mutating the real modules leaked into other UTs). Mock them
     # per-test, scoped to the ascend_store tests only.
     if "distributed/ascend_store/" not in request.node.nodeid:
@@ -337,7 +351,32 @@ def _mock_ascend_store_deps(request):
     _pfx = "vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store"
     with (
         patch(f"{_pfx}.layerwise.pool_worker.get_attention_load_gate"),
-        patch(f"{_pfx}.layerwise.pool_worker.reset_attention_gates", return_value=(MagicMock(), MagicMock())),
+        patch(f"{_pfx}.layerwise.pool_worker.reset_attention_load_gate", return_value=MagicMock()),
         patch(f"{_pfx}.layerwise.metadata.AttentionLoadGate", type("AttentionLoadGate", (), {})),
     ):
         yield
+
+
+def pytest_configure(config):
+    # Each pytest process cleans up its own default logs, including xdist workers.
+    from vllm_ascend import logger as ascend_logger
+
+    log_directory = tempfile.TemporaryDirectory(prefix="vllm_ascend-ut-")
+    original_log_directory = ascend_logger._LOG_DIR
+    ascend_logger._LOG_DIR = log_directory.name
+
+    def restore_log_directory():
+        ascend_logger._LOG_DIR = original_log_directory
+        handler = ascend_logger._file_handler
+        if (
+            isinstance(handler, ascend_logger.RotatingAscendFileHandler)
+            and os.path.dirname(handler.baseFilename) == log_directory.name
+        ):
+            for logger_name in ("vllm", "vllm_ascend"):
+                logging.getLogger(logger_name).removeHandler(handler)
+            handler.close()
+            ascend_logger._file_handler = None
+            ascend_logger._file_logging_configured = False
+        log_directory.cleanup()
+
+    config.add_cleanup(restore_log_directory)

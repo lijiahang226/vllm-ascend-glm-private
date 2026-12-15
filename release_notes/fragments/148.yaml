@@ -1,0 +1,7 @@
+pr: 148
+entries:
+  - category: feature
+    text: >
+      GLM-5.4 MXFP8 deployments on Ascend 950 automatically use CATLASS MLA Prolog
+      for supported eager batches of up to 512 tokens with a compatible CATLASS DSL
+      and packed FP8 KV caches. ACL Graph execution continues to use CANN.

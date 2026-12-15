@@ -14,7 +14,8 @@ _DEFAULT_SCALE = _Q_DIM**-0.5
 _lib = torch.library.Library("qsmla_csa_model", "FRAGMENT")
 _lib.define(
     "attention(Tensor q, Tensor ori, Tensor cmp, Tensor ori_table, Tensor cmp_table, Tensor idx, "
-    "Tensor ori_lengths, Tensor cmp_lengths, bool lse=False, float? scale=None) -> (Tensor, Tensor)"
+    "Tensor ori_lengths, Tensor cmp_lengths, bool lse=False, float? scale=None, "
+    "bool cmp_causal=True) -> (Tensor, Tensor)"
 )
 
 
@@ -61,7 +62,7 @@ def _check(q, ori, cmp, ori_table, cmp_table, idx, ori_lengths, cmp_lengths):
 
 
 @torch.library.register_fake("qsmla_csa_model::attention")
-def _fake(q, ori, cmp, ori_table, cmp_table, idx, ori_lengths, cmp_lengths, lse=False, scale=None):
+def _fake(q, ori, cmp, ori_table, cmp_table, idx, ori_lengths, cmp_lengths, lse=False, scale=None, cmp_causal=True):
     _check(q, ori, cmp, ori_table, cmp_table, idx, ori_lengths, cmp_lengths)
     rows = q.shape[0]
     return q.new_empty((rows, _NUM_HEADS, _V_DIM)), q.new_empty(
@@ -70,7 +71,7 @@ def _fake(q, ori, cmp, ori_table, cmp_table, idx, ori_lengths, cmp_lengths, lse=
 
 
 @torch.library.impl(_lib, "attention", "PrivateUse1")
-def _npu(q, ori, cmp, ori_table, cmp_table, idx, ori_lengths, cmp_lengths, lse=False, scale=None):
+def _npu(q, ori, cmp, ori_table, cmp_table, idx, ori_lengths, cmp_lengths, lse=False, scale=None, cmp_causal=True):
     from .qsmla_csa_updated.glm_attention import attention
 
     _check(q, ori, cmp, ori_table, cmp_table, idx, ori_lengths, cmp_lengths)
@@ -86,11 +87,12 @@ def _npu(q, ori, cmp, ori_table, cmp_table, idx, ori_lengths, cmp_lengths, lse=F
         tuple(range(0, q.shape[0] + 1, q.shape[0] // ori_table.shape[0])),
         scale=_DEFAULT_SCALE if scale is None else scale,
         want_lse=lse,
+        cmp_causal=cmp_causal,
     )
 
 
-def attention(q, ori, cmp, ori_table, cmp_table, idx, ori_lengths, cmp_lengths, lse=False, scale=None):
+def attention(q, ori, cmp, ori_table, cmp_table, idx, ori_lengths, cmp_lengths, lse=False, scale=None, cmp_causal=True):
     """Run equal-span CSA with independent ORI/CMP lengths read from device on replay."""
     return torch.ops.qsmla_csa_model.attention.default(
-        q, ori, cmp, ori_table, cmp_table, idx, ori_lengths, cmp_lengths, lse, scale
+        q, ori, cmp, ori_table, cmp_table, idx, ori_lengths, cmp_lengths, lse, scale, cmp_causal
     )

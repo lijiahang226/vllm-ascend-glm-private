@@ -13,6 +13,13 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
 )
 
 
+def sliding_window_pages(endpoint: int, retained_tokens: int, page_tokens: int) -> slice:
+    """Return the logical page range needed at a sliding-window endpoint."""
+    first = max(0, endpoint - retained_tokens) // page_tokens
+    stop = (endpoint + page_tokens - 1) // page_tokens
+    return slice(first, stop)
+
+
 @dataclass(order=True)
 class LayerPoolKey(PoolKey):
     """A key for the layer cache engine"""
@@ -146,6 +153,11 @@ class SharedBlockData:
     block_gvas_arr: np.ndarray | None
     req_ids: list[str]
     is_last_chunks: list[bool | None]
+    # A foreign read may address just one entry in a multi-entry group layer.
+    # (first component, exclusive end) in the group's normal page layout.
+    entry_span: tuple[int, int] | None = field(default=None, kw_only=True)
+    # A current-step save address is usable only while its write lease is held.
+    write_lease_deadline: float | None = field(default=None, kw_only=True)
     block_keys: list[str] | None = None
     save_keys: list[str] = field(default_factory=list)
     load_keys: list[str] = field(default_factory=list)

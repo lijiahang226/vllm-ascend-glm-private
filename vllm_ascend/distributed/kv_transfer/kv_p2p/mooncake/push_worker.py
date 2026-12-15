@@ -12,6 +12,7 @@ from typing import Any
 
 import msgspec
 import numpy as np
+import numpy.typing as npt
 import torch
 from vllm import envs
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorTransferResults
@@ -19,16 +20,18 @@ from vllm.logger import logger
 from vllm.model_executor.models.utils import extract_layer_index
 from vllm.utils.network_utils import make_zmq_path, make_zmq_socket
 from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
     MambaSpec,
     MLAAttentionSpec,
-    SlidingWindowMLASpec,
-    SlidingWindowSpec,
 )
 from zmq.constants import SocketOption, SocketType
 from zmq.error import Again, ZMQError
 from zmq.sugar.context import Context
 
+from vllm_ascend.core.kv_cache_compat import (
+    FullAttentionSpec,
+    SlidingWindowMLASpec,
+    SlidingWindowSpec,
+)
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec, is_circular_kv_cache_spec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import MooncakeBaseConnectorWorker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
@@ -46,6 +49,13 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwise_cache_layout import (
     get_layerwise_reuse_layout,
 )
+from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import (
+    batch_transfer_sync_write,
+)
+from vllm_ascend.distributed.kv_transfer.utils.utils import (
+    as_uint64_transfer_array,
+    concat_uint64_chunks,
+)
 
 # Rank tuples are (PP, PCP, TP), matching scheduler handshake keys.
 WorkerRank = tuple[int, int, int]
@@ -58,6 +68,7 @@ class _ReceiveState:
     expected_ranks: set[WorkerRank] = field(default_factory=set)
     finished_ranks: set[WorkerRank] = field(default_factory=set)
     failed: bool = False
+    retained_window_start: int | None = None
 
 
 class MooncakeDecodeListenerThread(threading.Thread):
@@ -335,7 +346,11 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                     or recv_request.request_id in self._reqs_recv_state
                 ):
                     continue
-                self._reqs_recv_state[recv_request.request_id] = _ReceiveState(request_id, time.monotonic())
+                self._reqs_recv_state[recv_request.request_id] = _ReceiveState(
+                    request_id,
+                    time.monotonic(),
+                    retained_window_start=recv_request.retained_window_start,
+                )
                 if recv_request.do_virtual:
                     self._pending_completions.pop(recv_request.request_id, None)
                     self._result_queue.put(("virtual", recv_request.request_id, None))
@@ -395,6 +410,7 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                 kind="done",
                 status="error" if error else "ok",
                 producer_sizes=[self.pp_size, self.pcp_size, self.tp_size],
+                retained_window_start=params.get("retained_window_start"),
             )
             if error:
                 message["error"] = error
@@ -422,6 +438,7 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
             block_ids=request.remote_block_ids,
             num_computed_tokens=request.remote_num_computed_tokens,
             num_external_tokens=request.remote_num_external_tokens,
+            retained_window_start=request.retained_window_start,
         )
         key = (request.remote_engine_id, path)
         future = self._remote_metadata.get(key)
@@ -549,11 +566,9 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
         remote_index = pp.layer_names.index(layer_name)
         spec = self.kv_cache_specs[self.layer_name_to_spec_index[layer_name]]
         final = available >= meta.num_prompt_tokens
-        final_only = (
-            isinstance(spec, MambaSpec)
-            or is_circular_kv_cache_spec(spec)
-            or getattr(spec, "sliding_window", None) is not None
-        )
+        is_window = getattr(spec, "sliding_window", None) is not None
+        stream_window = is_window and params.get("retained_window_start") is not None
+        final_only = isinstance(spec, MambaSpec) or is_circular_kv_cache_spec(spec) or (is_window and not stream_window)
         if final_only and not final:
             return None
         local_blocks = meta.local_block_ids[self.transfer_metadata.group_indices[local_index]]
@@ -595,6 +610,11 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
             ):
                 if size > 1 and (interleave <= 0 or interleave % block_size or page_size % interleave):
                     raise ValueError(f"Push DCP interleave must align to kernel blocks and divide the {side} page size")
+            if stream_window:
+                # Nothing before P's replay history can be requested. Skip
+                # early chunks without scheduling an empty WRITE or event wait.
+                earliest = max(0, params["retained_window_start"] - (spec.sliding_window - 1))
+                start = max(start, earliest // block_size * block_size)
             if not final:
                 end = end // block_size * block_size
             if end <= start:
@@ -624,7 +644,7 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                     raise ValueError("Push block tables do not cover the ready token range")
                 local_block = local_blocks[local_kernel_index // local_scale]
                 remote_block = remote_blocks[remote_kernel_index // remote_scale]
-                if final_only and remote_block == 0:
+                if is_window and remote_block == 0:
                     continue
                 if local_block == 0 or remote_block == 0:
                     raise ValueError("Required Push block is not resident")
@@ -634,13 +654,60 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
         # Keep its event/future so completion follows the same WRITE ordering.
         return LayerTransferRequest(request_id, tuple(local_ids), tuple(remote_ids), start, end), event
 
+    def _build_attention_transfer_arrays(
+        self,
+        batch: LayerTransferBatch,
+        local_index: int,
+        remote_index: int,
+        pp: Any,
+        worker: Any,
+        spec: Any,
+    ) -> tuple[npt.NDArray[np.uint64], npt.NDArray[np.uint64], npt.NDArray[np.uint64]]:
+        partition = self._get_transfer_partition(batch.layer_name, batch.remote_metadata, batch.remote_rank)
+        assert partition is not None
+        local_offset, remote_offset, heads = partition
+        whole = isinstance(spec, (MLAAttentionSpec, SlidingWindowMLASpec)) or is_circular_kv_cache_spec(spec)
+        local = self.transfer_metadata
+
+        for req in batch.requests:
+            if len(req.local_block_ids) != len(req.remote_block_ids):
+                raise ValueError("P/D block counts differ")
+        # Reuse the request-ordered uint64 block arrays across cache components.
+        local_blocks = np.fromiter((block for req in batch.requests for block in req.local_block_ids), dtype=np.uint64)
+        remote_blocks = np.fromiter(
+            (block for req in batch.requests for block in req.remote_block_ids), dtype=np.uint64
+        )
+
+        src_chunks: list[npt.NDArray[np.uint64]] = []
+        dst_chunks: list[npt.NDArray[np.uint64]] = []
+        length_chunks: list[npt.NDArray[np.uint64]] = []
+        for cache_index, (local_addr, remote_addr) in enumerate(
+            zip(local.kv_caches_base_addr[local_index], worker.kv_caches_base_addr[remote_index], strict=True)
+        ):
+            local_len = local.block_lens[local_index][cache_index]
+            remote_len = pp.block_lens[remote_index][cache_index]
+            if not whole:
+                local_len //= local.block_shapes[local_index][cache_index][0]
+                remote_len //= pp.block_shapes[remote_index][cache_index][0]
+            if local_len != remote_len:
+                raise ValueError("P/D cache slice lengths differ")
+            if not local_blocks.size:
+                continue
+            src_chunks.append(
+                local_blocks * np.uint64(local.block_strides[local_index][cache_index])
+                + np.uint64(local_addr + local_offset * local_len)
+            )
+            dst_chunks.append(
+                remote_blocks * np.uint64(pp.block_strides[remote_index][cache_index])
+                + np.uint64(remote_addr + remote_offset * remote_len)
+            )
+            length_chunks.append(np.full(local_blocks.size, local_len * heads, dtype=np.uint64))
+        return concat_uint64_chunks(src_chunks), concat_uint64_chunks(dst_chunks), concat_uint64_chunks(length_chunks)
+
     def _execute_layer_transfer(self, batch: LayerTransferBatch) -> str | None:
         # Backend contract: synchronous WRITE returns only after host/device
         # accesses finish, including on failure. The connector waits for this
         # return before notifying D or allowing source blocks to be reused.
-        src_list: list[int] = []
-        dst_list: list[int] = []
-        length_list: list[int] = []
         try:
             local_index = self._layer_indices[batch.layer_name]
             remote = batch.remote_metadata
@@ -649,6 +716,9 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
             worker = pp.metadata_by_pcp_rank[batch.remote_rank[1]].metadata_by_tp_rank[batch.remote_rank[2]]
             spec = self.kv_cache_specs[self.layer_name_to_spec_index[batch.layer_name]]
             if isinstance(spec, MambaSpec):
+                src_list: list[int] = []
+                dst_list: list[int] = []
+                length_list: list[int] = []
                 self._append_mamba_transfer_addresses(
                     spec,
                     batch.remote_rank[1],
@@ -665,49 +735,17 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                     dst_list,
                     length_list,
                 )
+                src_addrs = as_uint64_transfer_array(src_list)
+                dst_addrs = as_uint64_transfer_array(dst_list)
+                lengths = as_uint64_transfer_array(length_list)
             else:
-                partition = self._get_transfer_partition(batch.layer_name, remote, batch.remote_rank)
-                assert partition is not None
-                local_offset, remote_offset, heads = partition
-                whole = isinstance(spec, (MLAAttentionSpec, SlidingWindowMLASpec)) or is_circular_kv_cache_spec(spec)
-                local = self.transfer_metadata
-                for req in batch.requests:
-                    if len(req.local_block_ids) != len(req.remote_block_ids):
-                        raise ValueError("P/D block counts differ")
-                # Reuse the request-ordered block arrays across cache components.
-                local_blocks = np.fromiter(
-                    (block for req in batch.requests for block in req.local_block_ids), dtype=np.uint64
+                src_addrs, dst_addrs, lengths = self._build_attention_transfer_arrays(
+                    batch, local_index, remote_index, pp, worker, spec
                 )
-                remote_blocks = np.fromiter(
-                    (block for req in batch.requests for block in req.remote_block_ids), dtype=np.uint64
-                )
-                for cache_index, (local_addr, remote_addr) in enumerate(
-                    zip(local.kv_caches_base_addr[local_index], worker.kv_caches_base_addr[remote_index], strict=True)
-                ):
-                    local_len = local.block_lens[local_index][cache_index]
-                    remote_len = pp.block_lens[remote_index][cache_index]
-                    if not whole:
-                        local_len //= local.block_shapes[local_index][cache_index][0]
-                        remote_len //= pp.block_shapes[remote_index][cache_index][0]
-                    if local_len != remote_len:
-                        raise ValueError("P/D cache slice lengths differ")
-                    src_list.extend(
-                        (
-                            local_blocks * np.uint64(local.block_strides[local_index][cache_index])
-                            + np.uint64(local_addr + local_offset * local_len)
-                        ).tolist()
-                    )
-                    dst_list.extend(
-                        (
-                            remote_blocks * np.uint64(pp.block_strides[remote_index][cache_index])
-                            + np.uint64(remote_addr + remote_offset * remote_len)
-                        ).tolist()
-                    )
-                    length_list.extend([local_len * heads] * len(local_blocks))
             batch.event.synchronize()
-            if src_list:
+            if src_addrs.size:
                 session = f"{worker.local_ip}:{worker.te_rpc_port}"
-                ret = self.engine.batch_transfer_sync_write(session, src_list, dst_list, length_list)
+                ret = batch_transfer_sync_write(self.engine, session, src_addrs, dst_addrs, lengths)
                 if ret < 0:
                     return f"Mooncake WRITE failed: session={session}, ret={ret}"
         except Exception as exc:
@@ -1012,6 +1050,10 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                     }
                 source = tuple(payload["producer_rank"])
                 state.failed |= payload["status"] == "error"
+                if state.retained_window_start is not None and (
+                    payload.get("retained_window_start") != state.retained_window_start
+                ):
+                    state.failed = True
                 if source in state.finished_ranks:
                     continue
                 state.finished_ranks.add(source)

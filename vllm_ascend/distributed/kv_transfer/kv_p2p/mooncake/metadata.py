@@ -41,6 +41,8 @@ class MooncakeTransferMetadata(KVConnectorHandshakeMetadata):
     dcp_sharded: list[bool]
     local_ip: str = ""
     handshake_port: int = 0
+    hisparse_host_layers: tuple[str, ...] = ()
+    hisparse_shared_host: bool = False
 
     def __post_init__(self) -> None:
         if self.cp_kv_cache_interleave_size <= 0:
@@ -122,6 +124,7 @@ class MooncakePPTransferMetadata:
     dcp_sharded: list[bool]
     metadata_by_pcp_rank: dict[int, MooncakePCPTransferMetadata]
     indexer_replication_sizes: list[int]
+    hisparse_host_layers: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -166,6 +169,7 @@ class PushReqMeta:
     num_computed_tokens: int
     num_external_tokens: int
     do_virtual: bool = False
+    retained_window_start: int | None = None
 
 
 @dataclass(frozen=True)
@@ -191,6 +195,7 @@ class PushSendReqMeta:
     remote_worker_addresses: tuple[tuple[int, int, int, str], ...]
     # External prefix adopted on P, distinct from D's requested transfer range.
     num_external_tokens: int = 0
+    retained_window_start: int | None = None
 
 
 class MooncakeConnectorMetadata(KVConnectorMetadata):
@@ -244,6 +249,7 @@ class MooncakeConnectorMetadata(KVConnectorMetadata):
             num_computed_tokens=kv_transfer_params["num_computed_tokens"],
             num_external_tokens=num_external_tokens,
             do_virtual=kv_transfer_params.get("do_virtual", False),
+            retained_window_start=kv_transfer_params.get("retained_window_start"),
         )
 
     def add_new_push_send_req(
@@ -270,6 +276,7 @@ class MooncakeConnectorMetadata(KVConnectorMetadata):
             remote_block_ids=tuple(tuple(group) for group in kv_transfer_params["remote_block_ids"]),
             remote_num_computed_tokens=kv_transfer_params["remote_num_computed_tokens"],
             remote_num_external_tokens=kv_transfer_params["remote_num_external_tokens"],
+            retained_window_start=kv_transfer_params.get("retained_window_start"),
             remote_worker_addresses=tuple(tuple(worker) for worker in kv_transfer_params["remote_worker_addresses"]),
         )
 

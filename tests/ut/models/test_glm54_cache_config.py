@@ -8,31 +8,42 @@ import torch
 from vllm.config import KVTransferConfig
 from vllm.config.attention import HiSparseConfig
 from vllm.v1.core.block_pool import BlockPool
-from vllm.v1.core.kv_cache_planning import _pool_bytes_per_block_from_builder
+from vllm.v1.core.kv_cache_planning import DefaultKVCacheConfigBuilder, _pool_bytes_per_block_from_builder
 from vllm.v1.core.single_type_kv_cache_manager import (
     FullAttentionManager,
     SlidingWindowManager,
-    register_all_kvcache_specs,
 )
 from vllm.v1.kv_cache_interface import (
-    HiSparseHotSpec,
-    HiSparseResidentSpec,
     KVCacheGroupRole,
     MLAAttentionSpec,
-    SlidingWindowSpec,
     SparseCacheRole,
 )
 from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.worker.utils import AttentionGroup
 
+from tests.ut.core.test_kv_cache_config_builder import builder_inputs
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend
+from vllm_ascend.core.kv_cache_compat import (
+    SlidingWindowSpec,
+    get_group_layer_layouts,
+    get_group_layout,
+    register_all_kvcache_specs,
+)
+from vllm_ascend.utils import vllm_version_is
+
+if vllm_version_is("0.34.0"):
+    from vllm.v1.kv_cache_interface import HiSparseHotSpec, HiSparseResidentSpec
+else:
+    from vllm.v1.kv_cache_interface import HiSparseHotPageSpec as HiSparseHotSpec
+    from vllm.v1.kv_cache_interface import HiSparsePageSpec as HiSparseResidentSpec
+
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.core.kv_cache_interface import (
     AscendMLAAttentionSpec,
     AscendSFAIndexerCacheSpec,
     register_ascend_kv_cache_specs,
 )
-from vllm_ascend.hisparse.binding import align_hisparse_indexer_specs
+from vllm_ascend.hisparse.binding import align_hisparse_indexer_specs, use_expanded_hisparse_indexer
 from vllm_ascend.models.glm54.cache_config import (
     Glm54WindowCacheSpec,
     allocate_glm54_cache,
@@ -83,7 +94,9 @@ def make_config(specs):
             hf_config=SimpleNamespace(architectures=["Glm54DummyForCausalLM"], model_type="glm_moe_dsa"),
             max_model_len=1024,
         ),
+        attention_config=SimpleNamespace(hisparse_config=None),
         scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
         cache_config=SimpleNamespace(num_gpu_blocks_override=None, prefix_cache_retention_interval=None),
         compilation_config=SimpleNamespace(
             static_forward_context={name: SimpleNamespace(kv_lora_rank=512, qk_rope_head_dim=64) for name in specs}
@@ -104,6 +117,7 @@ def test_hisparse_groups_keep_loop_windows_on_device(monkeypatch, use_ascend_sto
             head_size=576,
             dtype=torch.bfloat16,
             topk_buffer_width=2048,
+            cache_role=SparseCacheRole.SPARSE,
             is_index_group_leader=True,
         ),
         "model.layers.0.indexer": AscendSFAIndexerCacheSpec(
@@ -173,10 +187,16 @@ def test_hisparse_groups_keep_loop_windows_on_device(monkeypatch, use_ascend_sto
         monkeypatch.setattr(core_hisparse_backend, "current_platform", NPUPlatform)
 
     builder = AscendKVCacheConfigBuilder()
-    groups = builder.get_kv_cache_groups(config, specs)
+    groups = builder.get_kv_cache_groups(config, builder_inputs(specs))
 
     host, indexer, resident, hot, window = groups
-    assert host.role is KVCacheGroupRole.HISPARSE_SOURCE and host.host_resident
+    assert host.host_resident
+    if vllm_version_is("0.34.0"):
+        assert host.role is KVCacheGroupRole.HISPARSE_SOURCE
+    else:
+        from vllm.v1.core.single_type_kv_cache_manager import HiSparseSourceManager
+
+        assert host.manager_cls is HiSparseSourceManager
     assert host.layer_names == ["model.layers.0.attn"]
     assert indexer.role is KVCacheGroupRole.HISPARSE_INDEXER
     if use_ascend_store:
@@ -184,8 +204,8 @@ def test_hisparse_groups_keep_loop_windows_on_device(monkeypatch, use_ascend_sto
             AscendStoreHiSparseResidentSpec,
         )
     resident_spec_type = AscendStoreHiSparseResidentSpec if use_ascend_store else HiSparseResidentSpec
-    assert type(resident.kv_cache_spec) is resident_spec_type
-    assert isinstance(hot.kv_cache_spec, HiSparseHotSpec)
+    assert type(get_group_layout(resident)) is resident_spec_type
+    assert isinstance(get_group_layout(hot), HiSparseHotSpec)
     assert window.layer_names == ["model.layers.1.attn"] and not window.host_resident
     assert not is_glm54_cache_groups(groups)
     placement = builder.get_kv_cache_config_from_groups(config, groups, num_blocks=32)
@@ -196,8 +216,17 @@ def test_hisparse_groups_keep_loop_windows_on_device(monkeypatch, use_ascend_sto
     assert sizes == {32 * _pool_bytes_per_block_from_builder(builder, config, groups)}
 
 
-@pytest.mark.parametrize("model_type", ["glm_loop_text", "glm_moe_dsa"])
-def test_c8_hisparse_slab_preserves_whole_indexer_pages(monkeypatch, model_type):
+@pytest.mark.parametrize(
+    "model_type,dtype,scale_dtype,expand",
+    [
+        ("glm_loop_text", torch.float8_e4m3fn, torch.float32, False),
+        ("glm_moe_dsa", torch.float8_e4m3fn, torch.float32, False),
+        ("glm_moe_dsa", torch.float8_e4m3fn, torch.float32, True),
+        ("glm_loop_text", torch.float8_e4m3fn, torch.float32, True),
+        ("glm_loop_text", torch.int8, torch.float16, True),
+    ],
+)
+def test_c8_hisparse_slab_preserves_whole_indexer_pages(monkeypatch, model_type, dtype, scale_dtype, expand):
     register_all_kvcache_specs(None)
     register_ascend_kv_cache_specs()
     specs = {}
@@ -209,9 +238,9 @@ def test_c8_hisparse_slab_preserves_whole_indexer_pages(monkeypatch, model_type)
                 block_size=128,
                 num_kv_heads=1,
                 head_size=128,
-                dtype=torch.float8_e4m3fn,
+                dtype=dtype,
                 scale_dim=1,
-                scale_dtype=torch.float32,
+                scale_dtype=scale_dtype,
                 cache_sparse_li_c8=True,
                 cache_role=SparseCacheRole.INDEXER,
             )
@@ -219,24 +248,25 @@ def test_c8_hisparse_slab_preserves_whole_indexer_pages(monkeypatch, model_type)
             block_size=128,
             num_kv_heads=1,
             head_size=656,
-            dtype=torch.float8_e4m3fn,
+            dtype=dtype,
             topk_buffer_width=2048,
+            cache_role=SparseCacheRole.SPARSE,
             is_index_group_leader=layer in indexers,
             block_stride_alignment=656,
         )
-        if 26 <= layer < 54:
+        if model_type == "glm_loop_text" and 26 <= layer < 54:
             specs[name + ".loop"] = Glm54WindowCacheSpec(
                 block_size=128,
                 num_kv_heads=1,
                 head_size=656,
-                dtype=torch.float8_e4m3fn,
+                dtype=dtype,
                 sliding_window=128,
                 block_stride_alignment=656,
                 uses_packed_sfa_main_cache=True,
             )
     config = make_config(specs)
     config.attention_config = SimpleNamespace(hisparse_config=HiSparseConfig())
-    config.model_config.max_model_len = 33792
+    config.model_config.max_model_len = 1048576 if expand else 33792
     config.parallel_config = SimpleNamespace(decode_context_parallel_size=1, prefill_context_parallel_size=1)
     config.scheduler_config.max_num_batched_tokens = 2048
     config.max_in_flight_tokens = 2048
@@ -248,22 +278,52 @@ def test_c8_hisparse_slab_preserves_whole_indexer_pages(monkeypatch, model_type)
     config.kv_transfer_config = KVTransferConfig(
         kv_connector="HiSparseConnector", kv_role="kv_both", kv_connector_extra_config={"host_pool_gib": 12}
     )
+    if expand:
+        config.kv_transfer_config = KVTransferConfig(
+            kv_connector="MultiConnector",
+            kv_role="kv_consumer",
+            kv_connector_extra_config={
+                "connectors": [
+                    {
+                        "kv_connector": "HiSparseConnector",
+                        "kv_role": "kv_consumer",
+                        "kv_connector_extra_config": {"host_pool_gib": 80},
+                    },
+                    {
+                        "kv_connector": "MooncakeConnectorV2",
+                        "kv_role": "kv_consumer",
+                        "kv_connector_extra_config": {"transfer_backend": "memfabric", "use_layerwise": True},
+                    },
+                ],
+            },
+        )
     monkeypatch.setattr("vllm.v1.hisparse.layout.use_shared_hisparse_host_pool", lambda _: False)
     builder = AscendKVCacheConfigBuilder()
-    groups = builder.get_kv_cache_groups(config, align_hisparse_indexer_specs(specs, packed_row_bytes=656))
+    expanded = use_expanded_hisparse_indexer(config)
+    assert expanded == expand
+    inputs = builder_inputs(align_hisparse_indexer_specs(specs, packed_row_bytes=656, expand_indexer_pages=expanded))
+    expected_manager_size = specs["model.layers.0.indexer"].block_size
+    if expand:
+        core_groups = DefaultKVCacheConfigBuilder().get_kv_cache_groups(config, inputs.copy())
+        (core_indexer,) = [group for group in core_groups if group.role is KVCacheGroupRole.HISPARSE_INDEXER]
+        expected_manager_size = get_group_layout(core_indexer).block_size
 
+    groups = builder.get_kv_cache_groups(config, inputs)
     (indexer,) = [group for group in groups if group.role is KVCacheGroupRole.HISPARSE_INDEXER]
-    assert indexer.kv_cache_spec.block_size == 128
-    assert all(spec.block_size == 128 for spec in indexer.kv_cache_spec.kv_cache_specs.values())
+    manager_size = get_group_layout(indexer).block_size
+    assert manager_size == expected_manager_size
     window_names = {name for name in specs if name.endswith(".loop")}
+    assert all(spec.block_size == manager_size for spec in get_group_layer_layouts(indexer).values())
     windows = [group for group in groups if window_names.intersection(group.layer_names)]
     assert sorted(name for group in windows for name in group.layer_names) == sorted(window_names)
-    assert all(group.kv_cache_spec.block_size == 128 for group in windows)
+    assert all(get_group_layout(group).block_size == 128 for group in windows)
 
     stride = _pool_bytes_per_block_from_builder(builder, config, groups)
     spec = specs["model.layers.0.indexer"]
     assert stride % spec.head_size == 0
     assert stride % 656 == 0
+    if manager_size > spec.block_size:
+        assert stride % spec.page_size_bytes == 0
     placement = builder.get_kv_cache_config_from_groups(config, groups, num_blocks=32)
     assert placement.num_blocks == 32
 
@@ -320,7 +380,7 @@ def test_full_checkpoint_uses_two_retention_groups_with_native_page_sizes():
             )
     config = make_config(specs)
     config.model_config.hf_config = SimpleNamespace(model_type="glm_loop_text")
-    groups = AscendKVCacheConfigBuilder().get_kv_cache_groups(config, specs)
+    groups = AscendKVCacheConfigBuilder().get_kv_cache_groups(config, builder_inputs(specs))
     assert [len(group.layer_names) for group in groups] == [99, 28]
     assert {spec.page_size_bytes for spec in specs.values()} == {144 * 1024, 32 * 1024}
     assert glm54_pool_bytes(groups) == (78 * 144 + 21 * 32) * 1024
@@ -402,22 +462,40 @@ def test_shared_backings_preserve_live_first_pass_pages():
 def test_window_admission_keeps_the_entire_prefill_chunk():
     spec = make_specs()["model.layers.2.loop_kv"]
     assert spec.num_retained_tokens == 127
-    assert spec.max_admission_blocks_per_request(max_in_flight_tokens=32, max_model_len=1024) == 3
-    assert spec.max_admission_blocks_per_request(max_in_flight_tokens=256, max_model_len=4096) == 4
+    if vllm_version_is("0.34.0"):
+        admission_blocks = spec.max_admission_blocks_per_request
+    else:
+        from functools import partial
+
+        from vllm_ascend.core.kv_cache_compat import legacy_manager_config
+
+        admission_blocks = partial(
+            SlidingWindowManager.max_admission_blocks, legacy_manager_config(spec), spec.block_size
+        )
+    assert admission_blocks(max_in_flight_tokens=32, max_model_len=1024) == 3
+    assert admission_blocks(max_in_flight_tokens=256, max_model_len=4096) == 4
 
 
 def test_window_manager_recycles_pages_without_reusing_live_full_ids():
     specs = make_specs()
     pool = BlockPool(num_gpu_blocks=64, enable_caching=False, hash_block_size=128)
+    full_input = specs["model.layers.2.attn"]
+    window_input = specs["model.layers.2.loop_kv"]
+    if not vllm_version_is("0.34.0"):
+        from vllm.v1.kv_cache_interface import KVCacheGroup
+
+        inputs = builder_inputs(specs)
+        full_input = KVCacheGroup.from_layers({"model.layers.2.attn": inputs["model.layers.2.attn"]})
+        window_input = KVCacheGroup.from_layers({"model.layers.2.loop_kv": inputs["model.layers.2.loop_kv"]})
     full = FullAttentionManager(
-        specs["model.layers.2.attn"],
+        full_input,
         block_pool=pool,
         enable_caching=False,
         kv_cache_group_id=0,
         scheduler_block_size=128,
     )
     window = SlidingWindowManager(
-        specs["model.layers.2.loop_kv"],
+        window_input,
         block_pool=pool,
         enable_caching=False,
         kv_cache_group_id=1,
@@ -518,7 +596,7 @@ def test_builder_uses_the_same_native_cost_for_planning_and_materialization(over
     specs = make_specs()
     config = make_config(specs)
     builder = AscendKVCacheConfigBuilder()
-    groups = builder.get_kv_cache_groups(config, specs)
+    groups = builder.get_kv_cache_groups(config, builder_inputs(specs))
     config.attention_config = SimpleNamespace(hisparse_config=None)
     config.kv_transfer_config = None
     assert _pool_bytes_per_block_from_builder(builder, config, groups) == 983040
@@ -536,7 +614,10 @@ def test_worker_does_not_scale_the_shared_pool_budget_twice(monkeypatch):
     groups = glm54_cache_groups(config, specs)
     worker = NPUWorker.__new__(NPUWorker)
     worker.vllm_config = config
-    worker.get_kv_cache_spec = lambda: specs
+    if vllm_version_is("0.34.0"):
+        worker.get_kv_cache_spec = lambda: specs
+    else:
+        worker.get_kv_cache_layer_configs = lambda: builder_inputs(specs)
     monkeypatch.setattr("vllm_ascend.worker.worker.get_kv_cache_groups", lambda *args: groups)
     budget = 128 * 1024 * 1024
     assert worker._scale_kv_cache_memory_for_multi_group(budget) == budget

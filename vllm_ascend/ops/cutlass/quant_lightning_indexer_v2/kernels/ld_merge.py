@@ -199,11 +199,13 @@ def qli_v2_ld_merge_slots(
                         ld_lorun = tla.Int32(0)
                         ld_lorank = ld_rank - ld_prev
                         ld_low = tla.Int32(-1)
+                        _ld_loprev = tla.Int32(0)
                         ld_locdf = tla.Int32(0)
                         for ld_bin5 in tla.range(0, N_BINS, 1):
                             ld_lorun = ld_lorun + hist_t[ld_bin5]
                             if ld_low < 0 and ld_lorun >= ld_lorank:
                                 ld_low = ld_bin5
+                                _ld_loprev = ld_lorun - hist_t[ld_bin5]
                                 ld_locdf = ld_lorun
                         ld_gt = ld_total - (ld_prev + ld_htotal) + (ld_htotal - ld_locdf)
                         ld_kth = (ld_target << 8) | ld_low

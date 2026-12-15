@@ -201,11 +201,13 @@ def _serial_select(merge_t, hist_t, cdf_t, selected_t, merge_len, topk):
             sel_lorun = tla.Int32(0)
             sel_lorank = sel_rank - sel_prev
             sel_low = tla.Int32(-1)
+            _sel_loprev = tla.Int32(0)
             sel_locdf = tla.Int32(0)
             for sel_bin5 in tla.range(0, N_BINS, 1):
                 sel_lorun = sel_lorun + hist_t[sel_bin5]
                 if sel_low < 0 and sel_lorun >= sel_lorank:
                     sel_low = sel_bin5
+                    _sel_loprev = sel_lorun - hist_t[sel_bin5]
                     sel_locdf = sel_lorun
             sel_gt = sel_total - (sel_prev + sel_htotal) + (sel_htotal - sel_locdf)
             sel_kth = (sel_target << 8) | sel_low
@@ -244,10 +246,6 @@ def _par_select(
     order stays every gt entry in merge order followed by the first ``quota``
     eq entries in merge order.
     """
-    merge_i16 = tla.make_tensor(
-        tla.recast_ptr(merge_t.ptr, dtype=tla.Int16),
-        tla.make_layout(tla.make_shape(merge_t.shape[0]), tla.make_stride(1)),
-    )
     # High-byte histogram, PAR_H private copies.
     with tla.vec.func(mode="simt", thread_block_dim=SIMT_THREADS):
         hi_tid, _, _ = tla.arch.thread_idx()
@@ -256,7 +254,7 @@ def _par_select(
             for hi_bin in tla.range(0, N_BINS, 1):
                 par_hist_t[hi_base + hi_bin] = tla.Int32(0)
             for hi_pos in tla.range(hi_tid, merge_len, PAR_H):
-                hi_key = tla.Int32(merge_i16[hi_pos]) & tla.Int32(65535)
+                hi_key = tla.Int32(merge_t[hi_pos])
                 hi_bin2 = hi_key >> 8
                 hi_slot = hi_base + hi_bin2
                 par_hist_t[hi_slot] = par_hist_t[hi_slot] + tla.Int32(1)
@@ -301,7 +299,7 @@ def _par_select(
             for lo_bin in tla.range(0, N_BINS, 1):
                 par_hist_t[lo_base + lo_bin] = tla.Int32(0)
             for lo_pos in tla.range(lo_tid, merge_len, PAR_H):
-                lo_key = tla.Int32(merge_i16[lo_pos]) & tla.Int32(65535)
+                lo_key = tla.Int32(merge_t[lo_pos])
                 if (lo_key >> 8) == lo_target:
                     lo_slot = lo_base + (lo_key & tla.Int32(255))
                     par_hist_t[lo_slot] = par_hist_t[lo_slot] + tla.Int32(1)
@@ -348,10 +346,6 @@ def _chunk_compact(merge_t, selected_t, cnt_gt_t, cnt_eq_t, par_scal_t, merge_le
     needed and the emit order stays merge order.
     """
     # Pass 1: per-chunk gt/eq counts.
-    merge_i16 = tla.make_tensor(
-        tla.recast_ptr(merge_t.ptr, dtype=tla.Int16),
-        tla.make_layout(tla.make_shape(merge_t.shape[0]), tla.make_stride(1)),
-    )
     chunk_count = (merge_len + (SEL_CHUNK - 1)) // SEL_CHUNK
     with tla.vec.func(mode="simt", thread_block_dim=SIMT_THREADS):
         p1_tid, _, _ = tla.arch.thread_idx()
@@ -364,7 +358,7 @@ def _chunk_compact(merge_t, selected_t, cnt_gt_t, cnt_eq_t, par_scal_t, merge_le
             p1_gt = tla.Int32(0)
             p1_eq = tla.Int32(0)
             for p1_pos in tla.range(p1_lo, p1_hi, 1):
-                p1_key = tla.Int32(merge_i16[p1_pos]) & tla.Int32(65535)
+                p1_key = tla.Int32(merge_t[p1_pos])
                 if p1_key > p1_kth:
                     p1_gt = p1_gt + tla.Int32(1)
                 else:
@@ -407,7 +401,7 @@ def _chunk_compact(merge_t, selected_t, cnt_gt_t, cnt_eq_t, par_scal_t, merge_le
             p2_gt_local = tla.Int32(0)
             p2_eq_local = tla.Int32(0)
             for p2_pos in tla.range(p2_lo, p2_hi, 1):
-                p2_key = tla.Int32(merge_i16[p2_pos]) & tla.Int32(65535)
+                p2_key = tla.Int32(merge_t[p2_pos])
                 if p2_key > p2_kth:
                     selected_t[p2_gt_base + p2_gt_local] = tla.Int16(p2_pos)
                     p2_gt_local = p2_gt_local + tla.Int32(1)
@@ -883,6 +877,7 @@ def _hw_radix_select(
         lane2 = tla.arange(0, order="increase", dtype=tla.Int16)
         mask_i16b, _ = tla.update_mask(128, tla.Int16)
         all_ones2 = tla.full(32767, tla.Int16)
+        zero_i16b = tla.full(0, tla.Int16)
         cand_l0 = tla.where(tla.cmp(cdf_l0, lorank_v, "ge"), lane2, all_ones2)
         cand_l1 = tla.where(
             tla.cmp(cdf_l1, lorank_v, "ge"),
@@ -890,6 +885,17 @@ def _hw_radix_select(
             all_ones2,
         )
         low_target_frag = tla.min(cand_l0, cand_l1, mask=mask_i16b).reduce(tla.ReductionOp.MIN, mask=mask_i16b)
+        low_target_v = tla.full(low_target_frag, tla.Int16)
+        c128b = tla.full(128, tla.Int16)
+        locdf0 = tla.where(tla.cmp(lane2, low_target_v, "eq"), cdf_l0, zero_i16b).reduce(
+            tla.ReductionOp.ADD, mask=mask_i16b
+        )
+        locdf1 = tla.where(
+            tla.cmp(lane2, tla.sub(low_target_v, c128b, mask=mask_i16b), "eq"),
+            cdf_l1,
+            zero_i16b,
+        ).reduce(tla.ReductionOp.ADD, mask=mask_i16b)
+        _locdf = tla.add(locdf0, locdf1)
         kth_vec = tla.bitwise_or(
             tla.shift_left(target_v, 8),
             tla.full(low_target_frag, tla.Int16),

@@ -38,12 +38,11 @@ The following table lists additional configuration options available in vLLM Asc
 |-------------------------------------|------|---------|-----------------------------------------------------------------------------------------------------------|
 | `xlite_graph_config`                | dict | `{}`    | Configuration options for Xlite graph mode                                                                |
 | `finegrained_tp_config`             | dict | `{}`    | Configuration options for fine-grained tensor parallelism. See [Fine-Grained Tensor Parallelism](../feature_guide/Fine_grained_TP.md). |
-| `kv_trace`                  | dict | `{}`    | Per-engine KV cache address diagnostics for Model Runner V2. `enabled` defaults to `false`; `action` accepts `"log"` (default) or `"raise"`. See [KV Trace](../feature_guide/kv_trace.md). |
 | `ascend_compilation_config`         | dict | `{}`    | Configuration options for Ascend compilation                                                              |
 | `ascend_fusion_config.fusion_ops_two_bank_mla` | bool | `False` | Enable experimental TileLang two-bank MLA on Ascend 950 for GLM-5.4 C8 prefill, decode and mixed batches, including PCP prefill, with 512 latent and 64 RoPE dimensions. Supports native SFA FP8 E4M3FN/INT8 C8 caches. The TP1 FP8 path packs channel groups together and compacts valid keys on device; matrix operands use BF16 with FP32 scales, softmax and accumulation. Other eligible C8 shapes retain compensated operands. DCP retains its existing attention path. The standalone operator also accepts BF16/FP16 caches, latent dimensions 1–512, RoPE dimensions 0–128 and explicit absolute query positions. Requires a compatible TileLang installation. |
-| `ascend_fusion_config.fusion_ops_catlass_qsfa` | bool | `False` | Enable the released CATLASS QSFA for GLM-5.4 Pass1 decode on Ascend 950DT with TP1 and DCP1, including PCP, or with TP8, PCP1 and DCP1. Supports eager and `FULL_DECODE_ONLY`. Requires CATLASS DSL 2.2.1, BF16 queries, FP8 KV cache, 128-token pages and up to 8,192 block-table columns. TP8 pads the eight local query heads to the kernel's 64-head layout. Eligible batches prefer CATLASS when both QSFA switches are enabled. |
-| `ascend_fusion_config.fusion_ops_catlass_qsmla_csa` | bool | `False` | Enable CATLASS QSMLA CSA for GLM-5.4 Pass2 on Ascend 950DT with TP1 and DCP1, including PCP, or with TP8, PCP1 and DCP1. Requires CATLASS DSL 2.2.1, BF16 queries, native FP8 KV cache, 128-token pages and up to 8,192 block-table columns. Eager execution uses exact host lengths. Under PCP only decode batches use CSA. Uniform `FULL_DECODE_ONLY` captures read each bank's live device lengths and page table, including during speculative decode. TP8 pads the eight local query heads to the kernel's 64-head layout. Eligible batches combine the Pass2 sliding window and Pass1 Top-2048 under one softmax. |
-| `ascend_fusion_config.fusion_ops_catlass_qli` | bool | `False` | Use the CATLASS QLI V2 kernel for GLM-5.4 decode on Ascend 950 with TP1 and DCP1, including PCP. Requires `ascend-catlass-dsl==2.2.1`, `--attention-config.indexer-kv-dtype mxfp8` and 128-token indexer pages. Supports unpadded eager decode and full decode graph capture. The selection phases run in order on the current NPU stream with device-resident lengths and page tables. Prefill and mixed batches use the CANN MXFP8 QLI V2 path. |
+| `ascend_fusion_config.fusion_ops_catlass_qsfa` | bool | `False` | Enable the released CATLASS QSFA for GLM-5.4 Pass1 decode on Ascend 950DT with TP1 and DCP1, including PCP, or with TP8, PCP1 and DCP1. Supports eager and `FULL_DECODE_ONLY`. Requires CATLASS DSL 2.2.1, BF16 queries, FP8 KV cache, 128-token pages and up to 8,192 block-table columns. TP8 pads the eight local query heads to the kernel's 64-head layout. When enabled, CATLASS takes priority. Unsupported layouts log a warning and use the existing SFA backend. |
+| `ascend_fusion_config.fusion_ops_catlass_qsmla_csa` | bool | `False` | Enable CATLASS QSMLA CSA for GLM-5.4 Pass2 on Ascend 950DT with TP1 and DCP1, including PCP, or with TP8, PCP1 and DCP1. Requires CATLASS DSL 2.3.0 or newer, BF16 queries, native FP8 KV cache, 128-token pages and up to 8,192 block-table columns. Eager execution uses exact host lengths. Supports PCP decode and eligible PCP producer prefill batches. Uniform `FULL_DECODE_ONLY` captures read each bank's live device lengths and page table, including during speculative decode. TP8 pads the eight local query heads to the kernel's 64-head layout. Combines the Pass2 sliding window and Pass1 Top-2048 under one softmax. Unsupported layouts log a warning and use the existing backend. |
+| `ascend_fusion_config.fusion_ops_catlass_qli` | bool | `False` | Use the CATLASS QLI V2 kernel for GLM-5.4 decode on Ascend 950 with TP1 and DCP1, including PCP. Requires `ascend-catlass-dsl==2.2.1`, `--attention-config.indexer-kv-dtype mxfp8` and 128-token indexer pages. Supports unpadded eager decode and full decode graph capture. The selection phases run in order on the current NPU stream with device-resident lengths and page tables. Uses CATLASS for supported prefill and mixed layouts. Unsupported layouts log a warning and use the existing backend. |
 | `ascend_fusion_config.fusion_ops_tilelang_qsfa` | bool | `False` | Enable TileLang QSFA for GLM-5.4 Pass1 eager decode on Ascend 950 with TP1, PCP1 and DCP1. Requires BF16 queries, FP8 KV cache (`--kv-cache-dtype fp8`), 128-token pages, and 1–50 requests each with six query tokens and up to 131,072 KV tokens. Other batches use the existing SFA backend. |
 | `ascend_fusion_config.fusion_ops_tilelang_qli` | bool | `False` | Enable TileLang QLI for GLM-5.4 eager decode on Ascend 950 with TP1, PCP1 and DCP1. Requires an FP8 indexer cache (`--attention-config.indexer-kv-dtype fp8`), 128-token pages, and 1–64 requests each with five query tokens and the same exact KV length of 16,384 or 921,600. Other batches use the existing indexer backend. |
 | `ascend_warmup_config`              | dict | `{}`    | Configuration options for startup warmup that overlaps weight loading                                     |
@@ -72,7 +71,9 @@ The following table lists additional configuration options available in vLLM Asc
 | `enable_mlapo`                      | bool | `True`  | Whether to enable MLAPO (Model Layer-wise Adaptive Parallel Optimization). The legacy `VLLM_ASCEND_ENABLE_MLAPO` environment variable is no longer supported. |
 | `mlapo_keep_prefill_weights`        | bool | `False` | When True, keep MLAPO prefill weights on NPU instead of freeing them on kv_consumer (decode-only D) nodes. D nodes have normal local-prefill paths (recompute / fallback / preempt) that crash when the weights are freed (issue #11882). Enable this to trade NPU memory for stability. |
 | `weight_nz_mode`                    | int  | `1`     | Weight NZ mode. `0` disables NZ, `1` enables NZ only for quantized weights, and `2` also enables NZ for BF16/FP16 weights when supported. The legacy `VLLM_ASCEND_ENABLE_NZ` environment variable is no longer supported. |
+| `fp8_mode`                          | str  | `"mxfp8"` | How a block-wise FP8 checkpoint (`quant_method: "fp8"`) is executed. `"mxfp8"` re-quantizes the weights to MXFP8, one E8M0 scale per 32 elements. `"native"` keeps the checkpoint's float8 weights and their 128x128 block scales for the block-wise FP8 matmul. `"mxfp8"` remains the default because it is currently the faster of the two; both this option and the MXFP8 implementation will be deprecated and removed once the native path is optimized. See [Native FP8 checkpoints](../feature_guide/quantization.md#3-native-fp8-checkpoints-no-quantization-step-needed). |
 | `enable_fused_mc2`                  | int  | `0`     | Fused MC2 configuration. `0` disables the fused path, `1` selects dispatch-FFN-combine, and `2` selects CANN MegaMoe when the model and parallel configuration support it. Supported fused modes (`1`, `2`, and `3`) fall back to `0` when the target model or MTP draft uses per-layer SwiGLU limits. On 950 DT&950PR products, SiTU models require a CANN MegaMoe wrapper exposing `activation` and `activation_params`; both SiTU parameters are bound from the MoE configuration during initialization. The legacy `VLLM_ASCEND_ENABLE_FUSED_MC2` environment variable is no longer supported. |
+| `megamoe_backend` | Literal["cann", "deepinfer"] | `"deepinfer"` | Defaults to the bundled W8A8 kernel for Ascend 950 shared-expert MegaMoE prefill (`enable_fused_mc2=3`). When omitted, configurations without shared-expert fusion, non-MXFP hardware and decode-only nodes resolve to `"cann"`. DeepInfer requires MXFP8/W8A8 weights, TP=1, EP and eager execution; shared-expert overlap, EPLB and sleep mode are rejected. An explicit `"deepinfer"` still rejects unsupported configurations. Set `"cann"` to use CANN and restart after changing the backend. See the [GLM-5.4 integration guide](../../../../examples/deepinfer_megamoe/README.md). |
 | `enable_transpose_kv_cache_by_block`| bool | `True`  | Whether to enable transpose KV cache by block. The legacy `VLLM_ASCEND_FUSION_OP_TRANSPOSE_KV_CACHE_BY_BLOCK` environment variable is no longer supported. |
 | `enable_flashcomm1`                 | bool | `False` | Whether to enable SP MoE. See [Sequence Parallelism](../feature_guide/sequence_parallelism.md). |
 | `enable_pcp_o_proj_weight_sharding` | bool | `True` | Whether PCP shards O-projection weights across the PCP group. This option controls SFA-PCP `o_proj` and DSA-PCP two-stage O-projection (`wo_a`/`wo_b`). If the weight method or PCP partition does not support sharding, the option is disabled with a warning. Set it to `false` at server startup to disable sharding. Other attention backends do not use this option. |
@@ -82,6 +83,7 @@ The following table lists additional configuration options available in vLLM Asc
 | `rl_config`                        | dict | `{}`    | One-click RL mode configuration. See <a href="#rl_config">rl_config</a> for all fields, the two deployment modes, usage examples, and the migration guide. |
 | `combine_quant_mode`                | int  | `0`     | Controls communication quantization for the MC2 combine operation. The default (`0`) lets the runtime select the mode. Set `2`, `3`, or `4` to override the `comm_quant_mode` argument to `torch_npu.npu_moe_distribute_combine_v2`. |
 | `expert_offload_config` | dict | `{}` | Single-device MoE expert offload and optional lossy DSpark expert-pool routing. See <a href="#expert_offload_config">expert_offload_config</a>. |
+| `npu_op_timeout_seconds`            | int  | `60`    | NPU operator execution timeout in seconds. Must be at least `1`. Derives `HCCL_EXEC_TIMEOUT=T` and `HCCL_EVENT_TIMEOUT=T+1`; only applies with `--enable-fault-tolerance`. See the [HCCL_EVENT_TIMEOUT reference](https://www.hiascend.com/document/detail/zh/Pytorch/latest/apiref/ENV/docs/zh/api/environment_variable/collective_communication/HCCL_EVENT_TIMEOUT.md). |
 
 The details of each configuration option are as follows:
 
@@ -185,12 +187,51 @@ Design / ops (analysis branch): `docs/source/developer_guide/Design_Documents/ru
 
 **ascend_warmup_config**
 
-Both warmups run on a background thread during weight loading. The worker waits for them at the end of model loading, before memory profiling and KV cache allocation.
+Early NZ warmup runs during weight loading and joins before memory profiling.
 
 | Name | Type | Default | Description |
 | ---- | ---- | ------- | ----------- |
-| `enable_early_kernel_warmup` | bool | `False` | Compile the rejection sampler, penalty, and RMS norm Triton warmup kernels while weights load, so the regular kernel warmup hits the Triton cache. |
+| `enable_early_kernel_warmup` | bool | `False` | Deprecated no-op; Triton preparation uses the JIT warmup registry. |
 | `enable_early_nz_warmup` | bool | `False` | Pay the one-time lazy initialization of the first NZ format cast while weights load. Independent of the quantization scheme. |
+
+**Automatic CATLASS decode preparation**
+
+On Ascend 950, GLM-5.4 KV consumers with TP, PCP and DCP all set to 1
+and `ascend_fusion_config.fusion_ops_catlass_qli` enabled prepare the
+host-length MXFP8 PA128 speculative decode kernels before graph capture.
+This covers eager execution with contiguous and HiSparse strided caches.
+Startup may take longer and use temporary score buffers. No extra
+configuration is required. Graph capture still warms its stream-specific
+bindings. Device-length fallback kernels keep their existing behavior.
+
+For FP8 HiSparse decode on these consumers, the enabled CATLASS attention
+paths are also prepared before capture, independently of speculative QLI.
+Gather + QSFA uses the mapped Host and Hot layouts and prepares one
+representative per scheduling variant. The GLM loop uses prebuilt physical
+rows for CSA. MLA Prolog reuses the active packed cache capacities.
+Preparation compiles these kernels without launching attention or refilling KV.
+
+**Automatic CATLASS prefill preparation**
+
+Eager GLM-5.4 PCP producers with TP=DCP=1 automatically prepare enabled
+CATLASS QLI/QSFA/CSA paths after cache allocation, before worker readiness.
+CATLASS preparation follows the fusion flags even when eager mode disables JIT
+registry warmup. No request-shape list is required. Remove the old
+`ascend_warmup_config.catlass_prefill_warmup_shapes` key from launch configurations.
+
+QLI prepares the dynamic FP32 PCP prefill kernels for the reachable <=16K and
+>16K KV variants using the bound cache and page-table capacity. QSFA prepares
+representatives at its dispatch boundaries; CSA uses dynamic extents within
+its causal, no-LSE specialization. Preparation does not launch these kernels
+or publish synthetic sequence metadata. It then runs the existing idle dummy
+path on every rank, including the runner's MTP handling, with KV transfer
+disabled, and synchronizes before readiness.
+
+This does not guarantee zero compilation for every subsequent request.
+Unaligned or otherwise unsupported QLI layouts use the general fallback,
+which still specializes on tensor shape. Model operators such as MLA Prolog
+can also require variants beyond the small idle dummy path. Other models,
+consumer roles, non-PCP and non-eager deployments retain their existing startup.
 
 **eplb_config**
 

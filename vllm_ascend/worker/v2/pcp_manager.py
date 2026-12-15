@@ -18,6 +18,7 @@
 #
 
 from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
@@ -36,6 +37,9 @@ from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.pcp_manager import PCPManager
 from vllm.v1.worker.utils import AttentionGroup
 
+from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.attention.attention_v1 import AscendAttentionState
+from vllm_ascend.attention.glm54_sparse_decode import supports_glm54_sparse_decode
 from vllm_ascend.attention.utils import apply_prefill_as_decode_mask, has_requests_to_run_as_prefill
 from vllm_ascend.ops.rotary_embedding import update_cos_sin
 from vllm_ascend.utils import get_max_replicated_pcp_prefill
@@ -142,6 +146,7 @@ class AscendPCPManager(PCPManager):
     # Capture only the model against already staged inputs. Runtime staging
     # and the Python state used to restore global rows remain outside the graph.
     draft_model_graph_inputs: tuple[InputBuffers, torch.Tensor] | None = None
+    _capture_prefill = False
     # Short prefills that PCP dispatches through the decode path. The runner
     # publishes this before graph dispatch; partition_batch later receives the
     # same mask on AscendInputBatch and keeps the original request phase intact.
@@ -238,6 +243,19 @@ class AscendPCPManager(PCPManager):
         self.vllm_config = vllm_config
         self.shard_decode_requests: bool = self.shard_decode_requests and self.is_decode_sharded
 
+    def _prefer_catlass_prefill(self) -> bool:
+        config = self.vllm_config
+        transfer = getattr(config, "kv_transfer_config", None)
+        if not (
+            transfer is not None
+            and transfer.kv_role == "kv_producer"
+            and config.parallel_config.prefill_context_parallel_size > 1
+            and supports_glm54_sparse_decode(config, allow_pcp=True)
+        ):
+            return False
+        fusion = get_ascend_config().ascend_fusion_config
+        return fusion.fusion_ops_catlass_qsfa or fusion.fusion_ops_catlass_qsmla_csa or fusion.fusion_ops_catlass_qli
+
     # TODO(vllm-project/vllm#69512): Remove the local short-prefill
     # classification, dispatch sizing, and PCP partitioning overrides
     # once all supported vLLM versions provide equivalent behavior.
@@ -261,6 +279,10 @@ class AscendPCPManager(PCPManager):
         if not prefill_runs_as_decode.any():
             return batch_state
         decode_graph_eligible = bool((prefill_runs_as_decode | ~batch_state.is_prefilling_np).all())
+        if not decode_graph_eligible and batch_state.is_prefilling_np.all() and self._prefer_catlass_prefill():
+            # Keep the prompt batch eligible for CATLASS when cached tails
+            # share a step with longer prompts. Each operator may still fall back.
+            return batch_state
         return batch_state._replace(
             prefill_runs_as_decode_np=prefill_runs_as_decode,
             decode_graph_eligible=decode_graph_eligible,
@@ -780,6 +802,30 @@ class AscendPCPManager(PCPManager):
         if gathered_slots.data_ptr() != slot_mappings.data_ptr():
             slot_mappings.copy_(gathered_slots)
 
+    @contextmanager
+    def prefill_capture(self) -> Iterator[None]:
+        """Treat the capture dummy as prefill while preparing attention metadata."""
+        previous = self._capture_prefill
+        self._capture_prefill = True
+        try:
+            yield
+        finally:
+            self._capture_prefill = previous
+
+    def prepare_inputs_for_capture_or_profile(self, input_batch: InputBatch) -> InputBatch:
+        input_batch = super().prepare_inputs_for_capture_or_profile(input_batch)
+        if not self._capture_prefill:
+            return input_batch
+        assert isinstance(input_batch, AscendInputBatch) and input_batch.is_dummy
+        # The prefill capture dummy has no previously computed context.
+        return replace(  # type: ignore[call-arg]
+            input_batch,
+            attn_state=AscendAttentionState.PrefillNoCache,
+            is_prefilling_np=np.ones_like(input_batch.is_prefilling_np),
+            has_prefill=True,
+            decode_graph_eligible=False,
+        )
+
     def _build_sharded_dummy_attention_context(
         self,
         input_batch: AscendInputBatch,
@@ -831,7 +877,7 @@ class AscendPCPManager(PCPManager):
             assert slot_mappings is not None
             num_tokens = input_batch.num_tokens_after_padding
             query_len, remainder = divmod(num_tokens, input_batch.num_reqs_after_padding)
-            if self.is_decode_sharded and remainder == 0:
+            if self.is_decode_sharded and remainder == 0 and not input_batch.has_prefill:
                 return self._build_sharded_dummy_attention_context(input_batch, query_len)
             restore_start = self.pcp_rank * num_tokens
             return AscendPCPAttentionContext(

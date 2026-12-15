@@ -17,6 +17,7 @@
 # This file is a part of the vllm-ascend project.
 #
 from contextlib import nullcontext
+from dataclasses import fields
 from inspect import signature
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -35,6 +36,7 @@ from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.pcp_manager import PCPManager
 from vllm.v1.worker.utils import AttentionGroup
 
+from vllm_ascend.ascend_config import AscendFusionConfig
 from vllm_ascend.models.deepseek_v41.engram import model_state as engram_state
 from vllm_ascend.models.glm5next.kda import Glm5NextGDNHostMetadataBuilder
 from vllm_ascend.platform import _setup_worker_and_scheduler
@@ -51,6 +53,10 @@ from vllm_ascend.worker.v2.spec_decode.target_dependent_ar.aclgraph import AutoR
 from vllm_ascend.worker.v2.spec_decode.target_dependent_ar.speculator import (
     AscendTargetDependentARSpeculator,
 )
+
+
+def _input_batch_fields(batch):
+    return {field.name: getattr(batch, field.name) for field in fields(InputBatch)}
 
 
 def _mock_async_copy_to_cpu(value, out=None, device=None):
@@ -90,6 +96,7 @@ def _make_pcp_config(
             hf_text_config=hf_text_config,
         ),
         lora_config=None,
+        kv_transfer_config=None,
         speculative_config=speculative_config,
         compilation_config=SimpleNamespace(cudagraph_mode=cudagraph_mode),
     )
@@ -174,7 +181,7 @@ def _make_policy_batch(counts, prefilling):
     batch.seq_lens_cpu_upper_bound = torch.from_numpy(counts + 10)
     batch.input_ids.copy_(torch.arange(batch.num_tokens, dtype=torch.int32) + 100)
     batch.positions.copy_(torch.from_numpy(np.concatenate([np.arange(n) + 10 for n in counts])))
-    return AscendInputBatch(**batch.__dict__, seq_lens_np=counts + 10, attn_state="global-state")
+    return AscendInputBatch(**_input_batch_fields(batch), seq_lens_np=counts + 10, attn_state="global-state")
 
 
 @pytest.mark.parametrize("pcp_size", [2, 4])
@@ -601,7 +608,7 @@ def _make_local_pcp_batch():
     base_batch.is_padding.fill_(False)
 
     return AscendInputBatch(
-        **base_batch.__dict__,
+        **_input_batch_fields(base_batch),
         seq_lens_np=np.array([101, 102], dtype=np.int32),
         attn_state="global-attn-state",
     )
@@ -637,7 +644,7 @@ def _make_global_pcp_batch():
     base_batch.is_padding.fill_(False)
 
     return AscendInputBatch(
-        **base_batch.__dict__,
+        **_input_batch_fields(base_batch),
         seq_lens_np=np.array([18], dtype=np.int32),
         attn_state="global-attn-state",
     )
@@ -818,7 +825,7 @@ def test_partition_batch_pads_decode_requests_when_tokens_are_already_padded(req
         max_query_len=1,
     )
     local_batch = AscendInputBatch(
-        **base_batch.__dict__,
+        **_input_batch_fields(base_batch),
         seq_lens_np=np.array([11, 21, 31], dtype=np.int32),
         attn_state="local-attn-state",
     )
@@ -845,7 +852,7 @@ def test_partition_batch_pads_decode_requests_when_tokens_are_already_padded(req
         max_query_len=1,
     )
     global_batch = AscendInputBatch(
-        **global_base_batch.__dict__,
+        **_input_batch_fields(global_base_batch),
         seq_lens_np=np.array([11, 21, 31], dtype=np.int32),
         attn_state="global-attn-state",
     )
@@ -1396,7 +1403,7 @@ def test_partition_batch_preserves_speculative_target_inputs(pcp_rank) -> None:
     config.scheduler_config = SimpleNamespace(enable_chunked_prefill=False)
     buffers = AscendInputBuffers(2, 5, torch.device("cpu"))
     base = InputBatch.make_dummy(2, 5, buffers, max_query_len=3)
-    global_batch = AscendInputBatch(**base.__dict__, seq_lens_np=np.array([12, 23], dtype=np.int32))
+    global_batch = AscendInputBatch(**_input_batch_fields(base), seq_lens_np=np.array([12, 23], dtype=np.int32))
     global_batch.is_dummy = False
     global_batch.req_ids = ["spec-a", "spec-b"]
     global_batch.input_ids.copy_(torch.tensor([101, 102, 201, 202, 203], dtype=torch.int32))
@@ -1977,6 +1984,58 @@ def test_short_prefill_uses_decode_request_ownership(num_prefill_tokens, kpool):
     assert manager.get_num_tokens_for_dispatch(counts, prefilling) == max(4, num_prefill_tokens)
 
 
+@pytest.mark.parametrize(
+    ("kv_role", "option", "scheduled", "computed", "prefilling", "expected_mask", "decode_eligible"),
+    [
+        pytest.param("kv_producer", "qli", [1, 16383], [16256, 0], [True, True], None, False, id="qli"),
+        pytest.param("kv_producer", "qsfa", [1, 16383], [16256, 0], [True, True], None, False, id="qsfa"),
+        pytest.param("kv_producer", "qsmla_csa", [1, 16383], [16256, 0], [True, True], None, False, id="csa"),
+        pytest.param("kv_producer", "qli", [1, 1], [16256, 16256], [True, True], [True, True], True, id="all-tails"),
+        pytest.param("kv_producer", None, [1, 16383], [16256, 0], [True, True], [True, False], False, id="disabled"),
+        pytest.param("kv_consumer", "qli", [1, 16383], [16256, 0], [True, True], [True, False], False, id="consumer"),
+        pytest.param(
+            "kv_producer", "qli", [1, 1], [16256, 16383], [True, False], [True, False], True, id="live-decode"
+        ),
+    ],
+)
+def test_catlass_p_short_prefill_classification(
+    monkeypatch, kv_role, option, scheduled, computed, prefilling, expected_mask, decode_eligible
+):
+    fusion = AscendFusionConfig(**({f"fusion_ops_catlass_{option}": True} if option else {}))
+    monkeypatch.setattr("vllm_ascend.attention.glm54_sparse_decode.is_950", lambda: True)
+    monkeypatch.setattr(
+        "vllm_ascend.worker.v2.pcp_manager.get_ascend_config", lambda: SimpleNamespace(ascend_fusion_config=fusion)
+    )
+    manager = AscendPCPManager(8, 0, torch.device("cpu"), shard_decode_requests=True)
+    config = _make_pcp_config(CUDAGraphMode.NONE)
+    config.parallel_config.prefill_context_parallel_size = 8
+    config.model_config.hf_text_config.model_type = "glm_loop_text"
+    config.kv_transfer_config = SimpleNamespace(kv_role=kv_role)
+    manager.bind_config(config)
+    batch_state = vllm_model_runner.BatchReqState(
+        req_ids=["tail", "other"],
+        num_scheduled_tokens=np.array(scheduled, dtype=np.int32),
+        num_tokens=sum(scheduled),
+        num_draft_tokens_np=None,
+        idx_mapping_np=np.arange(2, dtype=np.intp),
+        prefill_len_np=np.array([16383, 16383], dtype=np.int32),
+        num_computed_prefill_tokens_np=np.array(computed, dtype=np.int32),
+        is_prefilling_np=np.array(prefilling),
+        has_prefill=True,
+        max_seq_len_np=None,
+        prefill_runs_as_decode_np=None,
+        decode_graph_eligible=False,
+    )
+
+    result = manager.prepare_pcp_batch_req_state(batch_state)
+
+    if expected_mask is None:
+        assert result is batch_state
+    else:
+        np.testing.assert_array_equal(result.prefill_runs_as_decode_np, expected_mask)
+    assert result.decode_graph_eligible is decode_eligible
+
+
 @pytest.mark.parametrize("next_step", ["dummy", "decode", "fresh", "dcp"])
 def test_pcp_short_prefill_dispatch_mask_does_not_leak_between_steps(next_step):
     manager = AscendPCPManager(2, 0, torch.device("cpu"), shard_decode_requests=True)
@@ -2196,6 +2255,7 @@ def test_draft_prefill_capture_accepts_draft_slot_mappings(dcp_size: int, num_re
     graph_manager = AutoRegressiveAclGraphManager.__new__(AutoRegressiveAclGraphManager)
     graph_manager.is_draft_model_prefill = True
     graph_manager.pcp_model_only = True
+    graph_manager.use_breakable_cg = False
     graph_manager.speculator = None
     graph_manager.max_num_reqs = 4
     graph_manager.vllm_config = vllm_config

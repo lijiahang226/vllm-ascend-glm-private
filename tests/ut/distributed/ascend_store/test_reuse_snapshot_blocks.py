@@ -34,7 +34,7 @@ class Store:
     def batch_is_exist(self, keys):
         return [int(key in self.committed) for key in keys]
 
-    def batch_get_key_info(self, keys, **kwargs):
+    def batch_get_key_info(self, keys):
         self.queries.extend(keys)
         return [
             SimpleNamespace(size=lambda: 4096, gva_list=lambda k=k: [self.data[k]])
@@ -46,6 +46,9 @@ class Store:
     def batch_add_lease(self, keys, ttl):
         assert all(key in self.committed for key in keys)
         return [0] * len(keys)
+
+    def batch_remove_lease(self, keys):
+        return 0
 
 
 def worker():
@@ -62,6 +65,7 @@ def worker():
     w.cache_coordinator = None
     w.dcp_size = 1
     w.cache_transfer_granularity = 128
+    w.layerwise_max_transfer_blocks = 0
     w.token_database = SimpleNamespace(load_mask=lambda *_: None, store_mask=lambda *_: None)
     w.vllm_config = SimpleNamespace(speculative_config=None)
     w._reused_layers_by_group = {0: {1}}
@@ -76,7 +80,6 @@ def worker():
     w._make_layerwise_partial_key = lambda r, group, block, end: f"{r.req_id}:snapshot:{block}:{end}"
     w._invalid_block_ids, w._invalid_block_ids_lock = set(), threading.Lock()
     w._save_disabled = threading.Event()
-    w.layerwise_max_transfer_blocks = 0
     w.m_store = Store()
     w._data_plane = GvaDataPlane(w)
     reset(w)
@@ -131,11 +134,11 @@ def save(w, meta):
 
 
 @pytest.mark.parametrize(
-    "previous_step,public_ready",
-    [(True, False), (False, False), (True, True)],
-    ids=["continuation-fallback", "external-prefix", "public-preferred"],
+    "previous_step,public_state",
+    [(True, "missing"), (False, "missing"), (True, "ready"), (True, "incomplete")],
+    ids=["continuation-fallback", "external-prefix", "public-preferred", "incomplete-public-response"],
 )
-def test_window_private_snapshot_only_falls_back_on_continuation(previous_step, public_ready):
+def test_window_private_snapshot_only_falls_back_on_continuation(previous_step, public_state):
     w = worker()
     t = RequestTracker("r", 0, allocated_block_ids_by_group=[[11, 12]], num_prompt_tokens=130)
     save(w, step(t, 128, []))
@@ -144,20 +147,28 @@ def test_window_private_snapshot_only_falls_back_on_continuation(previous_step, 
     del w._compute_reachable_load_masks
     reset(w)
     w.m_store.missing_info = SimpleNamespace(size=lambda: 0)
-    if public_ready:
+    if public_state == "ready":
         w.m_store.data["full:h0"] = 999
         w.m_store.committed.add("full:h0")
     m = step(t, 129, ["h0"], cached=128)
     m.load_spec.layerwise_previous_step = previous_step
-    w._data_plane._prepare_load_gvas([m])
+    query = w.m_store.batch_get_key_info
+
+    def get_key_info(keys):
+        if public_state == "incomplete" and keys == ["full:h0"]:
+            return []
+        return query(keys)
+
+    with patch.object(w.m_store, "batch_get_key_info", side_effect=get_key_info):
+        w._data_plane._prepare_load_gvas([m])
 
     assert m.load_spec.can_load == previous_step
-    key = "full:h0" if public_ready else private_key
+    key = "full:h0" if public_state == "ready" else private_key
     assert w._step_load_keys == ({key} if previous_step else set())
     if previous_step:
         w._process_load_for_layer_batch([m], 1)
         assert transferred(w, False) == {11: w.m_store.data[key]}
-    if public_ready or not previous_step:
+    if public_state == "ready" or not previous_step:
         assert private_key not in w.m_store.queries
 
 
@@ -179,7 +190,8 @@ def test_mixed_public_and_private_pages_preserve_logical_positions():
 @pytest.mark.parametrize("owner", [True, False], ids=["writer", "replica"])
 def test_window_continuation_uses_native_full_keys_and_private_unhashed_pages(owner):
     import torch
-    from vllm.v1.kv_cache_interface import SlidingWindowSpec
+
+    from vllm_ascend.core.kv_cache_compat import SlidingWindowSpec
 
     w = worker()
     num_hashes = 32
@@ -219,6 +231,55 @@ def test_window_continuation_uses_native_full_keys_and_private_unhashed_pages(ow
     req.load_spec = LoadSpec(68, 68, True, layerwise_previous_step=True)
     assert np.flatnonzero(w._compute_reachable_load_masks(req, 68)[0]).tolist() == window_pages
     assert np.flatnonzero(public).tolist() == [3, 8]
+
+
+def test_dcp_continuation_keeps_only_unscaled_window_pages():
+    import torch
+
+    from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec, SlidingWindowSpec
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.coordinator import AscendStoreCoordinator
+
+    w = worker()
+    w.dcp_size = 8
+    w.num_kv_cache_groups = 2
+    w.original_block_size = [128, 128]
+    w.grouped_block_size = [128, 1024]
+    w.cache_transfer_granularity = 1024
+    w._reused_layers_by_group[1] = {1}
+    groups = [
+        KVCacheGroupSpec(
+            [f"model.layers.{i}.attn"],
+            SlidingWindowSpec(
+                block_size=128,
+                num_kv_heads=1,
+                head_size=4,
+                dtype=torch.bfloat16,
+                sliding_window=128,
+                dcp_sharded=sharded,
+            ),
+        )
+        for i, sharded in enumerate((False, True))
+    ]
+    w.cache_coordinator = AscendStoreCoordinator(groups, 1024, 128, w.grouped_block_size, ["default"] * 2)
+    del w._compute_reachable_load_masks
+    public = ([False] * 32 + [True], [True, False, False, False])
+    w.token_database = SimpleNamespace(store_mask=lambda *_: public, load_mask=lambda *_: public)
+    req = ReqMeta(
+        "r",
+        num_prompt_tokens=9224,
+        target_token_len=4096,
+        save_end_token=4096,
+        block_hashes=[f"h{i}" for i in range(32)],
+        block_ids_by_group=[list(range(1, 34)), [34, 35, 36, 37]],
+        can_save=True,
+        load_spec=LoadSpec(4096, 4096, True, layerwise_previous_step=True),
+    )
+
+    save = w._compute_reachable_store_masks(req)
+    load = w._compute_reachable_load_masks(req, 4096)
+    assert np.flatnonzero(save[0]).tolist() == [31]
+    assert np.flatnonzero(load[0]).tolist() == [31]
+    assert save[1] is load[1] is public[1]
 
 
 def test_rotating_window_rejects_missing_endpoint():

@@ -94,12 +94,13 @@ def qsfa_translate_paged_topk(
             _signal_pipe(s2v)
 
 
-def resolve(indices, table, cu, lengths, q_span, pages, causal):
+def resolve(indices, table, cu, lengths, q_span, pages, causal, *, compile_only=False):
     rows = indices.shape[0]
     out = torch.empty_like(indices)
     tensors = (indices, table, cu, lengths, out)
     scalars = tuple(map(tla.Int32, (rows, table.shape[0], q_span, table.shape[1], pages)))
     key = str(indices.device), causal
     executor, args = launch_args(_cache, key, qsfa_translate_paged_topk, tensors, scalars, (causal,), NPU_ARCH)
-    executor(*args, block_num=min(rows, _cube_cores(indices.device)))
+    if not compile_only:
+        executor(*args, block_num=min(rows, _cube_cores(indices.device)))
     return out

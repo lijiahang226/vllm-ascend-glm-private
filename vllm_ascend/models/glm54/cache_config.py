@@ -7,11 +7,10 @@ from vllm.model_executor.models.utils import extract_layer_index
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheGroupRole,
-    KVCacheGroupSpec,
     KVCacheTensor,
-    UniformTypeKVCacheSpecs,
 )
 
+from vllm_ascend.core.kv_cache_compat import KVCacheGroupSpec, UniformTypeKVCacheSpecs, get_group_layer_layouts
 from vllm_ascend.core.kv_cache_interface import (
     AscendMLAAttentionSpec,
     AscendSFAIndexerCacheSpec,
@@ -55,13 +54,7 @@ def is_glm54_cache_groups(groups):
     if any(group.role is KVCacheGroupRole.HISPARSE_INDEXER for group in groups):
         return False
     return any(
-        isinstance(spec, Glm54WindowCacheSpec)
-        for group in groups
-        for spec in (
-            group.kv_cache_spec.kv_cache_specs.values()
-            if isinstance(group.kv_cache_spec, UniformTypeKVCacheSpecs)
-            else (group.kv_cache_spec,)
-        )
+        isinstance(spec, Glm54WindowCacheSpec) for group in groups for spec in get_group_layer_layouts(group).values()
     )
 
 
@@ -106,8 +99,7 @@ def glm54_cache_slots(groups):
     slots = defaultdict(list)
     for group in groups:
         owner_counts = defaultdict(int)
-        for name in group.layer_names:
-            spec = group.kv_cache_spec.kv_cache_specs[name]
+        for name, spec in get_group_layer_layouts(group).items():
             role = "indexer" if isinstance(spec, AscendSFAIndexerCacheSpec) else "mla"
             source_index = getattr(spec, "source_layer_index", None)
             owner = extract_layer_index(name) if source_index is None else source_index
@@ -140,19 +132,20 @@ def glm54_cache_config(config, groups, num_blocks):
 
 def allocate_glm54_cache(config, cache_config, allocate):
     specs = {
-        name: group.kv_cache_spec.kv_cache_specs[name]
-        for group in cache_config.kv_cache_groups
-        for name in group.layer_names
+        name: spec for group in cache_config.kv_cache_groups for name, spec in get_group_layer_layouts(group).items()
     }
     context = config.compilation_config.static_forward_context
     result = {}
     # Different groups own disjoint pool IDs. Their layer views may share a
     # backing slot, but layers in the same group always use different slots.
     for tensor in cache_config.kv_cache_tensors:
+        # Replanned descriptors carry the total backing size for budget accounting.
+        # This allocator gives each slot its own correctly shaped component buffers.
+        slot_bytes = cache_config.num_blocks * tensor.block_stride
         name = tensor.layers[0]
         spec = specs[name]
         if getattr(spec, "uses_packed_sfa_main_cache", False):
-            parts = allocate(tensor.size)
+            parts = allocate(slot_bytes)
         elif isinstance(spec, AscendSFAIndexerCacheSpec):
             scale_bytes = (
                 cache_config.num_blocks
@@ -162,7 +155,7 @@ def allocate_glm54_cache(config, cache_config, allocate):
                 * spec.scale_dim
                 * spec.scale_dtype.itemsize
             )
-            parts = (allocate(tensor.size - scale_bytes),)
+            parts = (allocate(slot_bytes - scale_bytes),)
             if scale_bytes:
                 parts += (allocate(scale_bytes),)
         else:
@@ -172,7 +165,7 @@ def allocate_glm54_cache(config, cache_config, allocate):
             latent_bytes = (
                 cache_config.num_blocks * spec.block_size * spec.num_kv_heads * layer.kv_lora_rank * spec.dtype.itemsize
             )
-            parts = (allocate(latent_bytes), allocate(tensor.size - latent_bytes))
+            parts = (allocate(latent_bytes), allocate(slot_bytes - latent_bytes))
         for owner in tensor.layers:
             result[owner] = parts
     return result

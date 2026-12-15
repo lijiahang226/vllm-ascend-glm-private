@@ -33,6 +33,8 @@ class AscendBlockTables(BlockTables):
     # granularity and kernel-block mapping belongs to AttentionGroup.
 
     block_sizes_tensor: torch.Tensor
+    prolog_slots: torch.Tensor | None = None
+    prolog_strides: torch.Tensor | None = None
 
     def __init__(
         self,
@@ -46,12 +48,15 @@ class AscendBlockTables(BlockTables):
         cp_interleave: int = 1,
         slot_mapping_enabled: list[bool] | None = None,
         dcp_sharded: list[bool] | None = None,
+        sliding_window_reach: list[int] | None = None,
     ):
         # vLLM #57169 keeps public block tables at KV-cache-manager
         # granularity. Kernel-specific expansion is handled by AttentionGroup.
-        super_kwargs: dict[str, list[bool]] = {}
+        super_kwargs: dict[str, list[bool] | list[int]] = {}
         if dcp_sharded is not None:
             super_kwargs["dcp_sharded"] = dcp_sharded
+        if sliding_window_reach is not None:
+            super_kwargs["sliding_window_reach"] = sliding_window_reach
         super().__init__(
             block_sizes,
             max_num_reqs,
@@ -90,6 +95,19 @@ class AscendBlockTables(BlockTables):
         # AttentionGroup owns the kernel-granularity mapping.
         return super().append_block_ids(req_index, new_block_ids, overwrite)
 
+    def apply_staged_writes(self) -> None:
+        # Import after patch_block_table installs this subclass.
+        from vllm_ascend.patch.worker.patch_uva import async_pageable_uva_copies
+
+        # The model stream orders these uploads with the table writes and gathers.
+        with async_pageable_uva_copies():
+            super().apply_staged_writes()
+
+    def get_dummy_slot_mappings(self, num_tokens: int) -> torch.Tensor:
+        if self.prolog_slots is not None:
+            self.prolog_slots.fill_(PAD_SLOT_ID)
+        return super().get_dummy_slot_mappings(num_tokens)
+
     def compute_slot_mappings(
         self,
         idx_mapping: torch.Tensor,
@@ -123,5 +141,7 @@ class AscendBlockTables(BlockTables):
             slot_mapping_enabled=slot_mapping_enabled,
             HAS_SLOT_MAPPING_ENABLED=True,
             dcp_sharded=self.dcp_sharded,
+            prolog_slots=self.prolog_slots if slot_mappings is self.slot_mappings else None,
+            prolog_strides=self.prolog_strides if slot_mappings is self.slot_mappings else None,
         )
         return slot_mappings[:, :num_tokens_padded]

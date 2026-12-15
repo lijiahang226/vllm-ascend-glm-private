@@ -1,0 +1,154 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Numerical coverage for the dynamic D192 MLA Prolog on Ascend 950."""
+
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+
+def _relative_error(actual, expected):
+    ref = expected.float().reshape(-1)
+    return (actual.float().reshape(-1) - ref).norm() / ref.norm()
+
+
+def test_d192_mla_prolog_query_precision():
+    torch_npu = pytest.importorskip("torch_npu")
+    if not torch.npu.is_available() or "950" not in torch.npu.get_device_name(0):
+        pytest.skip("Requires Ascend 950")
+    pytest.importorskip("catlass.tla")
+    from vllm_ascend.ops.cutlass.mla_prolog import run
+
+    rng = torch.Generator().manual_seed(188)
+    rows = 769
+    fp8 = torch.float8_e4m3fn
+
+    def random(*shape, scale=1.0):
+        return (torch.randn(*shape, generator=rng) * scale).bfloat16().npu()
+
+    def quantize(x):
+        q, scales = torch_npu.npu_dynamic_mx_quant(x, dst_type=fp8)
+        return q, scales.reshape(len(x), -1).view(torch.float8_e8m0fnu)
+
+    def weight(k, n):
+        q, scales = quantize(random(n, k, scale=k**-0.5))
+        return torch_npu.npu_format_cast(q.T.contiguous(), 29), scales
+
+    x, sx = quantize(random(rows, 6144))
+    dq, sq = weight(6144, 2048)
+    uq, su = weight(2048, 64 * 256)
+    dkv, sk = weight(6144, 576)
+    uk = random(64, 192, 512, scale=192**-0.5)
+    gamma_q, gamma_k = random(2048), random(512)
+    angles = torch.randn(rows, 32, generator=rng).repeat(1, 2)
+    # Mix short, non-aligned, 16K, 128K and near-1M positions even for small drafts.
+    positions = torch.tensor([0, 126, 2048, 16383, 131071, 1048570], dtype=torch.float64)
+    frequencies = 10000.0 ** (-torch.arange(32, dtype=torch.float64) / 32)
+    angles[:6] = (positions[:, None] * frequencies).repeat(1, 2)
+    sin, cos = angles.sin().bfloat16().npu(), angles.cos().bfloat16().npu()
+    slots = torch.arange(rows).npu()
+    cache = torch.empty((7, 128, 1, 656), dtype=fp8, device="npu")
+    eps = 1e-5
+    owner = SimpleNamespace()
+
+    def inputs(m):
+        return x[:m], dq, uq, uk, dkv, gamma_q, gamma_k, sin[:m], cos[:m], cache
+
+    def execute(m):
+        return run(*inputs(m), slots[:m], sx[:m], sq, su, sk, eps, eps, owner=owner)
+
+    # Keep identical inputs through both tile widths, the chained heads and
+    # the long prefill schedule. Compare against an independent fused kernel.
+    q, r, _, norm, scales = torch_npu.npu_mla_prolog_v3(
+        *inputs(rows),
+        kr_cache=torch.empty(0, dtype=torch.bfloat16, device="npu"),
+        cache_index=slots,
+        dequant_scale_x=sx,
+        dequant_scale_w_dq=sq,
+        dequant_scale_w_uq_qr=su,
+        dequant_scale_w_dkv_kr=sk,
+        rmsnorm_epsilon_cq=eps,
+        rmsnorm_epsilon_ckv=eps,
+        query_norm_flag=True,
+        qc_qr_scale=1.0,
+        kc_scale=1.0,
+        cache_mode="PA_BSND",
+        query_quant_mode=0,
+        weight_quant_mode=3,
+        kv_cache_quant_mode=3,
+        ckvkr_repo_mode=1,
+        quant_scale_repo_mode=1,
+        tile_size=128,
+    )
+    expected = [v.view(torch.uint8).cpu().view(v.dtype).reshape(rows, -1) for v in (q, r, norm, scales)]
+    for m in (rows, 512, 513, 129, 32, 9, 6):
+        actual = [v.view(torch.uint8).cpu().view(v.dtype).reshape(m, -1) for v in execute(m)]
+        # Compare codes separately: a changed MX exponent can hide in the
+        # dequantized error, and a premature BF16 cast affects RoPE alone.
+        for name, got, ref in zip(("query", "rope", "norm", "scales"), actual, expected):
+            error = _relative_error(got, ref[:m])
+            assert error < 1e-3, (m, name, error)
+
+    # The MTP draft layer shares HMA pages. Compare draft outputs with V3
+    # and verify every byte of the slab after changing the live slot tensor.
+    from vllm_ascend.hisparse.c8 import c8_storage_view
+
+    slab = torch.empty((5, 33, 128, 656), dtype=torch.uint8, device="npu")
+    view, block, stride, capacity = c8_storage_view(slab[:, 7].view(fp8))
+
+    def check_draft(m, dtype):
+        execute(m)
+        packed = cache.view(torch.uint8).cpu().view(-1, 656)[:m]
+        indices = torch.arange(m, device="npu", dtype=dtype)
+
+        def draft():
+            return run(
+                *inputs(m)[:-1],
+                view,
+                indices,
+                sx[:m],
+                sq,
+                su,
+                sk,
+                eps,
+                eps,
+                owner=owner,
+                draft_layout=(block, stride, capacity),
+            )
+
+        draft()
+        torch.npu.synchronize()
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph):
+            outputs = draft()
+        for offset in (0, 128):
+            dest = torch.arange(m) + offset
+            # Reserve page tails for the explicit edge slots, with no duplicate writers.
+            dest += dest // 127
+            dest[:5] = torch.tensor([-1, capacity - 1, 255, 127, capacity])
+            if dtype == torch.int64:
+                dest[5] = 2**32
+            valid = (dest >= 0) & (dest < capacity)
+            slab.fill_(103)
+            indices.copy_(dest.to(dtype))
+            graph.replay()
+            target = torch.full(slab.shape, 103, dtype=torch.uint8)
+            target[dest[valid] // block, 7, dest[valid] % block] = packed[valid]
+            assert torch.equal(slab.cpu(), target)
+            for got, ref in zip(outputs, expected):
+                actual = got.view(torch.uint8).cpu().view(got.dtype).reshape(m, -1)
+                assert _relative_error(actual, ref[:m]) < 1e-3
+
+    for m in (6, 10, 16, 17, 36, 60, 64, 65, 66, 96, 192, 360):
+        check_draft(m, torch.int32 if m == 16 else torch.int64)
+
+    # Decode graph replay must use the new input and its live rotary workspace.
+    torch.npu.synchronize()
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        captured = execute(6)
+    sin[:6].copy_(sin[6:12])
+    graph.replay()
+    eager = execute(6)
+    for got, ref in zip(captured, eager):
+        assert torch.equal(got.view(torch.uint8).cpu(), ref.view(torch.uint8).cpu())

@@ -13,8 +13,9 @@ import tests.ut.distributed.ascend_store._mock_deps  # noqa: F401
 
 # isort: split
 import torch
-from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheGroupSpec, MambaSpec, SlidingWindowSpec
+from vllm.v1.kv_cache_interface import MambaSpec
 
+from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec, LegacyMambaSpec, SlidingWindowSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import mooncake_layerwise
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.memcache_backend import MemcacheBackend
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.mooncake_backend import MooncakeBackend
@@ -59,11 +60,32 @@ class TestBoundLayerwiseKeys(unittest.TestCase):
                             self.assertEqual(sets[0], sets[1])
                             self.assertEqual(sets[1], sets[2])
 
+    def test_glm_loop_mtp_layer_order_invalidates_previous_cache_keys(self):
+        config = self.make_config()
+        config.model_config.hf_text_config = SimpleNamespace(loop_physical_num_hidden_layers=78)
+        cache = self.make_cache_config(2)
+        for backend_class in (MooncakeBackend, MemcacheBackend):
+            with self.subTest(backend=backend_class.__name__):
+                options = dict(
+                    vllm_config=config,
+                    kv_cache_config=cache,
+                    model_name="model",
+                    use_hybrid=True,
+                    grouped_block_size=[16, 32],
+                )
+                config.speculative_config = None
+                previous = backend_class.bind_layerwise_keys(**options).make_full_key(0, "hash", 0, 0)
+                config.speculative_config = SimpleNamespace(method="mtp")
+                current = backend_class.bind_layerwise_keys(**options)
+                keys = current.make_hit_check_keys(0, "hash", 1)
+                self.assertEqual(keys, [current.make_full_key(0, "hash", 0, 0)])
+                self.assertNotIn(previous, keys)
+
     def test_sharded_mamba_keys_isolate_pcp_topologies_without_scratch_blocks(self):
         config = self.make_config()
         config.parallel_config.tensor_parallel_size = 1
         cache = self.make_cache_config(2)
-        cache.kv_cache_groups[1].kv_cache_spec = MambaSpec(
+        cache.kv_cache_groups[1].kv_cache_spec = LegacyMambaSpec(
             block_size=32,
             shapes=((4,),),
             dtypes=(torch.float32,),
@@ -155,7 +177,7 @@ class TestBoundLayerwiseKeys(unittest.TestCase):
             kv_cache_groups=[
                 KVCacheGroupSpec(
                     ["model.layers.0.state"],
-                    MambaSpec(
+                    LegacyMambaSpec(
                         block_size=16,
                         shapes=((4,),),
                         dtypes=("uint8",),

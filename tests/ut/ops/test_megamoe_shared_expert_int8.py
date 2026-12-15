@@ -35,6 +35,7 @@ def _make_runner(quant_type: QuantType) -> AscendSharedExperts:
     # Mirror the remaining __init__ fields so this helper cannot drift again.
     runner._megamoe_shared_weight_dtype = None
     runner._megamoe_shared_fusion_platform = "A3/INT8"
+    runner._megamoe_shared_weights_disposed = False
     return runner
 
 
@@ -194,6 +195,7 @@ def test_w4a8_shared_weights_reach_megamoe(monkeypatch, use_expert_weight_list, 
     context = SimpleNamespace(use_mega_moe=use_mega_moe, is_decode_only_node=False)
     monkeypatch.setattr(w4a8, "_EXTRA_CTX", context)
     monkeypatch.setattr(moe_comm_method, "_EXTRA_CTX", context)
+    monkeypatch.setattr(moe_comm_method, "get_ascend_config", lambda: SimpleNamespace(megamoe_backend="cann"))
     monkeypatch.setattr(
         moe_comm_method, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A3)
     )

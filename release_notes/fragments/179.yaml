@@ -1,0 +1,5 @@
+pr: 179
+entries:
+  - category: performance
+    text: GLM-5.4 Decode graph warmup reuses compiled CATLASS PA128 QLI kernels
+      across compatible batch sizes while retaining all configured graph buckets.

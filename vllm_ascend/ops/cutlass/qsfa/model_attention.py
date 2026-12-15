@@ -13,7 +13,21 @@ _MAX_TABLE_WIDTH = 8192
 _lib = torch.library.Library("qsfa", "FRAGMENT")
 _lib.define(
     "model_attention(Tensor q, Tensor kv, Tensor indices, Tensor table, Tensor kv_lengths, "
-    "float scale, Tensor? query_starts=None, int[]? host_offsets=None) -> Tensor"
+    "float scale, Tensor? query_starts=None, int[]? host_offsets=None, bool cache_prefill_kv=False) -> Tensor"
+)
+
+
+_lib.define(
+    "model_attention_with_lse(Tensor q, Tensor kv, Tensor indices, Tensor table, Tensor kv_lengths, "
+    "float scale, Tensor query_starts, int[] host_offsets, int sparse_mode) -> (Tensor, Tensor)"
+)
+
+
+# Keep the translation edge explicit in the graph. Only the producer returns
+# slots. Readers never return an alias of the supplied slot tensor.
+_lib.define(
+    "_shared_model_attention(Tensor q, Tensor kv, Tensor indices, Tensor table, Tensor kv_lengths, "
+    "float scale, Tensor query_starts, int[] host_offsets, bool mapped) -> (Tensor, Tensor?)"
 )
 
 
@@ -50,14 +64,14 @@ def _check(q, kv, indices, table, kv_lengths, query_starts, host_offsets):
 
 
 @torch.library.register_fake("qsfa::model_attention")
-def _output(q, kv, indices, table, kv_lengths, scale, query_starts=None, host_offsets=None):
+def _output(q, kv, indices, table, kv_lengths, scale, query_starts=None, host_offsets=None, cache_prefill_kv=False):
     _check(q, kv, indices, table, kv_lengths, query_starts, host_offsets)
     return q.new_empty((q.shape[0], _NUM_HEADS, _V_DIM))
 
 
 @torch.library.impl(_lib, "model_attention", "PrivateUse1")
-def _npu(q, kv, indices, table, kv_lengths, scale, query_starts=None, host_offsets=None):
-    from .updated.qsfa import run
+def _npu(q, kv, indices, table, kv_lengths, scale, query_starts=None, host_offsets=None, cache_prefill_kv=False):
+    from .updated.qsfa_group_wide import run
 
     _check(q, kv, indices, table, kv_lengths, query_starts, host_offsets)
     uniform = query_starts is None
@@ -81,12 +95,93 @@ def _npu(q, kv, indices, table, kv_lengths, scale, query_starts=None, host_offse
         layout_q="TND",
         layout_kv="PA_BSND",
         packed_causal_topk=uniform,
+        cache_prefill_kv=cache_prefill_kv,
         query_offsets_cpu=host_offsets,
         sinks=sinks,
     )
     return result
 
 
-def model_attention(q, kv, indices, table, kv_lengths, scale, query_starts=None, host_offsets=None):
+@torch.library.register_fake("qsfa::_shared_model_attention")
+def _shared_output(q, kv, indices, table, kv_lengths, scale, query_starts, host_offsets, mapped):
+    output = _output(q, kv, indices, table, kv_lengths, scale, query_starts, host_offsets)
+    return output, None if mapped else torch.empty_like(indices)
+
+
+@torch.library.impl(_lib, "_shared_model_attention", "PrivateUse1")
+def _shared_npu(q, kv, indices, table, kv_lengths, scale, query_starts, host_offsets, mapped):
+    from .updated.qsfa_group_wide import _run_quant_mode2
+
+    _check(q, kv, indices, table, kv_lengths, query_starts, host_offsets)
+    return _run_quant_mode2(
+        q,
+        kv,
+        indices,
+        table,
+        query_starts,
+        None,
+        kv_lengths,
+        None,
+        None,
+        scale,
+        mask=3,
+        want_lse=False,
+        packed_causal_topk=False,
+        query_offsets_cpu=host_offsets,
+        share_translation=True,
+        indices_are_mapped=mapped,
+    )
+
+
+def shared_model_attention(q, kv, indices, table, kv_lengths, scale, query_starts, host_offsets, *, mapped):
+    """Pass1 only. Mapped rows must come from the same TopK write and KV layout."""
+    return torch.ops.qsfa._shared_model_attention.default(
+        q, kv, indices, table, kv_lengths, scale, query_starts, host_offsets, mapped
+    )
+
+
+@torch.library.register_fake("qsfa::model_attention_with_lse")
+def _output_with_lse(q, kv, indices, table, kv_lengths, scale, query_starts, host_offsets, sparse_mode):
+    _check(q, kv, indices, table, kv_lengths, query_starts, host_offsets)
+    return q.new_empty((q.shape[0], _NUM_HEADS, _V_DIM)), q.new_empty((q.shape[0], _NUM_HEADS, 1), dtype=torch.float32)
+
+
+@torch.library.impl(_lib, "model_attention_with_lse", "PrivateUse1")
+def _npu_with_lse(q, kv, indices, table, kv_lengths, scale, query_starts, host_offsets, sparse_mode):
+    from .updated.qsfa_group_wide import run
+
+    _check(q, kv, indices, table, kv_lengths, query_starts, host_offsets)
+    output, lse = run(
+        q,
+        2,
+        ori_kv=kv,
+        ori_sparse_indices=indices,
+        ori_block_table=table,
+        cu_seqlens_q=query_starts,
+        seqused_ori_kv=kv_lengths,
+        softmax_scale=scale,
+        ori_mask_mode=sparse_mode,
+        layout_q="TND",
+        layout_kv="PA_BSND",
+        query_offsets_cpu=host_offsets,
+        return_softmax_lse=True,
+    )
+    # A rank can own a nonempty cache but no selected index for a given query.
+    empty = (indices.reshape(q.shape[0], _TOPK) < 0).all(dim=-1).view(-1, 1, 1)
+    lse = lse.transpose(0, 1).transpose(1, 2).masked_fill(empty, -torch.inf)
+    return output.masked_fill(empty, 0), lse
+
+
+def model_attention_with_lse(q, kv, indices, table, kv_lengths, scale, query_starts, host_offsets, sparse_mode):
+    return torch.ops.qsfa.model_attention_with_lse.default(
+        q, kv, indices, table, kv_lengths, scale, query_starts, host_offsets, sparse_mode
+    )
+
+
+def model_attention(
+    q, kv, indices, table, kv_lengths, scale, query_starts=None, host_offsets=None, *, cache_prefill_kv=False
+):
     """Run QSFA as a single graph node, with optional live query starts for GLM."""
-    return torch.ops.qsfa.model_attention.default(q, kv, indices, table, kv_lengths, scale, query_starts, host_offsets)
+    return torch.ops.qsfa.model_attention.default(
+        q, kv, indices, table, kv_lengths, scale, query_starts, host_offsets, cache_prefill_kv
+    )

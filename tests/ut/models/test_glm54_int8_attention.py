@@ -116,9 +116,9 @@ def test_loop_routes_int8_to_quantized_two_bank_with_independent_window(monkeypa
         hisparse_block_stride=1,
         _source_ref=lambda: source,
     )
-    # attend() is invoked unbound, so bind the real attention implementation and
-    # predicate, then disable the fused path to exercise the quantized two-bank route.
+    # Bind the helpers used by the unbound attend() call so CPU queries exercise the real fallback.
     cache._attend = partial(loop_module.LoopKVCache._attend, cache)
+    cache._try_attend_qsmla = partial(loop_module.LoopKVCache._try_attend_qsmla, cache)
     cache._use_fused_attention = partial(loop_module.LoopKVCache._use_fused_attention, cache)
     attention = Mock(return_value=query)
     monkeypatch.setattr(attention_module, "two_bank_mla_quant", attention)

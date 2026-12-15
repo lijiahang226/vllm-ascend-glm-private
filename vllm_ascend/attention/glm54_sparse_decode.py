@@ -1,11 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from functools import lru_cache
-from os import getenv
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 import torch
 import torch.nn.functional as F
+from torch.fx import symbolic_trace, wrap
+from torch.fx.subgraph_rewriter import replace_pattern
 from vllm.config.compilation import CUDAGraphMode
 from vllm.forward_context import get_forward_context
 from vllm.logger import logger
@@ -13,6 +16,8 @@ from vllm.logger import logger
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.utils import apply_prefill_as_decode_mask, has_requests_to_run_as_prefill
 from vllm_ascend.device.device_config import is_950
+from vllm_ascend.hisparse.c8 import C8_ROW_BYTES, c8_storage_view
+from vllm_ascend.ops.cutlass.quant_lightning_indexer_v2.kernels.pa128 import host_variant, is_uniform_short_decode
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -26,14 +31,14 @@ TOPK = 2048
 CATLASS_QLI_MAX_TOPK = 8192
 CATLASS_QLI_HEADS = 32
 CATLASS_QLI_HEAD_DIM = 128
-CATLASS_QLI_EXTERNAL_MAX_BATCH = 100
-CATLASS_QLI_EXTERNAL_DECODE_QUERY_LEN = 6
-CATLASS_QLI_EXTERNAL_QUERY_LENGTHS = (CATLASS_QLI_EXTERNAL_DECODE_QUERY_LEN, 2048)
-CATLASS_QLI_EXTERNAL_KEY_LENGTHS = (131072, 262144, 900000)
+_CATLASS_QLI_SCORE_WORKSPACE_BYTES = 256 * 1024 * 1024
+CATLASS_QLI_PA128_GRAPH_MAX_BATCH = 100
+CATLASS_QLI_MAX_CONTEXT_TOKENS = 1_048_576
 QSFA_QUERY_TOKENS = 6
 QSFA_MAX_BATCH = 50
 QSFA_TABLE_WIDTH = 1024
 CATLASS_QSFA_TABLE_WIDTH = 8192
+_CATLASS_QSFA_L2_PREFILL_MAX_PAGES = 16 * 1024 // PAGE_SIZE
 CATLASS_QSFA_HEADS = 64
 CATLASS_TP8_HEADS = 8
 QSFA_SCALE = 0.0625
@@ -58,65 +63,25 @@ def supports_glm54_sparse_decode(
     )
 
 
-def require_catlass_d_attention(vllm_config: "VllmConfig", layer_names: list[str], *, is_draft: bool) -> bool:
-    transfer = vllm_config.kv_transfer_config
-    if not (
-        not is_draft
-        and getenv("GLM54_REQUIRE_CATLASS_ATTENTION") == "1"
-        and transfer is not None
-        and transfer.kv_role == "kv_consumer"
-        and vllm_config.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
-        and supports_glm54_sparse_decode(vllm_config)
-    ):
-        return False
-    # KVCacheSpec.is_draft does not participate in equality. Check actual
-    # layer ownership so a shared metadata object never changes draft routing.
-    layers = vllm_config.compilation_config.static_forward_context
-    draft_layers = [layers[name].is_draft_layer for name in layer_names]
-    if any(draft_layers):
-        if not all(draft_layers):
-            logger.warning_once("CATLASS D single-token strict mode skipped a mixed target/draft attention group")
-        return False
-    return True
-
-
-def require_catlass_p_attention(vllm_config: "VllmConfig") -> bool:
-    transfer = vllm_config.kv_transfer_config
+def supports_glm54_catlass_dcp(vllm_config: "VllmConfig") -> bool:
     parallel = vllm_config.parallel_config
     return (
-        getenv("GLM54_REQUIRE_CATLASS_ATTENTION") == "1"
-        and transfer is not None
-        and transfer.kv_role == "kv_producer"
-        and parallel.prefill_context_parallel_size > 1
-        and parallel.tensor_parallel_size == parallel.decode_context_parallel_size == 1
-        and getattr(vllm_config.model_config.hf_text_config, "model_type", None) == "glm_loop_text"
+        getattr(vllm_config.model_config.hf_text_config, "model_type", None) == "glm_loop_text"
+        and (parallel.tensor_parallel_size, parallel.prefill_context_parallel_size) in ((1, 8), (8, 1))
+        and parallel.decode_context_parallel_size == 8
+        and parallel.cp_kv_cache_interleave_size == PAGE_SIZE
+        and vllm_config.cache_config.cache_dtype == "fp8"
+        and is_950()
     )
 
 
-def is_live_d_attention(metadata: "AscendCommonAttentionMetadata") -> bool:
-    return (
-        metadata.num_reqs > 0
-        and metadata.num_actual_tokens > 0
-        and metadata.pcp_context is None
-        and not getattr(metadata, "offload_dummy", False)
-        and getattr(metadata, "copy_sfa_draft_index", None) is None
-    )
-
-
-def is_live_d_single_token(metadata: "AscendCommonAttentionMetadata") -> bool:
-    return (
-        is_live_d_attention(metadata)
-        and metadata.num_reqs == metadata.num_actual_tokens == metadata.num_input_tokens == metadata.max_query_len == 1
-    )
-
-
-def is_d_single_token_suffix(metadata: "AscendCommonAttentionMetadata") -> bool:
-    # A remotely cached prompt tail can still carry the original prefill label.
-    return (
-        metadata.causal is True
-        and metadata.attn_state in (AscendAttentionState.DecodeOnly, AscendAttentionState.SpecDecoding)
-        and tuple(metadata.query_start_loc_cpu[:2].tolist()) == (0, 1)
-    )
+def get_catlass_dcp_query_offsets(metadata: "AscendCommonAttentionMetadata") -> tuple[int, ...] | None:
+    if not metadata.causal or not metadata.num_reqs or not metadata.num_actual_tokens:
+        return None
+    offsets = tuple(metadata.query_start_loc_cpu[: metadata.num_reqs + 1].tolist())
+    if len(offsets) != metadata.num_reqs + 1 or offsets[0] != 0 or offsets[-1] != metadata.num_actual_tokens:
+        return None
+    return offsets
 
 
 def is_unpadded_causal_decode(metadata: "AscendCommonAttentionMetadata") -> bool:
@@ -159,14 +124,28 @@ def qsfa_fits_page_table(
     return lengths is not None and bool((lengths[: metadata.num_reqs] <= max_length).all())
 
 
+def catlass_qsfa_prefill_fits_l2(key_length_bounds: Sequence[int]) -> bool:
+    """Check the page budget using one global KV length bound per request."""
+    pages = sum((length + PAGE_SIZE - 1) // PAGE_SIZE for length in key_length_bounds)
+    return 0 < pages <= _CATLASS_QSFA_L2_PREFILL_MAX_PAGES
+
+
 def get_catlass_qsfa_query_offsets(
-    metadata: "AscendCommonAttentionMetadata", table_width: int, *, allow_pcp_prefill: bool = False
+    metadata: "AscendCommonAttentionMetadata",
+    table_width: int,
+    *,
+    allow_pcp_prefill: bool = False,
+    allow_unpadded_prefill: bool = False,
 ) -> tuple[int, ...] | None:
-    if not is_unpadded_causal_decode(metadata):
+    unpadded_prefill = (
+        allow_unpadded_prefill
+        and metadata.causal is True
+        and 0 < metadata.num_actual_tokens == metadata.num_input_tokens
+    )
+    if not unpadded_prefill and not is_unpadded_causal_decode(metadata):
         context = metadata.pcp_context if allow_pcp_prefill else None
         if (
             context is None
-            or context.global_batch.is_dummy
             or metadata.causal is not True
             or not 0 < metadata.num_actual_tokens <= metadata.num_input_tokens
         ):
@@ -206,12 +185,16 @@ def get_fixed_qli_length(metadata: "AscendCommonAttentionMetadata") -> int | Non
     return None
 
 
+def _is_long_catlass_qli_decode(queries: tuple[int, ...], keys: tuple[int, ...]) -> bool:
+    return max(keys, default=0) == CATLASS_QLI_MAX_CONTEXT_TOKENS and is_uniform_short_decode(queries)
+
+
 def get_catlass_qli_host_lengths(
-    metadata: "AscendCommonAttentionMetadata",
+    metadata: "AscendCommonAttentionMetadata", *, decode_query_len: int
 ) -> tuple[tuple[int, ...], tuple[int, ...]] | None:
     batch = metadata.num_reqs
     if not (
-        1 <= batch <= CATLASS_QLI_EXTERNAL_MAX_BATCH
+        1 <= batch <= CATLASS_QLI_PA128_GRAPH_MAX_BATCH
         and metadata.causal is True
         and metadata.num_input_tokens == metadata.num_actual_tokens
         and metadata.seq_lens_cpu_is_exact
@@ -224,15 +207,23 @@ def get_catlass_qli_host_lengths(
         return None
     queries = tuple(end - start for start, end in zip(starts, starts[1:]))
     keys = tuple(metadata.seq_lens_cpu[:batch].tolist())
-    if (
-        len(keys) != batch
-        or max(keys) not in CATLASS_QLI_EXTERNAL_KEY_LENGTHS
-        or any(query not in CATLASS_QLI_EXTERNAL_QUERY_LENGTHS for query in queries)
-        or queries.count(2048) > 1
-        or any(key < query for query, key in zip(queries, keys))
+    variant = host_variant(queries, keys)
+    if variant == "prefill" or (
+        decode_query_len > 1
+        and all(query == decode_query_len for query in queries)
+        and (variant == "decode" or _is_long_catlass_qli_decode(queries, keys))
     ):
-        return None
-    return queries, keys
+        return queries, keys
+    # Mixed speculative decode and chunked prefill use the device-length planner.
+    if (
+        len(keys) == batch
+        and max(keys) <= CATLASS_QLI_MAX_CONTEXT_TOKENS
+        and queries.count(2048) == 1
+        and all(query in (decode_query_len, 2048) for query in queries)
+        and all(key >= query for key, query in zip(keys, queries))
+    ):
+        return queries, keys
+    return None
 
 
 class _SparseDecodeWorkspace:
@@ -261,11 +252,129 @@ def _is_eager_npu(query: torch.Tensor) -> bool:
     )
 
 
-def qsfa_enabled(metadata):
-    return getattr(metadata, "catlass_qsfa_query_offsets", None) is not None or (
-        getattr(metadata, "catlass_qsfa_required", False) is not True
-        and getattr(metadata, "use_tilelang_qsfa", False) is True
+def _can_run_dynamic_qli_prefill(query: torch.Tensor) -> bool:
+    if _is_eager_npu(query):
+        return True
+    if not _is_npu(query):
+        return False
+    context = get_forward_context()
+    # PCP draft attention runs outside stream capture at the PIECEWISE break.
+    # Its startup-warmed dynamic kernel reads the current lengths and pages.
+    return (
+        context.cudagraph_runtime_mode == CUDAGraphMode.PIECEWISE
+        and context.additional_kwargs.get("is_draft_model_prefill", False)
+        and not torch.npu.is_current_stream_capturing()
     )
+
+
+def qsfa_enabled(metadata):
+    return (
+        getattr(metadata, "catlass_qsfa_query_offsets", None) is not None
+        or getattr(metadata, "use_tilelang_qsfa", False) is True
+    )
+
+
+class _GatherQSFAOptions(NamedTuple):
+    attention: Callable
+    lengths: tuple[torch.Tensor, torch.Tensor] | None
+    scale: float
+    for_graph: bool
+    run_fused: Callable
+    refill_inputs: tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+    valid_counts: torch.Tensor | None
+
+
+@wrap
+def _refill_hisparse_cache(cache, plan, ops):
+    ops.hisparse_gather_compact(*plan)
+    return cache
+
+
+@wrap
+def _native_hisparse_qsfa(query, rope, cache, physical, options):
+    return options.attention(query, rope, cache, physical, indices_are_mapped=True, lengths=options.lengths)
+
+
+def _hisparse_refill_then_qsfa(query, rope, cache, physical, plan, ops, options):
+    cache = _refill_hisparse_cache(cache, plan, ops)
+    return _native_hisparse_qsfa(query, rope, cache, physical, options)
+
+
+@wrap
+def _run_hisparse_gather_qsfa(query, rope, cache, physical, plan, ops, options):
+    rows, _, _, _ = c8_storage_view(cache)
+    hot = rows.view(torch.uint8).view(-1, PAGE_SIZE, 1, C8_ROW_BYTES)
+    host_cache = plan[0]
+    source, destination, miss_counts = options.refill_inputs
+    return options.run_fused(
+        torch.cat((query, rope), dim=-1),
+        ops.host_mapping.address_of(host_cache),
+        host_cache.shape[0],
+        hot,
+        source,
+        destination,
+        miss_counts=miss_counts,
+        valid_counts=options.valid_counts,
+        softmax_scale=options.scale,
+        sparse_mode=0,
+        decode_batch=True,
+        fast_launch=not options.for_graph,
+    )
+
+
+def _gather_qsfa_replacement(query, rope, cache, physical, plan, ops, options):
+    return _run_hisparse_gather_qsfa(query, rope, cache, physical, plan, ops, options)
+
+
+@lru_cache(maxsize=1)
+def compile_hisparse_gather_qsfa():
+    # VLLM's model-level FX graph does not expose the two operations inside SFA.
+    graph = symbolic_trace(_hisparse_refill_then_qsfa)
+    matches = replace_pattern(graph, _hisparse_refill_then_qsfa, _gather_qsfa_replacement)
+    assert len(matches) == 1
+    return graph
+
+
+def try_hisparse_qsfa_gather(
+    query,
+    rope,
+    cache,
+    physical,
+    plan,
+    ops,
+    attention,
+    lengths,
+    scale,
+    *,
+    refill_inputs,
+    for_graph=False,
+    valid_counts=None,
+):
+    if (
+        rope is None
+        or query.dtype != torch.bfloat16
+        or rope.dtype != query.dtype
+        or rope.shape != (*query.shape[:2], 64)
+        or not 0 < query.shape[1] <= CATLASS_QSFA_HEADS
+        or query.shape[2] != 512
+        or cache.dtype != torch.float8_e4m3fn
+        or (not _is_npu(query) if for_graph else not _is_eager_npu(query))
+        or physical.shape != (query.shape[0], TOPK)
+        or not physical.is_contiguous()
+    ):
+        return None
+
+    rows, block, _, _ = c8_storage_view(cache)
+    if block != PAGE_SIZE or rows.shape[0] % PAGE_SIZE:
+        return None
+
+    try:
+        from vllm_ascend.ops.cutlass.qsfa_gather_kernel import run_full_miss_fused
+    except ImportError:
+        return None
+
+    options = _GatherQSFAOptions(attention, lengths, scale, for_graph, run_full_miss_fused, refill_inputs, valid_counts)
+    return compile_hisparse_gather_qsfa()(query, rope, cache, physical, plan, ops, options)
 
 
 def _compact_qsfa_pages(slots, offsets, width):
@@ -292,6 +401,32 @@ def pack_catlass_query(q_latent: torch.Tensor, q_rope: torch.Tensor) -> torch.Te
     return F.pad(query, (0, 0, 0, head_padding)) if head_padding else query
 
 
+@dataclass
+class QSFATranslation:
+    """One live TopK generation, shared by shallow mRoPE copies of step metadata."""
+
+    buffer: torch.Tensor | None = None
+    table: torch.Tensor | None = None
+    starts: torch.Tensor | None = None
+    lengths: torch.Tensor | None = None
+    offsets: tuple[int, ...] | None = None
+    pages: int = 0
+    slots: torch.Tensor | None = None
+
+    def matches(self, buffer, table, starts, lengths, offsets, pages):
+        # KV contents belong to each layer. Only the page numbering and
+        # addressable page count must match the writer.
+        return (
+            self.slots is not None
+            and self.buffer is buffer
+            and self.table is table
+            and self.starts is starts
+            and self.lengths is lengths
+            and self.offsets == offsets
+            and self.pages == pages
+        )
+
+
 def try_qsfa(
     q_latent: torch.Tensor,
     q_rope: torch.Tensor | None,
@@ -301,13 +436,15 @@ def try_qsfa(
     lengths: torch.Tensor,
     scale: float,
     metadata,
-) -> torch.Tensor | None:
+    *,
+    return_lse: bool = False,
+    sparse_mode: int = 3,
+    topk_buffer: torch.Tensor | None = None,
+    skip_topk: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None:
     physical = table is None
     catlass_query_offsets = getattr(metadata, "catlass_qsfa_query_offsets", None)
-    use_tilelang = (
-        getattr(metadata, "catlass_qsfa_required", False) is not True
-        and getattr(metadata, "use_tilelang_qsfa", False) is True
-    )
+    use_tilelang = getattr(metadata, "use_tilelang_qsfa", False) is True
     query_start_loc = metadata.query_start_loc
     if physical:
         if q_latent.shape[1] != CATLASS_QSFA_HEADS:
@@ -349,8 +486,16 @@ def try_qsfa(
         and query_start_loc.dtype == torch.int32
         and query_start_loc.device == q_latent.device
     )
+    if catlass:
+        try:
+            from vllm_ascend.ops.cutlass.qsfa.model_attention import model_attention, model_attention_with_lse
+        except ImportError as exc:
+            logger.warning_once("CATLASS QSFA import failed (%s); using the existing SFA backend.", str(exc))
+            catlass = False
     if not catlass and (
-        not use_tilelang
+        return_lse
+        or sparse_mode != 3
+        or not use_tilelang
         or heads != CATLASS_QSFA_HEADS
         or not _is_eager_npu(q_latent)
         or rows != batch * QSFA_QUERY_TOKENS
@@ -373,9 +518,36 @@ def try_qsfa(
         # Resolver slots are causal already. Keep every slot and TopK column visible to all six queries.
         lengths = indices.new_full((batch,), max(table.shape[1] * PAGE_SIZE, TOPK) + QSFA_QUERY_TOKENS - 1)
     if catlass:
-        from vllm_ascend.ops.cutlass.qsfa.model_attention import model_attention
-
-        output = model_attention(
+        if return_lse or sparse_mode != 3:
+            output, lse = model_attention_with_lse(
+                pack_catlass_query(q_latent, q_rope),
+                cache,
+                indices.contiguous(),
+                table.contiguous(),
+                lengths.contiguous(),
+                scale,
+                query_start_loc.contiguous(),
+                catlass_query_offsets,
+                sparse_mode,
+            )
+            return output[:, :heads].contiguous(), lse[:, :heads].contiguous()
+        translation = getattr(metadata, "catlass_qsfa_translation", None)
+        share = (
+            translation is not None
+            and topk_buffer is not None
+            and topk_buffer.dtype == indices.dtype
+            and topk_buffer.shape[-1] == TOPK
+            and not getattr(metadata, "catlass_qsfa_cache_prefill_kv", False)
+        )
+        if share and skip_topk:
+            share = (
+                translation.matches(topk_buffer, table, query_start_loc, lengths, catlass_query_offsets, cache.shape[0])
+                and indices.is_contiguous()
+                and indices.data_ptr() == topk_buffer.data_ptr()
+            )
+            if share:
+                indices = translation.slots
+        args = (
             pack_catlass_query(q_latent, q_rope),
             cache,
             indices.contiguous(),
@@ -385,7 +557,23 @@ def try_qsfa(
             query_start_loc.contiguous(),
             catlass_query_offsets,
         )
+        if share:
+            from vllm_ascend.ops.cutlass.qsfa.model_attention import shared_model_attention
+
+            output, slots = shared_model_attention(*args, mapped=skip_topk)
+            if not skip_topk:
+                translation.buffer = topk_buffer
+                translation.table = table
+                translation.starts = query_start_loc
+                translation.lengths = lengths
+                translation.offsets = catlass_query_offsets
+                translation.pages = cache.shape[0]
+                translation.slots = slots
+        else:
+            output = model_attention(*args, cache_prefill_kv=getattr(metadata, "catlass_qsfa_cache_prefill_kv", False))
         return output if heads == CATLASS_QSFA_HEADS else output[:, :heads].contiguous()
+    if getattr(metadata, "catlass_qsfa_requested", False):
+        logger.warning_once("CATLASS QSFA is unavailable for this batch; using TileLang QSFA.")
     query = torch.cat((q_latent, q_rope), dim=-1)
     table = table[:, :QSFA_TABLE_WIDTH]
     if table.shape[1] < QSFA_TABLE_WIDTH:
@@ -410,11 +598,46 @@ def try_catlass_qli(
     topk: int,
     *,
     host_lengths: tuple[tuple[int, ...], tuple[int, ...]] | None = None,
-    external_graph_decode: bool = False,
-    allow_device_fallback: bool = True,
+    prefill_layout: tuple[tuple[int, ...], int] | None = None,
+    pa128_graph_decode: bool = False,
+    decode_plan_cache: dict | None = None,
+    pa128_eager_pages: int | None = None,
+    allow_device_lengths: bool = True,
     fp32_qk: bool = False,
+    prefill_plan_cache: dict | None = None,
 ) -> torch.Tensor | None:
     rows = query.shape[0]
+    contiguous_cache = key.is_contiguous() and key_scale.is_contiguous()
+    graph_pages = CATLASS_QLI_MAX_CONTEXT_TOKENS // PAGE_SIZE
+    host_variant_name = host_variant(*host_lengths) if host_lengths is not None else None
+    long_eager_decode = (
+        not pa128_graph_decode
+        and not fp32_qk
+        and host_lengths is not None
+        and topk == TOPK
+        and _is_long_catlass_qli_decode(*host_lengths)
+        and _is_eager_npu(query)
+        and table.ndim == 2
+        and rows == table.shape[0] * host_lengths[0][0]
+        and table.shape[1] >= (max(host_lengths[1]) + PAGE_SIZE - 1) // PAGE_SIZE
+    )
+    strided_eager_decode = (
+        not contiguous_cache and pa128_eager_pages is not None and topk == TOPK and _is_eager_npu(query)
+    )
+    live_pa128_decode = pa128_graph_decode or long_eager_decode or strided_eager_decode
+    host_pa128_decode = (
+        not fp32_qk
+        and host_lengths is not None
+        and topk == TOPK
+        and _is_eager_npu(query)
+        and host_variant_name == "decode"
+        and table.ndim == 2
+        and rows == table.shape[0] * host_lengths[0][0]
+        and table.shape[0] == len(host_lengths[0])
+        and table.shape[1] >= (max(host_lengths[1]) + PAGE_SIZE - 1) // PAGE_SIZE
+    )
+    if host_pa128_decode and not pa128_graph_decode:
+        live_pa128_decode = False
     if (
         not _is_npu(query)
         or query.shape != (rows, CATLASS_QLI_HEADS, CATLASS_QLI_HEAD_DIM)
@@ -424,10 +647,18 @@ def try_catlass_qli(
         or weights.shape != (rows, CATLASS_QLI_HEADS)
         or key.shape[1:] != (PAGE_SIZE, 1, CATLASS_QLI_HEAD_DIM)
         or key.dtype != torch.float8_e4m3fn
-        or not key.is_contiguous()
         or key_scale.shape != (*key.shape[:3], 2, 2)
         or key_scale.dtype != torch.float8_e8m0fnu
-        or not key_scale.is_contiguous()
+        or (
+            not contiguous_cache
+            and (
+                not (live_pa128_decode or host_pa128_decode)
+                or key.stride()[1:] != (128, 128, 1)
+                or key_scale.stride()[1:] != (4, 4, 2, 1)
+                or key.stride(0) < PAGE_SIZE * 128
+                or key_scale.stride(0) < PAGE_SIZE * 4
+            )
+        )
         or table.ndim != 2
         or table.shape[1] == 0
         or table.dtype != torch.int32
@@ -436,86 +667,143 @@ def try_catlass_qli(
         return None
 
     batch = table.shape[0]
-    if external_graph_decode:
-        from vllm_ascend.ops.cutlass.quant_lightning_indexer_v2.quant_lightning_indexer_v2_single import (
-            quant_lightning_indexer_v2_external,
-        )
+    if live_pa128_decode:
+        try:
+            from vllm_ascend.ops.cutlass.quant_lightning_indexer_v2.kernels.pa128.operator import run_graph_decode
+        except ImportError as exc:
+            logger.warning_once("CATLASS PA128 QLI import failed (%s); using the existing indexer backend.", str(exc))
+            return None
 
-        indices, _ = quant_lightning_indexer_v2_external(
+        if not pa128_graph_decode:
+            table = table[:, : graph_pages if long_eager_decode else pa128_eager_pages]
+        if table.shape[1] > graph_pages:
+            return None
+        indices = run_graph_decode(
             query.contiguous(),
             key,
             weights.to(torch.float32).contiguous(),
             query_scale.contiguous(),
             key_scale,
             table.contiguous(),
-            (CATLASS_QLI_EXTERNAL_DECODE_QUERY_LEN,) * batch,
             lengths.to(torch.int32).contiguous(),
-            topk=topk,
-            return_value=False,
+            plan_cache=decode_plan_cache if pa128_graph_decode else None,
+            allow_fallback=True,
         )
-        if torch.npu.is_current_stream_capturing():
-            logger.info_once(
-                "CATLASS QLI captured quant_lightning_indexer_v2_external (batch=%d, rows=%d)",
-                batch,
-                rows,
-            )
+        if indices is not None and torch.npu.is_current_stream_capturing():
+            logger.info_once("CATLASS QLI captured PA128 with live KV lengths (batch=%d, rows=%d)", batch, rows)
         return indices
+
+    try:
+        from vllm_ascend.ops.cutlass.quant_lightning_indexer_v2.quant_lightning_indexer_v2_single import (
+            quant_lightning_indexer_v2_single,
+        )
+    except ImportError as exc:
+        logger.warning_once("CATLASS QLI import failed (%s); using the existing indexer backend.", str(exc))
+        return None
+
     if host_lengths is not None and topk == TOPK and _is_eager_npu(query):
         query_lengths, key_lengths = host_lengths
         pages = (max(key_lengths) + PAGE_SIZE - 1) // PAGE_SIZE
-        if batch == len(query_lengths) and rows == sum(query_lengths) and table.shape[1] >= pages:
-            from vllm_ascend.ops.cutlass.quant_lightning_indexer_v2.quant_lightning_indexer_v2_single import (
-                quant_lightning_indexer_v2_external,
-                supports_quant_lightning_indexer_v2_external,
+        if (
+            batch == len(query_lengths)
+            and rows == sum(query_lengths)
+            and table.shape[1] >= pages
+            and (fp32_qk or host_variant_name is not None)
+        ):
+            indices, _ = quant_lightning_indexer_v2_single(
+                query.contiguous(),
+                key,
+                weights.to(torch.float32).contiguous(),
+                query_scale.contiguous(),
+                key_scale,
+                cu_seqlens_q=query_start_loc,
+                seqused_k=lengths,
+                block_table=table[:, :pages].contiguous(),
+                query_lengths=query_lengths,
+                key_lengths=key_lengths,
+                topk=topk,
+                quant_mode=3,
+                mask_mode=3,
+                fp32_qk=fp32_qk,
             )
+            return indices.contiguous()
 
-            if supports_quant_lightning_indexer_v2_external():
-                logger.info_once(
-                    "CATLASS QLI entering quant_lightning_indexer_v2_external (batch=%d, max_q=%d, max_k=%d)",
-                    batch,
-                    max(query_lengths),
-                    max(key_lengths),
-                )
-                indices, _ = quant_lightning_indexer_v2_external(
-                    query.contiguous(),
-                    key,
-                    weights.to(torch.float32).contiguous(),
-                    query_scale.view(torch.uint8).contiguous(),
-                    key_scale,
-                    table[:, :pages].contiguous(),
-                    query_lengths,
-                    key_lengths,
-                    topk=topk,
-                    return_value=False,
-                )
-                return indices.contiguous()
-            logger.warning_once("CATLASS external QLI is unavailable with the loaded DSL runtime")
     if (
-        not allow_device_fallback
+        (not allow_device_lengths and host_lengths is None)
         or query_start_loc is None
         or query_start_loc.shape != (batch + 1,)
         or lengths.shape != (batch,)
     ):
         return None
-    from vllm_ascend.ops.cutlass.quant_lightning_indexer_v2.quant_lightning_indexer_v2_single import (
-        quant_lightning_indexer_v2_single,
-    )
+    query = query.contiguous()
+    query_scale = query_scale.contiguous()
+    weights = weights.to(torch.float32).contiguous()
+    sequence_tensors = (query_start_loc, lengths)
+    query_start_loc = query_start_loc.to(torch.int32).contiguous()
+    lengths = lengths.to(torch.int32).contiguous()
 
-    indices, _ = quant_lightning_indexer_v2_single(
-        query.contiguous(),
-        key,
-        weights.to(torch.float32).contiguous(),
-        query_scale.contiguous(),
-        key_scale,
-        cu_seqlens_q=query_start_loc.to(torch.int32).contiguous(),
-        seqused_k=lengths.to(torch.int32).contiguous(),
-        block_table=table.contiguous(),
-        quant_mode=3,
-        topk=topk,
-        mask_mode=3,
-        fp32_qk=fp32_qk,
-    )
-    return indices.contiguous()
+    def select(query, query_scale, weights, table, starts, key_lengths, *, partition=None):
+        prepared_plans = None
+        if prefill_plan_cache is not None:
+            # Key by the original tensors so casts and subranges created by
+            # each layer still refer to the same immutable sequence metadata.
+            prepared_plans = prefill_plan_cache.setdefault((sequence_tensors, partition), {})
+        indices, _ = quant_lightning_indexer_v2_single(
+            query,
+            key,
+            weights,
+            query_scale,
+            key_scale,
+            cu_seqlens_q=starts,
+            seqused_k=key_lengths,
+            block_table=table,
+            quant_mode=3,
+            topk=topk,
+            mask_mode=3,
+            fp32_qk=fp32_qk,
+            prepared_plans=prepared_plans,
+        )
+        return indices.contiguous()
+
+    if fp32_qk and topk == TOPK and prefill_layout is not None and _can_run_dynamic_qli_prefill(query):
+        from vllm_ascend.ops.cutlass.quant_lightning_indexer_v2.quant_lightning_indexer_v2_single import (
+            prepare_qli_v2_pcp_prefill,
+        )
+
+        prepared = prepare_qli_v2_pcp_prefill(
+            query, key, weights, query_scale, key_scale, table.contiguous(), query_start_loc, lengths, prefill_layout
+        )
+        if prepared is not None:
+            indices, _ = prepared()
+            return indices.contiguous()
+
+    if prefill_layout is not None:
+        offsets, key_length_bound = prefill_layout
+        pages = (key_length_bound + PAGE_SIZE - 1) // PAGE_SIZE
+        table = table[:, :pages].contiguous()
+        # The UInt16 score workspace rounds the KV capacity to a 256-token tile.
+        keys_per_row = (table.shape[1] + 1) // 2 * (2 * PAGE_SIZE)
+        rows_per_launch = max(1, _CATLASS_QLI_SCORE_WORKSPACE_BYTES // (2 * keys_per_row))
+        if rows > rows_per_launch:
+            chunks = []
+            for req, (start, stop) in enumerate(zip(offsets, offsets[1:])):
+                for lo in range(start, stop, rows_per_launch):
+                    hi = min(lo + rows_per_launch, stop)
+                    # Keep the same right-aligned causal boundary for each query.
+                    chunk_lengths = lengths[req : req + 1] - (stop - hi)
+                    chunks.append(
+                        select(
+                            query[lo:hi],
+                            query_scale[lo:hi],
+                            weights[lo:hi],
+                            table[req : req + 1],
+                            query_start_loc.new_tensor((0, hi - lo)),
+                            chunk_lengths,
+                            partition=(req, lo, hi, stop),
+                        )
+                    )
+            return torch.cat(chunks, dim=0)
+    return select(query, query_scale, weights, table.contiguous(), query_start_loc, lengths)
 
 
 def try_qli(
