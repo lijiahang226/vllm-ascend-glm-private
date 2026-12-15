@@ -39,7 +39,7 @@ class LocalPrefixSourceManager(HiSparseSourceManager):
             prefill_end=prefill_end,
         )
         coordinator = self.coordinator
-        if cost or total_computed_tokens != num_local_computed_tokens or not coordinator.resident_managers:
+        if cost or total_computed_tokens != num_local_computed_tokens:
             return cost
 
         # The uncomputed suffix can include an Indexer alignment tail and
@@ -100,7 +100,7 @@ class LocalPrefixHotManager(HiSparseHotManager):
 
 def use_local_prefix_managers(groups):
     managers = {HiSparseSourceManager: LocalPrefixSourceManager, HiSparseHotManager: LocalPrefixHotManager}
-    if not groups or groups[0].manager_cls is not HiSparseSourceManager:
+    if groups[0].manager_cls is not HiSparseSourceManager:
         return groups
     return [
         replace(group, manager_config=replace(group.manager_config, manager_cls=managers[group.manager_cls]))

@@ -198,6 +198,10 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         if getattr(attention, "hisparse_config", None) is not None:
             groups = super().get_kv_cache_groups(vllm_config, configs)
             groups = _adapt_hisparse_groups(vllm_config, groups, {n: cfg.spec for n, cfg in configs.items()})
+            if is_glm54_model(vllm_config) and getattr(vllm_config.cache_config, "enable_prefix_caching", False):
+                from vllm_ascend.hisparse.local_prefix import use_local_prefix_managers
+
+                groups = use_local_prefix_managers(groups)
             return _apply_hisparse_ascendstore_admission(vllm_config, groups)
         specs = {name: config.spec for name, config in configs.items()}
         if is_deepseek_v41_cache(specs):
@@ -387,10 +391,6 @@ def _adapt_hisparse_groups(vllm_config, groups, specs):
                 result.append(replace(group, kv_cache_specs={name: group.kv_cache_specs[name] for name in names}))
             else:
                 result.append(replace(group, layer_names=names))
-    if not vllm_version_is("0.34.0") and getattr(vllm_config.cache_config, "enable_prefix_caching", False):
-        from vllm_ascend.hisparse.local_prefix import use_local_prefix_managers
-
-        result = use_local_prefix_managers(result)
     return adapt_hisparse_window_retention(vllm_config, result)
 
 
