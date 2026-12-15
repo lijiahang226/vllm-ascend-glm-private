@@ -238,6 +238,34 @@ def test_vision_transformer_plumbs_attention_bias(monkeypatch, cpu_vllm_config):
         assert recorded_bias == [bias, bias]
 
 
+def test_glm54_target_skips_only_mtp_rotation():
+    model = Glm54ForConditionalGeneration.__new__(Glm54ForConditionalGeneration)
+    nn.Module.__init__(model)
+    model.language_model = nn.Module()
+    model.language_model.model = nn.Module()
+    backbone = model.language_model.model
+    backbone.loop_layout = SimpleNamespace(cycles=1)
+    backbone.damp_gates = nn.ModuleList([nn.Module()])
+    backbone.damp_gates[0].proj = nn.Linear(2, 1)
+    backbone.rot = nn.Linear(2, 2, bias=False)
+
+    rotation = torch.eye(2)
+    weights = [
+        ("rot.weight", rotation),
+        ("model.language_model.rot.weight", 2 * rotation),
+        ("model.damp_gates.0.proj.weight", torch.ones(1, 2)),
+        ("model.damp_gates.0.proj.bias", torch.zeros(1)),
+    ]
+    loaded = model.load_weights(iter(weights))
+    assert loaded == set(dict(model.named_parameters()))
+    torch.testing.assert_close(backbone.rot.weight, 2 * rotation)
+
+    with pytest.raises(ValueError, match="missing cycle gate tensors"):
+        model.load_weights(iter(weights[:-1]))
+    with pytest.raises(ValueError, match="rot"):
+        model.load_weights([("rot.other", rotation)])
+
+
 def test_glm54_wrapper_protocols_weight_mapping_and_device_norm(monkeypatch, tmp_path, cpu_vllm_config):
     assert supports_mrope(Glm54ForConditionalGeneration)
     assert supports_encoder_cudagraph(Glm54ForConditionalGeneration)

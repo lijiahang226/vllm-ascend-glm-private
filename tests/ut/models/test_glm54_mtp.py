@@ -211,6 +211,20 @@ def test_mtp_initialization_keeps_target_quant_config(monkeypatch, quantized):
         assert draft_quant.packed_modules_mapping == Glm54MTP.packed_modules_mapping
 
 
+def test_glm54_mtp_loads_top_level_rotation():
+    model = Glm54MTP.__new__(Glm54MTP)
+    nn.Module.__init__(model)
+    model.config = SimpleNamespace(num_hidden_layers=78, num_nextn_predict_layers=1, n_routed_experts=1)
+    model.model = SimpleNamespace(mtp_start_layer_idx=78)
+    model.fused_shared_expert_layers = set()
+    model.quant_config = None
+    model.rot = nn.Linear(2, 2, bias=False)
+    rotation = torch.tensor([[0.0, 1.0], [-1.0, 0.0]])
+
+    assert model.load_weights([("rot.weight", rotation)]) == {"rot.weight"}
+    torch.testing.assert_close(model.rot.weight, rotation)
+
+
 @pytest.mark.parametrize("prefix", ["model.language_model.", "model."])
 def test_mtp_weight_mapping_preserves_tensors(monkeypatch, prefix):
     tensor = torch.randn(2, 3)
