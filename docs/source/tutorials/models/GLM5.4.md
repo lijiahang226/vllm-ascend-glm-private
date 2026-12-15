@@ -26,65 +26,53 @@ reasoning parsers both use `glm47`.
 
 ### 3.1 Model Weight
 
-Make the checkpoint available at `/mnt/weight/GLM-5.4-OPD-MXFP8` on every
-node. If you use another path, update the container mount and the
-`vllm serve` command in each role script.
+Place the checkpoint at `/root/.cache/GLM-5.4-OPD-MXFP8` on every host.
+Section 4 mounts `/root/.cache` at the same path inside the container.
 
 ### 3.2 Verify Multi-node Communication (Optional)
 
 Use `ifconfig -a` and `route -n` to identify the local address and interface
-for communication between nodes. Prepare `/etc/hccl_rootinfo.json` and
-`/etc/hixlep/` on the hosts before starting the containers.
+for communication between nodes.
 
-The Decode scripts raise the locked memory limit and request at least
-255,000 huge pages. Check the host's huge page size and available memory
-before running them. The huge page setting applies to the whole host.
+Before starting the Decode containers, check the huge page size and
+available memory on D0 and D1. Reserve at least 255,000 huge pages on
+each host and configure the container runtime with an unlimited hard
+memlock limit. The Decode scripts expect these resources at startup.
 
 ## 4 Installation
 
-=== "Jiguang A5"
+{% include "getting_started/installation/ascend_docker_runtime.inc.md" %}
 
-    **Start the Container**
+Select an image for your hardware and start a container on each node.
+Refer to [Using Docker](../../getting_started/installation.md#installation-prebuilt-image) for details.
 
-    Run the following command on each Jiguang node. Set `ASCEND_VISIBLE_DEVICES`
-    to the assigned device IDs if the container should use a subset of the
-    host's NPUs.
+For 950DT products PD deployment, prepare the platform-generated HCCL/HIXL configuration at `/etc/hccl_rootinfo.json` and `/etc/hixlep/` before mounting it into the containers.
+
+=== "950DT products"
+
+    Start the Docker container on each node.
 
     ```shell
-    export IMAGE="harbor.computing.lab.rnd.huawei.com/hisecr/vllm-ascend:nightly-ci-main-a5-openeuler-cann9.3.0_20261113161300-20261127-r195"
+    export IMAGE=quay.io/ascend/vllm-ascend:{{ vllm_ascend_version }}-a5
+    export NAME=vllm-ascend
 
-    if [ -z "$ASCEND_VISIBLE_DEVICES" ]; then
-        ASCEND_VISIBLE_DEVICES=$(ls /dev/davinci[0-9]* 2>/dev/null | sed 's/[^0-9]//g' | paste -sd "," -)
-    fi
-    ASCEND_DEVICES="--device=/dev/davinci_manager --device=/dev/hisi_hdc --device=/dev/ummu --device=/dev/uburma"
-    IFS=',' read -ra ADDR <<< "$ASCEND_VISIBLE_DEVICES"
-    for i in "${ADDR[@]}"; do
-        ASCEND_DEVICES="$ASCEND_DEVICES --device=/dev/davinci$i"
-    done
-
-    docker run -u root -it -d --name glm54_jiguang --net=host --privileged=true --shm-size=80g \
-        $ASCEND_DEVICES \
-        -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
-        -v /etc/ascend_install.info:/etc/ascend_install.info \
-        -v /etc/hccl_rootinfo.json:/etc/hccl_rootinfo.json \
-        -v /etc/hixlep/:/etc/hixlep/ \
-        -v /root/host:/root/host \
-        -v /usr/local/sbin:/usr/local/sbin \
-        -v /usr/local/dcmi:/usr/local/dcmi \
-        -v /var/log/npu/:/usr/slog \
-        -v /usr/local/bin/npu-smi:/usr/local/bin/npu-smi \
-        -v /usr/local/sbin/npu-smi:/usr/local/sbin/npu-smi \
-        -v /home/:/home/ \
-        -v /usr/lib64:/usr/lib64 \
-        -v /mnt/share:/mnt/share \
-        -v /mnt/weight:/mnt/weight \
-        --runtime=runc \
-        "$IMAGE" /usr/sbin/init
+    docker run --rm \
+    -e ASCEND_VISIBLE_DEVICES=0-7 \
+    --name $NAME \
+    --net=host \
+    --shm-size=1g \
+    -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
+    -v /etc/hccl_rootinfo.json:/etc/hccl_rootinfo.json \
+    -v /etc/hixlep/:/etc/hixlep/ \
+    -v /root/.cache:/root/.cache \
+    -v /usr/local/sbin:/usr/local/sbin \
+    -v /lib/route.conf:/lib/route.conf \
+    -itd $IMAGE bash
     ```
 
     **Prepare the Runtime Environment**
 
-    Enter the container with `docker exec -it glm54_jiguang bash`. Install the
+    Enter the container with `docker exec -it vllm-ascend bash`. Install the
     following versions in the container before starting the role scripts.
 
     | Component | Version |
@@ -305,7 +293,7 @@ This guide does not cover colocated multi-node serving.
         mkdir -p "$dir"
         export ASCEND_PROCESS_LOG_PATH="$dir"
 
-        vllm serve /mnt/weight/GLM-5.4-OPD-MXFP8 \
+        vllm serve /root/.cache/GLM-5.4-OPD-MXFP8 \
           --served-model-name glm54 --api-server-count 1 --host 0.0.0.0 --port 8000 \
           --distributed-executor-backend mp --data-parallel-backend mp \
           --data-parallel-size 2 --data-parallel-size-local 1 \
@@ -405,7 +393,7 @@ This guide does not cover colocated multi-node serving.
         mkdir -p "$dir"
         export ASCEND_PROCESS_LOG_PATH="$dir"
 
-        vllm serve /mnt/weight/GLM-5.4-OPD-MXFP8 \
+        vllm serve /root/.cache/GLM-5.4-OPD-MXFP8 \
           --served-model-name glm54 --headless --data-parallel-start-rank 1 --host 0.0.0.0 --port 8000 \
           --distributed-executor-backend mp --data-parallel-backend mp \
           --data-parallel-size 2 --data-parallel-size-local 1 \
@@ -555,7 +543,7 @@ This guide does not cover colocated multi-node serving.
 
         cd "$run"
 
-        vllm serve /mnt/weight/GLM-5.4-OPD-MXFP8 \
+        vllm serve /root/.cache/GLM-5.4-OPD-MXFP8 \
           --data-parallel-size 16 \
           --host 0.0.0.0 \
           --port "$2" \
@@ -723,7 +711,7 @@ This guide does not cover colocated multi-node serving.
 
         cd "$run"
 
-        vllm serve /mnt/weight/GLM-5.4-OPD-MXFP8 \
+        vllm serve /root/.cache/GLM-5.4-OPD-MXFP8 \
           --data-parallel-size 16 \
           --host 0.0.0.0 \
           --port "$2" \
@@ -973,7 +961,7 @@ the MemCache setup and pooled Prefill scripts.
         mkdir -p "$dir"
         export ASCEND_PROCESS_LOG_PATH="$dir"
 
-        vllm serve /mnt/weight/GLM-5.4-OPD-MXFP8 \
+        vllm serve /root/.cache/GLM-5.4-OPD-MXFP8 \
           --served-model-name glm54 --api-server-count 1 --host 0.0.0.0 --port 8000 \
           --distributed-executor-backend mp --data-parallel-backend mp \
           --data-parallel-size 2 --data-parallel-size-local 1 \
@@ -1092,7 +1080,7 @@ the MemCache setup and pooled Prefill scripts.
         mkdir -p "$dir"
         export ASCEND_PROCESS_LOG_PATH="$dir"
 
-        vllm serve /mnt/weight/GLM-5.4-OPD-MXFP8 \
+        vllm serve /root/.cache/GLM-5.4-OPD-MXFP8 \
           --served-model-name glm54 --headless --data-parallel-start-rank 1 --host 0.0.0.0 --port 8000 \
           --distributed-executor-backend mp --data-parallel-backend mp \
           --data-parallel-size 2 --data-parallel-size-local 1 \
@@ -1260,7 +1248,7 @@ the MemCache setup and pooled Prefill scripts.
 
         cd "$run"
 
-        vllm serve /mnt/weight/GLM-5.4-OPD-MXFP8 \
+        vllm serve /root/.cache/GLM-5.4-OPD-MXFP8 \
           --data-parallel-size 16 \
           --host 0.0.0.0 \
           --port "$2" \
@@ -1442,7 +1430,7 @@ the MemCache setup and pooled Prefill scripts.
 
         cd "$run"
 
-        vllm serve /mnt/weight/GLM-5.4-OPD-MXFP8 \
+        vllm serve /root/.cache/GLM-5.4-OPD-MXFP8 \
           --data-parallel-size 16 \
           --host 0.0.0.0 \
           --port "$2" \
