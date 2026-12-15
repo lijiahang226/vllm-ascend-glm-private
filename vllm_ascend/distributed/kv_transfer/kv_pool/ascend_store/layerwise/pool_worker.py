@@ -799,8 +799,16 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
 
         return self._is_layerwise_save_leader() or self.group_uses_align_state[group_id]
 
+    def _uses_pcp_save_mask(self, group_id: int) -> bool:
+        return (
+            self.pcp_size > 1
+            and self.dcp_size == 1
+            and not self.use_kvpp
+            and group_id not in self.sharded_mamba_group_ids
+        )
+
     def _layerwise_save_mask(self, keys: Iterable[str], group_id: int = 0) -> list[bool] | None:
-        if self.pcp_size == 1 or self.dcp_size > 1 or self.use_kvpp or group_id in self.sharded_mamba_group_ids:
+        if not self._uses_pcp_save_mask(group_id):
             return None
         tp_replicas = 1 if self.group_uses_align_state[group_id] else self.put_step
         writer_count = self.pcp_size * tp_replicas
@@ -1649,9 +1657,10 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         for group, sources in self._restore_sources_by_group.items():
             temporary_save_data = None
             step_save_data = saves_by_group.get(group)
-            if self.can_put and not self._is_layerwise_save_owner(group):
-                temporary_save_data = plane.allocate_temporary_saves(requests, group)
-                step_save_data = temporary_save_data
+            # A peer's fresh public write cannot be leased until publication,
+            # but the next loop needs its KV before this step finishes.
+            if self.can_put and (not self._is_layerwise_save_owner(group) or self._uses_pcp_save_mask(group)):
+                temporary_save_data = plane.allocate_temporary_saves(requests, group, step_save_data)
             # Sources that load the same block ranges already share a load table.
             loads_by_table: dict[int, tuple[SharedBlockData, SharedBlockData]] = {}
             for name, readers in sources.items():
@@ -1675,7 +1684,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                 load_table_id = id(source_load_task.shared_block_data if source_load_task is not None else None)
                 if load_table_id not in loads_by_table:
                     loads_by_table[load_table_id] = plane.build_cross_layer_load_data(
-                        requests, group, source_load_task, step_save_data=step_save_data
+                        requests, group, source_load_task, step_save_data, temporary_save_data
                     )
                 leased, written = loads_by_table[load_table_id]
                 transfers = []
