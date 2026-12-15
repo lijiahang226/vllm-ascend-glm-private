@@ -284,9 +284,6 @@ class HiSparseNPUOps:
             # The resolver still compacts the output and plans swaps.
             attention_stride = arguments["hot_cache"].shape[1]
         packed = self._packed_refill_workspace if arguments["swap_counts"] is not None else None
-        # Arch22 needs a separate reduction even when the resolver requires no scratch.
-        stats = arguments["stats"]
-        reduce_stats = stats is not None and not is_950()
         workspace.native.hisparse_resolve_residency(
             arguments["global_indices"],
             arguments["hot_block_table"],
@@ -306,7 +303,7 @@ class HiSparseNPUOps:
             arguments["swap_device_physical_rows"],
             arguments["swap_counts"],
             packed,
-            None if reduce_stats else stats,
+            arguments["stats"],
             arguments["host_cache"].shape[0],
             arguments["hot_cache"].shape[1],
             arguments["source_block_size"],
@@ -318,10 +315,6 @@ class HiSparseNPUOps:
             **({"emit_packed_refill": True} if packed is not None else {}),
             workspace=workspace.aclnn_workspace,
         )
-        if reduce_stats:
-            from vllm_ascend.ops.triton.hisparse import accumulate_resolver_stats
-
-            accumulate_resolver_stats[(1,)](workspace.errors, stats, rows, BLOCK=256)
 
     @contextmanager
     def defer_compact_refill(self, logical: torch.Tensor):

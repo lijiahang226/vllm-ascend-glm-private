@@ -25,6 +25,7 @@ constexpr size_t kAttentionOutput = 5;
 constexpr size_t kSwapHostOutput = 7;
 constexpr size_t kSwapDeviceOutput = 8;
 constexpr size_t kSwapCountsOutput = 9;
+constexpr size_t kStatsOutput = 11;
 constexpr size_t kMissMaskOutput = 10;
 
 constexpr size_t kHostRowsAttr = 0;
@@ -311,13 +312,22 @@ ge::graphStatus TileResolve(gert::TilingContext* context,
     }
 
     tiling.set_coopEnabled(0);
-    tiling.set_usedCoreNum(static_cast<uint32_t>(rows));
+    // SyncAll for arch22 statistics requires one resident wave of blocks.
+    uint32_t blocks = static_cast<uint32_t>(rows);
+    const bool reduceStats = arch22 && context->GetOutputShape(kStatsOutput) != nullptr;
+    if (reduceStats) {
+        blocks = std::min(blocks, aivNum);
+        OP_CHECK_IF(blocks == 0 || context->SetScheduleMode(1U) != ge::GRAPH_SUCCESS,
+                    OP_LOGE(context->GetNodeName(), "Cannot schedule resolver statistics."),
+                    return ge::GRAPH_FAILED);
+    }
+    tiling.set_usedCoreNum(blocks);
     tiling.set_coopGroupStrideBytes(0);
     tiling.SaveToBuffer(rawTiling->GetData(), rawTiling->GetCapacity());
     rawTiling->SetDataSize(tiling.GetDataSize());
 
-    context->SetTilingKey(0);
-    context->SetBlockDim(static_cast<uint32_t>(rows));
+    context->SetTilingKey(reduceStats ? 2 : 0);
+    context->SetBlockDim(blocks);
     workspace[0] = 0;
     return ge::GRAPH_SUCCESS;
 }

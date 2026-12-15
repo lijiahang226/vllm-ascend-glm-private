@@ -55,8 +55,7 @@ inline int64_t resolver_workspace_size(int64_t hot, int64_t union_rows, int64_t 
  * wrapper signature (inputs, attributes, outputs). Invalidation runs as the
  * shared Triton kernel on every SoC, so it never reaches this aclnn wrapper.
  * The aclnn wrapper selects the arch22 scalar-UB kernel or the A5 SIMT kernel
- * through the registered SoC configs. arch22 stats are accumulated below
- * with INT64 tensor operations; the SIMT kernel accumulates stats inline.
+ * through the registered SoC configs. Both kernels accumulate INT64 stats inline.
  */
 inline void resolve_residency(
     const at::Tensor &logical, const at::Tensor &hot_table,
@@ -113,8 +112,8 @@ inline void resolve_residency(
         source.has_value() && resident.has_value() &&
         attention.has_value() && swap_host.has_value() && !miss_mask.has_value() &&
         resident_null_block >= 0 && resident_null_block < 16777216;
-    if (arch22 && (stats_t.defined() || may_alloc_coop_workspace)) {
-        // Submit queued side-stream waits before EXEC_NPU_CMD or arch22 stats reduction allocates graph temporaries.
+    if (arch22 && may_alloc_coop_workspace) {
+        // Submit queued side-stream waits before EXEC_NPU_CMD allocates graph temporaries.
         c10_npu::getCurrentNPUStream().stream();
     }
     const auto scratch = workspace.value_or(at::Tensor());
@@ -138,11 +137,6 @@ inline void resolve_residency(
         swap_host_t, swap_device_t,
         swap_counts_t, miss_mask_t,
         stats_t);
-    if (stats_t.defined() && arch22) {
-        // arch22 DMA atomics cannot carry between the words of an INT64 counter.
-        // Reduce per-request counts on the same stream, including during replay.
-        stats_t.add_(errors.slice(1, 1, 3).sum(at::IntArrayRef{0}, false, at::kLong));
-    }
 }
 
 }  // namespace vllm_ascend::hisparse

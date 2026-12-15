@@ -435,15 +435,3 @@ def _invalidate_recycled_groups(
             hit = hit | ((value >= first) & (value <= first + (PAGE_ROWS - 1)))
     tl.store(ptr, tl.where(hit, _INVALID_INDEX, value), mask=mask)
 # fmt: on
-
-
-@triton.jit
-def accumulate_resolver_stats(errors, stats, rows, BLOCK: tl.constexpr):
-    """One program per ordered stream. Errors has eight int32 fields per row."""
-    for col in tl.static_range(2):
-        total = tl.load(stats + col)
-        for start in range(0, rows, BLOCK):
-            row = start + tl.arange(0, BLOCK)
-            values = tl.load(errors + row * 8 + col + 1, mask=row < rows, other=0)
-            total += tl.sum(values.to(tl.int64), axis=0)
-        tl.store(stats + col, total)
