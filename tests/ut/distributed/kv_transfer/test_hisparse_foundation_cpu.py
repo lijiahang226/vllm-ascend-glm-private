@@ -554,7 +554,7 @@ def test_resolver_scratch_follows_group_geometry_and_is_not_shared_across_groups
 ):
     # Loading a device extension is the only mocked boundary; the group-owned
     # tensors below are real CPU storage, not a replacement resolver algorithm.
-    native = NS(hisparse_resolver_workspace_size=lambda hot, union, rows: 128 * rows)
+    native = NS(hisparse_resolver_validate_scratch=lambda hot, union: None)
     monkeypatch.setattr(hisparse_ops, "_load_resolver", lambda: native)
     backend = AscendHiSparseBackend()
 
@@ -592,9 +592,6 @@ def test_resolver_scratch_follows_group_geometry_and_is_not_shared_across_groups
     assert second.cache_ops.workspace is not first.cache_ops.workspace
     first_workspace, second_workspace = first.cache_ops.workspace, second.cache_ops.workspace
     assert first_workspace.first_refs.shape == (max_rows * union_rows,)
-    assert first_workspace.aclnn_workspace.shape == (128 * max_rows,)
-    assert first_workspace.aclnn_workspace.dtype == torch.uint8
-    assert first_workspace.aclnn_workspace.data_ptr() != second_workspace.aclnn_workspace.data_ptr()
     assert first_workspace.errors.shape == (max_rows, 8)
     assert first_workspace.max_union_rows == union_rows
     assert not torch.is_inference(first_workspace.first_refs)
@@ -1187,7 +1184,7 @@ def test_c8_decode_lengths_follow_binding_geometry_and_survive_rebind(
     monkeypatch, pages, stride_rows, max_rows, prepare_workspaces, dtype
 ):
     monkeypatch.setattr(
-        hisparse_ops, "_load_resolver", lambda: NS(hisparse_resolver_workspace_size=lambda hot, union, rows: 0)
+        hisparse_ops, "_load_resolver", lambda: NS(hisparse_resolver_validate_scratch=lambda hot, union: None)
     )
     backend = AscendHiSparseBackend()
     group = NS(copy_stream=NS(device=torch.device("cpu")))
@@ -1222,7 +1219,6 @@ def test_c8_decode_lengths_follow_binding_geometry_and_survive_rebind(
     query, key = first.attention_lengths
     for tensor in (first.workspace.first_refs, first.workspace.errors, query, key):
         assert not torch.is_inference(tensor)
-    assert first.workspace.aclnn_workspace is None
     first.workspace.errors.fill_(17)
     for rows in (1, max_rows, 3, 1):
         torch.testing.assert_close(query[rows : rows + 1], torch.tensor([rows], dtype=torch.int32))

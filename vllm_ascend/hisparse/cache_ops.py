@@ -61,7 +61,11 @@ class ResolverWorkspace:
         self.supports_packed_refill = schema is not None and any(
             arg.name == "emit_packed_refill" for arg in schema.arguments
         )
-        size = self.native.hisparse_resolver_workspace_size(hot_size, max_union_rows, max_rows)
+        size = (
+            self.native.hisparse_resolver_workspace_size(hot_size, max_union_rows, max_rows)
+            if device.type == "npu"
+            else 0
+        )
         self.aclnn_workspace = torch.empty(size, dtype=torch.uint8, device=device) if size else None
         # Invocation scratch for translated Host rows and copy entries.
         self.first_refs = torch.empty(max_rows * self.max_topk, dtype=torch.int32, device=device)
