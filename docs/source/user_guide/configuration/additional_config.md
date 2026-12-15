@@ -276,6 +276,25 @@ also remove both forms of the option, since the default is `false`.
 | `short_request_first_config` | dict | `{}` | Configuration options for ShortRequestFirst prefill scheduling on FCFS synchronous or asynchronous, PD-prefill (P), or PD-mixed nodes. |
 | `batch_job_sched_config` | dict | `{}` | Configuration options for the batch-job-aware scheduler. See [Batch-Job-Aware Scheduler](../feature_guide/batch_job_aware_scheduler.md) for details. |
 | `dyntra_lb_config` | dict | `{}` | Configuration options for DyntraLB load balancing on PD-disaggregated decode nodes. |
+| `align_pd_prefix_hits` | bool | `False` | Limit prefix reuse for disaggregated text requests to retained prefill chunk boundaries. Enable on both the layerwise offload prefill scheduler and the recompute decode scheduler. See [Prefix reuse across prefill and decode](#align_pd_prefix_hits). |
+
+<span id="align_pd_prefix_hits"></span>**scheduler_config.align_pd_prefix_hits**
+
+A retained prefix can end partway through a prefill chunk. Resuming there can
+change the partition of tokens across prefill ranks and affect repeated
+generations. To restrict reuse to whole chunks, set `align_pd_prefix_hits` to
+`true` in the existing `scheduler_config` on both engines. Keep the decode
+scheduler's `recompute_scheduler_enable` setting on the decode side only.
+
+Set the same positive `--prefix-cache-retention-interval` on both engines.
+Choose a multiple of both cache alignment units and use that value for
+`--max-num-batched-tokens` on the prefill side. For example, with an interval
+of 14,336 tokens, a 7,168-token hit requires recomputation. A 15,000-token
+hit can reuse the first 14,336 tokens if that checkpoint is still available.
+
+The option is off by default. An unset or zero interval leaves lookups
+unchanged. Recomputing shorter prefixes can reduce the hit rate and increase
+time to first token. Dynamic batching can still change chunk boundaries.
 
 **scheduler_config.dyntra_lb_config**
 

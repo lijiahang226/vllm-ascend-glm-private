@@ -1,0 +1,10 @@
+pr: 209
+entries:
+  - category: bugfix
+    text: >-
+      Repeated text requests can produce different output when prefill and
+      decode reuse partial chunks. To restrict reuse to whole chunks, enable
+      scheduler_config.align_pd_prefix_hits on both engines and set
+      --prefix-cache-retention-interval on both to the prefill token budget.
+      The option is off by default and can increase time to first token for
+      short shared prefixes.

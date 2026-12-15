@@ -7,6 +7,8 @@ from typing import TYPE_CHECKING
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.scheduler import Scheduler
 
+from vllm_ascend.core.pd_prefix import lookup_checkpoint, replay_interval
+
 if TYPE_CHECKING:
     from vllm.v1.request import Request
 
@@ -24,7 +26,18 @@ class LayerwiseOffloadSchedulerMixin:
             # there. Prefill produces the remaining requested Window pages.
             max_cache_hit_length = start if max_cache_hit_length is None else min(max_cache_hit_length, start)
         prepare = getattr(type(self.connector), "get_local_cache_hit_limit", None)
-        limit = prepare(self.connector, request, max_cache_hit_length) if prepare is not None else None
+        interval = replay_interval(self, request, "do_remote_decode")
+        if interval and prepare is not None:
+            # The pool, including any displaced layers, sets the effective
+            # P hit. A local-only limit would still allow an external tail.
+            limit = lookup_checkpoint(
+                request.get_max_cache_hit_length(max_cache_hit_length),
+                interval,
+                lambda cap: prepare(self.connector, request, cap),
+                lambda hit: hit or 0,
+            )
+        else:
+            limit = prepare(self.connector, request, max_cache_hit_length) if prepare is not None else None
         if limit is None:
             return super()._get_local_prefix_cache_hit(request, max_cache_hit_length)
         # Re-query all groups at the safe endpoint: slicing an older SWA block

@@ -50,6 +50,7 @@ from vllm_ascend.core.dyntra_lb_scheduler import (
     DyntraLBPolicyMixin,
     print_scheduler_summary,
 )
+from vllm_ascend.core.pd_prefix import lookup_checkpoint, replay_interval
 from vllm_ascend.core.scheduler_output import make_cached_request_data
 from vllm_ascend.models.glm54.cache_config import is_glm54_model
 from vllm_ascend.utils import get_ascend_config, scheduler_collects_stats, vllm_version_is
@@ -110,6 +111,20 @@ class RecomputeScheduler(Scheduler):
     """
 
     prefill_capacity_bound: bool
+
+    def _get_local_prefix_cache_hit(self, request: Request, max_cache_hit_length: int | None = None):
+        interval = replay_interval(self, request, "do_remote_prefill")
+        lookup = super()._get_local_prefix_cache_hit
+        if not interval:
+            return lookup(request, max_cache_hit_length)
+        # D keeps its prefix locally before it asks P for the suffix.
+        # Bound the lookup before allocating receive pages on either side.
+        return lookup_checkpoint(
+            request.get_max_cache_hit_length(max_cache_hit_length),
+            interval,
+            lambda cap: lookup(request, cap),
+            lambda result: result[1],
+        )
 
     def _local_prompt_tail(self, request: Request) -> tuple[int, BlockHash] | None:
         """Identify a reusable sub-page boundary, including the draft model's dependencies."""
