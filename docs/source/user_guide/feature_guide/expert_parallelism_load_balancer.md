@@ -51,9 +51,10 @@ The following table summarizes the code paths supported by EPLB. W8A8 is covered
 | W8A8 / W8A8 Dynamic | Enabled | Uses persistent per-expert weight and scale tensors. |
 | W4A8 | Enabled | Uses persistent per-expert weight, scale, and scale-bias tensors. |
 | W4A4 MXFP | Enabled | 950PR&950DT Products; keeps native ND expert tensors. |
+| Block-wise FP8 (`fp8_mode: "mxfp8"`) | Conditional | On Ascend 950, EPLB moves the converted MXFP8 expert weights with their runtime scales. With EPLB enabled, expert dimensions that require BF16 fallback are rejected during weight loading. |
 | W8A8 MXFP | Enabled | 950PR&950DT Products; keeps native ND expert tensors. |
 | W4A8 MXFP | Enabled | 950PR&950DT Products; moves per-expert MXFP4 weight lists in NZ layout (scales stay ND). |
-| FP8 (block-wise) | Rejected | The expert-weight layout does not support EPLB movement; startup fails with `EPLB is not supported ...`. |
+| Block-wise FP8 (`fp8_mode: "native"`) | Rejected | The native grouped matmul does not accept the per-expert lists used by dynamic EPLB. Use `fp8_mode: "mxfp8"` for EPLB. |
 | W4A16 | Rejected | The expert-weight layout does not support EPLB movement; startup fails with `EPLB is not supported ...`. |
 | W4A16 MXFP | Rejected | The expert-weight layout does not support EPLB movement; startup fails with `EPLB is not supported ...`. |
 
