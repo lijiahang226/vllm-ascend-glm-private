@@ -97,6 +97,15 @@ paths = ['^tests/ut/models/test_glm5next_kda_pcp\.py$']
 regexTarget = "line"
 regexes = ['^\s*assert layer\.recoverssm_records\.key_gate\.dtype == torch\.bfloat16\s*$']
 
+# PR #185 passed the integer local_tokens (2048) to the PCP draft graph descriptor.
+[[allowlists]]
+targetRules = ["generic-api-key"]
+condition = "AND"
+commits = ["680d9e5b42ec4b27c15dee1285c9d63e522c2c87"]
+paths = ['^tests/ut/worker/v2/test_pcp_draft_model_graph\.py$']
+regexTarget = "line"
+regexes = ['^\s*cg_mode=CUDAGraphMode\.PIECEWISE, num_tokens=local_tokens, num_reqs=piecewise_num_reqs\s*$']
+
 # Placeholder allowlist for syntax validation; does not permit any files
 [[allowlists]]
 paths = ["^$"]
