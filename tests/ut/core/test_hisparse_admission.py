@@ -62,10 +62,11 @@ def _cache_configs(
     in_flight_blocks=2,
     block_size=BLOCK_SIZE,
     hot_units=1,
+    local_prefix=False,
 ):
     # Register Core types before the combined builder adds its import-only spec.
     register_all_kvcache_specs(None)
-    hf_text_config = SimpleNamespace(model_type="glm_moe_dsa", index_topk=16)
+    hf_text_config = SimpleNamespace(model_type="glm_loop_text" if local_prefix else "glm_moe_dsa", index_topk=16)
     config = SimpleNamespace(
         attention_config=SimpleNamespace(hisparse_config=HiSparseConfig(device_buffer_size=2 * block_size)),
         model_config=SimpleNamespace(
@@ -76,6 +77,7 @@ def _cache_configs(
         ),
         parallel_config=SimpleNamespace(tensor_parallel_size=1, decode_context_parallel_size=1, world_size=1),
         cache_config=SimpleNamespace(
+            enable_prefix_caching=local_prefix,
             num_gpu_blocks_override=device_blocks,
             prefix_cache_retention_interval=None,
             kv_cache_layout=None,
@@ -125,7 +127,7 @@ def _cache_manager(config, cache):
         scheduler_block_size=block_size,
         hash_block_size=block_size,
         max_in_flight_tokens=config.max_in_flight_tokens,
-        enable_caching=False,
+        enable_caching=config.cache_config.enable_prefix_caching,
     )
 
 
@@ -348,3 +350,81 @@ def test_hisparse_slab_padding_is_idempotent():
     repeated = aligned_hisparse_allocation_config(aligned)
     assert [t.size for t in repeated.kv_cache_tensors] == [t.size for t in aligned.kv_cache_tensors]
     assert [t.size for t in cache.kv_cache_tensors] != [t.size for t in aligned.kv_cache_tensors]
+
+
+@pytest.mark.skipif(vllm_version_is("0.34.0"), reason="requires Core HiSparse managers")
+@pytest.mark.parametrize("case", ["shared", "independent", "missing", "external", "pressure"])
+def test_glm54_local_resident_prefix(case):
+    from vllm.utils.hashing import sha256
+    from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+
+    init_none_hash(sha256)
+    config, cache = _cache_configs(pool_connector=None, device_blocks=128, host_blocks=64, local_prefix=True)
+    manager = _cache_manager(config, cache)
+    coord = get_hisparse_coordinator(manager)
+    pool = manager.block_pool
+
+    def request(name, offset=0):
+        return Request(
+            request_id=name,
+            prompt_token_ids=list(range(offset, offset + 63)),
+            sampling_params=SamplingParams(max_tokens=16),
+            pooling_params=None,
+            block_hasher=get_request_block_hasher(BLOCK_SIZE, sha256),
+        )
+
+    independent = case == "independent"
+    for offset in [0, 1] if independent else [0]:
+        seed = request("seed", offset)
+        assert manager.allocate_slots(seed, 63) is not None
+        coord.advance_scheduled([("seed", 63)])
+        counts = {spill.transfer_id: 1 for spill in coord.build_offload_command().page_transfers}
+        coord.update_spills(counts, counts)
+        manager.free(seed)
+
+    if case == "missing":
+        coord._drop_copy(next(iter(coord.copies)))
+    held = []
+    if case == "pressure":
+        held = pool.get_new_blocks(pool.get_num_free_blocks() - coord.transition_watermark)
+    a, b = request("a"), request("b", int(independent))
+    external = 1 if case == "external" else 0
+    for req in (a, b):
+        blocks, hit, _ = manager.get_computed_blocks(req)
+        assert hit == 48
+        assert (
+            manager.allocate_slots(
+                req,
+                63 - hit - external,
+                num_new_computed_tokens=hit,
+                new_computed_blocks=blocks,
+                num_external_computed_tokens=external,
+                full_sequence_must_fit=True,
+            )
+            is not None
+        )
+        coord.update_residency(req.request_id)
+        assert coord._can_read_from_host(req.request_id) == (case in ("missing", "pressure", "external"))
+        req.num_computed_tokens = 63
+        req.append_output_token_ids(1)
+
+    if case in ("shared", "independent"):
+        # Allow two new Indexer/Resident pairs but only one upfront Hot region.
+        cost = sum(h.blocks_per_request for h in coord.hot_managers)
+        held = pool.get_new_blocks(pool.get_num_free_blocks() - cost - 4)
+        for req in (a, b):
+            assert manager.allocate_slots(req, 1, num_lookahead_tokens=1) is not None
+            assert coord._can_read_from_host(req.request_id) == independent
+        assert pool.get_num_free_blocks() == cost
+        if not independent:
+            assert coord.all_context_pages_resident([("a", 63, 1), ("b", 63, 1)])
+    manager.free(a)
+    if case == "shared":
+        # The last reader can now reclaim the formerly shared pages.
+        pool.free_blocks(held[-2:])
+        held = held[:-2]
+        assert manager.allocate_slots(b, 1, num_lookahead_tokens=17) is not None
+        assert coord._can_read_from_host("b")
+    manager.free(b)
+    pool.free_blocks(held)
+    assert pool.get_num_free_blocks() == 127
