@@ -330,3 +330,15 @@ def test_recycled_groups(monkeypatch, hot, blocks, page_rows):
         rows = expected[:, state]
         rows.masked_fill_(torch.isin(rows // page_rows, torch.tensor(blocks)), -1)
     torch.testing.assert_close(torch.stack([t.cpu() for t in tables]), expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("rows", [1, 5, 6, 144, 257, 512])
+def test_accumulate_resolver_stats(rows):
+    from vllm_ascend.ops.triton.hisparse import accumulate_resolver_stats
+
+    errors = torch.randint(0, 2**30, (rows, 8), dtype=torch.int32)
+    initial = torch.tensor([2**34, 2**32 - 1], dtype=torch.int64)
+    device_errors, stats = errors.npu(), initial.npu()
+    for _ in range(2):
+        accumulate_resolver_stats[(1,)](device_errors, stats, rows, BLOCK=256)
+    assert torch.equal(stats.cpu(), initial + 2 * errors[:, 1:3].sum(dim=0))
