@@ -1,0 +1,4 @@
+pr: 215
+entries:
+  - category: bugfix
+    text: Fixed a GLM-5.4 startup failure when loading QuaRot checkpoints with a standalone `rot.weight` tensor. Keep the rotation file in the checkpoint for multi-token prediction.
