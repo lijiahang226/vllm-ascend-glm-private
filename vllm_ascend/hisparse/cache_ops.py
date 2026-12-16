@@ -36,9 +36,7 @@ _BATCH_INVALIDATE_TILE = 2048
 
 def _load_resolver():
     namespace = torch.ops._C_ascend
-    if not all(
-        hasattr(namespace, name) for name in ("hisparse_resolver_validate_scratch", "hisparse_resolve_residency")
-    ):
+    if not all(hasattr(namespace, name) for name in ("hisparse_resolver_workspace_size", "hisparse_resolve_residency")):
         raise RuntimeError("HiSparse requires its compiled AscendC resolver. Rebuild vllm-ascend for this target.")
     return namespace
 
@@ -63,7 +61,12 @@ class ResolverWorkspace:
         self.supports_packed_refill = schema is not None and any(
             arg.name == "emit_packed_refill" for arg in schema.arguments
         )
-        self.native.hisparse_resolver_validate_scratch(hot_size, max_union_rows)
+        size = (
+            self.native.hisparse_resolver_workspace_size(hot_size, max_union_rows, max_rows)
+            if device.type == "npu"
+            else 0
+        )
+        self.aclnn_workspace = torch.empty(size, dtype=torch.uint8, device=device) if size else None
         # Invocation scratch for translated Host rows and copy entries.
         self.first_refs = torch.empty(max_rows * self.max_topk, dtype=torch.int32, device=device)
         self.packed_refill: torch.Tensor | None = None
@@ -314,6 +317,7 @@ class HiSparseNPUOps:
             arguments["max_union_rows"],
             self.logical_attention_capacity or self.attention_capacity,
             **({"emit_packed_refill": True} if packed is not None else {}),
+            workspace=workspace.aclnn_workspace,
         )
 
     @contextmanager
