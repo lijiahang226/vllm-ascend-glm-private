@@ -31,6 +31,12 @@ from vllm_ascend.device.device_op import A5DeviceAdaptor
 _KERNEL_BLOCK_SIZE = 128
 
 
+@pytest.fixture(autouse=True)
+def _default_ascend_config(monkeypatch):
+    config = SimpleNamespace(ascend_fusion_config=AscendFusionConfig())
+    monkeypatch.setattr(indexer_module, "get_ascend_config", lambda: config)
+
+
 def _make_builder(
     pcp_size: int = 1,
     dcp_size: int = 1,
@@ -70,10 +76,6 @@ def _make_builder(
         None if num_speculative_tokens is None else SimpleNamespace(num_speculative_tokens=num_speculative_tokens)
     )
     with (
-        patch(
-            "vllm_ascend.attention.indexer.get_ascend_config",
-            return_value=SimpleNamespace(ascend_fusion_config=AscendFusionConfig()),
-        ),
         patch(
             "vllm_ascend.attention.indexer.select_common_block_size",
             return_value=_KERNEL_BLOCK_SIZE,
