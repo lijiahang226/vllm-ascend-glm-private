@@ -23,25 +23,41 @@ from vllm_ascend.utils import ASCEND_QUANTIZATION_METHOD, COMPRESSED_TENSORS_MET
 
 class TestDynamicMxQuantScaleAlg(TestBase):
     @staticmethod
-    def _config(architecture, model_type=None):
+    def _config(architecture, model_type=None, hf_model_type=None):
         return SimpleNamespace(
             model_config=SimpleNamespace(
                 architectures=[architecture] if architecture else [],
+                hf_config=SimpleNamespace(model_type=hf_model_type),
                 hf_text_config=SimpleNamespace(model_type=model_type),
             )
         )
 
     @patch("vllm_ascend.quantization.utils.get_current_hardware_profile")
-    def test_uses_one_only_for_minimax_m3_on_a5(self, mock_profile):
+    def test_uses_one_only_for_minimax_m3_and_glm_loop_on_a5(self, mock_profile):
         minimax_config = self._config("MiniMaxM3SparseForCausalLM")
+        glm_loop_arch_config = self._config("GlmLoopForConditionalGeneration")
+        glm_loop_causal_config = self._config("GlmLoopForCausalLM")
+        glm_loop_hf_config = self._config(None, hf_model_type="glm_loop")
+        glm_loop_text_config = self._config(None, model_type="glm_loop_text")
+        glm_loop_mtp_config = self._config(None, model_type="glm_loop_mtp")
         other_config = self._config("DeepseekV3ForCausalLM")
+        non_string_model_type_config = self._config(None, model_type=["unexpected"])
 
         mock_profile.return_value = get_hardware_profile(AscendDeviceType.A5)
         self.assertEqual(get_dynamic_mx_quant_scale_alg(minimax_config), 1)
+        self.assertEqual(get_dynamic_mx_quant_scale_alg(glm_loop_arch_config), 1)
+        self.assertEqual(get_dynamic_mx_quant_scale_alg(glm_loop_causal_config), 1)
+        self.assertEqual(get_dynamic_mx_quant_scale_alg(glm_loop_hf_config), 1)
+        self.assertEqual(get_dynamic_mx_quant_scale_alg(glm_loop_text_config), 1)
+        self.assertEqual(get_dynamic_mx_quant_scale_alg(glm_loop_mtp_config), 1)
         self.assertEqual(get_dynamic_mx_quant_scale_alg(other_config), 0)
+        self.assertEqual(get_dynamic_mx_quant_scale_alg(non_string_model_type_config), 0)
 
         mock_profile.return_value = get_hardware_profile(AscendDeviceType.A3)
         self.assertEqual(get_dynamic_mx_quant_scale_alg(minimax_config), 0)
+        self.assertEqual(get_dynamic_mx_quant_scale_alg(glm_loop_arch_config), 0)
+        self.assertEqual(get_dynamic_mx_quant_scale_alg(glm_loop_causal_config), 0)
+        self.assertEqual(get_dynamic_mx_quant_scale_alg(glm_loop_hf_config), 0)
 
     @patch(
         "vllm_ascend.quantization.utils.get_current_hardware_profile",

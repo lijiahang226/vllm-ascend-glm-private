@@ -57,7 +57,8 @@ def get_dynamic_mx_quant_scale_alg(vllm_config=None) -> int:
     ``scale_alg=0`` derives a shared exponent directly from the block's
     maximum absolute value. ``scale_alg=1`` first maps that maximum to the
     destination FP8 range, then rounds the E8M0 scale exponent up to avoid
-    quantization overflow. MiniMax M3 checkpoints require the latter.
+    quantization overflow. MiniMax M3 and GlmLoop checkpoints require the
+    latter.
     """
     if not get_current_hardware_profile().supports(HardwareCapability.DYNAMIC_MX_QUANT_SCALE_ALG_ONE):
         return DynamicMXQuantScaleAlg.MAX_EXPONENT
@@ -74,15 +75,22 @@ def get_dynamic_mx_quant_scale_alg(vllm_config=None) -> int:
 
         vllm_config = get_current_vllm_config()
 
-    model_config = vllm_config.model_config
+    model_config = getattr(vllm_config, "model_config", None)
     architectures = getattr(model_config, "architectures", None) or ()
     if isinstance(architectures, str):
         architectures = (architectures,)
+    hf_config = getattr(model_config, "hf_config", None)
     hf_text_config = getattr(model_config, "hf_text_config", None)
-    model_type = getattr(hf_text_config, "model_type", None)
-    if (
-        any(isinstance(architecture, str) and architecture.startswith("MiniMaxM3") for architecture in architectures)
-        or model_type == "minimax_m3"
+    model_types = (
+        getattr(hf_config, "model_type", None),
+        getattr(hf_text_config, "model_type", None),
+    )
+    if any(
+        isinstance(architecture, str) and architecture.startswith(("MiniMaxM3", "GlmLoop"))
+        for architecture in architectures
+    ) or any(
+        isinstance(model_type, str) and model_type in ("minimax_m3", "glm_loop", "glm_loop_text", "glm_loop_mtp")
+        for model_type in model_types
     ):
         return DynamicMXQuantScaleAlg.CEIL
     return DynamicMXQuantScaleAlg.MAX_EXPONENT

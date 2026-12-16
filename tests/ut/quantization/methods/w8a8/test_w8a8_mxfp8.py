@@ -844,6 +844,31 @@ class TestAscendW8A8MXFP8MoEMethod(TestBase):
         self.assertIs(grouped_matmul.call_args.kwargs["weight"], layer.w13_weight_list)
         self.assertIs(grouped_matmul.call_args.kwargs["scale"], layer.w13_weight_scale_list)
 
+    def test_quant_hidden_states_forwards_scale_alg(self):
+        hidden_states = torch.randn(4, self.hidden_size, dtype=torch.bfloat16)
+        quantized = torch.zeros(4, self.hidden_size, dtype=torch.float8_e4m3fn)
+        scales = torch.ones(4, self.hidden_size // 64, 2, dtype=torch.uint8)
+        for scale_alg in (0, 1):
+            with self.subTest(scale_alg=scale_alg):
+                self.scheme._dynamic_mx_quant_scale_alg = scale_alg
+                with (
+                    patch(
+                        "vllm_ascend.quantization.methods.base.torch_npu.npu_dynamic_mx_quant",
+                        return_value=(quantized, scales),
+                    ) as mock_quant,
+                    patch(
+                        "vllm_ascend.quantization.methods.base.maybe_normalize_mxfp_scale_layout",
+                        side_effect=lambda s: s,
+                    ) as mock_norm,
+                ):
+                    out_x, out_s = self.scheme._quant_hidden_states(hidden_states, dynamic_scale=None)
+                mock_quant.assert_called_once_with(
+                    hidden_states, dst_type=self.scheme.act_quant_type, scale_alg=scale_alg
+                )
+                mock_norm.assert_called_once_with(scales)
+                self.assertIs(out_x, quantized)
+                self.assertIs(out_s, scales)
+
 
 class TestDSMXFP8OProjLayout(TestBase):
     def test_wo_a_layout_uses_loaded_shard(self):
