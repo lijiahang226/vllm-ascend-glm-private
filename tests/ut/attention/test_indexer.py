@@ -31,6 +31,23 @@ from vllm_ascend.device.device_op import A5DeviceAdaptor
 _KERNEL_BLOCK_SIZE = 128
 
 
+def test_mxfp8_wk_dequant_preserves_reload_scale(monkeypatch):
+    module = pytest.importorskip("vllm.model_executor.layers.quantization.dequant_linear")
+    layer = torch.nn.Module()
+    layer.weight = torch.nn.Parameter(torch.zeros(1, 32, dtype=torch.float8_e4m3fn), requires_grad=False)
+    encoded = torch.tensor([[0, 126, 127, 128, 255]], dtype=torch.uint8)
+    layer.weight_scale = torch.nn.Parameter(encoded.clone(), requires_grad=False)
+    original_storage = layer.weight_scale.data_ptr()
+
+    def dequantize(self, layer):
+        torch.testing.assert_close(layer.weight_scale, encoded.view(torch.float8_e8m0fnu).float(), equal_nan=True)
+
+    monkeypatch.setattr(module.DequantLinearMethod, "process_weights_after_loading", dequantize)
+    indexer_module.AscendIndexerDequantLinearMethod(Mock()).process_weights_after_loading(layer)
+    assert layer.weight_scale.data_ptr() == original_storage
+    torch.testing.assert_close(layer.weight_scale, encoded)
+
+
 def _make_builder(
     pcp_size: int = 1,
     dcp_size: int = 1,
@@ -176,7 +193,7 @@ def test_sfa_indexer_metadata_builder_builds_kernel_metadata(mock_cos_sin, mock_
 
 def _make_decode_pcp_context() -> SimpleNamespace:
     # Only the global-prefill flag is read when no request is prefilling.
-    return SimpleNamespace(global_batch=SimpleNamespace(is_prefilling_np=torch.tensor([False])))
+    return SimpleNamespace(global_batch=SimpleNamespace(is_dummy=False, is_prefilling_np=torch.tensor([False])))
 
 
 @pytest.mark.parametrize("native", [False, True])
@@ -413,6 +430,7 @@ def test_sfa_indexer_metadata_builder_builds_pcp_dcp_slots(
     mock_cos_sin.return_value = (torch.zeros(5, 1, 1, 8), torch.zeros(5, 1, 1, 8))
     common = _make_common_metadata()
     global_batch = SimpleNamespace(
+        is_dummy=False,
         num_reqs=1,
         num_tokens=3,
         query_start_loc=torch.tensor([0, 3], dtype=torch.int32),
@@ -886,7 +904,7 @@ def test_sharded_pcp_prefill_uses_global_history_and_local_query_rows(
         dtype=torch.int32,
     )
     context = SimpleNamespace(
-        global_batch=SimpleNamespace(num_reqs=4, is_prefilling_np=torch.ones(4, dtype=torch.bool)),
+        global_batch=SimpleNamespace(is_dummy=False, num_reqs=4, is_prefilling_np=torch.ones(4, dtype=torch.bool)),
         global_block_tables=(global_table,),
         global_block_table_num_blocks=torch.tensor([[6, 12, 6, 12]], dtype=torch.int32),
     )

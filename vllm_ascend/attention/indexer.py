@@ -83,6 +83,25 @@ if not vllm_version_is("0.34.0"):
     from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
     from vllm.v1.kv_cache_interface import KVCacheLayerConfig
 
+_HAS_DEQUANT_LINEAR = find_spec("vllm.model_executor.layers.quantization.dequant_linear") is not None
+if _HAS_DEQUANT_LINEAR:
+    from vllm.model_executor.layers.quantization.dequant_linear import DequantLinearMethod
+
+    class AscendIndexerDequantLinearMethod(DequantLinearMethod):
+        def process_weights_after_loading(self, layer: nn.Module) -> None:
+            scale = getattr(layer, "weight_scale", None)
+            if layer.weight.dtype != torch.float8_e4m3fn or scale is None or scale.dtype != torch.uint8:
+                return super().process_weights_after_loading(layer)
+            # The NPU cannot cast E8M0 directly. Convert the checkpoint
+            # scale on CPU and keep its original storage for weight reloads.
+            encoded = scale.data
+            scale.data = encoded.cpu().view(torch.float8_e8m0fnu).float().to(encoded.device)
+            try:
+                super().process_weights_after_loading(layer)
+            finally:
+                scale.data = encoded
+
+
 if HAS_TRITON:
     from vllm_ascend.ops.triton.indexer_quant_cache_int8 import (
         indexer_quant_cache_int8,
@@ -324,6 +343,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
     """
 
     accept_output_buffer: bool = True
+    enable_sparse_li_mxfp8: bool = False
     # Keep K and scale as contiguous component planes within each layer slice so
     # A3/A5 indexer ops and all symmetric/asymmetric PD connectors share one layout.
     uses_contiguous_cache_components: ClassVar[bool] = True
@@ -347,7 +367,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         if not spec.scale_dim:
             return (key_shape,)
         scale_elem_bytes = get_dtype_size(spec.scale_dtype)
-        if spec.cache_sparse_li_c4:
+        if spec.cache_uses_mx_scales:
             return (key_shape, (*prefix, spec.scale_dim // 2, 2 * scale_elem_bytes))
         return (key_shape, (*prefix, spec.scale_dim * scale_elem_bytes))
 
@@ -448,6 +468,12 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         self.q_lora_rank: int = vllm_indexer.q_lora_rank  # 1536
         self.wq_b = vllm_indexer.wq_b
         self.wk_weights_proj = vllm_indexer.wk_weights_proj
+        if _HAS_DEQUANT_LINEAR:
+            wk = getattr(vllm_indexer, "wk", None)
+            method = getattr(wk, "quant_method", None)
+            if type(method) is DequantLinearMethod and getattr(wk, "weight_scale", None) is not None:
+                if wk.weight_scale.dtype == torch.uint8:
+                    wk.quant_method = AscendIndexerDequantLinearMethod(method.base)
         self.k_norm = vllm_indexer.k_norm
         self.softmax_scale = vllm_indexer.softmax_scale
         self.k_cache: Any = getattr(vllm_indexer, "k_cache", None)
@@ -476,6 +502,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
             elif self.c8_k_cache_dtype == torch.int8:
                 self.c8_k_scale_cache_dtype = torch.float16
 
+        self.enable_sparse_li_mxfp8 = getattr(vllm_config.attention_config, "indexer_kv_dtype", None) == "mxfp8"
         self.enable_sparse_li_c4 = get_ascend_config().is_sparse_li_c4_layer(quantization_prefix)
         if self.enable_sparse_li_c4:
             self.c4_k_cache_dtype, self.c4_k_scale_cache_dtype = torch.uint8, torch.float8_e8m0fnu
@@ -547,16 +574,16 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
 
     @property
     def enable_sparse_li_quant(self) -> bool:
-        return self.enable_sparse_li_c8 or self.enable_sparse_li_c4
+        return self.enable_sparse_li_c8 or self.enable_sparse_li_c4 or self.enable_sparse_li_mxfp8
 
     def _build_cache_spec(self, source: AttentionSpec, vllm_config: VllmConfig) -> AscendSFAIndexerCacheSpec:
         """Describe the data/scale format selected once in backend initialization."""
-        if self.enable_sparse_li_c4:
-            # Two 4-bit values per byte, with one scale per 32 values.
-            head_size = self.head_dim // 2
-            dtype = self.c4_k_cache_dtype
+        if self.enable_sparse_li_c4 or self.enable_sparse_li_mxfp8:
+            # MX formats use one E8M0 scale for each group of 32 values.
+            head_size = self.head_dim // 2 if self.enable_sparse_li_c4 else self.head_dim
+            dtype = self.c4_k_cache_dtype if self.enable_sparse_li_c4 else torch.float8_e4m3fn
             scale_dim = self.head_dim // 32
-            scale_dtype = self.c4_k_scale_cache_dtype
+            scale_dtype = self.c4_k_scale_cache_dtype if self.enable_sparse_li_c4 else torch.float8_e8m0fnu
         elif self.enable_sparse_li_c8:
             head_size = self.head_dim
             dtype = self.c8_k_cache_dtype
@@ -588,6 +615,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
             scale_dim=scale_dim,
             scale_dtype=scale_dtype,
             cache_sparse_li_c4=self.enable_sparse_li_c4,
+            cache_sparse_li_mxfp8=self.enable_sparse_li_mxfp8,
             cache_sparse_li_c8=self.enable_sparse_li_c8,
             sfa_dcp_replicated_indexer_size=indexer_replicas,
         )
@@ -683,7 +711,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
     def _quantize_li_tensor(
         self, x: torch.Tensor, *, defer_scale_cast: bool = False
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Apply Hadamard transform and quantize for LI C8 or C4 path."""
+        """Apply Hadamard transform and quantize the indexer activation."""
         assert self.q_hadamard is not None
         return self._quantize_transformed_li_tensor(x @ self.q_hadamard, defer_scale_cast=defer_scale_cast)
 
@@ -693,10 +721,12 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         """Quantize the BF16 Hadamard result without repeating its Cube work."""
         shape_ori = x.shape
         x = x.view(-1, self.head_dim)
-        if self.enable_sparse_li_c4:
-            x, scale = torch_npu.npu_dynamic_mx_quant(x, dst_type=self.c4_k_op_dtype)
+        if self.enable_sparse_li_c4 or self.enable_sparse_li_mxfp8:
+            dtype = self.c4_k_op_dtype if self.enable_sparse_li_c4 else torch.float8_e4m3fn
+            x, scale = torch_npu.npu_dynamic_mx_quant(x, dst_type=dtype)
             scale = scale.view(*shape_ori[:-1], *scale.shape[-2:])
-            return x, scale.view(self.c4_k_scale_cache_dtype)
+            scale_dtype = self.c4_k_scale_cache_dtype if self.enable_sparse_li_c4 else torch.float8_e8m0fnu
+            return x, scale.view(scale_dtype)
         x, scale = torch_npu.npu_dynamic_quant(x, dst_type=self.c8_k_cache_dtype)
         return x, scale if defer_scale_cast else scale.to(self.c8_k_scale_cache_dtype)
 
@@ -792,7 +822,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         )
         if self.enable_sparse_li_quant:
             assert k_li_scale is not None
-            # C4 scale is multi-dimensional (b*s, d/64, 2); C8 is (b*s, 1).
+            # MX scales have shape (b*s, d/64, 2). Per-token scales use (b*s, 1).
             # Keep all trailing dims beyond the token axis for the scatter.
             scale_per_token = k_li_scale.shape[1:]
             indexer_scale_cache = self.k_cache.kv_cache[INDEXER_SCALE_CACHE_SLOT]
@@ -889,9 +919,10 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         if self.use_pcp:
             tensors = (k_li,) if k_li_scale is None else (k_li, k_li_scale)
             tensor_dtypes = tuple(tensor.dtype for tensor in tensors)
-            if self.enable_sparse_li_c4:
+            uses_mx_scales = self.enable_sparse_li_c4 or self.enable_sparse_li_mxfp8
+            if uses_mx_scales:
                 # HCCL and the replicated-prefix concatenation do not support
-                # packed FP4 / E8M0. Gather their one-byte storage unchanged.
+                # packed FP4, FP8 or E8M0. Transport their original bytes.
                 tensors = tuple(tensor.view(torch.uint8) for tensor in tensors)
             num_replicated_tokens = get_pcp_num_replicated_tokens(
                 indexer_metadata.num_decode_tokens, self._is_pcp_decode_sharded
@@ -901,7 +932,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
                 # means every rank holds the same tokens: write them locally.
                 num_replicated_tokens = indexer_metadata.num_actual_tokens
             gathered_tensors, slot_mapping = _gather_prefill_cache_inputs(tensors, slot_mapping, num_replicated_tokens)
-            if self.enable_sparse_li_c4:
+            if uses_mx_scales:
                 gathered_tensors = tuple(tensor.view(dtype) for tensor, dtype in zip(gathered_tensors, tensor_dtypes))
             k_li = gathered_tensors[0]
             assert slot_mapping.numel() == k_li.shape[0], (
@@ -1320,6 +1351,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
             self.enable_sparse_li_c4,
             self.use_torch_npu_lightning_indexer,
             topk=self.topk_tokens,
+            enable_sparse_li_mxfp8=self.enable_sparse_li_mxfp8,
         )
 
 
@@ -1341,10 +1373,10 @@ class AscendHiSparseIndexerBackend(AscendSFAIndexerBackend):
         slot_mapping: torch.Tensor,
         cache_scatter_indices: torch.Tensor | None = None,
     ) -> None:
-        if not self.enable_sparse_li_c8:
+        if not (self.enable_sparse_li_c8 or self.enable_sparse_li_mxfp8):
             return super().write_cache(k_li, k_li_scale, slot_mapping, cache_scatter_indices)
         if k_li_scale is None:
-            raise ValueError("HiSparse Indexer C8 requires FP32 scales")
+            raise ValueError("HiSparse quantized Indexer requires scales")
         from vllm_ascend.hisparse.binding import write_hisparse_indexer_c8
 
         write_hisparse_indexer_c8(

@@ -11,6 +11,7 @@ from vllm.transformers_utils.model_arch_config_convertor import ModelArchConfigC
 
 from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, get_current_hardware_profile
 from vllm_ascend.distributed.kv_transfer.utils.utils import ASCEND_STORE_CONNECTORS
+from vllm_ascend.models.glm54.cache_config import glm54_pd_child_index
 from vllm_ascend.models.glm54.layout import Glm54Layout, expand_glm54_config, map_quantization_layers
 
 GLM54_TARGET_TYPES = ("glm_loop", "glm_loop_text")
@@ -191,6 +192,34 @@ class Glm54ModelConfig(VerifyAndUpdateConfig):
     @staticmethod
     def verify_and_update_config(vllm_config):
         validate_glm54_config(vllm_config)
+
+
+def supports_glm54_fp8_pd(vllm_config):
+    """Check the FP8 KV and MXFP8 Indexer layout for PD."""
+    transfer = getattr(vllm_config, "kv_transfer_config", None)
+    if transfer is None:
+        return False
+    if transfer.kv_connector == "MultiConnector":
+        children = transfer.kv_connector_extra_config.get("connectors", ())
+        index = glm54_pd_child_index(children)
+        if index is not None:
+            transfer = KVTransferConfig(**children[index])
+
+    producer = transfer.is_kv_producer
+    consumer = transfer.is_kv_consumer
+    parallel = vllm_config.parallel_config
+    cache = vllm_config.cache_config
+    pcp_size = 8 if producer else 1
+    return (
+        producer != consumer
+        and parallel.tensor_parallel_size == 1
+        and parallel.decode_context_parallel_size == 1
+        and parallel.pipeline_parallel_size == 1
+        and parallel.prefill_context_parallel_size == pcp_size
+        and cache.cache_dtype == "fp8"
+        and cache.block_size == 128
+        and getattr(vllm_config.attention_config, "indexer_kv_dtype", None) == "mxfp8"
+    )
 
 
 def _validate_glm54_transfer(vllm_config, transfer):

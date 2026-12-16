@@ -1038,6 +1038,22 @@ class AscendConfig:
         self.enable_sparse_li_c4 = vllm_config.attention_config.indexer_kv_dtype == "mxfp4" and use_sparse
         if self.enable_sparse_li_c8 and self.enable_sparse_li_c4:
             raise ValueError("enable_sparse_li_c8 and enable_sparse_li_c4 are mutually exclusive.")
+        if getattr(vc.attention_config, "indexer_kv_dtype", None) == "mxfp8":
+            from vllm_ascend.attention.glm54_sparse_decode import supports_glm54_sparse_decode
+            from vllm_ascend.models.glm54.config import supports_glm54_fp8_pd
+
+            hf_config = vc.model_config.hf_text_config
+            if (
+                not use_sparse
+                or not supports_glm54_sparse_decode(vc, allow_pcp=True)
+                or getattr(hf_config, "index_n_heads", None) != 32
+                or getattr(hf_config, "index_head_dim", None) != 128
+                or (getattr(vc, "kv_transfer_config", None) is not None and not supports_glm54_fp8_pd(vc))
+            ):
+                raise ValueError(
+                    "MXFP8 QLI requires GLM-5.4 on Ascend 950 with 32 indexer heads, head dim 128 and TP1/DCP1. "
+                    "PD requires FP8 KV, block size 128, PP1 and PCP8 on the producer / PCP1 on the consumer."
+                )
         quant_config = getattr(vc, "quant_config", None)
         (
             self._sparse_li_c8_layer_ids,
