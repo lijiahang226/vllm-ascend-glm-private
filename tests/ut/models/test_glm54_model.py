@@ -572,3 +572,33 @@ def test_decode_graph_preserves_python_loop_execution(monkeypatch):
     positions = torch.arange(6).repeat(3, 1)
     torch.testing.assert_close(model(None, positions, inputs_embeds=inputs), inputs)
     assert value.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
+
+
+@pytest.mark.parametrize("producer", [True, False])
+@pytest.mark.parametrize(
+    ("connector", "layerwise"),
+    [("MooncakeConnectorV2", True), ("MooncakeConnectorV2", False), ("MooncakePullConnector", False)],
+)
+def test_mxfp8_indexer_accepts_mooncake_in_multi_connector(producer, connector, layerwise):
+    value = config()
+    value.parallel_config.prefill_context_parallel_size = 8 if producer else 1
+    value.cache_config.cache_dtype = "fp8"
+    value.cache_config.block_size = 128
+    value.attention_config = SimpleNamespace(indexer_kv_dtype="mxfp8", hisparse_config=None if producer else object())
+    role = "kv_producer" if producer else "kv_consumer"
+    other = "AscendStoreConnector" if producer else "HiSparseConnector"
+    value.kv_transfer_config = KVTransferConfig(
+        kv_connector="MultiConnector",
+        kv_role=role,
+        kv_connector_extra_config={
+            "connectors": [
+                {"kv_connector": other, "kv_role": role},
+                {
+                    "kv_connector": connector,
+                    "kv_role": role,
+                    "kv_connector_extra_config": {"use_layerwise": layerwise},
+                },
+            ]
+        },
+    )
+    assert glm54_config.supports_glm54_fp8_pd(value)

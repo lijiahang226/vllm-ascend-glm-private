@@ -373,6 +373,7 @@ class AscendSFAIndexerCacheSpec(MLAAttentionSpec):
     scale_dtype: torch.dtype = torch.int8
     cache_sparse_li_c8: bool = False
     cache_sparse_li_c4: bool = False
+    cache_sparse_li_mxfp8: bool = False
     cache_dtype_str: str | None = None
     sfa_dcp_replicated_indexer_size: int = 1
 
@@ -382,6 +383,10 @@ class AscendSFAIndexerCacheSpec(MLAAttentionSpec):
         if vllm_version_is("0.34.0"):
             return super().max_memory_usage_bytes(vllm_config)
         return legacy_allocation_blocks(self, vllm_config) * self.page_size_bytes
+
+    @property
+    def cache_uses_mx_scales(self) -> bool:
+        return self.cache_sparse_li_c4 or self.cache_sparse_li_mxfp8
 
     def max_num_blocks_per_req(self, vllm_config: VllmConfig, max_len: int) -> int:
         if vllm_version_is("0.34.0"):
@@ -421,6 +426,7 @@ class AscendSFAIndexerCacheSpec(MLAAttentionSpec):
         scale_dtype_set = set(spec.scale_dtype for spec in specs)
         cache_sparse_li_c8_set = set(spec.cache_sparse_li_c8 for spec in specs)
         cache_sparse_li_c4_set = set(spec.cache_sparse_li_c4 for spec in specs)
+        cache_sparse_li_mxfp8_set = {spec.cache_sparse_li_mxfp8 for spec in specs}
         sfa_dcp_replicated_indexer_size_set = set(spec.sfa_dcp_replicated_indexer_size for spec in specs)
         assert len({spec.dcp_sharded for spec in specs}) == 1
         assert (
@@ -428,6 +434,7 @@ class AscendSFAIndexerCacheSpec(MLAAttentionSpec):
             and len(scale_dtype_set) == 1
             and len(cache_sparse_li_c8_set) == 1
             and len(cache_sparse_li_c4_set) == 1
+            and len(cache_sparse_li_mxfp8_set) == 1
             and len(sfa_dcp_replicated_indexer_size_set) == 1
         ), (
             "All SFA indexer cache layers in the same KV cache group must use "
@@ -447,6 +454,7 @@ class AscendSFAIndexerCacheSpec(MLAAttentionSpec):
             scale_dtype=scale_dtype_set.pop(),
             cache_sparse_li_c8=cache_sparse_li_c8_set.pop(),
             cache_sparse_li_c4=cache_sparse_li_c4_set.pop(),
+            cache_sparse_li_mxfp8=cache_sparse_li_mxfp8_set.pop(),
             sfa_dcp_replicated_indexer_size=sfa_dcp_replicated_indexer_size_set.pop(),
         )
 
