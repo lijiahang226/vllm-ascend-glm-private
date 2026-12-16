@@ -68,6 +68,7 @@ class _ReceiveState:
     expected_ranks: set[WorkerRank] = field(default_factory=set)
     finished_ranks: set[WorkerRank] = field(default_factory=set)
     failed: bool = False
+    retained_window_start: int | None = None
 
 
 class MooncakeDecodeListenerThread(threading.Thread):
@@ -345,7 +346,11 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                     or recv_request.request_id in self._reqs_recv_state
                 ):
                     continue
-                self._reqs_recv_state[recv_request.request_id] = _ReceiveState(request_id, time.monotonic())
+                self._reqs_recv_state[recv_request.request_id] = _ReceiveState(
+                    request_id,
+                    time.monotonic(),
+                    retained_window_start=recv_request.retained_window_start,
+                )
                 if recv_request.do_virtual:
                     self._pending_completions.pop(recv_request.request_id, None)
                     self._result_queue.put(("virtual", recv_request.request_id, None))
@@ -405,6 +410,7 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                 kind="done",
                 status="error" if error else "ok",
                 producer_sizes=[self.pp_size, self.pcp_size, self.tp_size],
+                retained_window_start=params.get("retained_window_start"),
             )
             if error:
                 message["error"] = error
@@ -432,6 +438,7 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
             block_ids=request.remote_block_ids,
             num_computed_tokens=request.remote_num_computed_tokens,
             num_external_tokens=request.remote_num_external_tokens,
+            retained_window_start=request.retained_window_start,
         )
         key = (request.remote_engine_id, path)
         future = self._remote_metadata.get(key)
@@ -559,11 +566,9 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
         remote_index = pp.layer_names.index(layer_name)
         spec = self.kv_cache_specs[self.layer_name_to_spec_index[layer_name]]
         final = available >= meta.num_prompt_tokens
-        final_only = (
-            isinstance(spec, MambaSpec)
-            or is_circular_kv_cache_spec(spec)
-            or getattr(spec, "sliding_window", None) is not None
-        )
+        is_window = getattr(spec, "sliding_window", None) is not None
+        stream_window = is_window and params.get("retained_window_start") is not None
+        final_only = isinstance(spec, MambaSpec) or is_circular_kv_cache_spec(spec) or (is_window and not stream_window)
         if final_only and not final:
             return None
         local_blocks = meta.local_block_ids[self.transfer_metadata.group_indices[local_index]]
@@ -605,6 +610,11 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
             ):
                 if size > 1 and (interleave <= 0 or interleave % block_size or page_size % interleave):
                     raise ValueError(f"Push DCP interleave must align to kernel blocks and divide the {side} page size")
+            if stream_window:
+                # Nothing before P's replay history can be requested. Skip
+                # early chunks without scheduling an empty WRITE or event wait.
+                earliest = max(0, params["retained_window_start"] - (spec.sliding_window - 1))
+                start = max(start, earliest // block_size * block_size)
             if not final:
                 end = end // block_size * block_size
             if end <= start:
@@ -634,7 +644,7 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                     raise ValueError("Push block tables do not cover the ready token range")
                 local_block = local_blocks[local_kernel_index // local_scale]
                 remote_block = remote_blocks[remote_kernel_index // remote_scale]
-                if final_only and remote_block == 0:
+                if is_window and remote_block == 0:
                     continue
                 if local_block == 0 or remote_block == 0:
                     raise ValueError("Required Push block is not resident")
@@ -1040,6 +1050,10 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                     }
                 source = tuple(payload["producer_rank"])
                 state.failed |= payload["status"] == "error"
+                if state.retained_window_start is not None and (
+                    payload.get("retained_window_start") != state.retained_window_start
+                ):
+                    state.failed = True
                 if source in state.finished_ranks:
                     continue
                 state.finished_ranks.add(source)

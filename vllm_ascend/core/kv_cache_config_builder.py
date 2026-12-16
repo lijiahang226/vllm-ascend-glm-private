@@ -385,7 +385,9 @@ def _adapt_hisparse_groups(vllm_config, groups, specs):
                 result.append(replace(group, kv_cache_specs={name: group.kv_cache_specs[name] for name in names}))
             else:
                 result.append(replace(group, layer_names=names))
-    return result
+    from vllm_ascend.hisparse.binding import adapt_hisparse_window_retention
+
+    return adapt_hisparse_window_retention(vllm_config, result)
 
 
 def _apply_hisparse_ascendstore_admission(vllm_config, groups):
