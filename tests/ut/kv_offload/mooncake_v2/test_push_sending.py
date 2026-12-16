@@ -446,6 +446,25 @@ def test_mamba_flattens_pcp_tp(worker):
     assert worker._get_transfer_partition("model.layers.0.attn", remote_metadata(tp_size=2), (0, 0, 0)) is None
 
 
+@pytest.mark.parametrize("pcp_rank", [0, 1])
+def test_push_rotates_mla_replicas_across_batches(worker, pcp_rank):
+    worker.pcp_size = 2
+    worker.pcp_rank = pcp_rank
+    worker.kv_cache_specs = [Mock(spec=push_worker.MLAAttentionSpec, block_size=4)]
+    for batch in ((0, 1, 2), (3,)):
+        meta = MooncakeConnectorMetadata()
+        for i in batch:
+            msg = dict(destination_message(), request_id=f"d-{i}", block_ids=[[10 + 2 * i, 11 + 2 * i]])
+            meta.add_new_push_send_req(f"p-{i}", ([1, 2],), 8, 0, 8, target_params(msg))
+        worker.start_load_kv(meta)
+        worker.wait_for_save()
+    writes = worker.engine.batch_transfer_sync_write.call_args_list
+    assert sorted(addr for call in writes for addr in call.args[2]) == [
+        10000 + block * 32 for i in range(pcp_rank, 4, 2) for block in (10 + 2 * i, 11 + 2 * i)
+    ]
+    assert worker._send_done.call_count == 4
+
+
 def test_non_owner_sends_done_without_write(worker):
     worker.pcp_size = 2
     worker.pcp_rank = 1

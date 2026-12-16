@@ -202,6 +202,7 @@ class RemoteReqInfo:
 class SendReqInfo:
     local_request_id: str
     metadata: PushSendReqMeta | None = None
+    selection_index: int = 0
     start_time: float = field(default_factory=time.monotonic)
     # Available end token and device fence for each persistent cache layer.
     available_layers: dict[str, tuple[int, Any]] = field(default_factory=dict)
@@ -224,6 +225,7 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
         self._decode_listener_thread: MooncakeDecodeListenerThread | None = None
         self._pending_completions: SizedDict = SizedDict(max_size=16000)
         self._reqs_send_state: dict[str, SendReqInfo] = {}
+        self._next_replica = 0
         self._prefilling_request_ids: tuple[str, ...] = ()
         self._pending_sends: list[tuple[LayerTransferBatch, Future]] = []
         self._sending_futures: dict[str, list[Future]] = {}
@@ -428,6 +430,10 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                 sock.close(linger=0)
 
     def _prepare_destinations(self, state: SendReqInfo, request: PushSendReqMeta) -> None:
+        # Rotate once in the shared scheduler order, before asynchronous
+        # discovery. All chunks of a request keep the same replica.
+        state.selection_index = self._next_replica
+        self._next_replica = (self._next_replica + 1) % self.pcp_size
         path = make_zmq_path("tcp", request.remote_host, request.remote_port)
         params = dict(
             request_id=request.request_id,
@@ -479,7 +485,7 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
         return local_size, remote_size
 
     def _get_transfer_partition(
-        self, layer_name: str, remote: MooncakeTransferMetadataGroups, rank: WorkerRank
+        self, layer_name: str, remote: MooncakeTransferMetadataGroups, rank: WorkerRank, selection_index: int = 0
     ) -> tuple[int, int, int] | None:
         """Return source/destination head offsets and count, or None for a non-owner."""
         local_index = self._layer_indices[layer_name]
@@ -521,6 +527,8 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
             # in that group may contribute; other groups are redundant copies.
             replicas = self.tp_size * self.pcp_size // local_dcp_size
             owner = (rank[2] * remote.pcp_size + rank[1]) % replicas
+            if local_dcp_size == 1 and self.pcp_size > 1:
+                owner = (owner + selection_index) % replicas
             local_group = (self.tp_rank * self.pcp_size + self.pcp_rank) // local_dcp_size
             return (0, 0, 1) if local_group == owner else None
         if not isinstance(spec, (FullAttentionSpec, SlidingWindowSpec)):
@@ -663,10 +671,14 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
         worker: Any,
         spec: Any,
     ) -> tuple[npt.NDArray[np.uint64], npt.NDArray[np.uint64], npt.NDArray[np.uint64]]:
-        partition = self._get_transfer_partition(batch.layer_name, batch.remote_metadata, batch.remote_rank)
-        assert partition is not None
-        local_offset, remote_offset, heads = partition
         whole = isinstance(spec, (MLAAttentionSpec, SlidingWindowMLASpec)) or is_circular_kv_cache_spec(spec)
+        if whole:
+            # required_layers already selected the owner for each request.
+            local_offset, remote_offset, heads = 0, 0, 1
+        else:
+            partition = self._get_transfer_partition(batch.layer_name, batch.remote_metadata, batch.remote_rank)
+            assert partition is not None
+            local_offset, remote_offset, heads = partition
         local = self.transfer_metadata
 
         for req in batch.requests:
@@ -829,7 +841,7 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                         destination.required_layers = {
                             name
                             for name in self._layer_indices
-                            if self._get_transfer_partition(name, remote, rank) is not None
+                            if self._get_transfer_partition(name, remote, rank, state.selection_index) is not None
                         }
                     for layer_name in state.available_layers:
                         if layer_name not in destination.required_layers or layer_name in destination.pending_layers:
