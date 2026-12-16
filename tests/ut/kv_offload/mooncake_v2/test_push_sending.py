@@ -450,7 +450,7 @@ def test_mamba_flattens_pcp_tp(worker):
 def test_push_rotates_mla_replicas_across_batches(worker, pcp_rank):
     worker.pcp_size = 2
     worker.pcp_rank = pcp_rank
-    worker.kv_cache_specs = [Mock(spec=push_worker.MLAAttentionSpec, block_size=4)]
+    worker.kv_cache_specs = [Mock(spec=push_worker.MLAAttentionSpec, block_size=4, sliding_window=None)]
     for batch in ((0, 1, 2), (3,)):
         meta = MooncakeConnectorMetadata()
         for i in batch:
