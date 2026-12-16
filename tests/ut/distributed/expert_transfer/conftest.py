@@ -86,7 +86,6 @@ def expert_factory(load_hook_class, monkeypatch):
                 "get_current_vllm_config": lambda: None,
                 "get_ascend_config": lambda: SimpleNamespace(megamoe_backend="cann"),
                 "use_cann_megamoe": lambda _: False,
-                "get_ascend_config": lambda: SimpleNamespace(megamoe_backend="cann"),
                 "ACL_FORMAT_FRACTAL_NZ": 29,
                 "fp4_packed_nz": fp4_packed_nz,
                 "fp4_semantic_nz": fp4_semantic_nz,

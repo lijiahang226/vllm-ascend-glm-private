@@ -200,12 +200,18 @@ def test_model_replay_returns_captured_outputs_when_upstream_replay_returns_none
     desc = BatchExecutionDescriptor(num_tokens=6, num_reqs=1, cg_mode=CUDAGraphMode.FULL)
     outputs = (torch.ones(6, 1), torch.zeros(6, 1))
     manager.model_graph_outputs[desc] = outputs
+    manager.graphs = {desc: SimpleNamespace(tasks=[object()] if updatable else [])}
     with (
         patch(
-            "vllm_ascend.worker.v2.spec_decode.target_dependent_ar.aclgraph.use_updatable_graph",
-            return_value=updatable,
-        ),
-        patch.object(manager, "_updatable_graph_replay", return_value=None),
-        patch.object(manager, "_graph_replay", return_value=None),
+            "vllm_ascend.worker.v2.spec_decode.target_dependent_ar.aclgraph.SpeculatorCudaGraphManager.run_fullgraph",
+            return_value=None,
+        ) as replay,
+        patch.object(manager, "_updatable_graph_replay", return_value=None) as update,
     ):
         assert manager.run_model_fullgraph(desc) is outputs
+        if updatable:
+            update.assert_called_once_with(desc, [{}])
+            replay.assert_not_called()
+        else:
+            replay.assert_called_once_with(desc)
+            update.assert_not_called()

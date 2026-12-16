@@ -29,7 +29,7 @@ from uuid import UUID, uuid4
 import pytest
 import torch
 from vllm.distributed.kv_transfer.kv_connector.utils import KVOutputAggregator
-from vllm.v1.core.sched.output import KVConnectorBlockState
+from vllm.v1.core.sched.output import KVConnectorBlockState, NewRequestData
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.outputs import KVConnectorOutput
@@ -257,32 +257,23 @@ def test_joint_prefix_group_ownership_survives_scheduler_conversion_and_empty_pp
 ):
     from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
 
-    from vllm_ascend.utils import vllm_version_is
-
     target = LegacyMLAAttentionSpec(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32)
     # Ownership comes from is_draft, independently of the attention mask.
     target = replace(target, non_causal_multi_token_decode=non_causal)
     draft = replace(target, is_draft=True)
     layer_specs = {"draft": draft, "target": target} if draft_first else {"target": target, "draft": draft}
-    mixed = UniformTypeKVCacheSpecs(block_size=16, kv_cache_specs=layer_specs)
     config = SimpleNamespace(
         model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="kimi_k3")),
         attention_config=SimpleNamespace(hisparse_config=None),
         speculative_config=SimpleNamespace(method="dspark"),
         kv_transfer_config=None,
     )
-    if vllm_version_is("0.34.0"):
-        result, original_groups = _plan_legacy_dspark_groups(config, layer_specs, mixed, target, draft, empty_pp_layers)
-    else:
-        result, original_groups = _plan_native_dspark_groups(config, layer_specs, target, draft, empty_pp_layers)
+    result, original_groups = _plan_native_dspark_groups(config, layer_specs, target, draft, empty_pp_layers)
     assert result.dspark_draft_only_group_ids == (0, 3)
     scheduler_config = generate_scheduler_kv_cache_config([result])
     assert scheduler_config.dspark_draft_only_group_ids == (0, 3)
     assert scheduler_config.kv_cache_groups[0].layer_names == []
-    if vllm_version_is("0.34.0"):
-        assert scheduler_config.kv_cache_groups[1].kv_cache_spec == next(iter(layer_specs.values()))
-    else:
-        assert scheduler_config.kv_cache_groups[1].kv_cache_specs == ({} if empty_pp_layers else layer_specs)
+    assert scheduler_config.kv_cache_groups[1].kv_cache_specs == ({} if empty_pp_layers else layer_specs)
     assert result.kv_cache_groups == original_groups
 
     # A mixed group must retain target keys even when this PP stage has no
@@ -1239,6 +1230,108 @@ class TestKVPoolSchedulerBuildMeta(unittest.TestCase):
         tracker = scheduler._request_trackers["r1"]
         self.assertEqual(tracker.prefill_end_tokens, 48)
         self.assertEqual(tracker.token_ids, list(range(48)))
+
+    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
+    def test_new_request_propagates_session_id_to_tracker(self, mock_client_cls):
+        config = self._make_config()
+        scheduler = KVPoolScheduler(config, kv_cache_config=make_resolved_cache_config(config), use_layerwise=False)
+        request = MagicMock(
+            request_id="turn-2",
+            session_id="conversation-A",
+            prompt_token_ids=list(range(32)),
+            all_token_ids=list(range(32)),
+            block_hashes=[b"h0", b"h1"],
+        )
+        scheduler._unfinished_requests["turn-2"] = (request, [[0, 1]])
+        # scheduled_new_reqs carries NewRequestData, which has no session_id.
+        new_request = NewRequestData(
+            req_id="turn-2",
+            prompt_token_ids=list(range(32)),
+            mm_features=[],
+            sampling_params=None,
+            pooling_params=None,
+            block_ids=([0, 1],),
+            num_computed_tokens=0,
+            lora_request=None,
+            prefill_token_ids=None,
+        )
+        output = MagicMock(num_scheduled_tokens={"turn-2": 32})
+
+        scheduler._process_new_request(new_request, output, force_skip_save=False)
+
+        self.assertEqual(scheduler._request_trackers["turn-2"].session_id, "conversation-A")
+
+    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
+    def test_async_load_propagates_session_id_to_tracker(self, mock_client_cls):
+        config = self._make_config()
+        scheduler = KVPoolScheduler(config, kv_cache_config=make_resolved_cache_config(config), use_layerwise=False)
+        request = MagicMock(
+            request_id="turn-2",
+            session_id="conversation-A",
+            prompt_token_ids=list(range(32)),
+            block_hashes=[b"h0", b"h1"],
+        )
+        scheduler.load_specs["turn-2"] = LoadSpec(0, 16, can_load=True)
+
+        req_meta = scheduler._process_async_load_request("turn-2", request, [[0, 1]])
+
+        self.assertEqual(req_meta.session_id, "conversation-A")
+        self.assertEqual(scheduler._request_trackers["turn-2"].session_id, "conversation-A")
+
+    @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
+    def test_boundary_state_offload_keeps_session_affinity(self, mock_client_cls):
+        config = self._make_config()
+        scheduler = KVPoolScheduler(config, kv_cache_config=make_resolved_cache_config(config), use_layerwise=False)
+        scheduler.can_put = True
+        scheduler.cache_coordinator = SimpleNamespace(mamba_group_ids={1})
+        request = MagicMock(request_id="turn-2", session_id="conversation-A", block_hashes=[b"h0"])
+        scheduler._unfinished_requests["turn-2"] = (request, [[1]])
+        scheduler._request_trackers["turn-2"] = RequestTracker(
+            req_id="turn-2",
+            token_len=16,
+            allocated_block_ids_by_group=[[1]],
+            prefill_end_tokens=32,
+        )
+        meta = AscendConnectorMetadata(preempted_req_ids=set())
+
+        scheduler._handle_boundary_state_offloads({"turn-2": [(1, 1, 16)]}, meta)
+
+        self.assertEqual([req.session_id for req in meta.requests], ["conversation-A"])
+
+    def test_finished_partial_tail_keeps_session_affinity(self):
+        scheduler = KVPoolScheduler.__new__(KVPoolScheduler)
+        scheduler.can_put = True
+        scheduler.grouped_block_size = [16, 16]
+        scheduler.cacheable_group_ids = []
+        scheduler.cache_coordinator = SimpleNamespace(
+            mamba_group_ids={1},
+            eagle_proof_margin_by_group={},
+            lcm_block_size=16,
+            num_hash_lookahead_tokens=0,
+            hash_block_size=16,
+            use_eagle=False,
+        )
+        scheduler._in_flight_save_blocks = InFlightSaveBlockTracker(expected_worker_count=1)
+        scheduler._block_pool = SimpleNamespace(blocks=[MagicMock() for _ in range(4)], touch=MagicMock())
+        scheduler._finished_partial_tail_metas = {}
+        scheduler._request_trackers = {}
+        scheduler._request_trackers["turn-2"] = RequestTracker(
+            req_id="turn-2",
+            token_len=32,
+            allocated_block_ids_by_group=[[1], [2]],
+            prefill_end_tokens=32,
+        )
+        request = MagicMock(
+            request_id="turn-2",
+            session_id="conversation-A",
+            num_prompt_tokens=32,
+            num_computed_tokens=32,
+            block_hashes=[b"h0", b"h1"],
+        )
+
+        scheduler.register_finished_partial_tail(request, ([1], [2]), [(1, 2, 16)])
+
+        self.assertEqual(scheduler._finished_partial_tail_metas["turn-2"].session_id, "conversation-A")
 
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
     def test_consumer_decode_boundary_backfills_missing_prefix(self, mock_client_cls):
