@@ -432,6 +432,9 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
                 if plan.is_async:
                     self._async_load_connectors_to_send[req_id] = plan.connector_indices
                 assignments = {a.connector_index: a for a in plan.assignments}
+                # Prefix truncation may switch to the fallback reader. Only
+                # discard offload pages after the final assignments are known.
+                self._discard_unselected_prefix_loads(request, plan.connector_indices)
         else:
             chosen_connector = self._requests_to_connector.get(req_id, -1)
 
@@ -490,6 +493,8 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
             # A D handoff must acknowledge the producer even on a local full hit.
             # Looking up Memcache here can also leave a second, loadable window plan.
             self._requests_to_connector.pop(request.request_id, None)
+            if not vllm_version_is("0.35.0") and self._range_load:
+                self._load_plans.pop(request.request_id, None)
             provider_index = pd_reader
         if provider_index is not None:
             tokens, load_async = self._connectors[provider_index].get_num_new_matched_tokens(
@@ -515,13 +520,16 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
             break
 
         result = super().get_num_new_matched_tokens(request, num_computed_tokens)
-        if result[0] is not None and result[0] > 0:
+        if result[0] is not None and result[0] > 0 and (vllm_version_is("0.35.0") or not self._range_load):
             chosen = self._requests_to_connector.get(request.request_id, -1)
-            for index, connector in enumerate(self._connectors):
-                discard = getattr(type(connector), "discard_initial_prefix_load", None)
-                if index != chosen and discard is not None:
-                    discard(connector, request)
+            self._discard_unselected_prefix_loads(request, (chosen,))
         return result
+
+    def _discard_unselected_prefix_loads(self, request: "Request", readers: tuple[int, ...]) -> None:
+        for index, connector in enumerate(self._connectors):
+            discard = getattr(type(connector), "discard_initial_prefix_load", None)
+            if index not in readers and discard is not None:
+                discard(connector, request)
 
     def get_local_cache_hit_limit(self, request: "Request", max_cache_hit_length: int | None = None) -> int | None:
         """Honor existing PD/recompute routing before probing an offload pool."""

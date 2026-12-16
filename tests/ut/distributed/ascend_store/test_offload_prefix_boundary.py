@@ -187,6 +187,7 @@ def test_multi_preserves_provider_order_and_discards_unselected_offload_load(poo
     other = OtherConnector()
     multi = AscendMultiConnector.__new__(AscendMultiConnector)
     multi._connectors = [store, other] if pool_first else [other, store]
+    multi._range_load = False
     multi._requests_to_connector = {}
     request = create_request(1, num_tokens=96)
     with patch.object(pool, "_lookup_external_hit_tokens_bounded", return_value=StoreLookupResult(48)):
@@ -206,6 +207,7 @@ def test_multi_pd_handoff_does_not_prepare_second_store_window():
 
     multi = AscendMultiConnector.__new__(AscendMultiConnector)
     multi._connectors = [store, PDConnector()]
+    multi._range_load = False
     multi._requests_to_connector = {}
     multi._glm54_pd_reader_index = 1
     request = create_request(1, num_tokens=96, do_remote_prefill=True)

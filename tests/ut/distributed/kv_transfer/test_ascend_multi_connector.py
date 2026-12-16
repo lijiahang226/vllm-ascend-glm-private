@@ -102,6 +102,7 @@ def test_glm54_pd_and_memcache_select_single_reader(role, pd_tokens, expected, p
     with patch.object(MultiConnector, "__init__", return_value=None):
         connector = AscendMultiConnector.__new__(AscendMultiConnector)
         connector._connectors = [child for _, child in children]
+        connector._range_load = False
         connector._requests_to_connector = {}
         AscendMultiConnector.__init__(connector, config, KVConnectorRole.SCHEDULER, None)
     request = SimpleNamespace(request_id="handoff", kv_transfer_params={"do_remote_prefill": role == "kv_consumer"})
@@ -581,6 +582,37 @@ def test_range_load_retains_exclusive_provider_and_async_completion():
     chosen.update_state_after_alloc.assert_called_once_with(request, blocks, 32)
     sibling.update_state_after_alloc.assert_called_once_with(request, blocks, 0)
     assert connector._async_load_connectors_to_send == {"range": (1,)}
+
+
+@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="Range loading was introduced by vLLM #54240")
+def test_range_load_keeps_offload_prefix_until_final_reader_selection():
+    class Store:
+        def __init__(self):
+            self.loaded = True
+            self.update_state_after_alloc = MagicMock()
+
+        def discard_initial_prefix_load(self, request):
+            self.loaded = False
+
+    first, fallback, unused = Store(), Store(), Store()
+    connector = AscendMultiConnector.__new__(AscendMultiConnector)
+    connector._connectors = [first, fallback, unused]
+    connector._requests_to_connector = {}
+    connector._range_load = True
+    request = SimpleNamespace(request_id="partial")
+    connector._load_plans = {
+        "partial": SimpleNamespace(assignments=[SimpleNamespace(load_range=SimpleNamespace(start_token=0))])
+    }
+    assignment = SimpleNamespace(connector_index=1, use_range_api=False, load_range=SimpleNamespace(num_tokens=32))
+    final = SimpleNamespace(assignments=(assignment,), connector_indices=(1,), is_async=False)
+    with patch.object(MultiConnector, "get_num_new_matched_tokens", return_value=(64, False)):
+        assert connector.get_num_new_matched_tokens(request, 0) == (64, False)
+    assert first.loaded and fallback.loaded and unused.loaded
+    blocks = _FakeBlocks()
+    with patch.object(connector, "_resolve_plan_for_prefix", return_value=final):
+        connector.update_state_after_alloc(request, blocks, 32)
+    assert fallback.loaded and not first.loaded and not unused.loaded
+    fallback.update_state_after_alloc.assert_called_once_with(request, blocks, 32)
 
 
 @pytest.mark.skipif(vllm_version_is("0.35.0"), reason="Range loading was introduced by vLLM #54240")
