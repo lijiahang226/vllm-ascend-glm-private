@@ -6,6 +6,7 @@ from dataclasses import dataclass
 import torch
 from transformers import PretrainedConfig
 from vllm.config import CUDAGraphMode, KVTransferConfig
+from vllm.logger import logger
 from vllm.model_executor.models.config import VerifyAndUpdateConfig
 from vllm.transformers_utils.model_arch_config_convertor import ModelArchConfigConvertorBase
 
@@ -228,8 +229,26 @@ def validate_glm54_config(vllm_config):
         raise ValueError("GLM-5.4 requires interleaved MRoPE for attention and indexers")
     if config.num_attention_heads % parallel.tensor_parallel_size:
         raise ValueError("GLM-5.4 attention heads must be divisible by TP size")
-    if not model.enforce_eager and vllm_config.compilation_config.cudagraph_mode != CUDAGraphMode.FULL_DECODE_ONLY:
-        raise ValueError("GLM-5.4 supports eager and FULL_DECODE_ONLY execution")
+    cudagraph_mode = vllm_config.compilation_config.cudagraph_mode
+    if not model.enforce_eager and cudagraph_mode not in (
+        CUDAGraphMode.FULL_DECODE_ONLY,
+        CUDAGraphMode.PIECEWISE,
+        CUDAGraphMode.FULL_AND_PIECEWISE,
+        CUDAGraphMode.FULL,
+    ):
+        raise ValueError("GLM-5.4 supports eager, FULL_DECODE_ONLY, PIECEWISE, FULL_AND_PIECEWISE and FULL execution")
+    if not model.enforce_eager:
+        if cudagraph_mode in (CUDAGraphMode.PIECEWISE, CUDAGraphMode.FULL_AND_PIECEWISE):
+            logger.warning_once(
+                "GLM-5.4 piecewise prefill graphs are experimental: the loop layout, "
+                "HiSparse indexer and PCP segments must be validated on target hardware."
+            )
+        elif cudagraph_mode == CUDAGraphMode.FULL:
+            logger.warning_once(
+                "GLM-5.4 FULL prefill graphs are experimental: whole-forward capture "
+                "with PCP communication and varying prefill lengths must be validated "
+                "on target hardware."
+            )
     quant = vllm_config.quant_config
     supported_quantization = ("fp8", "mxfp8", "modelopt_mxfp8", "ascend")
     if quant is not None and getattr(quant, "get_name", lambda: "")() not in supported_quantization:

@@ -23,6 +23,8 @@ from typing import TYPE_CHECKING
 import torch
 from vllm.triton_utils import triton
 
+from vllm_ascend.device.device_config import AscendDeviceType, get_ascend_device_type
+
 if TYPE_CHECKING:
     from vllm.config import KVTransferConfig
 
@@ -91,6 +93,11 @@ class MemFabricSharedHostRegion:
         config.alloc_size = pool_size if leader else 0
         config.world_size = group.world_size if group is not None else 1
         config.rank_id = rank
+        # The default MTE copy executor only supports 910C/950; the AICPU
+        # executor implements the SHARED scene over A2 RDMA, which is the
+        # supported data path on 910B parts.
+        if get_ascend_device_type() == AscendDeviceType.A2:
+            config.executor = offload.Executor.AICPU
         if config.world_size == 1 and not shared_mode:
             config.scene = offload.Scene.LOCAL
             config.flags = offload.OFFLOAD_FLAG_GIANT_PAGE
@@ -262,6 +269,8 @@ def allocate_mapped_host(shape: tuple[int, ...], dtype: torch.dtype, *, memfabri
         config.rank_id = 0
         config.scene = offload.Scene.SHARED
         config.store_url = f"tcp://127.0.0.1:{get_open_port()}"
+        if get_ascend_device_type() == AscendDeviceType.A2:
+            config.executor = offload.Executor.AICPU
         with ExitStack() as cleanup:
             # SDK 1.3.0 exposes only a process-wide allocator.
             if hasattr(offload, "Offload"):

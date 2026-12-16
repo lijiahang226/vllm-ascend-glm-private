@@ -1449,8 +1449,21 @@ class NPUWorker(GPUWorker):
         self.log_memory_stats()
         num_tokens = self.model_runner.decode_query_len
         # Idle DP worker RPCs also need the current config for replay metadata.
-        with set_current_vllm_config(self.vllm_config):
-            self.model_runner._dummy_run(num_tokens, uniform_decode=True, skip_gdn_state_update=True)
+        # Mark the run so the MoE mask chain keeps the dummy tokens active for
+        # the MC2/MegaMoe collectives (see override_in_dummy_run).
+        from vllm_ascend.ascend_forward_context import override_in_dummy_run
+
+        with set_current_vllm_config(self.vllm_config), override_in_dummy_run(True):
+            logger.info_once(
+                "NPUWorker.execute_dummy_batch running with the dummy-run flag set (num_tokens=%d)",
+                num_tokens,
+            )
+            self.model_runner._dummy_run(
+                num_tokens,
+                uniform_decode=True,
+                skip_gdn_state_update=True,
+                skip_attn=get_ascend_config().dummy_run_skip_attention,
+            )
 
     def _init_worker_distributed_environment(self) -> None:
         """Initialize the distributed environment."""

@@ -951,6 +951,7 @@ class NPUPlatform(Platform):
         # NOTE(Ronald1995): avoid circular import.
         from vllm_ascend.ascend_forward_context import (
             _is_decode_only_node,
+            get_in_dummy_run,
             get_mc2_mask,
             get_mrv2_in_profile_run,
             select_moe_comm_method,
@@ -1023,8 +1024,22 @@ class NPUPlatform(Platform):
             reserved_mc2_mask = get_mc2_mask()
             if reserved_mc2_mask is not None:
                 mc2_mask = reserved_mc2_mask[:padded_num_tokens]
-                mc2_mask[:num_actual_tokens] = True
-                mc2_mask[num_actual_tokens:] = False
+                if get_in_dummy_run():
+                    # DP-idle dummy batches only carry one real token per rank
+                    # (or none after the padding trim), which leaves most TP
+                    # slices of that DP group with zero tokens. The MC2/MegaMoe
+                    # dispatch & combine collectives require every EP rank to
+                    # contribute tokens, so route the full padded row set
+                    # through the MoE exactly like the memory-profile run.
+                    mc2_mask.fill_(True)
+                    logger.info_once(
+                        "DP-idle dummy run filled mc2_mask active (padded_num_tokens=%d, num_actual_tokens=%d)",
+                        padded_num_tokens,
+                        num_actual_tokens,
+                    )
+                else:
+                    mc2_mask[:num_actual_tokens] = True
+                    mc2_mask[num_actual_tokens:] = False
         return {
             "moe_comm_type": moe_comm_type,
             "moe_comm_method": moe_comm_method,

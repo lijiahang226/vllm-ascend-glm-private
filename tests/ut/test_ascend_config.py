@@ -617,6 +617,7 @@ class TestAscendConfig(TestBase):
         self.assertEqual(ascend_config.weight_nz_mode, 1)
         # 0 = let the MegaMoe operator auto-compute the receive capacity.
         self.assertEqual(ascend_config.mega_moe_max_tokens, 0)
+        self.assertFalse(ascend_config.dummy_run_skip_attention)
 
         ascend_compilation_config = ascend_config.ascend_compilation_config
         self.assertTrue(ascend_compilation_config.fuse_norm_quant)
@@ -2124,12 +2125,12 @@ class TestTopLevelSwitchTypeValidation(TestBase):
         for fused_mc2, target_limits, draft_limits, expected in (
             (1, [0, 4], None, (0, True, False)),
             (1, [0, None], [0, 4], (0, True, False)),
-            (1, [0, None], None, (1, False, False)),
+            (1, [0, None], None, (1, True, False)),
             (2, [0, 4], None, (0, True, False)),
             (2, [0, None], [0, 4], (0, True, False)),
-            (2, [0, None], None, (1, False, True)),
-            (2, None, None, (1, False, True)),
-            (2, [], None, (1, False, True)),
+            (2, [0, None], None, (1, True, True)),
+            (2, None, None, (1, True, True)),
+            (2, [], None, (1, True, True)),
             (3, [0, 4], None, (0, True, False)),
         ):
             with self.subTest(fused_mc2=fused_mc2, target_limits=target_limits, draft_limits=draft_limits):
@@ -2155,6 +2156,33 @@ class TestTopLevelSwitchTypeValidation(TestBase):
                 actual = (config.enable_fused_mc2, config.multistream_overlap_shared_expert, is_mega_moe_supported())
                 self.assertEqual(actual, expected)
                 self.assertFalse(config.megamoe_shared_expert_fusion)
+
+    @_clean_up
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    def test_fused_mc2_multistream_mutex_follows_shared_expert_tp_comm(self, mock_fix):
+        # #12237: the auto-disable is scoped to the deadlock-prone layout. A
+        # TP-sharded shared expert puts its AIV-mode TP communication on the
+        # overlap stream and deadlocks against the fused MC2/MegaMoe
+        # collective; a DP-replicated shared expert (EP on) and TP=1 carry no
+        # cross-rank collective on that stream and keep the requested overlap.
+        for tp_size, expert_parallel, shared_expert_dp, expected_overlap in (
+            (4, False, False, False),
+            (4, True, True, True),
+            (1, False, False, True),
+        ):
+            with self.subTest(tp_size=tp_size, expert_parallel=expert_parallel, shared_expert_dp=shared_expert_dp):
+                clear_ascend_config()
+                vc = VllmConfig()
+                vc.parallel_config.tensor_parallel_size = tp_size
+                vc.parallel_config.enable_expert_parallel = expert_parallel
+                vc.additional_config = {
+                    "enable_fused_mc2": 1,
+                    "multistream_overlap_shared_expert": True,
+                    "enable_shared_expert_dp": shared_expert_dp,
+                }
+                config = init_ascend_config(vc)
+                self.assertEqual(config.enable_fused_mc2, 1)
+                self.assertEqual(config.multistream_overlap_shared_expert, expected_overlap)
 
     @_clean_up
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")

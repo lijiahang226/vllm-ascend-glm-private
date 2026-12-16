@@ -34,7 +34,7 @@ from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 
 # Registers torch.ops.vllm.ascend_sp_padding_mask_impl.
 import vllm_ascend.models.common.ops.sequence_parallel  # noqa: F401
-from vllm_ascend.ascend_forward_context import _EXTRA_CTX
+from vllm_ascend.ascend_forward_context import _EXTRA_CTX, get_in_dummy_run
 from vllm_ascend.lora.fused_moe import prepare_lora_indices
 from vllm_ascend.ops.fused_moe.dataclass.prepare_finalize import MoEPrepareOutput
 from vllm_ascend.ops.fused_moe.moe_utils import _pad_and_split_tokens, _pad_tokens_with_cat
@@ -264,8 +264,15 @@ class PrepareAndFinalizeWithMC2(PrepareAndFinalizeWithAll2All):
         only masks SP and DP-alignment padding. The result is computed once per
         forward and shared by every MoE layer. It stays a 1D mask, and the AND
         keeps it no more permissive than ``mc2_mask``.
+
+        DP-idle dummy batches are exempt: their rows are all padding, and
+        ANDing the padding mask would drop the whole DP group from the
+        MC2/MegaMoe dispatch & combine collectives (the kernel then spins on
+        its per-rank protocol until the aicore watchdog fires).
         """
         if not vllm_envs.VLLM_MOE_SKIP_PADDING or not is_forward_context_available():
+            return mc2_mask
+        if get_in_dummy_run():
             return mc2_mask
         forward_context = get_forward_context()
         is_padding = forward_context.is_padding

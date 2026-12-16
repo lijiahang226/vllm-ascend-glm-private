@@ -64,6 +64,7 @@ from vllm.v1.worker.utils import get_uniform_decode_token_count
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import (
     MoECommType,
+    get_in_dummy_run,
     get_mc2_tokens_capacity,
     override_mrv2_in_profile_run,
     select_moe_comm_method,
@@ -1422,6 +1423,27 @@ class NPUModelRunner(GPUModelRunner):
         steps via ``step_eplb_after`` (#17233). The lmhead TP join lives in the
         ``execute_model`` tail — joining after ``super()._dummy_run`` deadlocks."""
         skip_ring = bool(kwargs.pop("skip_gdn_state_update", False))
+        # Idle-DP dummy batches must mirror the busy wave's MoE shapes. A
+        # graph-replayed dummy bakes its own tiny token shape (its small
+        # decode graph) while busy ranks run the wave's DP-padded shape (e.g.
+        # an eager prefill at padded_num_tokens); once the dummy contributes
+        # active tokens, the uniform-mode MC2 collective wedges on the
+        # per-rank shape mismatch. An eager dummy instead pads its MoE inputs
+        # to the wave's padded_num_tokens, matching every wave, while the
+        # dummy-run flag keeps its tokens routed like the profile run.
+        if get_in_dummy_run():
+            try:
+                upstream_dummy_signature = inspect.signature(super()._dummy_run)
+            except (TypeError, ValueError):
+                upstream_dummy_signature = None
+            if upstream_dummy_signature is not None and "cudagraph_runtime_mode" in upstream_dummy_signature.parameters:
+                kwargs.setdefault("cudagraph_runtime_mode", CUDAGraphMode.NONE)
+                logger.info_once("DP-idle dummy batch forced to eager mode for MC2 shape alignment")
+            else:
+                logger.warning_once(
+                    "DP-idle dummy batch cannot force eager mode: upstream "
+                    "_dummy_run has no cudagraph_runtime_mode parameter"
+                )
         # Adaptive verification profiles eager tail sizes after graph capture.
         # Use balanced dummy routing, as the initial memory profile does, so a
         # synthetic router hotspot cannot exhaust one EP rank during startup.
