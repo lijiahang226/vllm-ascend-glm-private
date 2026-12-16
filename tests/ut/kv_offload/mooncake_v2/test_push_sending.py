@@ -446,12 +446,13 @@ def test_mamba_flattens_pcp_tp(worker):
     assert worker._get_transfer_partition("model.layers.0.attn", remote_metadata(tp_size=2), (0, 0, 0)) is None
 
 
-@pytest.mark.parametrize("pcp_rank", [0, 1])
-def test_push_rotates_mla_replicas_across_batches(worker, pcp_rank):
-    worker.pcp_size = 2
-    worker.pcp_rank = pcp_rank
+@pytest.mark.parametrize("tp,pcp", [(1, 4), (4, 1), (2, 2)])
+@pytest.mark.parametrize("source", range(4))
+def test_push_rotates_mla_replicas_across_batches(worker, tp, pcp, source):
+    worker.tp_size, worker.pcp_size = tp, pcp
+    worker.tp_rank, worker.pcp_rank = divmod(source, pcp)
     worker.kv_cache_specs = [Mock(spec=push_worker.MLAAttentionSpec, block_size=4, sliding_window=None)]
-    for batch in ((0, 1, 2), (3,)):
+    for batch in ((0, 1, 2), (3,), (4,)):
         meta = MooncakeConnectorMetadata()
         for i in batch:
             msg = dict(destination_message(), request_id=f"d-{i}", block_ids=[[10 + 2 * i, 11 + 2 * i]])
@@ -460,9 +461,34 @@ def test_push_rotates_mla_replicas_across_batches(worker, pcp_rank):
         worker.wait_for_save()
     writes = worker.engine.batch_transfer_sync_write.call_args_list
     assert sorted(addr for call in writes for addr in call.args[2]) == [
-        10000 + block * 32 for i in range(pcp_rank, 4, 2) for block in (10 + 2 * i, 11 + 2 * i)
+        10000 + block * 32 for i in range(source, 5, 4) for block in (10 + 2 * i, 11 + 2 * i)
     ]
-    assert worker._send_done.call_count == 4
+    assert worker._send_done.call_count == 5
+
+
+def test_push_rotates_complete_dcp_groups(worker):
+    worker.tp_size, worker.dcp_size = 4, 2
+    worker.kv_cache_specs = [Mock(spec=push_worker.MLAAttentionSpec, dcp_sharded=True, is_circular=False)]
+    remote = remote_metadata(tp_size=2)
+    for index in range(3):
+        for dst in range(2):
+            owners = []
+            for src in range(4):
+                worker.tp_rank = src
+                if worker._get_transfer_partition("model.layers.0.attn", remote, (0, 0, dst), index) is not None:
+                    owners.append(src)
+            assert owners == ([0, 1] if (dst + index) % 2 == 0 else [2, 3])
+
+
+def test_push_staggers_engines_and_keeps_chunk_selection(worker):
+    worker.pcp_size = 4
+    for i, (engine, expected) in enumerate([("a", 0), ("b", 1), ("a", 1), ("b", 2)]):
+        for computed in (0, 4):
+            meta = MooncakeConnectorMetadata()
+            params = dict(target_params(), remote_engine_id=engine, remote_request_id=f"d-{i}")
+            meta.add_new_push_send_req(f"p-{i}", ([1, 2],), 8, computed, 4, params)
+            worker.start_load_kv(meta)
+            assert worker._reqs_send_state[f"d-{i}"].selection_index == expected
 
 
 def test_non_owner_sends_done_without_write(worker):

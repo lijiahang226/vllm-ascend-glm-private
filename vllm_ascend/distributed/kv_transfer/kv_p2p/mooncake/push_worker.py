@@ -225,7 +225,6 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
         self._decode_listener_thread: MooncakeDecodeListenerThread | None = None
         self._pending_completions: SizedDict = SizedDict(max_size=16000)
         self._reqs_send_state: dict[str, SendReqInfo] = {}
-        self._next_replica = 0
         self._prefilling_request_ids: tuple[str, ...] = ()
         self._pending_sends: list[tuple[LayerTransferBatch, Future]] = []
         self._sending_futures: dict[str, list[Future]] = {}
@@ -238,6 +237,8 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                 name: stage_indices[layout.cache_layer_indices[name]] for name in layout.reused_cache_names
             }
         self._remote_metadata: SizedDict = SizedDict(max_size=128)
+        self._replica_counters: SizedDict[str, int] = SizedDict(max_size=self._remote_metadata.max_size)
+        self._next_engine_phase = 0
         self._sender_executor: ThreadPoolExecutor | None = None
         self._zmq_context: Context | None = None
 
@@ -430,10 +431,14 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
                 sock.close(linger=0)
 
     def _prepare_destinations(self, state: SendReqInfo, request: PushSendReqMeta) -> None:
-        # Rotate once in the shared scheduler order, before asynchronous
-        # discovery. All chunks of a request keep the same replica.
-        state.selection_index = self._next_replica
-        self._next_replica = (self._next_replica + 1) % self.pcp_size
+        # All P workers see the same admission order. Stagger new D engines
+        # and advance only once per request, before asynchronous discovery.
+        index = self._replica_counters.pop(request.remote_engine_id, None)
+        if index is None:
+            index = self._next_engine_phase
+            self._next_engine_phase += 1
+        state.selection_index = index
+        self._replica_counters[request.remote_engine_id] = index + 1
         path = make_zmq_path("tcp", request.remote_host, request.remote_port)
         params = dict(
             request_id=request.request_id,
@@ -526,9 +531,7 @@ class MooncakePushConnectorWorker(MooncakeBaseConnectorWorker):
             # Choose one complete P DCP group per D worker. Every source shard
             # in that group may contribute; other groups are redundant copies.
             replicas = self.tp_size * self.pcp_size // local_dcp_size
-            owner = (rank[2] * remote.pcp_size + rank[1]) % replicas
-            if local_dcp_size == 1 and self.pcp_size > 1:
-                owner = (owner + selection_index) % replicas
+            owner = (rank[2] * remote.pcp_size + rank[1] + selection_index) % replicas
             local_group = (self.tp_rank * self.pcp_size + self.pcp_rank) // local_dcp_size
             return (0, 0, 1) if local_group == owner else None
         if not isinstance(spec, (FullAttentionSpec, SlidingWindowSpec)):
