@@ -1,0 +1,9 @@
+pr: 225
+entries:
+  - category: performance
+    text: >-
+      GLM-5.4 HiSparse FP8 decode on Ascend 950 now reuses cache write
+      positions across compatible sliding-window layers automatically.
+      In an isolated 28-layer benchmark with one request and five MTP
+      draft tokens, median time for slot mapping and Window Prolog fell
+      by 27.0% to 31.5% across two hosts.
