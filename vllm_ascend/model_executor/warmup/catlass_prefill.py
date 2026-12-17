@@ -160,7 +160,11 @@ def _warmup_mla_prolog(impl, cache, max_rows: int, *, prepare_owner: bool = True
     device = cache.device
     # Reuse the live NZ weights and actual cache capacity. No launch, no
     # cache updates and no dummy forward or host/device synchronization.
-    for rows in _mla_prefill_rows(max_rows):
+    schedules = [(rows, torch.int32) for rows in _mla_prefill_rows(max_rows)]
+    # The short 28-Cube kernel accepts both physical slot types. The launch key includes index.dtype.
+    if schedules and torch.npu.get_device_properties(device).cube_core_num == 28:
+        schedules.append((1, torch.int64))
+    for rows, index_dtype in schedules:
         trig = torch.empty((rows, 64), dtype=torch.bfloat16, device=device)
         run(
             torch.empty((rows, 6144), dtype=torch.float8_e4m3fn, device=device),
@@ -173,7 +177,7 @@ def _warmup_mla_prolog(impl, cache, max_rows: int, *, prepare_owner: bool = True
             trig,
             trig,
             cache,
-            torch.empty(rows, dtype=torch.int32, device=device),
+            torch.empty(rows, dtype=index_dtype, device=device),
             torch.empty((rows, 192), dtype=torch.float8_e8m0fnu, device=device),
             impl.weight_dq_scale.view(torch.float8_e8m0fnu),
             impl.weight_uq_qr_scale.view(torch.float8_e8m0fnu),

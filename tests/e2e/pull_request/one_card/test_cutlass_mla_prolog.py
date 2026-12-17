@@ -148,6 +148,18 @@ def test_d192_mla_prolog_query_precision():
     for m in (6, 8, 10, 16, 17, 36, 60, 64, 65, 66, 96, 192, 360):
         check_draft(m, torch.int32 if m == 16 else torch.int64)
 
+    # Physical int32 and int64 slots must write the same bytes and return identical query tensors.
+    if cubes == 28:
+        for m in (1, 6, 16):
+            cache.view(torch.uint8).fill_(103)
+            out64 = execute(m)
+            expected_cache = cache.view(torch.uint8).cpu()
+            cache.view(torch.uint8).fill_(103)
+            out32 = run(*inputs(m), slots[:m].int(), sx[:m], sq, su, sk, eps, eps, owner=owner)
+            assert torch.equal(cache.view(torch.uint8).cpu(), expected_cache)
+            for a, b in zip(out32, out64):
+                assert torch.equal(a.view(torch.uint8).cpu(), b.view(torch.uint8).cpu())
+
     # Decode graph replay must use the new input and its live rotary workspace.
     torch.npu.synchronize()
     graph = torch.npu.NPUGraph()
