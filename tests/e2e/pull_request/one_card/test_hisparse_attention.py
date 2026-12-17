@@ -533,3 +533,160 @@ def test_mtp_qsfa_replay_uses_per_row_lengths():
         torch.npu.synchronize()
         graph.reset()
         mapping.close()
+
+
+@pytest.mark.usefixtures("_require_npu_sfa")
+@pytest.mark.parametrize("mtp,batch", [(3, 1), (5, 1), (3, 7), (5, 4), (3, 8), (5, 5)])
+def test_gather_qsfa_decode_graph(monkeypatch, mtp, batch):
+    """Compare split-Q graph replay and every refill byte with an independent CPU reference."""
+    from vllm_ascend.device.device_config import is_950
+
+    if not is_950():
+        pytest.skip("CATLASS FP8 QSFA requires Ascend 950")
+    pytest.importorskip("catlass.tla")
+    from vllm_ascend.attention.glm54_sparse_decode import try_hisparse_qsfa_gather
+    from vllm_ascend.hisparse.c8 import pack_c8_components
+    from vllm_ascend.hisparse.host_pool import allocate_mapped_host
+    from vllm_ascend.ops.cutlass import qsfa_gather_kernel as gather
+
+    span = mtp + 1
+    rows, topk, heads = batch * span, 2048, 64
+    single_wave = rows <= gather._cube_cores(torch.device("npu:0"))
+    legacy = gather.run_full_miss_fused
+    launches = []
+
+    def track_legacy(*args, **kwargs):
+        launches.append(args[0].shape[0])
+        return legacy(*args, **kwargs)
+
+    monkeypatch.setattr(gather, "run_full_miss_fused", track_legacy)
+    fp8 = torch.float8_e4m3fn
+    device = torch.device("npu:0")
+    rng = torch.Generator().manual_seed(2217)
+    scale = 0.0625
+
+    def records(size):
+        latent = torch.randn((size, 512), generator=rng).to(fp8)
+        rope = torch.randn((size, 64), generator=rng).to(torch.bfloat16)
+        scales = torch.tensor([1.0, 0.5, 1.5, 0.25]).repeat(size, 1)
+        packed = pack_c8_components(latent, rope, scales)
+        values = (latent.float() * scales.repeat_interleave(128, dim=1)).bfloat16()
+        return packed, torch.cat((values, rope), dim=1).float()
+
+    cold, host_data = records(topk)
+    initial, hot_data = records(rows * topk)
+    host = allocate_mapped_host(cold.shape, fp8)
+    mapping = host._hisparse_registration
+    host.view(torch.uint8).copy_(cold)
+    # Sentinel pages on both sides protect the offset of a single layer.
+    slab = torch.full((rows * topk // 128 + 2, 128, 656), 90, dtype=torch.uint8, device=device)
+    hot = slab[1:-1].view(fp8)
+    source = torch.empty((rows, topk), device=device, dtype=torch.int32)
+    dest = torch.empty_like(source)
+    counts = torch.empty(rows, device=device, dtype=torch.int32)
+    starts = torch.arange(0, rows + 1, span, device=device, dtype=torch.int32)
+    q = torch.empty((rows, heads, 512), dtype=torch.bfloat16, device=device)
+    rope = torch.empty((rows, heads, 64), dtype=torch.bfloat16, device=device)
+    ops = SimpleNamespace(host_mapping=mapping)
+
+    def forward():
+        return try_hisparse_qsfa_gather(
+            q,
+            rope,
+            hot,
+            dest,
+            (host,),
+            ops,
+            None,
+            None,
+            scale,
+            refill_inputs=(source, dest, counts),
+            for_graph=True,
+            num_valid_rows=starts[-1:],
+        )
+
+    graph = torch.npu.NPUGraph()
+    try:
+        starts.zero_()
+        source.fill_(-1)
+        dest.fill_(-1)
+        counts.zero_()
+        q.zero_()
+        rope.zero_()
+        assert forward() is not None
+        torch.npu.synchronize()
+        with torch.npu.graph(graph):
+            actual = forward()
+        assert launches == ([] if single_wave else [rows, rows])
+        columns = torch.arange(topk)
+        destinations = torch.randperm(rows * topk, generator=rng).view(rows, topk)
+        pattern = torch.tensor([0, 1, 31, 65, 129, topk])
+        row_ids = torch.arange(rows)
+        # Sequence lengths include the verification rows. After TopK saturation
+        # the kernel only sees physical slots. Mix short and long requests too.
+        cases = [(131072, rows), (span, rows), (129, rows), (2049, rows), (1024, rows - 1), (16, 0), (1048576, rows)]
+        for step, (length, live) in enumerate(cases):
+            lengths = torch.full((batch,), length)
+            if step == 3:
+                lengths[1::2] = 65
+            valid = (lengths[row_ids // span] - span + row_ids % span + 1).clamp(max=topk)
+            misses = torch.minimum(pattern[(row_ids + step) % len(pattern)], valid)
+            if step == 0:
+                misses[-1] = topk
+            src = (topk - 1 - columns).repeat(rows, 1)
+            dst = destinations.clone()
+            # A non-owner still attends to the Host entry but must not scatter it.
+            dst[misses > 0, 0] = -1
+            hit = columns[None, :] >= misses[:, None]
+            src[hit] = 0
+            holes = hit & ((columns[None, :] >= valid[:, None]) | (columns[None, :] % 17 == 0))
+            if step == 2:
+                # Only one late hit in each Vector half. Prefix counts and
+                # looking at the final slot alone would both truncate it.
+                misses[:2] = 0
+                hit[:2] = True
+                src[:2] = 0
+                holes[:2] = True
+                holes[0, -100] = False
+                holes[1, -2] = False
+            if step == 0:
+                holes[0] = True
+            src[holes] = -1
+            dst[holes] = -1
+            query = torch.randn((rows, heads, 576), generator=rng).bfloat16()
+            if step == 0:
+                # Force a late peak on one Vector half and large negative scores on the other.
+                query[-1, 63] = host_data[0] * 3
+                query[-1, 0] = -host_data[-1] * 3
+            if not single_wave:
+                # The resolver masks the padding plan on the streaming path.
+                src[live:] = -1
+                dst[live:] = -1
+                misses[live:] = 0
+            query[live:] = float("nan")
+            q.copy_(query[:, :, :512])
+            rope.copy_(query[:, :, 512:])
+            starts.copy_(torch.arange(0, rows + 1, span, dtype=torch.int32).clamp_max(live))
+            source.copy_(src.int())
+            dest.copy_(dst.int())
+            counts.copy_(misses.int())
+            hot.view(torch.uint8).view(-1, 656).copy_(initial)
+            graph.replay()
+            expected_hot = initial.clone()
+            ref = torch.zeros((rows, heads, 512))
+            for row in range(live):
+                miss = ~hit[row]
+                write = miss & (dst[row] >= 0)
+                expected_hot[dst[row, write]] = cold[src[row, write]]
+                keys = torch.cat((host_data[src[row, miss]], hot_data[dst[row, hit[row] & ~holes[row]]]))
+                if keys.numel():
+                    scores = (query[row].float() @ keys.T) * scale
+                    ref[row] = scores.softmax(-1) @ keys[:, :512]
+            torch.testing.assert_close(hot.view(torch.uint8).view(-1, 656).cpu(), expected_hot, rtol=0, atol=0)
+            assert (slab.cpu()[[0, -1]] == 90).all()
+            error = (actual.float().cpu() - ref).norm(dim=-1) / ref.norm(dim=-1).clamp_min(1e-8)
+            assert error.max().item() < 0.01
+    finally:
+        torch.npu.synchronize()
+        graph.reset()
+        mapping.close()

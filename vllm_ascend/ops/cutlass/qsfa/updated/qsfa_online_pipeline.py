@@ -313,6 +313,94 @@ def _stream_value_tiles(
 
 
 @tla.jit
+def _online_step(
+    sync, bufs, q_l1, weights, out, lse, scale, task, step, tiles, prob_l0_free, want_lse: tla.Constexpr[bool]
+):
+    # After staging tile i, score i-1 and merge i-2 with its own FP32 decay.
+    rows = Q_ROWS // 2
+    output_lock = sync.m_o16
+    if step >= 1 and step <= tiles:
+        prev = step - 1
+        # Load P for the preceding PV while the next QK is in the Cube pipeline.
+        _mode2_qk(sync, bufs, q_l1, prev % KV_SLOTS, False, prob_l0_free, step >= 2)
+        _publish_prob(sync, bufs, weights + (prev % 2) * KV_BLOCK, scale, prev % 2, step == tiles)
+    if step >= 2:
+        tile = step - 2
+        last = tile + 1 == tiles
+        # Each PV produces an independent FP32 tile. Vector applies its matching decay.
+        _stream_value_tiles(sync, bufs, tile % KV_SLOTS, True, True, prob_l0_free, last, tile == 0)
+        with tla.cube():
+            _set_both_aiv(sync.kv_l1_free, tla.pipes.MTE1)
+        with tla.vector():
+            for part in static_range(2):
+                _wait_both_aiv(sync.o_ready, tla.pipes.VECTOR)
+                if last:
+                    if tla.const_expr(part == 0):
+                        output_lock.lock(pipe=tla.pipes.VECTOR)
+                    if tile == 0:
+                        _mode2_finish_values(
+                            bufs.ub_o,
+                            bufs.ub_o,
+                            bufs.ub_o16,
+                            _dm(bufs, rows, tile % 2).ptr,
+                            _sum(bufs, rows, tile % 2).ptr,
+                            _max(bufs, rows, tile % 2).ptr,
+                            bufs.ub_pv_stats,
+                            part,
+                            256,
+                            False,
+                            True,
+                            want_lse,
+                        )
+                    else:
+                        _mode2_finish_values(
+                            bufs.ub_o,
+                            bufs.ub_otmp_full,
+                            bufs.ub_o16,
+                            _dm(bufs, rows, tile % 2).ptr,
+                            _sum(bufs, rows, tile % 2).ptr,
+                            _max(bufs, rows, tile % 2).ptr,
+                            bufs.ub_pv_stats,
+                            part,
+                            256,
+                            True,
+                            True,
+                            want_lse,
+                        )
+                    if tla.const_expr(part == 1):
+                        output_lock.unlock(pipe=tla.pipes.VECTOR)
+                elif tile != 0:
+                    _mode2_finish_values(
+                        bufs.ub_o,
+                        bufs.ub_otmp_full,
+                        bufs.ub_o16,
+                        _dm(bufs, rows, tile % 2).ptr,
+                        _sum(bufs, rows, tile % 2).ptr,
+                        _max(bufs, rows, tile % 2).ptr,
+                        bufs.ub_pv_stats,
+                        part,
+                        256,
+                        True,
+                        False,
+                        False,
+                    )
+                _set_both_aiv(sync.o_free, tla.pipes.VECTOR)
+            if last:
+                row = task * 64 + tla.arch.sub_block_idx() * rows
+                layout = tla.make_layout_with_tag((rows, HEAD_DIM), tla.BFloat16, tla.arch.RowMajor)
+                output_lock.lock(pipe=tla.pipes.MTE3)
+                tla.copy(
+                    tla.make_tensor(out.ptr + row.to(tla.Int64) * tla.Int64(HEAD_DIM), layout),
+                    tla.make_tensor(bufs.ub_o16, layout),
+                )
+                if tla.const_expr(want_lse):
+                    tla.copy(
+                        tla.make_tensor(lse.ptr + row, _vector_layout(rows, 1)), _stats(bufs.ub_pv_stats + VL, rows)
+                    )
+                output_lock.unlock(pipe=tla.pipes.MTE3)
+
+
+@tla.jit
 def _online_tiles(
     sync,
     bufs,
@@ -355,7 +443,6 @@ def _online_tiles(
     vec_init_from_sinks(
         sync, bufs, sinks, task, Q_ROWS, rows, tla.BFloat16, has_sinks=int(has_sinks), slot_sum=1, slot_max=1
     )
-    output_lock = sync.m_o16
     for step in tla.range(tiles + 2):
         if step < tiles:
             desc = resolved + step * KV_BLOCK
@@ -366,82 +453,4 @@ def _online_tiles(
                 _pack_short_pool(sync, bufs, kv, desc, step % KV_SLOTS, step + 1 < tiles)
             else:
                 _pack_prefetched(sync, bufs, kv, desc, mask, step % KV_SLOTS, step + 1 < tiles, cache_mode, paired)
-        if step >= 1 and step <= tiles:
-            prev = step - 1
-            # Load P for the preceding PV while the next QK is in the Cube pipeline.
-            _mode2_qk(sync, bufs, q_l1, prev % KV_SLOTS, False, prob_l0_free, step >= 2)
-            _publish_prob(sync, bufs, weights + (prev % 2) * KV_BLOCK, scale, prev % 2, step == tiles)
-        if step >= 2:
-            tile = step - 2
-            last = tile + 1 == tiles
-            # Each PV produces an independent FP32 tile. Vector applies its matching decay.
-            _stream_value_tiles(sync, bufs, tile % KV_SLOTS, True, True, prob_l0_free, last, tile == 0)
-            with tla.cube():
-                _set_both_aiv(sync.kv_l1_free, tla.pipes.MTE1)
-            with tla.vector():
-                for part in static_range(2):
-                    _wait_both_aiv(sync.o_ready, tla.pipes.VECTOR)
-                    if last:
-                        if tla.const_expr(part == 0):
-                            output_lock.lock(pipe=tla.pipes.VECTOR)
-                        if tile == 0:
-                            _mode2_finish_values(
-                                bufs.ub_o,
-                                bufs.ub_o,
-                                bufs.ub_o16,
-                                _dm(bufs, rows, tile % 2).ptr,
-                                _sum(bufs, rows, tile % 2).ptr,
-                                _max(bufs, rows, tile % 2).ptr,
-                                bufs.ub_pv_stats,
-                                part,
-                                256,
-                                False,
-                                True,
-                                want_lse,
-                            )
-                        else:
-                            _mode2_finish_values(
-                                bufs.ub_o,
-                                bufs.ub_otmp_full,
-                                bufs.ub_o16,
-                                _dm(bufs, rows, tile % 2).ptr,
-                                _sum(bufs, rows, tile % 2).ptr,
-                                _max(bufs, rows, tile % 2).ptr,
-                                bufs.ub_pv_stats,
-                                part,
-                                256,
-                                True,
-                                True,
-                                want_lse,
-                            )
-                        if tla.const_expr(part == 1):
-                            output_lock.unlock(pipe=tla.pipes.VECTOR)
-                    elif tile != 0:
-                        _mode2_finish_values(
-                            bufs.ub_o,
-                            bufs.ub_otmp_full,
-                            bufs.ub_o16,
-                            _dm(bufs, rows, tile % 2).ptr,
-                            _sum(bufs, rows, tile % 2).ptr,
-                            _max(bufs, rows, tile % 2).ptr,
-                            bufs.ub_pv_stats,
-                            part,
-                            256,
-                            True,
-                            False,
-                            False,
-                        )
-                    _set_both_aiv(sync.o_free, tla.pipes.VECTOR)
-                if last:
-                    row = task * 64 + tla.arch.sub_block_idx() * rows
-                    layout = tla.make_layout_with_tag((rows, HEAD_DIM), tla.BFloat16, tla.arch.RowMajor)
-                    output_lock.lock(pipe=tla.pipes.MTE3)
-                    tla.copy(
-                        tla.make_tensor(out.ptr + row.to(tla.Int64) * tla.Int64(HEAD_DIM), layout),
-                        tla.make_tensor(bufs.ub_o16, layout),
-                    )
-                    if tla.const_expr(want_lse):
-                        tla.copy(
-                            tla.make_tensor(lse.ptr + row, _vector_layout(rows, 1)), _stats(bufs.ub_pv_stats + VL, rows)
-                        )
-                    output_lock.unlock(pipe=tla.pipes.MTE3)
+        _online_step(sync, bufs, q_l1, weights, out, lse, scale, task, step, tiles, prob_l0_free, want_lse)
