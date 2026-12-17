@@ -47,6 +47,7 @@ def attention(
     want_lse=False,
     cmp_causal=True,
     query_positions=None,
+    prefill=False,
     compile_only=False,
 ):
     rows, heads, _ = q.shape
@@ -68,8 +69,14 @@ def attention(
     slots = min(_TOPK, cmp_width * _PAGE_SIZE)
     tiles = 1 + slots // _PAGE_SIZE
     cores = base._cube_cores(q.device)
-    dummy = None if want_lse else base._dummy(q.device, torch.float32)
-    attention_options = (False, bool(want_lse), base._MODE2_GLM_FP32)
+    if prefill and not want_lse:
+        from .prefill import csa_prefill_kernel
+
+        kernel = csa_prefill_kernel
+        attention_options = ()
+    else:
+        kernel = csa_kernel
+        attention_options = (False, bool(want_lse), base._MODE2_GLM_FP32)
     # PCP prefill rows can come from two noncontiguous spans of the same request.
     explicit_positions = query_positions is not None
     resolver_options = (*_RESOLVER_OPTIONS, cmp_causal, explicit_positions)
@@ -113,13 +120,18 @@ def attention(
             )
             if not compile_only:
                 executor(*args, block_num=min(size, cores * 2))
-            aux = lse[0, lo:hi] if want_lse else dummy
+            tensors = (q[lo:hi], ori_bytes, cmp_bytes, desc, output[lo:hi])
+            scalars = (tla.Float32(scale), tla.Int32(size), tla.Int32(tiles))
+            if kernel is csa_kernel:
+                aux = lse[0, lo:hi] if want_lse else base._dummy(q.device, torch.float32)
+                tensors += (aux,)
+                scalars += (tla.Int32(0), tla.Int32(1), tla.Int32(0))
             executor, args = launch_args(
                 base._EXECUTOR_CACHE,
-                (id(csa_kernel), str(q.device), attention_options),
-                csa_kernel,
-                (q[lo:hi], ori_bytes, cmp_bytes, desc, output[lo:hi], aux),
-                (tla.Float32(scale), *map(tla.Int32, (size, tiles, 0, 1, 0))),
+                (id(kernel), str(q.device), attention_options),
+                kernel,
+                tensors,
+                scalars,
                 attention_options,
                 base.NPU_ARCH,
             )
