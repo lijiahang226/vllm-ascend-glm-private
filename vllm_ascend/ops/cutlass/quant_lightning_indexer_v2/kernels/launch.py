@@ -1,8 +1,20 @@
 """Bind fixed QLI descriptors to an eager NPU launch."""
 
-from functools import partial
+from functools import lru_cache, partial
 
 import torch
+
+_MAX_PREFILL_BLOCKS = 32
+
+
+@lru_cache
+def prefill_block_limit(device: torch.device) -> int:
+    """Keep the persistent prefill grid within one wave of Cube cores."""
+    try:
+        cores = int(torch.npu.get_device_properties(device).cube_core_num)
+    except (AttributeError, RuntimeError, TypeError, ValueError):
+        return _MAX_PREFILL_BLOCKS
+    return min(cores, _MAX_PREFILL_BLOCKS) if cores > 0 else _MAX_PREFILL_BLOCKS
 
 
 def bind_launch(artifact, views, *, block_num, stream):
