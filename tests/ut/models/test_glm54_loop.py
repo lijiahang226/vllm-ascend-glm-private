@@ -372,7 +372,19 @@ def test_hisparse_loop1_retains_exact_decode_view_and_indices(
     gathered = query * 2
 
     def read_resolved(
-        query, rope, kv, slots, refill_plan, cache_ops, attention, lengths, scale, *, refill_inputs, for_graph
+        query,
+        rope,
+        kv,
+        slots,
+        refill_plan,
+        cache_ops,
+        attention,
+        lengths,
+        scale,
+        *,
+        refill_inputs,
+        for_graph,
+        num_valid_rows,
     ):
         impl.hisparse_cache.swap_in.assert_called_once()
         assert kv is cache and slots is physical
@@ -383,6 +395,8 @@ def test_hisparse_loop1_retains_exact_decode_view_and_indices(
         assert counts.tolist() == [1]
         assert attention is impl._attention_physical
         assert not for_graph
+        assert num_valid_rows is impl.hisparse_cache.swap_in.call_args.kwargs["num_valid_rows"]
+        torch.testing.assert_close(num_valid_rows, metadata.query_start_loc[-1:])
         ops._gather.assert_not_called()
         return gathered if fused_result else None
 
