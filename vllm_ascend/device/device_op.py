@@ -617,7 +617,9 @@ class BaseDeviceAdaptor:
                 and key.ndim == 4
                 and key.dtype == torch.int8
                 and key.shape[1:] == (128, 1, 128)
-                and (key.is_contiguous() or (key.stride(0) >= 128 * 128 and key.stride(1) == 128 and key.stride(3) == 1))
+                and (
+                    key.is_contiguous() or (key.stride(0) >= 128 * 128 and key.stride(1) == 128 and key.stride(3) == 1)
+                )
                 and query_scale.ndim == 2
                 and query_scale.dtype == torch.float16
                 and query_scale.shape == query.shape[:-1]

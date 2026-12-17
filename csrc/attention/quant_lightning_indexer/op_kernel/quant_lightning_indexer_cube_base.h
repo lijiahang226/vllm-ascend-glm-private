@@ -447,22 +447,22 @@ protected:
     __aicore__ inline void ProcessQkTile(uint64_t s1gL0RealSize, uint64_t s1gL1Offset, uint64_t s1L0LoopCnt,
                                          const MmInfo& mmInfo, const RunInfo& runInfo)
     {
-        const uint64_t keySlot = keyL1BufIdx_ % DOUBLE_BUF_NUM;
+        const uint64_t kBufSlot = keyL1BufIdx_ % DOUBLE_BUF_NUM;
         if (mmInfo.s1gL0LoopId == 0) {
-            WaitFlag<HardEvent::MTE1_MTE2>(KEY_MTE1_MTE2_EVENT + keySlot);
+            WaitFlag<HardEvent::MTE1_MTE2>(KEY_MTE1_MTE2_EVENT + kBufSlot);
             KeyNd2NzForPA(static_cast<uint64_t>(mmInfo.s2L0RealSize),
                           static_cast<uint64_t>(runInfo.s2Idx) * constInfo_.s2BaseSize +
                               static_cast<uint64_t>(mmInfo.s2GmOffset),
-                          keySlot, runInfo);
+                          kBufSlot, runInfo);
             SetFlag<HardEvent::MTE2_MTE1>(MTE2_MTE1_EVENT);
             WaitFlag<HardEvent::MTE2_MTE1>(MTE2_MTE1_EVENT);
         }
         WaitFlag<HardEvent::M_MTE1>(M_MTE1_EVENT + l0BufIdx_ % L0AB_BUF_NUM);
         const uint64_t l0aByteOffset = (l0BufIdx_ % L0AB_BUF_NUM) * L0AB_BUFFER_OFFSET_S8_16K * sizeof(Q_T);
         LoadQueryToL0a(s1gL1Offset, runInfo.actMBaseSize, s1gL0RealSize, l0aByteOffset);
-        LoadKeyToL0b(static_cast<uint64_t>(mmInfo.s2L0RealSize), keySlot, l0BufIdx_);
+        LoadKeyToL0b(static_cast<uint64_t>(mmInfo.s2L0RealSize), kBufSlot, l0BufIdx_);
         if (static_cast<uint64_t>(mmInfo.s1gL0LoopId) + 1 >= s1L0LoopCnt) {
-            SetFlag<HardEvent::MTE1_MTE2>(KEY_MTE1_MTE2_EVENT + keySlot);
+            SetFlag<HardEvent::MTE1_MTE2>(KEY_MTE1_MTE2_EVENT + kBufSlot);
             ++keyL1BufIdx_;
         }
         WaitFlag<HardEvent::FIX_M>(FIX_M_EVENT + l0cBufIdx_ % DOUBLE_BUF_NUM);

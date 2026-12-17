@@ -515,7 +515,7 @@ class TestAscendSFACacheComposition(TestBase):
         self.assertIs(called[7], block_table)
         native.assert_not_called()
 
-        # HiSparse non-contiguous page-strided INT8 K/scale aliases (16640B / 8320 halfs per page).
+        # HiSparse non-contiguous page-strided INT8 K/scale aliases (16640B / 8320 FP16 elements per page).
         slab = torch.zeros((2, 16640), dtype=torch.int8)
         strided_key = torch.as_strided(slab, (2, 128, 1, 128), (16640, 128, 128, 1))
         raw_scale = torch.as_strided(slab, (0,), (1,)).view(torch.float16)
@@ -543,9 +543,7 @@ class TestAscendSFACacheComposition(TestBase):
         selected = BaseDeviceAdaptor.indexer_select_post_process(*bad_dtype_args, use_glm54_qli=True)
         self.assertIs(selected, native.return_value)
 
-        bad_inner_scale = torch.as_strided(
-            torch.ones((2, 256), dtype=torch.float16), (2, 128, 1, 1), (256, 2, 1, 1)
-        )
+        bad_inner_scale = torch.as_strided(torch.ones((2, 256), dtype=torch.float16), (2, 128, 1, 1), (256, 2, 1, 1))
         bad_stride_args = (*args[:4], (key, bad_inner_scale), *args[5:])
         selected = BaseDeviceAdaptor.indexer_select_post_process(*bad_stride_args, use_glm54_qli=True)
         self.assertIs(selected, native.return_value)

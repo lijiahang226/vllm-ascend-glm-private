@@ -830,7 +830,8 @@ at::Tensor glm54_quant_lightning_indexer_meta(
     const at::Tensor& blockTable)
 {
     constexpr int64_t sparseCount = 2048;
-    return at::empty_symint({query.sym_size(0), key.sym_size(2), sparseCount}, query.options().dtype(at::kInt));
+    return at::empty_symint(c10::SymDimVector{query.sym_size(0), key.sym_size(2), c10::SymInt(sparseCount)},
+                            query.options().dtype(at::kInt));
 }
 
 std::tuple<at::Tensor, at::Tensor> construct_quant_lightning_indexer_v2_output_tensor(const at::Tensor& query, const at::Tensor& key,
