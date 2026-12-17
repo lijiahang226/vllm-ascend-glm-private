@@ -152,6 +152,7 @@ def test_indexer_history_collectives_follow_writes_and_include_empty_receivers(
     model.topk_tokens = 1024
     model.enable_sparse_li_c8 = True
     model.enable_sparse_li_c4 = model.use_torch_npu_lightning_indexer = False
+    model.use_glm54_qli = False
     model._can_fuse_k_cache = Mock(return_value=False)
     model._q_stream = object() if qk_overlap else None
     model.head_dim = 2

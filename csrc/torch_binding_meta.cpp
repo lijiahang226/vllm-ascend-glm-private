@@ -819,6 +819,20 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> compressor_metadata_meta(
     return std::make_tuple(compress_cos, compress_sin, slot_mapping);
 }
 
+at::Tensor glm54_quant_lightning_indexer_meta(
+    const at::Tensor& query,
+    const at::Tensor& key,
+    const at::Tensor& weights,
+    const at::Tensor& queryScale,
+    const at::Tensor& keyScale,
+    const at::Tensor& actualSeqLengthsQuery,
+    const at::Tensor& actualSeqLengthsKey,
+    const at::Tensor& blockTable)
+{
+    constexpr int64_t sparseCount = 2048;
+    return at::empty_symint({query.sym_size(0), key.sym_size(2), sparseCount}, query.options().dtype(at::kInt));
+}
+
 std::tuple<at::Tensor, at::Tensor> construct_quant_lightning_indexer_v2_output_tensor(const at::Tensor& query, const at::Tensor& key,
                                                            int64_t sparse_count, std::string query_layout_str,
                                                            std::string key_layout_str, int64_t return_value)
@@ -1869,6 +1883,7 @@ TORCH_LIBRARY_IMPL_EXPAND(CONCAT(_C, _ascend), Meta, ops) {
     ops.impl("moe_gating_top_k_hash", &vllm_ascend::meta::moe_gating_top_k_hash_meta);
     ops.impl("compressor", &vllm_ascend::meta::compressor_meta);
     ops.impl("compressor_metadata", &vllm_ascend::meta::compressor_metadata_meta);
+    ops.impl("glm54_quant_lightning_indexer", &vllm_ascend::meta::glm54_quant_lightning_indexer_meta);
     ops.impl("npu_quant_lightning_indexer_v2", &vllm_ascend::meta::npu_quant_lightning_indexer_v2_meta);
     ops.impl("npu_quant_lightning_indexer_v2_metadata", &vllm_ascend::meta::npu_quant_lightning_indexer_v2_metadata_meta);
     ops.impl("npu_quant_sparse_lightning_indexer_metadata",
