@@ -368,13 +368,13 @@ def _wait_head(event, c1v1):
 
 
 @tla.jit
-def _prefetch_first_absorb_weight(weight, l1, head, l1_free, b_ready, wide_m, head_dim=128):
-    # The final MX K tile uses the other L1 slot.
+def _prefetch_absorb_weight(weight, l1, head, l1_free, b_ready, wide_m, head_dim=128, offset=0):
+    # Each panel can reuse its L1 slot as soon as MTE1 finishes reading it.
     k = 128 if wide_m else 64
     n = 256 if wide_m else 512
     shape = tla.make_shape(k, n)
     src = tla.make_tensor(
-        weight.ptr + head * head_dim * 512,
+        weight.ptr + (head * head_dim + offset) * 512,
         tla.make_layout(shape, tla.make_stride(512, 1), layoutTag=tla.arch.RowMajor),
     )
     dst = tla.make_tensor(l1, tla.make_layout_with_tag((k, n), tla.BFloat16, tla.arch.zN))
@@ -512,7 +512,7 @@ def _mx_ltp_m32_heads(
                         True,
                     )
                 else:
-                    _prefetch_first_absorb_weight(weight, w0, head, l1_0, bf[0], False)
+                    _prefetch_absorb_weight(weight, w0, head, l1_0, bf[0], False)
                 _mx_stage_math(
                     gm_a,
                     gm_b,
@@ -764,9 +764,8 @@ def _mx_tiles(
             acc = tla.make_tensor_like(l0c, gm_c_t)
             if tla.const_expr(preload_first):
                 # Cq and KV have retired. Their L1 storage and MTE flags are free.
-                # Two 256x256 panels are already in flight. Stage four more using
-                # the upper half of B0, A1 and the lower halves of B0 and B1.
-                # Slots 0 and 1 then serve K6 and K7 in the same reduction order.
+                # The first head starts with K0-K2 in flight, later heads with K0-K1.
+                # Refill slots 0 and 1 with K6 and K7 in the same reduction order.
                 slots = (
                     (next_head_weight[0], next_head_weight[1], ab0, l1_0),
                     (next_head_weight[2], next_head_weight[3], ab1, l1_1),
@@ -775,8 +774,19 @@ def _mx_tiles(
                     (l1b, l1sb, spare[1][0], spare[1][3]),
                     (l1b2, l1sb2, spare[1][1], spare[1][4]),
                 )
+                # K2-K4 each release 64 KiB, exactly one 64x512 BF16 W_UK panel.
+                # Reuse the consumed K2 ready event to signal the last panel.
+                panels = (
+                    tla.recast_ptr(slots[2][0], dtype=tla.BFloat16),
+                    tla.recast_ptr(slots[3][0], dtype=tla.BFloat16),
+                    tla.recast_ptr(slots[4][0], dtype=tla.BFloat16),
+                    slots[2][2],
+                )
                 tla.set_flag(l0_avail)
-                _load_next_head_weight(gm_b, gm_sb, block_col, slots[2], slots[2][2], 256, 2)
+                if block == first:
+                    tla.set_flag(slots[2][2])
+                else:
+                    _load_next_head_weight(gm_b, gm_sb, block_col, slots[2], slots[2][2], 256, 2)
                 _load_next_head_weight(gm_b, gm_sb, block_col, slots[3], slots[3][2], 256, 3)
                 _load_next_head_weight(gm_b, gm_sb, block_col, slots[4], slots[4][2], 256, 4)
                 _load_next_head_weight(gm_b, gm_sb, block_col, slots[5], slots[5][2], 256, 5)
@@ -819,16 +829,18 @@ def _mx_tiles(
                     if tla.const_expr(k < 2):
                         tla.wait_flag(free_k)
                         _load_next_head_weight(gm_b, gm_sb, block_col, slots[k % 6], ready_k, 256, k + 6)
-                    # The W_UK prefetch consumes the free signal for slot 4.
+                    if tla.const_expr(k == 2):
+                        _prefetch_absorb_weight(chain[0], panels[0], block_col, free_k, chain[7][0], False, 192)
+                    if tla.const_expr(k == 3):
+                        _prefetch_absorb_weight(chain[0], panels[1], block_col, free_k, chain[11], False, 192, 64)
                     if tla.const_expr(k == 4):
-                        _prefetch_first_absorb_weight(chain[0], chain[3], block_col, free_k, chain[7][0], False, 192)
-                tla.wait_flag(slots[2][3])
-                tla.wait_flag(slots[3][3])
+                        _prefetch_absorb_weight(chain[0], panels[2], block_col, free_k, panels[3], False, 192, 128)
                 tla.wait_flag(slots[5][3])
                 tla.wait_flag(slots[0][3])
                 tla.wait_flag(slots[1][3])
                 tla.wait_flag(l0_avail)
             else:
+                panels = None
                 preloaded = (block != first) if tla.const_expr(next_head_weight is not None) else False
                 if not preloaded:
                     tla.set_flag(l1_0)
@@ -1000,7 +1012,7 @@ def _mx_tiles(
                             )
                         if tla.const_expr(chain is not None and (c1v1 or tile_m >= 128)):
                             if early_absorb and local_k == k_tiles - 1:
-                                _prefetch_first_absorb_weight(
+                                _prefetch_absorb_weight(
                                     chain[0],
                                     chain[3],
                                     block_col,
@@ -1240,6 +1252,7 @@ def _mx_tiles(
                         head_dim,
                         prefetch,
                         block != first if tla.const_expr(decode_absorb_slot != 0) else False,
+                        panels,
                     )
                 if not more_heads:
                     tla.pipe_barrier(tla.pipes.ALL)
@@ -1280,6 +1293,7 @@ def _absorb_qc(
     head_dim,
     prefetch,
     wait_writeback=False,
+    panels=None,
 ):
     """Absorb a Qc head, reusing L0B for its 64-wide K panels."""
     b_ready, l0_ready, first_b_free, l0_free = flags
@@ -1295,21 +1309,26 @@ def _absorb_qc(
         ),
     )
     b_layout = tla.make_layout_with_tag((64, 512), tla.BFloat16, tla.arch.zN)
-    first_b = tla.make_tensor(l1b0, b_layout)
-    second_b = tla.make_tensor(l1b1, b_layout)
     acc = tla.make_tensor_like(l0c, out)
-    if not first_preloaded:
-        tla.copy(first_b, tla.get_tile(gt, tla.make_coord(0, 0), tla.make_shape(64, 512)))
-        tla.set_flag(b_ready)
-    tla.copy(second_b, tla.get_tile(gt, tla.make_coord(64, 0), tla.make_shape(64, 512)))
-    tla.set_flag(b_next_ready)
+    if tla.const_expr(panels is not None):
+        first_b = tla.make_tensor(panels[0], b_layout)
+        second_b = tla.make_tensor(panels[1], b_layout)
+        last_b = tla.make_tensor(panels[2], b_layout)
+    else:
+        first_b = tla.make_tensor(l1b0, b_layout)
+        second_b = tla.make_tensor(l1b1, b_layout)
+        if not first_preloaded:
+            tla.copy(first_b, tla.get_tile(gt, tla.make_coord(0, 0), tla.make_shape(64, 512)))
+            tla.set_flag(b_ready)
+        tla.copy(second_b, tla.get_tile(gt, tla.make_coord(64, 0), tla.make_shape(64, 512)))
+        tla.set_flag(b_next_ready)
     tla.wait_flag(qc_ready)
     l0_q = tla.make_tensor(l0a, tla.make_layout_with_tag((rows, 64), tla.BFloat16, tla.arch.zN))
     l0_w = tla.make_tensor(l0b, tla.make_layout_with_tag((64, 512), tla.BFloat16, tla.arch.nZ))
     tla.copy(l0_q, tla.get_tile(qc, tla.make_coord(0, 0), tla.make_shape(rows, 64)))
     tla.wait_flag(b_ready)
     tla.copy(l0_w, first_b)
-    if tla.const_expr(head_dim == 192):
+    if tla.const_expr(head_dim == 192 and panels is None):
         tla.set_flag(first_b_free)
         tla.wait_flag(first_b_free)
         tla.copy(first_b, tla.get_tile(gt, tla.make_coord(128, 0), tla.make_shape(64, 512)))
@@ -1338,8 +1357,12 @@ def _absorb_qc(
         tla.set_flag(l0_free)
         tla.wait_flag(l0_free)
         tla.copy(l0_q, tla.get_tile(qc, tla.make_coord(0, 128), tla.make_shape(rows, 64)))
-        tla.wait_flag(b_ready)
-        tla.copy(l0_w, first_b)
+        if tla.const_expr(panels is not None):
+            tla.wait_flag(panels[3])
+            tla.copy(l0_w, last_b)
+        else:
+            tla.wait_flag(b_ready)
+            tla.copy(l0_w, first_b)
     if more_heads:
         tla.set_flag(retire[0])
     tla.set_flag(l0_ready)
@@ -2792,6 +2815,7 @@ def _mla_prolog_kernel(
                 _load_next_head_weight(weight_uq, sb, head, next_head_weight, None)
                 second = (next_head_weight[2], next_head_weight[3])
                 _load_next_head_weight(weight_uq, sb, head, second, None, 256, 1)
+                _load_next_head_weight(weight_uq, sb, head, (l1b + 65536, l1sb + 2048), None, 256, 2)
         tla.sync_all()
         if tla.const_expr(short_d192):
             _mx_tiles(
