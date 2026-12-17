@@ -88,10 +88,11 @@ def test_hisparse_decode_prepares_physical_layouts_without_spec(worker, monkeypa
     prepare_mla = Mock(return_value=True)
     monkeypatch.setattr(catlass_prefill, "_warmup_mla_prolog", prepare_mla)
     gather = Mock()
+    online = Mock()
     monkeypatch.setitem(
         sys.modules,
         "vllm_ascend.ops.cutlass.qsfa_gather_kernel",
-        SimpleNamespace(_cube_cores=lambda device: 32, run_full_miss_fused=gather),
+        SimpleNamespace(_cube_cores=lambda device: 32, run_full_miss_fused=gather, try_gather_qsfa_decode=online),
     )
     csa = Mock()
     pipelined = Mock()
@@ -130,6 +131,12 @@ def test_hisparse_decode_prepares_physical_layouts_without_spec(worker, monkeypa
     assert prepare_mla.call_args.kwargs["prepare_owner"] is False
     ops.host_mapping.address_of.assert_called_once_with(host)
     assert [x.args[0].shape[0] for x in gather.call_args_list] == [1, 2, 33, 65]
+    online.assert_called_once()
+    args, kwargs = online.call_args
+    assert kwargs["compile_only"]
+    assert args[0].shape == (2, 64, 512) and args[1].shape == (2, 64, 64)
+    assert args[2:4] == (1234, 512) and args[4].data_ptr() == hot.data_ptr()
+    assert args[8].shape == (1,) and args[8].dtype == torch.int32
     for x in gather.call_args_list:
         assert x.args[1:3] == (1234, 512)
         assert x.args[3].data_ptr() == hot.data_ptr()
@@ -147,6 +154,7 @@ def test_hisparse_decode_prepares_physical_layouts_without_spec(worker, monkeypa
     ops.supports_fused_refill = False
     fusion.fusion_ops_catlass_qsmla_csa = False
     catlass_decode.warmup_catlass_decode(worker)
+    online.assert_called_once()
     assert gather.call_count == 4
     pipelined.assert_called_once()
     csa.assert_called_once()

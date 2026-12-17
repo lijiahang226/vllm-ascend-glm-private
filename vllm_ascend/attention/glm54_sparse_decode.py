@@ -282,6 +282,7 @@ class _GatherQSFAOptions(NamedTuple):
     run_fused: Callable
     refill_inputs: tuple[torch.Tensor, torch.Tensor, torch.Tensor]
     valid_counts: torch.Tensor | None
+    num_valid_rows: torch.Tensor | None
 
 
 @wrap
@@ -306,9 +307,27 @@ def _run_hisparse_gather_qsfa(query, rope, cache, physical, plan, ops, options):
     hot = rows.view(torch.uint8).view(-1, PAGE_SIZE, 1, C8_ROW_BYTES)
     host_cache = plan[0]
     source, destination, miss_counts = options.refill_inputs
-    return options.run_fused(
+    address = ops.host_mapping.address_of(host_cache)
+    if options.num_valid_rows is not None:
+        from vllm_ascend.ops.cutlass.qsfa_gather_kernel import try_gather_qsfa_decode
+
+        decoded = try_gather_qsfa_decode(
+            query,
+            rope,
+            address,
+            host_cache.shape[0],
+            hot,
+            source,
+            destination,
+            miss_counts,
+            options.num_valid_rows,
+            options.scale,
+        )
+        if decoded is not None:
+            return decoded
+    decoded = options.run_fused(
         torch.cat((query, rope), dim=-1),
-        ops.host_mapping.address_of(host_cache),
+        address,
         host_cache.shape[0],
         hot,
         source,
@@ -320,6 +339,11 @@ def _run_hisparse_gather_qsfa(query, rope, cache, physical, plan, ops, options):
         decode_batch=True,
         fast_launch=not options.for_graph,
     )
+    if options.num_valid_rows is not None:
+        # The generic kernel still needs the graph padding mask.
+        row_ids = torch.arange(query.shape[0], device=decoded.device)
+        decoded = decoded.masked_fill((row_ids >= options.num_valid_rows[-1])[:, None, None], 0)
+    return decoded
 
 
 def _gather_qsfa_replacement(query, rope, cache, physical, plan, ops, options):
@@ -349,6 +373,7 @@ def try_hisparse_qsfa_gather(
     refill_inputs,
     for_graph=False,
     valid_counts=None,
+    num_valid_rows=None,
 ):
     if (
         rope is None
@@ -373,7 +398,11 @@ def try_hisparse_qsfa_gather(
     except ImportError:
         return None
 
-    options = _GatherQSFAOptions(attention, lengths, scale, for_graph, run_full_miss_fused, refill_inputs, valid_counts)
+    # Compact draft decode has per-row TopK spans, already zero on padding.
+    boundary = num_valid_rows if for_graph and valid_counts is None else None
+    options = _GatherQSFAOptions(
+        attention, lengths, scale, for_graph, run_full_miss_fused, refill_inputs, valid_counts, boundary
+    )
     return compile_hisparse_gather_qsfa()(query, rope, cache, physical, plan, ops, options)
 
 

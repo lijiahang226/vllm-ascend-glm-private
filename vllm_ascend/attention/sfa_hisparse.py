@@ -895,14 +895,11 @@ class AscendHiSparseImpl(AscendSFAImpl):
                     self.scale,
                     refill_inputs=refill_inputs,
                     for_graph=for_graph,
+                    num_valid_rows=swap_args["num_valid_rows"],
                     **({"valid_counts": valid_counts} if valid_counts is not None else {}),
                 )
                 if decoded is None:
                     ops.hisparse_gather_compact(*refill_plan)
-                elif for_graph and valid_counts is None:
-                    # Compact MTP lengths already mask padding in the kernel.
-                    rows = torch.arange(num_decode, device=decoded.device)
-                    decoded = decoded.masked_fill((rows >= metadata.query_start_loc[-1])[:, None, None], 0)
             if catlass_requested and not metadata.num_prefills and decoded is None:
                 logger.warning_once(
                     "CATLASS Gather + QSFA needs supported queries and packed HiSparse refill metadata; "

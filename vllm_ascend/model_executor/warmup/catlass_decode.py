@@ -48,7 +48,7 @@ def _gather_rows(cores: int, max_rows: int) -> tuple[int, ...]:
 def _prepare_gather(runtime, hot, scale, max_rows):
     import torch
 
-    from vllm_ascend.ops.cutlass.qsfa_gather_kernel import _cube_cores, run_full_miss_fused
+    from vllm_ascend.ops.cutlass.qsfa_gather_kernel import _cube_cores, run_full_miss_fused, try_gather_qsfa_decode
 
     device = hot.device
     host = runtime.host_cache
@@ -66,6 +66,23 @@ def _prepare_gather(runtime, hot, scale, max_rows):
             softmax_scale=scale,
             sparse_mode=0,
             decode_batch=True,
+            compile_only=True,
+        )
+    if max_rows > 1:
+        # Full-TopK graph decode binds split Q and a live row count. Its one
+        # dynamic artifact covers all multi-row shapes within one Cube wave.
+        rows = 2
+        try_gather_qsfa_decode(
+            torch.empty((rows, 64, 512), dtype=torch.bfloat16, device=device),
+            torch.empty((rows, 64, 64), dtype=torch.bfloat16, device=device),
+            address,
+            host.shape[0],
+            hot,
+            torch.empty((rows, 2048), dtype=torch.int32, device=device),
+            torch.empty((rows, 2048), dtype=torch.int32, device=device),
+            torch.empty(rows, dtype=torch.int32, device=device),
+            torch.empty(1, dtype=torch.int32, device=device),
+            scale,
             compile_only=True,
         )
     return cases
