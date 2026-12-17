@@ -7,6 +7,9 @@ from vllm_ascend.hisparse.c8 import c8_storage_view, map_c8_physical_indices
 
 _WINDOW = 128
 _ROW_BYTES = 656
+_HISTORY_WIDTHS = range(_WINDOW, 2048 + 1, _WINDOW)
+# One 32-byte report from each of the two Vector cores.
+_REPORT_WORDS = 16
 
 
 def _window_rows(table, metadata, tokens, cache, *, num_pages):
@@ -86,14 +89,17 @@ def _launch_prebuilt(query, window_cache, history, desc, scale, *, compile_only=
     return output[:, :heads]
 
 
-def _launch_single_wave(q, rope, window, history, window_rows, slots, live, scale, *, compile_only=False):
+def _launch_pipelined(q, rope, window, history, window_rows, slots, live, scale, *, compile_only=False):
     rows = q.shape[0]
     if (
-        q.shape != (rows, 64, 512)
+        not rows
+        or q.shape != (rows, 64, 512)
         or q.dtype != torch.bfloat16
         or rope.shape != (rows, 64, 64)
         or rope.dtype != q.dtype
-        or slots.shape != (rows, 2048)
+        or slots.ndim != 2
+        or slots.shape[0] != rows
+        or slots.shape[1] not in _HISTORY_WIDTHS
         or slots.dtype != torch.int32
         or window_rows.shape != (rows, _WINDOW)
         or window_rows.dtype != torch.int32
@@ -113,8 +119,7 @@ def _launch_single_wave(q, rope, window, history, window_rows, slots, live, scal
         return None
 
     base = csa.base
-    if not 1 <= rows <= base._cube_cores(q.device):
-        return None
+    blocks = min(rows, base._cube_cores(q.device))
     output = torch.empty_like(q)
     tensors = (
         q,
@@ -125,6 +130,7 @@ def _launch_single_wave(q, rope, window, history, window_rows, slots, live, scal
         slots,
         # Reinterpret the device mask for a signed scalar load on replay.
         live.view(torch.int8),
+        slots.new_empty((rows, _REPORT_WORDS)),
         output,
     )
     executor, args = csa.launch_args(
@@ -132,12 +138,12 @@ def _launch_single_wave(q, rope, window, history, window_rows, slots, live, scal
         (id(csa_decode_kernel), str(q.device)),
         csa_decode_kernel,
         tensors,
-        (tla.Float32(scale),),
+        (tla.Float32(scale), tla.Int32(rows), tla.Int32(slots.shape[1])),
         (),
         base.NPU_ARCH,
     )
     if not compile_only:
-        executor(*args, block_num=rows)
+        executor(*args, block_num=blocks)
     return output
 
 
@@ -161,7 +167,12 @@ def try_decode(impl, q_latent, q_rope, metadata, window_cache, window_table, win
     if window_cache.shape[1:] != (_WINDOW, _ROW_BYTES) or impl._loop_decode_kv is None:
         return None
     history, slots = impl._loop_decode_kv
-    if history.dtype != torch.float8_e4m3fn or slots.shape[1] not in range(_WINDOW, 2049, _WINDOW):
+    if (
+        history.dtype != torch.float8_e4m3fn
+        or slots.ndim != 2
+        or slots.shape[0] < tokens
+        or slots.shape[1] not in _HISTORY_WIDTHS
+    ):
         return None
 
     history, block, stride, capacity = c8_storage_view(history)
@@ -169,7 +180,7 @@ def try_decode(impl, q_latent, q_rope, metadata, window_cache, window_table, win
     if impl.hisparse_cache.runtime.cache_ops.attention_capacity == 0:
         slots = map_c8_physical_indices(slots, block, stride, capacity)
     window_rows, live = _window_rows(window_table, metadata, tokens, cache, num_pages=window_cache.shape[0])
-    output = _launch_single_wave(q_latent, q_rope, window_cache, history, window_rows, slots, live, impl.scale)
+    output = _launch_pipelined(q_latent, q_rope, window_cache, history, window_rows, slots, live, impl.scale)
     if output is not None:
         impl._loop_decode_kv = None
         return output

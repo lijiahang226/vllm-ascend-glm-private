@@ -74,13 +74,13 @@ def _prepare_gather(runtime, hot, scale, max_rows):
 def _prepare_csa(history, scale):
     import torch
 
-    from vllm_ascend.models.glm54.qsmla_csa import _launch_prebuilt, _launch_single_wave
+    from vllm_ascend.models.glm54.qsmla_csa import _launch_pipelined, _launch_prebuilt
 
     # The physical-row path consumes a resolved descriptor. The cached
     # attention kernel has dynamic row, tile and bank extents, no resolver.
     device = history.device
     window = torch.empty((1, 128, 656), dtype=history.dtype, device=device)
-    _launch_single_wave(
+    _launch_pipelined(
         torch.empty((1, 64, 512), dtype=torch.bfloat16, device=device),
         torch.empty((1, 64, 64), dtype=torch.bfloat16, device=device),
         window,
