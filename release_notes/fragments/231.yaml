@@ -1,0 +1,9 @@
+pr: 231
+entries:
+  - category: performance
+    text: >-
+      Reduced GLM-5.4 CATLASS QLI prefill time on Ascend 950DT.
+      In a single-device test simulating PCP8 rank 0, 21 QLI calls for the final
+      16K tokens of a 128K context took 152.54 ms, down from 252.06 ms (39.49%).
+      No configuration change is required.
+    model: glm-5.4
