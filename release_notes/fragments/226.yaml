@@ -1,0 +1,9 @@
+pr: 226
+entries:
+  - category: performance
+    text: >-
+      GLM-5.4 HiSparse FP8 decode on Ascend 950 automatically pipelines
+      window and history attention for short batches with 64 heads and
+      2,048 history slots. In a single-card synthetic benchmark with
+      six query rows, median time for 28 CSA calls fell from 2.65 ms
+      to 1.43 ms.
