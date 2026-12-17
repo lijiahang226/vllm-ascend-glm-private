@@ -2333,6 +2333,7 @@ def _mla_prolog_kernel(
     rotary_workspace: tla.Tensor,
     staged_heads: tla.Constexpr[bool],
     split_cq: tla.Constexpr[bool],
+    split_query: tla.Constexpr[bool],
     dcp_m: tla.Constexpr[int],
     input_m: tla.Constexpr[int],
     c1v1: tla.Constexpr[bool],
@@ -2494,7 +2495,7 @@ def _mla_prolog_kernel(
         tla.allocate(2048, tla.Float32, tla.AddressSpace.ub, 256),
         tla.make_layout(tla.make_shape(2048), tla.make_stride(1)),
     )
-    if tla.const_expr(split_cq or short_d192):
+    if tla.const_expr(split_query):
         cq_partial = tla.make_tensor(
             tla.allocate(2048, tla.Float32, tla.AddressSpace.ub, 256),
             tla.make_layout(tla.make_shape(1, 2048), tla.make_stride(2048, 1)),
@@ -2676,7 +2677,7 @@ def _mla_prolog_kernel(
                 (mm1.origin_shape[1] + cq_tile_n - 1) // cq_tile_n
             )
             cq_k = 896 if coarse_cq else (256 if input_m == 256 and not wide_input else 512)
-            cq_inner = 448 if coarse_cq else (256 if wide_input or short_d192 else 0)
+            cq_inner = 448 if coarse_cq else (256 if wide_input or cq_tile_n == 256 else 0)
             _mx_tiles(
                 token_x,
                 weight_dq,
@@ -2701,7 +2702,7 @@ def _mla_prolog_kernel(
                 small_q_scale,
                 cq_k,
                 cq_tile_n,
-                split_k=split_cq or short_d192,
+                split_k=split_query,
                 tile_m=input_m,
                 inner_k=cq_inner,
                 pair_ready=up_second if decode_tuned else None,
@@ -2795,7 +2796,7 @@ def _mla_prolog_kernel(
                 small_q,
                 small_q_scale,
                 512,
-                # Nine KV tiles fit alongside 16 split-Cq tiles, with no extra K reduction.
+                # Nine KV tiles fit alongside the 16 Cq column tiles.
                 tile_n=64 if short_physical_28 else _TN,
                 pair_ready=up_second if decode_tuned else None,
                 pair_free=up_second_free if decode_d192 else None,
@@ -3487,7 +3488,6 @@ def run(
     )
     dynamic = (hidden, low_rank, heads, head_dim, kv_dim) == (6144, 2048, 64, 192, 512)
     d192 = dynamic and block_num == 32
-    # Both physical and paged slots can use the 16-row split-Cq tile on 28 Cubes.
     d192_28 = dynamic and block_num == 28
     short_d192 = (d192 and tokens <= 8) or (d192_28 and tokens <= 16)
     # Keep the resident-Q decode schedule draft-only on 28 Cubes.
@@ -3498,8 +3498,13 @@ def run(
     strided_d192 = (short_d192 or decode_d192) and (d192_28 or draft)
     # Per-call workspaces follow the PyTorch allocator on the current stream.
     # The asynchronous launch never shares a writable workspace across streams.
-    # Short D192 splits only the Cq projection, leaving Ckv/Kr unsplit.
-    mm1 = torch.empty((tokens, low_rank * (2 if split_cq or short_d192 else 1)), dtype=torch.float32, device=device)
+    # Keep the original K reduction for each layout. On 28-Cube physical
+    # slots, use 16 column tiles instead of splitting K across Cubes, which
+    # can flip BF16 rounding before MXFP8 quantization.
+    split_short_cq = short_d192 and (d192 or draft)
+    split_query = split_cq or split_short_cq
+    cq_width = low_rank * (2 if split_query else 1)
+    mm1 = torch.empty((tokens, cq_width), dtype=torch.float32, device=device)
     mm2 = torch.empty((tokens, (_KV + _KR) * (2 if split_cq else 1)), dtype=torch.float32, device=device)
     mm3 = torch.empty((tokens, heads * (head_dim + _KR)), dtype=torch.bfloat16, device=device)
     # Only D192 needs a separate rotary projection. Other specializations
@@ -3560,12 +3565,13 @@ def run(
     ltp_m = 256 if staged_heads and tokens > 128 else (32 if tokens <= 32 else (64 if tokens <= 64 else 128))
     c1v1 = short_d192 or bool(dcp_m and tokens <= 32) or staged_heads and tokens <= 64 or decode_d192 and tokens <= 32
     ltp_ring = staged_heads and tokens > ltp_m
-    cq_tile_n = 256 if short_d192 else (192 if dcp_m and tokens > 256 and low_rank % 192 == 0 else _TN)
+    cq_tile_n = 256 if split_short_cq else (192 if dcp_m and tokens > 256 and low_rank % 192 == 0 else _TN)
     coarse_short_cq = hidden == 7168 and low_rank == 1536 and tokens <= 128 and (dcp_m != 0 or staged_heads)
     coarse_cq = coarse_short_cq or (staged_heads and split_cq and 96 < tokens <= 128 and hidden % 1792 == 0)
     tiling = (
         staged_heads,
         split_cq,
+        split_query,
         dcp_m,
         input_m,
         c1v1,

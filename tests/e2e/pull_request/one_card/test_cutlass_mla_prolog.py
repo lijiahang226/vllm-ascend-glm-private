@@ -160,6 +160,19 @@ def test_d192_mla_prolog_query_precision():
             for a, b in zip(out32, out64):
                 assert torch.equal(a.view(torch.uint8).cpu(), b.view(torch.uint8).cpu())
 
+        # Row 162, column 1124 straddles a BF16 rounding boundary with split K.
+        # Crossing the 16-row schedule cutoff must preserve the MXFP8 query.
+        edge = torch.randn(177, 6144, generator=torch.Generator().manual_seed(25))
+        edge_x, edge_sx = quantize(edge[160:].bfloat16().npu())
+
+        def edge_query(m):
+            return run(edge_x[:m], *inputs(m)[1:], slots[:m], edge_sx[:m], sq, su, sk, eps, eps, owner=owner)
+
+        short = edge_query(16)
+        full = edge_query(17)
+        for got, ref in zip(short, full):
+            assert torch.equal(got.view(torch.uint8).cpu(), ref[:16].view(torch.uint8).cpu())
+
     # Decode graph replay must use the new input and its live rotary workspace.
     torch.npu.synchronize()
     graph = torch.npu.NPUGraph()
