@@ -1237,6 +1237,9 @@ def _absorb_qc(
     if tla.const_expr(prefetch is not None):
         if more_heads:
             _load_next_head_weight(prefetch[0], prefetch[1], prefetch[2], prefetch[3], prefetch[4], prefetch[5])
+            if tla.const_expr(len(prefetch[3]) == 4):
+                second = (prefetch[3][2], prefetch[3][3])
+                _load_next_head_weight(prefetch[0], prefetch[1], prefetch[2], second, prefetch[6], prefetch[5], 1)
     tla.set_flag(l0_ready)
     tla.wait_flag(l0_ready)
     if wait_writeback:
@@ -2694,10 +2697,15 @@ def _mla_prolog_kernel(
             tla.sync_all()
         tla.sync_all()
         if tla.const_expr(short_d192):
-            next_head_weight = (
-                tla.allocate(256 * 256, token_x.ptr.dtype, tla.AddressSpace.l1, 512),
-                tla.allocate(8 * 256, tla.Float8E8M0, tla.AddressSpace.l1, 512),
-            )
+            next_b = tla.allocate(256 * 256, token_x.ptr.dtype, tla.AddressSpace.l1, 512)
+            next_sb = tla.allocate(8 * 256, tla.Float8E8M0, tla.AddressSpace.l1, 512)
+            if tla.const_expr(strided_d192 and page == 0):
+                # Cq reserved K512 B buffers. Both the K256 up-projection and
+                # BF16 Wuk use only the lower 64 KiB after the input barrier.
+                # Prefetch K panel 1 and its scales in the spare upper halves.
+                next_head_weight = (next_b, next_sb, l1b2 + 256 * 256, l1sb2 + 8 * 256)
+            else:
+                next_head_weight = (next_b, next_sb)
             _mx_tiles(
                 query_norm,
                 weight_uq,
