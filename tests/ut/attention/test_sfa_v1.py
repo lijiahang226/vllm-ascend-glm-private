@@ -1207,6 +1207,77 @@ class TestAscendSFAImpl(TestBase):
                     else:
                         prepare.assert_called_once_with()
 
+    def _configure_glm_mtp_index_reuse(self):
+        config = self.impl.vllm_config
+        config.model_config.hf_config = SimpleNamespace(model_type="glm_loop_mtp", index_share_for_mtp_iteration=True)
+        config.speculative_config.num_speculative_tokens = 5
+        config.parallel_config.tensor_parallel_size = 8
+        config.parallel_config.prefill_context_parallel_size = 1
+        config.parallel_config.decode_context_parallel_size = 8
+        self.impl._is_mtp_layer = True
+        self.impl.has_indexer = True
+        self.impl.skip_topk = True
+
+    def test_glm_mtp_indexer_skip_requires_shared_topk_and_supported_layout(self):
+        self._configure_glm_mtp_index_reuse()
+        config = self.impl.vllm_config
+        self.assertTrue(self.impl._can_skip_mtp_indexer())
+        for obj, field, value in (
+            (self.impl, "_is_mtp_layer", False),
+            (self.impl, "topk_indices_buffer", None),
+            (config.model_config.hf_config, "model_type", "glm_loop_text"),
+            (config.model_config.hf_config, "index_share_for_mtp_iteration", False),
+            (config.speculative_config, "num_speculative_tokens", 4),
+            (config.parallel_config, "tensor_parallel_size", 16),
+            (config.parallel_config, "prefill_context_parallel_size", 2),
+            (config.parallel_config, "decode_context_parallel_size", 4),
+        ):
+            with self.subTest(field=field), patch.object(obj, field, value):
+                self.assertFalse(self.impl._can_skip_mtp_indexer())
+
+    def test_glm_mtp_reuses_topk_until_next_round(self):
+        self._configure_glm_mtp_index_reuse()
+        impl = self.impl
+        hidden = torch.zeros(2, 4)
+        metadata = SimpleNamespace(
+            cos=None,
+            sin=None,
+            slot_mapping=torch.arange(2),
+            num_input_tokens=2,
+            num_actual_tokens=2,
+            cum_query_lens=[1, 2],
+            seq_lens=[1, 2],
+        )
+        indices = torch.tensor([[[2, 3]], [[4, 5]]], dtype=torch.int32)
+        impl.topk_indices_buffer = torch.zeros_like(indices[:, 0])
+        impl.preprocess_type = PreprocessType.NATIVE
+        next_indices = indices + 1
+        impl.indexer = MagicMock(side_effect=(indices, next_indices))
+        impl._compose_sfa_kv_cache = lambda cache: cache
+        impl._get_indexer_attn_metadata = lambda: metadata
+        impl._project_native_qkv = MagicMock(return_value=(hidden, hidden))
+        impl.exec_kv = MagicMock(return_value=(hidden, hidden))
+        impl._finish_native_qkv = MagicMock(return_value=(hidden, hidden))
+        impl._execute_sparse_flash_attention_process = MagicMock(return_value=hidden)
+        impl._v_up_proj = lambda x: x
+        impl._finalize_o_proj = lambda x, output: output.copy_(x)
+
+        with (
+            patch("vllm_ascend.attention.sfa_v1.wait_for_kv_layer_from_connector"),
+            patch("vllm_ascend.attention.sfa_v1.attention_transfer_window"),
+            patch("vllm_ascend.attention.sfa_v1.notify_kv_cache_written") as notify,
+            patch("vllm_ascend.attention.sfa_v1.maybe_save_kv_layer_to_connector"),
+        ):
+            for step, reuse in enumerate((False, True, True, True, True, False, True), 1):
+                impl.skip_topk = reuse
+                impl.forward("layer", hidden, (hidden,), metadata, torch.empty_like(hidden))
+                self.assertEqual(impl.exec_kv.call_count, step)
+                self.assertEqual(notify.call_count, step)
+                self.assertEqual(impl.indexer.call_count, 1 if step <= 5 else 2)
+                self.assertTrue(impl.indexer.call_args.kwargs["compute_topk"])
+                used = impl._execute_sparse_flash_attention_process.call_args.args[3]
+                self.assertTrue(torch.equal(used, indices if step <= 5 else next_indices))
+
     def test_kvpp_waits_before_native_and_fused_cache_access(self):
         from vllm_ascend.attention import sfa_v1
 

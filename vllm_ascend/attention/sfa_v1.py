@@ -135,6 +135,8 @@ SMLA_DEFAULT_SINK_VALUE = 1.0
 TQ_QUANT_MODE = 3
 TQ_TILE_SIZE = 128
 SFA_NOPE_PROLOG_SUPPORTED_DIMS = ((256, 512, 1536), (256, 512, 2048))
+_GLM_MTP_SHARED_TOPK_DRAFT_TOKENS = 5
+_GLM_MTP_SHARED_TOPK_DCP_SIZE = 8
 
 
 def generate_smla_plan(metadata, num_heads, head_dim, topk, cu_seqlens_q, topk_length, *, hif8=False):
@@ -2187,6 +2189,22 @@ class AscendSFAImpl(MLAAttentionImpl):
         )
         return self.q_a_layernorm(q_c), kv
 
+    def _can_skip_mtp_indexer(self) -> bool:
+        # The GLM proposer refreshes K and TopK on the first draft step of
+        # every round. Only the remaining steps reuse the compacted indices.
+        if not self.skip_topk or not self._is_mtp_layer or self.topk_indices_buffer is None:
+            return False
+        hf_config = self.vllm_config.model_config.hf_config
+        parallel = self.vllm_config.parallel_config
+        draft_tokens = getattr(self.vllm_config.speculative_config, "num_speculative_tokens", 0)
+        return (
+            hf_config.model_type == "glm_loop_mtp"
+            and getattr(hf_config, "index_share_for_mtp_iteration", False)
+            and draft_tokens == _GLM_MTP_SHARED_TOPK_DRAFT_TOKENS
+            and parallel.prefill_context_parallel_size == 1
+            and parallel.tensor_parallel_size == parallel.decode_context_parallel_size == _GLM_MTP_SHARED_TOPK_DCP_SIZE
+        )
+
     def _get_indexcache_topk_indices(self, num_tokens: int) -> torch.Tensor:
         if self.topk_indices_buffer is None:
             raise RuntimeError("IndexCache requires topk_indices_buffer when skip_topk is enabled.")
@@ -2761,25 +2779,22 @@ class AscendSFAImpl(MLAAttentionImpl):
         # and gather KV with the other ranks.
         has_local_query = attn_metadata.num_actual_tokens > 0
         if self.runtime_has_indexer:
-            # One unified indexer call: k path -> cache write -> top-k
-            # selection (the selection kernel reads the freshly written
-            # cache). MTP skip_topk layers still run the k path and the write
-            # (compute_topk=False) so their cache stays up to date, then
-            # reuse the shared top-k indices. Cache layout, RoPE, parallel
-            # sequence lengths, and decode count all come from the indexer's
-            # independently built metadata.
             assert k_hidden_states is not None
             assert indexer_attn_metadata is not None
             self._prepare_indexer_metadata(indexer_attn_metadata, attn_metadata)
             self._before_indexer(attn_metadata)
-            topk_indices = self.indexer(
-                hidden_states,
-                q_c,
-                k_hidden_states,
-                indexer_attn_metadata,
-                compute_topk=not self.skip_topk
-                and (has_local_query or getattr(indexer_attn_metadata, "kv_gather_block_ids", None) is not None),
-            )
+            # Other MTP configurations still update the indexer cache even
+            # when they reuse TopK. The main attention KV was written above.
+            topk_indices = None
+            if not self._can_skip_mtp_indexer():
+                topk_indices = self.indexer(
+                    hidden_states,
+                    q_c,
+                    k_hidden_states,
+                    indexer_attn_metadata,
+                    compute_topk=not self.skip_topk
+                    and (has_local_query or getattr(indexer_attn_metadata, "kv_gather_block_ids", None) is not None),
+                )
             # Release pending indexer receive buffers after their consumer.
             k_hidden_states = None
             if self.skip_topk:
@@ -2795,10 +2810,8 @@ class AscendSFAImpl(MLAAttentionImpl):
         else:
             raise RuntimeError(f"skip_topk is False but indexer is None. layer_name={self.layer_name}.")
 
-        # Notify for every layer that wrote the cache, not just indexer layers:
-        # by this point all of the layer's KV (main + indexer) has been
-        # scattered - indexer layers persisted it inside indexer.forward
-        # above - so the connector can dispatch the PD pull.
+        # Notify the connector after all cache writes required for this step,
+        # including layers that only updated the main attention KV.
         notify_kv_cache_written(self.layer_name or "")
 
         # Keep the attention boundary for every SFA layer. Some GLM-5.2 layers
