@@ -96,8 +96,10 @@ def test_d192_mla_prolog_query_precision():
     slab = torch.empty((5, 33, 128, 656), dtype=torch.uint8, device="npu")
     view, block, stride, capacity = c8_storage_view(slab[:, 7].view(fp8))
 
+    cubes = torch.npu.get_device_properties(x.device).cube_core_num
+
     def check_draft(m, dtype):
-        execute(m)
+        physical = execute(m)
         packed = cache.view(torch.uint8).cpu().view(-1, 656)[:m]
         indices = torch.arange(m, device="npu", dtype=dtype)
 
@@ -135,6 +137,11 @@ def test_d192_mla_prolog_query_precision():
             target = torch.full(slab.shape, 103, dtype=torch.uint8)
             target[dest[valid] // block, 7, dest[valid] % block] = packed[valid]
             assert torch.equal(slab.cpu(), target)
+            if cubes == 28 and m <= 16:
+                # Same inputs and math, but the paged path keeps the original
+                # writeback ordering. Check all heads, including the last eight.
+                for dense, paged in zip(physical, outputs):
+                    assert torch.equal(dense.view(torch.uint8).cpu(), paged.view(torch.uint8).cpu()), m
             for got, ref in zip(outputs, expected):
                 actual = got.view(torch.uint8).cpu().view(got.dtype).reshape(m, -1)
                 assert _relative_error(actual, ref[:m]) < 1e-3

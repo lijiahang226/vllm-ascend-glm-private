@@ -2740,6 +2740,10 @@ def _mla_prolog_kernel(
                 tile_m=16,
                 c1v1=True,
                 next_head_weight=next_head_weight,
+                # On 28 Cubes with physical slots, keep the 16x256 projection and
+                # 16x512 absorb result disjoint in the existing 128x128 FP32 L0C.
+                # Wait for the previous FIX write only when reusing the latter.
+                decode_absorb_slot=16 * 256 if strided_d192 and page == 0 else 0,
                 rotary=rotary,
             )
         elif tla.const_expr(staged_heads):
