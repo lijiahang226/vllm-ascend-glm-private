@@ -23,6 +23,11 @@
   3. Emit `PAD_ID` for tokens owned by another rank, dummy requests, disabled
      groups, and unused output capacity. The last program on the request axis
      pads the output tail for graph capture.
+  4. For enabled HiSparse groups with a positive physical row stride, also
+     write `block_id * prolog_strides[group] + offset` to the matching row
+     of `prolog_slots`. Invalid slots and unused tail entries receive `PAD_ID`.
+     Each layer still supplies its own cache base. The public mapping stays
+     in manager-block units.
 - **Supported modes**: The single-card test targets Atlas A2, Atlas A3, and
   Ascend A5. The recorded hardware validation for this change is on Atlas A3.
 
@@ -38,6 +43,8 @@
 | `dcp_sharded` | Input | Per-group flag selecting rank-local positions for sharded KV. Replicated groups keep global positions. | bool | 1-D tensor |
 | `slot_mapping_enabled` | Input | Per-group flag enabling token-position slot mapping, used when `HAS_SLOT_MAPPING_ENABLED` is true. | bool | 1-D tensor or None |
 | `slot_mappings_ptr` | Output | Preallocated flat slot IDs. The wrapper writes its persistent buffer or the caller's `out` in place, and returns the requested output prefix. | int32 | 2-D tensor with contiguous columns |
+| `prolog_strides` | Input | Optional physical row distance per manager block. Zero disables live physical writes for that group. | int32 | 1-D tensor or None |
+| `prolog_slots` | Output | Optional paired physical indices for HiSparse Resident and GLM-5.4 FP8 Window writes. | int32 | Same shape and strides as the persistent slot buffer |
 | `max_num_tokens`, `slot_mappings_stride` | Attribute | Output capacity per group and output row stride in entries. | int | Scalar |
 | `cp_rank`, `CP_SIZE`, `CP_INTERLEAVE` | Attribute | Local context-parallel rank, number of ranks, and positions assigned per rank in each interleave round. | int | Scalar |
 | `PAD_ID` | Attribute | Sentinel for slots that do not correspond to local live tokens. | int | Scalar |
@@ -57,9 +64,14 @@
   row. A dummy request emits padding with its block-table loads masked.
 - The staged window must cover the maximum span of block indices in a tile.
   Positive manager block sizes, rank counts, and interleave sizes are required.
-- Graph capture and replay consume the preallocated slot buffer. Only the
-  output buffer is written. For state-only groups, disabling token slot
-  mapping fills the corresponding output with `PAD_ID`.
+- V2 updates the paired buffer only when writing its own persistent mapping.
+  An independent `out` buffer receives logical indices only. State-only groups
+  have no physical consumer. Their logical output receives `PAD_ID`.
+- GLM-5.4 FP8 Window decode reuses physical indices when manager pages and
+  the physical stride agree across the group. Capture also checks the source
+  and Window query boundaries against V2's fixed input buffer. PCP, DCP,
+  adaptive verification, mixed prefill, and unmatched views keep local mapping.
+  Dummy runs reset both persistent buffers before replay.
 
 ## Origin and Differences
 
@@ -86,6 +98,9 @@ an independent host reference. The other cases cover block sizes 128 and 256,
 CP sizes 1, 2, and 4, sharded and replicated groups, requests crossing block
 and tile boundaries, empty requests, and padding. It also checks the
 caller's preallocated `out` buffer and its padded tail.
+The A5 Window test compares logical and physical indices exactly across
+graph replays with 0, 1, 3, 5 and 7 draft tokens, shorter live prefixes,
+dummy rows, page crossings and positions up to 1,048,575.
 
 ```bash
 pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_compute_slot_mapping.py
