@@ -1,0 +1,9 @@
+pr: 232
+entries:
+  - category: performance
+    text: >-
+      GLM-5.4 FP8 CSA prefill runs faster on Ascend 950DT.
+      In a single-device test simulating PCP8 rank 0, CSA time for the last
+      16K tokens of a 128K context fell from 5.39 ms to 3.59 ms (33.42%).
+      No configuration change is required.
+    model: glm-5.4

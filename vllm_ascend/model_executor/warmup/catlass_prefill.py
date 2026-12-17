@@ -123,6 +123,7 @@ def _warmup_attention(cache, width: int, scale: float, max_rows: int, fusion) ->
             lengths,
             (0, 1),
             scale=scale,
+            prefill=True,
             compile_only=True,
         )
     return fusion.fusion_ops_catlass_qsfa or fusion.fusion_ops_catlass_qsmla_csa

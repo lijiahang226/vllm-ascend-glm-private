@@ -251,6 +251,8 @@ def try_catlass_csa(
             cmp_lengths.contiguous(),
             batch.query_offsets,
             scale=scale,
+            prefill=heads == CATLASS_QSFA_HEADS
+            and (main_metadata.num_prefills > 0 or main_metadata.pcp_has_global_prefill),
             want_lse=sharded_main,
             cmp_causal=not dcp,
             query_positions=window_metadata.positions[:rows].to(torch.int32).contiguous()

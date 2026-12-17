@@ -180,7 +180,7 @@ def test_attention_preparation_selects_enabled_paths_without_launch(monkeypatch,
         assert call.args[11:13] == (False, False)  # no LSE or packed-causal path
     assert csa_prepare.call_count == int(csa)
     if csa:
-        assert csa_prepare.call_args.kwargs == dict(scale=0.5, compile_only=True)
+        assert csa_prepare.call_args.kwargs == dict(scale=0.5, prefill=True, compile_only=True)
 
 
 def test_compiler_failure_is_not_silently_swallowed(monkeypatch, fake_torch):
