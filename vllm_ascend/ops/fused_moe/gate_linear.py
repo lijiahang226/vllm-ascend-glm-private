@@ -25,6 +25,20 @@ from vllm.model_executor.layers.quantization.base_config import QuantizationConf
 from vllm_ascend.ops.linear import AscendReplicatedLinear
 
 
+def _fixed_row_gate_mm(x: torch.Tensor, weight: torch.Tensor, rows: int) -> torch.Tensor:
+    """Keep the BF16 router's FP32 reduction independent of the local token count."""
+    # On Ascend 950, changing M alone can switch MatMulV3's K reduction.
+    # Only matrix multiplication sees the zero rows. Trim before expert selection.
+    parts = []
+    for tile in x.split(rows, dim=0):
+        valid = tile.shape[0]
+        if valid != rows:
+            tile = torch.nn.functional.pad(tile, (0, 0, 0, rows - valid))
+        logits = torch.mm(tile, weight.t(), out_dtype=torch.float32)
+        parts.append(logits[:valid])
+    return parts[0] if len(parts) == 1 else torch.cat(parts, dim=0)
+
+
 class AscendGateLinear(GateLinear):
     """Ascend GateLinear: NPU counterpart of upstream's GEMM dispatch.
 
@@ -54,6 +68,8 @@ class AscendGateLinear(GateLinear):
     A forced fp32 router stays fp32: models opt in explicitly via
     params_dtype=torch.float32 or force_fp32_compute (e.g. MiniMax-M3).
     """
+
+    fixed_gate_rows: int = 0
 
     def __init__(
         self,
@@ -106,7 +122,10 @@ class AscendGateLinear(GateLinear):
             and self.out_dtype == torch.float32
             and self.bias is None
         ):
-            output = torch.mm(x, self.weight.t(), out_dtype=torch.float32)
+            if self.fixed_gate_rows and x.shape[0]:
+                output = _fixed_row_gate_mm(x, self.weight, self.fixed_gate_rows)
+            else:
+                output = torch.mm(x, self.weight.t(), out_dtype=torch.float32)
             return output if not self.return_bias else (output, None)
         # Tier 5: cast x to the weight dtype, compute, cast the output to
         # out_dtype (upstream fallback semantics; out_dtype is always set

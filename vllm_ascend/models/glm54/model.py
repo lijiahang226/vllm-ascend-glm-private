@@ -11,10 +11,30 @@ from vllm.model_executor.models.utils import extract_layer_index
 from vllm.v1.attention.backends.mla.index_group import SparseMLAIndexGroupBuilder, get_sparse_mla_index_group_max_rows
 
 from vllm_ascend.attention.sfa_v1 import AscendSFAImpl
+from vllm_ascend.device.hardware_profile import WeightFormat, get_current_hardware_profile
 from vllm_ascend.models.deepseek_mtp import AscendGlmMoeDsaForCausalLM
-from vllm_ascend.models.glm54.config import validate_glm54_config
+from vllm_ascend.models.glm54.config import supports_glm54_fp8_pd, validate_glm54_config
 from vllm_ascend.models.glm54.layout import expand_glm54_config, remap_glm54_weight_name
 from vllm_ascend.models.glm54.loop import DampGate, LoopAttention, interleaved_rope, register_mrope
+
+# Use one GEMM reduction for the full PCP chunk and a cached suffix.
+# On MXFP8 prefill, 1024 preserves the reference 994-row BF16 gate reduction.
+_PCP_GATE_TILE_ROWS = 1024
+_PCP_GATE_SHAPE = (6144, 256)
+
+
+def _use_fixed_pcp_gate(vllm_config, config):
+    transfer = getattr(vllm_config, "kv_transfer_config", None)
+    parallel = vllm_config.parallel_config
+    return (
+        getattr(transfer, "is_kv_producer", False)
+        and not transfer.is_kv_consumer
+        and parallel.tensor_parallel_size == parallel.decode_context_parallel_size == 1
+        and (config.hidden_size, config.n_routed_experts) == _PCP_GATE_SHAPE
+        and vllm_config.model_config.quantization in ("mxfp8", "modelopt_mxfp8")
+        and supports_glm54_fp8_pd(vllm_config)
+        and get_current_hardware_profile().supports_weight_format(WeightFormat.MXFP8)
+    )
 
 
 def map_glm54_checkpoint_weight(name, tensor, quant_config):
@@ -92,6 +112,8 @@ class Glm54Model(DeepseekV2Model):
         hisparse = getattr(attention_config, "hisparse_config", None) is not None
         index_group_builder = None
 
+        fixed_gate = _use_fixed_pcp_gate(vllm_config, self.config)
+
         def build_slot(prefix):
             nonlocal current_buffer, index_group_builder
             slot = extract_layer_index(prefix)
@@ -112,6 +134,9 @@ class Glm54Model(DeepseekV2Model):
                 topk_indices_buffer=current_buffer,
                 index_group_builder=index_group_builder,
             )
+            if fixed_gate and isinstance(layer.mlp, DeepseekV2MoE):
+                # One fixed M for full chunks and cached tails. Loop passes share this gate.
+                layer.mlp.gate.fixed_gate_rows = _PCP_GATE_TILE_ROWS
             buffers[slot] = current_buffer
             sources[physical] = layer
             return layer
