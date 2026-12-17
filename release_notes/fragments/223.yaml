@@ -1,0 +1,4 @@
+pr: 223
+entries:
+  - category: performance
+    text: GLM-5.4 on Ascend 950 devices with 28 Cube cores now overlaps attention head computation with rotary embeddings for eligible MLA Prolog batches of up to 16 local tokens. The main model uses this schedule automatically without changing the KV cache layout.
