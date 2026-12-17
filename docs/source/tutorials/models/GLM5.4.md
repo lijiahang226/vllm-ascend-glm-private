@@ -3,14 +3,14 @@
 ## 1 Introduction
 
 This guide covers Prefill-Decode (PD) disaggregation for GLM-5.4 on
-Jiguang A5 and A3. Each deployment uses two Prefill nodes, two Decode
+Ascend 950DT products and A3 series. Each deployment uses two Prefill nodes, two Decode
 nodes and a separate proxy. Use one hardware tab and the same context
 length throughout a deployment.
 
 | Platform | Configuration | Maximum model length | Prefill | Decode |
 | --- | --- | ---: | --- | --- |
-| Jiguang A5 | [135K](#glm54-135k-a5) | 135,000 | Mooncake | Mooncake |
-| Jiguang A5 | [1M](#glm54-1m-a5) | 1,048,576 | Mooncake and MemCache | HiSparse and Mooncake |
+| 950DT products | [135K](#glm54-135k-950dt) | 135,000 | Mooncake | Mooncake |
+| 950DT products | [1M](#glm54-1m-950dt) | 1,048,576 | Mooncake and MemCache | HiSparse and Mooncake |
 | A3 | [135K](#glm54-135k-a3) | 135,000 | Mooncake | Mooncake |
 | A3 | [1M](#glm54-1m-a3) | 1,048,576 | Mooncake and MemCache | HiSparse and Mooncake |
 
@@ -21,8 +21,8 @@ All four configurations use expert parallelism and multi-token prediction
 
 | Platform | Role | DP | TP | PP | PCP | DCP | KV / indexer | Execution mode | Batched tokens |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | --- | --- | ---: |
-| Jiguang A5 | Prefill | 2 | 1 | 1 | 8 | 1 | FP8 / MXFP8 | Eager | 16,384 |
-| Jiguang A5 | Decode | 16 | 1 | 1 | 1 | 1 | FP8 / MXFP8 | `FULL_DECODE_ONLY` | 360 |
+| 950DT products | Prefill | 2 | 1 | 1 | 8 | 1 | FP8 / MXFP8 | Eager | 16,384 |
+| 950DT products | Decode | 16 | 1 | 1 | 1 | 1 | FP8 / MXFP8 | `FULL_DECODE_ONLY` | 360 |
 | A3 | Prefill | 2 | 1 | 1 | 16 | 1 | INT8 / INT8 | Eager | 16,384 |
 | A3 | Decode | 32 | 1 | 1 | 1 | 1 | INT8 / INT8 | `FULL_DECODE_ONLY` | 144 |
 
@@ -35,7 +35,7 @@ Section 4 mounts this directory at the same path inside the container.
 
 | Platform | Devices per node | Example checkpoint directory | Served model name |
 | --- | ---: | --- | --- |
-| Jiguang A5 | 8 | `/root/.cache/GLM-5.4-OPD-MXFP8` | `glm54` |
+| 950DT products | 8 | `/root/.cache/GLM-5.4-OPD-MXFP8` | `glm54` |
 | A3 | 16 | `/root/.cache/GLM-5-1119-Provider-int8` | `glm5.4` |
 
 ### 3.2 Verify Multi-node Communication (Optional)
@@ -43,7 +43,7 @@ Section 4 mounts this directory at the same path inside the container.
 Use `ifconfig -a` and `route -n` to identify the local address and interface
 for communication between nodes.
 
-Before starting the Jiguang A5 Decode containers, check the huge page size and
+Before starting Decode containers on 950DT products, check the huge page size and
 available memory on D0 and D1. Reserve at least 255,000 huge pages on
 each host and configure the container runtime with an unlimited hard
 memlock limit. The Decode scripts expect these resources at startup.
@@ -91,7 +91,7 @@ For 950DT products PD deployment, prepare the platform-generated HCCL/HIXL confi
     | `memcache` | `1.5.0.dev20261128` or later |
     | `memfabric_hybrid` | `1.5.0.dev20261128` or later |
 
-    If `libmf_hybm_accoffload.so` is missing, build the A5 kernel in the container.
+    If `libmf_hybm_accoffload.so` is missing, build the kernel for 950DT products in the container.
 
     ```shell
     mfcli kernel install --soc-version A5
@@ -144,10 +144,10 @@ Use vLLM's built-in DP launcher. P0 and D0 expose the two APIs. P1
 and D1 join their respective groups in headless mode. The A3 scripts
 and commands are in the A3 tabs for [135K](#glm54-135k-a3) and [1M](#glm54-1m-a3).
 
-**Jiguang A5**
+**950DT products**
 
 Use the Decode launcher in Section 5.1.3. The following table and IP
-settings apply to the Jiguang A5 scripts.
+settings apply to the scripts for 950DT products.
 
 | Node | Global DP ranks | Local devices | HTTP ports | DP master |
 | --- | --- | --- | --- | --- |
@@ -165,7 +165,7 @@ The proxy and Decode launcher use the source tree from `glm54-day0`.
 
 #### 5.1.1 Single-Node Deployment {: #511-single-node-deployment }
 
-The A3 and Jiguang A5 examples use separate Prefill and Decode nodes.
+The examples for A3 and 950DT products use separate Prefill and Decode nodes.
 
 #### 5.1.2 Multi-node Deployment {: #512-multi-node-deployment }
 
@@ -174,9 +174,9 @@ This guide does not cover colocated multi-node serving.
 
 #### 5.1.3 Prefill-Decode Disaggregation {: #513-prefill-decode-disaggregation }
 
-=== "Jiguang A5"
+=== "950DT products"
 
-    ##### Jiguang A5 {: #glm54-135k-a5 }
+    ##### 950DT products {: #glm54-135k-950dt }
 
     ###### Topology and Prerequisites
 
@@ -531,7 +531,7 @@ This guide does not cover colocated multi-node serving.
         pylib=$(/usr/local/python3.12.13/bin/python3 -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
         export LD_LIBRARY_PATH="$custom_opp/op_api/lib:$pylib/torch/lib:$pylib/torch_npu/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
-        # Jiguang environment
+        # Environment for 950DT products
         export PROMETHEUS_MULTIPROC_DIR=/dev/shm/vllm_metrics
         mkdir -p "$PROMETHEUS_MULTIPROC_DIR"
 
@@ -699,7 +699,7 @@ This guide does not cover colocated multi-node serving.
         pylib=$(/usr/local/python3.12.13/bin/python3 -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
         export LD_LIBRARY_PATH="$custom_opp/op_api/lib:$pylib/torch/lib:$pylib/torch_npu/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
-        # Jiguang environment
+        # Environment for 950DT products
         export PROMETHEUS_MULTIPROC_DIR=/dev/shm/vllm_metrics
         mkdir -p "$PROMETHEUS_MULTIPROC_DIR"
 
@@ -898,7 +898,7 @@ This guide does not cover colocated multi-node serving.
             8000 8001 8002 8003 8004 8005 8006 8007
     ```
 
-    **Key Parameter Descriptions — Jiguang A5**
+    **Key Parameter Descriptions — 950DT products**
 
     - Prefill uses one MTP token and up to 500 sequences. Decode uses three MTP tokens and up to 60 sequences per rank.
     - The Mooncake base KV ports are `29100` on Prefill and `30800` on Decode.
@@ -1319,9 +1319,9 @@ the MemCache setup and pooled Prefill scripts.
 
 ### 5.2 1M Context Configuration {: #52-1m-context-configuration }
 
-=== "Jiguang A5"
+=== "950DT products"
 
-    #### Jiguang A5 {: #glm54-1m-a5 }
+    #### 950DT products {: #glm54-1m-950dt }
 
     ##### Topology and Prerequisites
 
@@ -1643,7 +1643,7 @@ the MemCache setup and pooled Prefill scripts.
         pylib=$(/usr/local/python3.12.13/bin/python3 -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
         export LD_LIBRARY_PATH="$custom_opp/op_api/lib:$pylib/torch/lib:$pylib/torch_npu/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
-        # Jiguang environment
+        # Environment for 950DT products
         export PROMETHEUS_MULTIPROC_DIR=/dev/shm/vllm_metrics
         mkdir -p "$PROMETHEUS_MULTIPROC_DIR"
 
@@ -1825,7 +1825,7 @@ the MemCache setup and pooled Prefill scripts.
         pylib=$(/usr/local/python3.12.13/bin/python3 -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
         export LD_LIBRARY_PATH="$custom_opp/op_api/lib:$pylib/torch/lib:$pylib/torch_npu/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
-        # Jiguang environment
+        # Environment for 950DT products
         export PROMETHEUS_MULTIPROC_DIR=/dev/shm/vllm_metrics
         mkdir -p "$PROMETHEUS_MULTIPROC_DIR"
 
@@ -2040,7 +2040,7 @@ the MemCache setup and pooled Prefill scripts.
             8000 8001 8002 8003 8004 8005 8006 8007
     ```
 
-    **Key Parameter Descriptions — Jiguang A5**
+    **Key Parameter Descriptions — 950DT products**
 
     - Prefill uses one MTP token and up to 32 sequences. Decode uses five MTP tokens and up to 60 sequences per rank.
     - The Mooncake base KV ports are `29100` on Prefill and `30800` on Decode. The outer Prefill `MultiConnector` uses `30100`.
@@ -2078,7 +2078,7 @@ the MemCache setup and pooled Prefill scripts.
     Start the metadata service and pool. On P0 and P1, point
     `MMC_LOCAL_CONFIG_PATH` at the local client configuration for the same
     pool. Use the A3 client configuration for this deployment. The
-    `device_urma` example in the Jiguang tab is specific to A5.
+    `device_urma` example applies only to 950DT products.
 
     ##### Prepare the Scripts
 
@@ -2562,7 +2562,7 @@ the MemCache setup and pooled Prefill scripts.
 
 Send a completion request to the proxy for your platform.
 
-=== "Jiguang A5"
+=== "950DT products"
 
     ```shell
     BASE_URL="http://<PROXY_IP>:8000"
@@ -2600,7 +2600,7 @@ MemCache write and subsequent lookup results separately.
 ### 7.1 Using AISBench
 
 Follow [Using AISBench](../../developer_guide/evaluation/using_ais_bench.md)
-and point the client at the proxy. Use `glm5.4` on A3 and `glm54` on Jiguang A5.
+and point the client at the proxy. Use `glm5.4` on A3 and `glm54` on 950DT products.
 
 ### 7.2 GLM-5.4 PD Reference
 
@@ -2608,7 +2608,7 @@ Evaluate the 135K and 1M deployments separately. Keep the dataset split,
 sample count and generation settings fixed when comparing runs.
 No GLM-5.4 accuracy scores are reported for these configurations.
 
-### 7.3 A3 and Jiguang A5 Validation Records
+### 7.3 Validation Records for A3 and 950DT products
 
 Record the platform, checkpoint revision, image digest, vLLM and vLLM Ascend commits,
 context length, dataset, sample count and score for each run. Include the
@@ -2624,7 +2624,7 @@ Record input length, output length, concurrency and prefix reuse for each run.
 ### 8.2 Using vLLM Benchmark
 
 Run `vllm bench serve` against the proxy on port `8000`. Set the served
-model name to `glm5.4` on A3 or `glm54` on Jiguang A5. Use the same
+model name to `glm5.4` on A3 or `glm54` on 950DT products. Use the same
 request distribution across runs and report time to first token,
 inter-token latency and throughput separately for each configuration.
 
@@ -2637,10 +2637,10 @@ Sequence and batched-token limits apply to each engine.
 
 | Platform | Context | Role | DP | PCP | Max sequences | Batched tokens | Memory utilization | MTP tokens |
 | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Jiguang A5 | 135K | Prefill | 2 | 8 | 500 | 16,384 | 0.95 | 1 |
-| Jiguang A5 | 135K | Decode | 16 | 1 | 60 | 360 | 0.92 | 3 |
-| Jiguang A5 | 1M | Prefill | 2 | 8 | 32 | 16,384 | 0.90 | 1 |
-| Jiguang A5 | 1M | Decode | 16 | 1 | 60 | 360 | 0.92 | 5 |
+| 950DT products | 135K | Prefill | 2 | 8 | 500 | 16,384 | 0.95 | 1 |
+| 950DT products | 135K | Decode | 16 | 1 | 60 | 360 | 0.92 | 3 |
+| 950DT products | 1M | Prefill | 2 | 8 | 32 | 16,384 | 0.90 | 1 |
+| 950DT products | 1M | Decode | 16 | 1 | 60 | 360 | 0.92 | 5 |
 | A3 | 135K | Prefill | 2 | 16 | 32 | 16,384 | 0.95 | 1 |
 | A3 | 135K | Decode | 32 | 1 | 24 | 144 | 0.94 | 5 |
 | A3 | 1M | Prefill | 2 | 16 | 32 | 16,384 | 0.95 | 1 |
@@ -2654,7 +2654,7 @@ configuration, monitor host memory on D0 and D1 alongside device memory.
 
 ### 9.3 TurboQuant KV Cache for GLM-5.4
 
-Both Jiguang configurations use `--kv-cache-dtype fp8` and an MXFP8
+Both configurations for 950DT products use `--kv-cache-dtype fp8` and an MXFP8
 indexer. The A3 examples use INT8 for both. None of these configurations uses TurboQuant.
 
 ## 10 FAQ
@@ -2663,13 +2663,13 @@ For common installation issues, see the [public FAQs](../../faqs.md).
 
 ### Q: How do I enable function calling for GLM-5.4?
 
-The Jiguang A5 scripts and the A3 1M Decode scripts set
+The scripts for 950DT products and the A3 1M Decode scripts set
 `--enable-auto-tool-choice`, `--tool-call-parser glm47` and
 `--reasoning-parser glm47`.
 
 ### Q: Which quantization settings match the GLM-5.4 checkpoint?
 
-On A3, use the INT8 checkpoint with INT8 KV cache and indexer. On Jiguang A5,
+On A3, use the INT8 checkpoint with INT8 KV cache and indexer. On 950DT products,
 use `--quantization mxfp8` for the GLM-5.4-OPD-MXFP8 checkpoint. The KV
 cache uses FP8 and the indexer uses MXFP8 on both Prefill and Decode.
 
