@@ -2093,7 +2093,7 @@ def _rotate_owned_head(
     tile_rows=None,
     trig_rows=32,
     head_dim=128,
-    draft=False,
+    unmasked_gather=False,
 ):
     """Rotate one produced head, with each AIV owning half the token rows."""
     rows, width = mm3.origin_shape
@@ -2161,7 +2161,7 @@ def _rotate_owned_head(
                 if tla.const_expr(head_dim == 192):
                     lanes = tla.arange(dtype=tla.Int32)
                     pairs = tla.add(lanes, lanes)
-                    if tla.const_expr(draft):
+                    if tla.const_expr(unmasked_gather):
                         # Register gathers have no mask on this TLA backend. Only the
                         # low 32 lanes feed the masked RoPE arithmetic and stores.
                         even = tla.gather(values, pairs)
@@ -2236,6 +2236,7 @@ def _mla_prolog_kernel(
     coarse_cq: tla.Constexpr[bool],
     short_d192: tla.Constexpr[bool],
     decode_d192: tla.Constexpr[bool],
+    strided_d192: tla.Constexpr[bool],
     packed_nz: tla.Constexpr[bool],
     dynamic: tla.Constexpr[bool],
     long_d192: tla.Constexpr[bool],
@@ -3144,7 +3145,7 @@ def _mla_prolog_kernel(
                         _head_ready_vector(released[1])
                     else:
                         _head_ready_vector(released[2])
-        elif tla.const_expr(page > 0 and (short_d192 or decode_d192)):
+        elif tla.const_expr(strided_d192):
             # Match the Cube producer's block-strided head order. Only Cubes
             # with a third head publish ready[2]. Other vectors must not wait.
             head = tla.arch.block_idx()
@@ -3166,7 +3167,7 @@ def _mla_prolog_kernel(
                         64,
                         trig_rows=trig,
                         head_dim=192,
-                        draft=True,
+                        unmasked_gather=True,
                     )
         elif tla.const_expr(short_d192):
             head = tla.arch.block_idx()
@@ -3360,13 +3361,15 @@ def run(
     )
     dynamic = (hidden, low_rank, heads, head_dim, kv_dim) == (6144, 2048, 64, 192, 512)
     d192 = dynamic and block_num == 32
-    # The 28-Cube draft schedule consumes two full waves and eight tail heads.
-    # The split-Cq microtile has room for 16 tokens, including typical MTP batches.
-    draft_28 = dynamic and draft_layout is not None and block_num == 28
-    short_d192 = (d192 and tokens <= 8) or (draft_28 and tokens <= 16)
-    # The draft schedule reuses the resident Q tile only through 64 rows.
-    decode_limit = 64 if draft_layout is not None else 128
-    decode_d192 = (d192 or draft_28) and 16 < tokens <= decode_limit
+    # Both physical and paged slots can use the 16-row split-Cq tile on 28 Cubes.
+    d192_28 = dynamic and block_num == 28
+    short_d192 = (d192 and tokens <= 8) or (d192_28 and tokens <= 16)
+    # Keep the resident-Q decode schedule draft-only on 28 Cubes.
+    draft = draft_layout is not None
+    decode_limit = 64 if draft else 128
+    decode_d192 = (d192 or (d192_28 and draft)) and 16 < tokens <= decode_limit
+    # 28 + 28 + 8 heads need three ready events even when KV slots are already physical.
+    strided_d192 = (short_d192 or decode_d192) and (d192_28 or draft)
     # Per-call workspaces follow the PyTorch allocator on the current stream.
     # The asynchronous launch never shares a writable workspace across streams.
     # Short D192 splits only the Cq projection, leaving Ckv/Kr unsplit.
@@ -3390,7 +3393,7 @@ def run(
     else:
         prepared.wait_ready(device)
     scalars = prepared.scalars
-    index = cache_index.contiguous() if draft_layout is not None else cache_index.to(torch.int32).contiguous()
+    index = cache_index.contiguous() if draft else cache_index.to(torch.int32).contiguous()
     cache_bytes = kv_cache.view(torch.uint8).view(-1, _CACHE)
     bound = (
         _static_fp8(token_x),
@@ -3444,6 +3447,7 @@ def run(
         coarse_cq,
         short_d192,
         decode_d192,
+        strided_d192,
         True,  # packed_nz
         dynamic,
         dynamic and tokens >= 512,

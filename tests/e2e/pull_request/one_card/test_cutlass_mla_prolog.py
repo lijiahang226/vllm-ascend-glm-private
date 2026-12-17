@@ -81,7 +81,7 @@ def test_d192_mla_prolog_query_precision():
         tile_size=128,
     )
     expected = [v.view(torch.uint8).cpu().view(v.dtype).reshape(rows, -1) for v in (q, r, norm, scales)]
-    for m in (rows, 512, 513, 129, 32, 9, 6):
+    for m in (rows, 512, 513, 129, 32, 17, 16, 9, 8, 6, 1):
         actual = [v.view(torch.uint8).cpu().view(v.dtype).reshape(m, -1) for v in execute(m)]
         # Compare codes separately: a changed MX exponent can hide in the
         # dequantized error, and a premature BF16 cast affects RoPE alone.
@@ -148,7 +148,17 @@ def test_d192_mla_prolog_query_precision():
     with torch.npu.graph(graph):
         captured = execute(6)
     sin[:6].copy_(sin[6:12])
-    graph.replay()
     eager = execute(6)
+    # Replay with live physical slots across page boundaries, including padding.
+    raw = cache.view(torch.uint8).view(-1, 656)
+    packed = raw[:6].cpu()
+    dest = torch.tensor([127, 128, -1, len(raw) - 1, 0, 256])
+    slots[:6].copy_(dest)
+    raw.fill_(103)
+    graph.replay()
+    target = torch.full(raw.shape, 103, dtype=torch.uint8)
+    valid = dest >= 0
+    target[dest[valid]] = packed[valid]
+    assert torch.equal(raw.cpu(), target)
     for got, ref in zip(captured, eager):
         assert torch.equal(got.view(torch.uint8).cpu(), ref.view(torch.uint8).cpu())
