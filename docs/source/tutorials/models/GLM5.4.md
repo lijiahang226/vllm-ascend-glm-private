@@ -2,39 +2,48 @@
 
 ## 1 Introduction
 
-This guide describes Prefill-Decode (PD) disaggregation for GLM-5.4 on the
-Jiguang (极光) A5 platform. Both configurations use the GLM-5.4-OPD-MXFP8
-checkpoint. Choose the same context length for Prefill and Decode.
+This guide covers Prefill-Decode (PD) disaggregation for GLM-5.4 on
+Jiguang A5 and A3. Each deployment uses two Prefill nodes, two Decode
+nodes and a separate proxy. Use one hardware tab and the same context
+length throughout a deployment.
 
-| Configuration | Maximum model length | Prefill | Decode |
-| --- | ---: | --- | --- |
-| [135K](#513-prefill-decode-disaggregation) | 135,000 | Mooncake | Mooncake |
-| [1M](#52-1m-context-configuration) | 1,048,576 | Mooncake and MemCache | HiSparse and Mooncake |
+| Platform | Configuration | Maximum model length | Prefill | Decode |
+| --- | --- | ---: | --- | --- |
+| Jiguang A5 | [135K](#glm54-135k-a5) | 135,000 | Mooncake | Mooncake |
+| Jiguang A5 | [1M](#glm54-1m-a5) | 1,048,576 | Mooncake and MemCache | HiSparse and Mooncake |
+| A3 | [135K](#glm54-135k-a3) | 135,000 | Mooncake | Mooncake |
+| A3 | [1M](#glm54-1m-a3) | 1,048,576 | Mooncake and MemCache | HiSparse and Mooncake |
 
 ## 2 Supported Features
 
-Both configurations use MXFP8 weights, FP8 KV cache, an MXFP8 indexer,
-expert parallelism and multi-token prediction (MTP). The tool call and
-reasoning parsers both use `glm47`.
+All four configurations use expert parallelism and multi-token prediction
+(MTP). The two platforms use different KV cache and indexer data types.
 
-| Role | DP | TP | PP | PCP | DCP | Execution mode | Batched tokens |
-| --- | ---: | ---: | ---: | ---: | ---: | --- | ---: |
-| Prefill | 2 | 1 | 1 | 8 | 1 | Eager | 16,384 |
-| Decode | 16 | 1 | 1 | 1 | 1 | `FULL_DECODE_ONLY` | 360 |
+| Platform | Role | DP | TP | PP | PCP | DCP | KV / indexer | Execution mode | Batched tokens |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | --- | --- | ---: |
+| Jiguang A5 | Prefill | 2 | 1 | 1 | 8 | 1 | FP8 / MXFP8 | Eager | 16,384 |
+| Jiguang A5 | Decode | 16 | 1 | 1 | 1 | 1 | FP8 / MXFP8 | `FULL_DECODE_ONLY` | 360 |
+| A3 | Prefill | 2 | 1 | 1 | 16 | 1 | INT8 / INT8 | Eager | 16,384 |
+| A3 | Decode | 32 | 1 | 1 | 1 | 1 | INT8 / INT8 | `FULL_DECODE_ONLY` | 144 |
 
 ## 3 Prerequisites
 
 ### 3.1 Model Weight
 
-Place the checkpoint at `/root/.cache/GLM-5.4-OPD-MXFP8` on every host.
-Section 4 mounts `/root/.cache` at the same path inside the container.
+Place the checkpoint for your platform under `/root/.cache` on every host.
+Section 4 mounts this directory at the same path inside the container.
+
+| Platform | Devices per node | Example checkpoint directory | Served model name |
+| --- | ---: | --- | --- |
+| Jiguang A5 | 8 | `/root/.cache/GLM-5.4-OPD-MXFP8` | `glm54` |
+| A3 | 16 | `/root/.cache/GLM-5-1119-Provider-int8` | `glm5.4` |
 
 ### 3.2 Verify Multi-node Communication (Optional)
 
 Use `ifconfig -a` and `route -n` to identify the local address and interface
 for communication between nodes.
 
-Before starting the Decode containers, check the huge page size and
+Before starting the Jiguang A5 Decode containers, check the huge page size and
 available memory on D0 and D1. Reserve at least 255,000 huge pages on
 each host and configure the container runtime with an unlimited hard
 memlock limit. The Decode scripts expect these resources at startup.
@@ -91,11 +100,54 @@ For 950DT products PD deployment, prepare the platform-generated HCCL/HIXL confi
     If the platform launcher uses SSH, configure key-based access inside the
     container on port `2288` using the credentials assigned to the deployment.
 
+=== "A3 series"
+
+    Start the Docker container on each node.
+
+    ```shell
+
+    export IMAGE=quay.io/ascend/vllm-ascend:{{ vllm_ascend_version }}-a3
+    export NAME=vllm-ascend
+
+    # Run the container using the defined variables
+    # If you use Docker bridge networking, expose the required ports for multi-node communication in advance.
+    docker run --rm \
+    -e ASCEND_VISIBLE_DEVICES=0-15 \
+    --name $NAME \
+    --net=host \
+    --shm-size=1g \
+    -v /usr/local/Ascend/driver/tools/hccn_tool:/usr/local/Ascend/driver/tools/hccn_tool \
+    -v /root/.cache:/root/.cache \
+    -it $IMAGE bash
+    ```
+
+    **Prepare the Runtime Environment**
+
+    Install the `glm54-day0` branch of vLLM Ascend and its matching
+    GLM-5.4 vLLM runtime in the container. For 1M KV offload with HiSparse,
+    use `memcache` and `memfabric_hybrid` version `1.5.0.dev20261128`
+    or later. If `libmf_hybm_accoffload.so` is missing, run the following
+    command inside the A3 container.
+
+    ```shell
+    mfcli kernel install --soc-version A3
+    ```
+
 ## 5 Online Service Deployment {: #5-online-service-deployment }
 
 Choose [135K PD](#513-prefill-decode-disaggregation) or [1M PD with MemCache](#52-1m-context-configuration).
-Each example uses four nodes with eight devices per node and a separate proxy.
-Use one configuration at a time. Both examples reuse the same devices and ports.
+Run one configuration at a time. The proxy uses port `8000` in all examples.
+
+**A3 series**
+
+Use vLLM's built-in DP launcher. P0 and D0 expose the two APIs. P1
+and D1 join their respective groups in headless mode. The A3 scripts
+and commands are in the A3 tabs for [135K](#glm54-135k-a3) and [1M](#glm54-1m-a3).
+
+**Jiguang A5**
+
+Use the Decode launcher in Section 5.1.3. The following table and IP
+settings apply to the Jiguang A5 scripts.
 
 | Node | Global DP ranks | Local devices | HTTP ports | DP master |
 | --- | --- | --- | --- | --- |
@@ -113,8 +165,7 @@ The proxy and Decode launcher use the source tree from `glm54-day0`.
 
 #### 5.1.1 Single-Node Deployment {: #511-single-node-deployment }
 
-The Jiguang examples require separate Prefill and Decode nodes. They do
-not include a single-node configuration.
+The A3 and Jiguang A5 examples use separate Prefill and Decode nodes.
 
 #### 5.1.2 Multi-node Deployment {: #512-multi-node-deployment }
 
@@ -853,6 +904,413 @@ This guide does not cover colocated multi-node serving.
     - The Mooncake base KV ports are `29100` on Prefill and `30800` on Decode.
     - P0 hosts the API and coordinates Prefill on port `29564`. D0 coordinates Decode on port `16600`.
 
+=== "A3 series"
+
+    ##### A3 series {: #glm54-135k-a3 }
+
+    ###### Topology and Prerequisites
+
+    Run the 135K configuration on four A3 nodes with 16 devices each.
+    Prefill uses DP2/TP1/PCP16. Decode uses DP32/TP1 with 16 ranks per node.
+    The two DP groups have separate masters. Both use RPC port `29557`
+    on their respective hosts.
+
+    | Node | DP ranks | DP master | API endpoint |
+    | --- | --- | --- | --- |
+    | P0 | 0 | P0 | `<P0_API_IP>:18056` |
+    | P1 | 1 | P0 | Headless |
+    | D0 | 0–15 | D0 | `<D0_API_IP>:18057` |
+    | D1 | 16–31 | D0 | Headless |
+
+    This configuration uses a 135,000-token limit and Mooncake pull
+    transfer. Requests can contain up to seven images. Keep the requested
+    length within the same model limit on both roles.
+
+    ###### Prepare the Scripts
+
+    Replace the IP and interface placeholders in each script. Use P0's
+    communication address on both Prefill nodes and D0's on both Decode
+    nodes. Set the two API addresses to interfaces reachable from the proxy.
+
+    1. Prefill node 0 (P0). Save as `run_a3_135k_p0.sh`.
+
+        ```shell
+        #!/usr/bin/env bash
+        set -eo pipefail
+
+        : "${MODEL_PATH:?Set MODEL_PATH to the INT8 checkpoint directory}"
+
+        nic_name="<P0_NIC>"
+        local_ip="<P0_IP>"
+        node0_ip="<P0_IP>"
+
+        export HCCL_IF_IP="$local_ip"
+        export VLLM_HOST_IP="$local_ip"
+        export GLOO_SOCKET_IFNAME="$nic_name"
+        export TP_SOCKET_IFNAME="$nic_name"
+        export HCCL_SOCKET_IFNAME="$nic_name"
+        export HCCL_OP_EXPANSION_MODE=AIV
+        export HCCL_BUFFSIZE=1024
+        export HCCL_CONNECT_TIMEOUT=120
+        export HCCL_EXEC_TIMEOUT=1200
+
+        export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
+        export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+        export VLLM_USE_V2_MODEL_RUNNER=1 VLLM_BATCH_INVARIANT=0
+        export USE_LIBUV=0 OMP_NUM_THREADS=1 PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
+        export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
+
+        vllm serve "$MODEL_PATH" \
+          --host "<P0_API_IP>" \
+          --port 18056 \
+          --api-server-count 1 \
+          --data-parallel-size 2 \
+          --data-parallel-size-local 1 \
+          --data-parallel-address "$node0_ip" \
+          --data-parallel-rpc-port "${DP_RPC_PORT:-29557}" \
+          --data-parallel-backend mp \
+          --tensor-parallel-size 1 \
+          --prefill-context-parallel-size 16 \
+          --decode-context-parallel-size 1 \
+          --distributed-executor-backend mp \
+          --enable-expert-parallel \
+          --served-model-name glm5.4 \
+          --dtype bfloat16 \
+          --kv-cache-dtype int8 \
+          --safetensors-load-strategy prefetch \
+          --limit-mm-per-prompt '{"image": 7, "video": 0}' \
+          --max-num-seqs "${MAX_NUM_SEQS:-32}" \
+          --max-model-len "${MAX_MODEL_LEN:-135000}" \
+          --max-num-batched-tokens 16384 \
+          --gpu-memory-utilization 0.95 \
+          --encoder-cache-size 8192 \
+          --attention-config '{"indexer_kv_dtype": "int8"}' \
+          --additional-config '{"enable_fused_mc2": 2}' \
+          --block-size 128 \
+          --cp-kv-cache-interleave-size 128 \
+          --enable-chunked-prefill \
+          --enable-prefix-caching \
+          --mm-encoder-tp-mode data \
+          --enforce-eager \
+          --speculative-config '{
+            "num_speculative_tokens": 1,
+            "method": "mtp",
+            "enforce_eager": true,
+            "quantization": "ascend"
+          }' \
+          --kv-transfer-config '{
+            "kv_connector": "MooncakeConnectorV2",
+            "kv_role": "kv_producer",
+            "engine_id": "0",
+            "kv_port": "30100",
+            "kv_connector_extra_config": {
+              "prefill": {"dp_size": 2, "tp_size": 1, "pcp_size": 16},
+              "decode": {"dp_size": 32, "tp_size": 1, "pcp_size": 1}
+            }
+          }'
+        ```
+
+    2. Prefill node 1 (P1). Save as `run_a3_135k_p1.sh`.
+
+        ```shell
+        #!/usr/bin/env bash
+        set -eo pipefail
+
+        : "${MODEL_PATH:?Set MODEL_PATH to the INT8 checkpoint directory}"
+
+        nic_name="<P1_NIC>"
+        local_ip="<P1_IP>"
+        node0_ip="<P0_IP>"
+
+        export HCCL_IF_IP="$local_ip"
+        export VLLM_HOST_IP="$local_ip"
+        export GLOO_SOCKET_IFNAME="$nic_name"
+        export TP_SOCKET_IFNAME="$nic_name"
+        export HCCL_SOCKET_IFNAME="$nic_name"
+        export HCCL_OP_EXPANSION_MODE=AIV
+        export HCCL_BUFFSIZE=1024
+        export HCCL_CONNECT_TIMEOUT=120
+        export HCCL_EXEC_TIMEOUT=1200
+
+        export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
+        export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+        export VLLM_USE_V2_MODEL_RUNNER=1 VLLM_BATCH_INVARIANT=0
+        export USE_LIBUV=0 OMP_NUM_THREADS=1 PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
+        export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
+
+        vllm serve "$MODEL_PATH" \
+          --headless \
+          --data-parallel-start-rank 1 \
+          --data-parallel-size 2 \
+          --data-parallel-size-local 1 \
+          --data-parallel-address "$node0_ip" \
+          --data-parallel-rpc-port "${DP_RPC_PORT:-29557}" \
+          --data-parallel-backend mp \
+          --tensor-parallel-size 1 \
+          --prefill-context-parallel-size 16 \
+          --decode-context-parallel-size 1 \
+          --distributed-executor-backend mp \
+          --enable-expert-parallel \
+          --served-model-name glm5.4 \
+          --dtype bfloat16 \
+          --kv-cache-dtype int8 \
+          --safetensors-load-strategy prefetch \
+          --limit-mm-per-prompt '{"image": 7, "video": 0}' \
+          --max-num-seqs "${MAX_NUM_SEQS:-32}" \
+          --max-model-len "${MAX_MODEL_LEN:-135000}" \
+          --max-num-batched-tokens 16384 \
+          --gpu-memory-utilization 0.95 \
+          --encoder-cache-size 8192 \
+          --attention-config '{"indexer_kv_dtype": "int8"}' \
+          --additional-config '{"enable_fused_mc2": 2}' \
+          --block-size 128 \
+          --cp-kv-cache-interleave-size 128 \
+          --enable-chunked-prefill \
+          --enable-prefix-caching \
+          --mm-encoder-tp-mode data \
+          --enforce-eager \
+          --speculative-config '{
+            "num_speculative_tokens": 1,
+            "method": "mtp",
+            "enforce_eager": true,
+            "quantization": "ascend"
+          }' \
+          --kv-transfer-config '{
+            "kv_connector": "MooncakeConnectorV2",
+            "kv_role": "kv_producer",
+            "engine_id": "0",
+            "kv_port": "30100",
+            "kv_connector_extra_config": {
+              "prefill": {"dp_size": 2, "tp_size": 1, "pcp_size": 16},
+              "decode": {"dp_size": 32, "tp_size": 1, "pcp_size": 1}
+            }
+          }'
+        ```
+
+    3. Decode node 0 (D0). Save as `run_a3_135k_d0.sh`.
+
+        ```shell
+        #!/usr/bin/env bash
+        set -eo pipefail
+
+        : "${MODEL_PATH:?Set MODEL_PATH to the INT8 checkpoint directory}"
+
+        nic_name="<D0_NIC>"
+        local_ip="<D0_IP>"
+        node0_ip="<D0_IP>"
+
+        export HCCL_IF_IP="$local_ip"
+        export VLLM_HOST_IP="$local_ip"
+        export GLOO_SOCKET_IFNAME="$nic_name"
+        export TP_SOCKET_IFNAME="$nic_name"
+        export HCCL_SOCKET_IFNAME="$nic_name"
+        export HCCL_OP_EXPANSION_MODE=AIV
+        export HCCL_BUFFSIZE=1024
+        export HCCL_CONNECT_TIMEOUT=120
+        export HCCL_EXEC_TIMEOUT=1200
+
+        export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
+        export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+        export VLLM_USE_V2_MODEL_RUNNER=1 VLLM_BATCH_INVARIANT=0
+        export USE_LIBUV=0 OMP_NUM_THREADS=1 PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
+        export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
+
+        vllm serve "$MODEL_PATH" \
+          --host "<D0_API_IP>" \
+          --port 18057 \
+          --api-server-count 1 \
+          --data-parallel-size 32 \
+          --data-parallel-size-local 16 \
+          --data-parallel-address "$node0_ip" \
+          --data-parallel-rpc-port "${DP_RPC_PORT:-29557}" \
+          --data-parallel-backend mp \
+          --tensor-parallel-size 1 \
+          --prefill-context-parallel-size 1 \
+          --decode-context-parallel-size 1 \
+          --distributed-executor-backend mp \
+          --enable-expert-parallel \
+          --served-model-name glm5.4 \
+          --dtype bfloat16 \
+          --kv-cache-dtype int8 \
+          --safetensors-load-strategy prefetch \
+          --limit-mm-per-prompt '{
+            "image": 7,
+            "video": {"count": 0, "allow_embeds": false}
+          }' \
+          --max-num-seqs "${MAX_NUM_SEQS:-24}" \
+          --max-model-len "${MAX_MODEL_LEN:-135000}" \
+          --max-num-batched-tokens 144 \
+          --gpu-memory-utilization 0.94 \
+          --block-size 128 \
+          --cp-kv-cache-interleave-size 128 \
+          --enable-chunked-prefill \
+          --enable-prefix-caching \
+          --mm-encoder-tp-mode data \
+          --attention-config '{"indexer_kv_dtype": "int8"}' \
+          --additional-config '{
+            "scheduler_config": {"recompute_scheduler_enable": true},
+            "finegrained_tp_config": {"lmhead_tensor_parallel_size": 8},
+            "enable_fused_mc2": 0,
+            "multistream_overlap_shared_expert": true
+          }' \
+          --compilation-config '{"mode": 0, "cudagraph_mode": "FULL_DECODE_ONLY"}' \
+          --speculative-config '{
+            "num_speculative_tokens": 5,
+            "method": "mtp",
+            "enforce_eager": false,
+            "quantization": "ascend"
+          }' \
+          --kv-transfer-config '{
+            "kv_connector": "MooncakeConnectorV2",
+            "kv_role": "kv_consumer",
+            "engine_id": "1",
+            "kv_port": "30800",
+            "kv_connector_extra_config": {
+              "prefill": {"dp_size": 2, "tp_size": 1, "pcp_size": 16},
+              "decode": {"dp_size": 32, "tp_size": 1, "pcp_size": 1}
+            }
+          }'
+        ```
+
+    4. Decode node 1 (D1). Save as `run_a3_135k_d1.sh`.
+
+        ```shell
+        #!/usr/bin/env bash
+        set -eo pipefail
+
+        : "${MODEL_PATH:?Set MODEL_PATH to the INT8 checkpoint directory}"
+
+        nic_name="<D1_NIC>"
+        local_ip="<D1_IP>"
+        node0_ip="<D0_IP>"
+
+        export HCCL_IF_IP="$local_ip"
+        export VLLM_HOST_IP="$local_ip"
+        export GLOO_SOCKET_IFNAME="$nic_name"
+        export TP_SOCKET_IFNAME="$nic_name"
+        export HCCL_SOCKET_IFNAME="$nic_name"
+        export HCCL_OP_EXPANSION_MODE=AIV
+        export HCCL_BUFFSIZE=1024
+        export HCCL_CONNECT_TIMEOUT=120
+        export HCCL_EXEC_TIMEOUT=1200
+
+        export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
+        export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+        export VLLM_USE_V2_MODEL_RUNNER=1 VLLM_BATCH_INVARIANT=0
+        export USE_LIBUV=0 OMP_NUM_THREADS=1 PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
+        export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
+
+        vllm serve "$MODEL_PATH" \
+          --headless \
+          --data-parallel-start-rank 16 \
+          --data-parallel-size 32 \
+          --data-parallel-size-local 16 \
+          --data-parallel-address "$node0_ip" \
+          --data-parallel-rpc-port "${DP_RPC_PORT:-29557}" \
+          --data-parallel-backend mp \
+          --tensor-parallel-size 1 \
+          --prefill-context-parallel-size 1 \
+          --decode-context-parallel-size 1 \
+          --distributed-executor-backend mp \
+          --enable-expert-parallel \
+          --served-model-name glm5.4 \
+          --dtype bfloat16 \
+          --kv-cache-dtype int8 \
+          --safetensors-load-strategy prefetch \
+          --limit-mm-per-prompt '{
+            "image": 7,
+            "video": {"count": 0, "allow_embeds": false}
+          }' \
+          --max-num-seqs "${MAX_NUM_SEQS:-24}" \
+          --max-model-len "${MAX_MODEL_LEN:-135000}" \
+          --max-num-batched-tokens 144 \
+          --gpu-memory-utilization 0.94 \
+          --block-size 128 \
+          --cp-kv-cache-interleave-size 128 \
+          --enable-chunked-prefill \
+          --enable-prefix-caching \
+          --mm-encoder-tp-mode data \
+          --attention-config '{"indexer_kv_dtype": "int8"}' \
+          --additional-config '{
+            "scheduler_config": {"recompute_scheduler_enable": true},
+            "finegrained_tp_config": {"lmhead_tensor_parallel_size": 8},
+            "enable_fused_mc2": 0,
+            "multistream_overlap_shared_expert": true
+          }' \
+          --compilation-config '{"mode": 0, "cudagraph_mode": "FULL_DECODE_ONLY"}' \
+          --speculative-config '{
+            "num_speculative_tokens": 5,
+            "method": "mtp",
+            "enforce_eager": false,
+            "quantization": "ascend"
+          }' \
+          --kv-transfer-config '{
+            "kv_connector": "MooncakeConnectorV2",
+            "kv_role": "kv_consumer",
+            "engine_id": "1",
+            "kv_port": "30800",
+            "kv_connector_extra_config": {
+              "prefill": {"dp_size": 2, "tp_size": 1, "pcp_size": 16},
+              "decode": {"dp_size": 32, "tp_size": 1, "pcp_size": 1}
+            }
+          }'
+        ```
+
+    ###### Start the Engines
+
+    Run one command per node in separate containers. The built-in vLLM
+    launcher starts all local ranks via `--data-parallel-size-local`.
+    Start all four nodes before waiting for P0 and D0 to become healthy.
+
+    1. Prefill node 0 (P0)
+
+        ```shell
+        export MODEL_PATH=/root/.cache/GLM-5-1119-Provider-int8
+        bash run_a3_135k_p0.sh
+        ```
+
+    2. Prefill node 1 (P1)
+
+        ```shell
+        export MODEL_PATH=/root/.cache/GLM-5-1119-Provider-int8
+        bash run_a3_135k_p1.sh
+        ```
+
+    3. Decode node 0 (D0)
+
+        ```shell
+        export MODEL_PATH=/root/.cache/GLM-5-1119-Provider-int8
+        bash run_a3_135k_d0.sh
+        ```
+
+    4. Decode node 1 (D1)
+
+        ```shell
+        export MODEL_PATH=/root/.cache/GLM-5-1119-Provider-int8
+        bash run_a3_135k_d1.sh
+        ```
+
+    ###### Start the Proxy
+
+    Run the pull-mode proxy on a separate host. Register the P0 and D0 APIs only.
+
+    ```shell
+    PROXY_IP="<PROXY_IP>"
+    P0_API_IP="<P0_API_IP>"
+    D0_API_IP="<D0_API_IP>"
+
+    python /vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py \
+        --host "$PROXY_IP" --port 8000 \
+        --prefiller-hosts "$P0_API_IP" --prefiller-ports 18056 \
+        --decoder-hosts "$D0_API_IP" --decoder-ports 18057
+    ```
+
+    **Key Parameter Descriptions — A3 series**
+
+    - Prefill uses one MTP token and up to 32 sequences. Decode uses five MTP tokens and up to 24 sequences per engine.
+    - The Mooncake base KV ports are `30100` on Prefill and `30800` on Decode.
+    - Each role uses INT8 KV cache and an INT8 indexer.
+
 #### 5.1.4 MemCache KV Cache Pool Deployment {: #514-memcache-kv-cache-pool-deployment }
 
 The 135K configuration transfers KV cache directly between Prefill and
@@ -1588,25 +2046,553 @@ the MemCache setup and pooled Prefill scripts.
     - The Mooncake base KV ports are `29100` on Prefill and `30800` on Decode. The outer Prefill `MultiConnector` uses `30100`.
     - MemCache uses port `39100` for metadata, `39101` for the configuration store and `39102` for metrics. The Prefill lookup RPC port is `1550`.
 
+=== "A3 series"
+
+    #### A3 series {: #glm54-1m-a3 }
+
+    ##### Topology and Prerequisites
+
+    Run the 1M configuration on four A3 nodes with 16 devices each.
+    Prefill uses DP2/TP1/PCP16. Decode uses DP32/TP1 with 16 ranks per node.
+    The two DP groups have separate masters. Both use RPC port `29557`
+    on their respective hosts.
+
+    | Node | DP ranks | DP master | API endpoint |
+    | --- | --- | --- | --- |
+    | P0 | 0 | P0 | `<P0_API_IP>:18056` |
+    | P1 | 1 | P0 | Headless |
+    | D0 | 0–15 | D0 | `<D0_API_IP>:18057` |
+    | D1 | 16–31 | D0 | Headless |
+
+    This text-only configuration uses a 1,048,576-token limit. Prefill
+    combines Mooncake and Ascend Store. Decode places HiSparse before
+    Mooncake. Both roles use MemFabric `sdma` for layerwise KV transfer.
+
+    The Decode scripts enable profiling and `VLLM_SERVER_DEV_MODE`.
+    Use an isolated test network and make each node's profiler directory
+    writable before startup.
+
+    ##### Prepare MemCache
+
+    Follow the [A3 MemCache setup](../../user_guide/feature_guide/kv_cache_pool_ascend_store.md#scenario-2-memcache-backend).
+    Start the metadata service and pool. On P0 and P1, point
+    `MMC_LOCAL_CONFIG_PATH` at the local client configuration for the same
+    pool. Use the A3 client configuration for this deployment. The
+    `device_urma` example in the Jiguang tab is specific to A5.
+
+    ##### Prepare the Scripts
+
+    Replace the IP and interface placeholders in each script. Use P0's
+    communication address on both Prefill nodes and D0's on both Decode
+    nodes. Set the two API addresses to interfaces reachable from the proxy.
+
+    1. Prefill node 0 (P0). Save as `run_a3_1m_p0.sh`.
+
+        ```shell
+        #!/usr/bin/env bash
+        set -eo pipefail
+
+        : "${MODEL_PATH:?Set MODEL_PATH to the INT8 checkpoint directory}"
+        : "${MMC_LOCAL_CONFIG_PATH:?Set the path to mmc-local.conf}"
+        if [[ ! -r "$MMC_LOCAL_CONFIG_PATH" ]]; then
+          echo "Cannot read $MMC_LOCAL_CONFIG_PATH" >&2
+          exit 1
+        fi
+
+        nic_name="<P0_NIC>"
+        local_ip="<P0_IP>"
+        node0_ip="<P0_IP>"
+
+        export HCCL_IF_IP="$local_ip" VLLM_HOST_IP="$local_ip"
+        export GLOO_SOCKET_IFNAME="$nic_name" TP_SOCKET_IFNAME="$nic_name" HCCL_SOCKET_IFNAME="$nic_name"
+        export ASCEND_ENABLE_USE_FABRIC_MEM=1 GLM54_PD_PAGEABLE_STAGING=1
+        export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True,pin_memory_expandable_segments:True
+        export VLLM_ENGINE_READY_TIMEOUT_S=1800 VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=4200
+        export VLLM_USE_V2_MODEL_RUNNER=1
+        export HCCL_OP_EXPANSION_MODE=AIV HCCL_BUFFSIZE=1024 HCCL_CONNECT_TIMEOUT=120 HCCL_EXEC_TIMEOUT=1200
+        export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
+        export OMP_NUM_THREADS=1
+
+        vllm serve "$MODEL_PATH" \
+          --host "<P0_API_IP>" \
+          --port 18056 \
+          --api-server-count 1 \
+          --data-parallel-size 2 \
+          --data-parallel-size-local 1 \
+          --data-parallel-address "$node0_ip" \
+          --data-parallel-rpc-port 29557 \
+          --data-parallel-backend mp \
+          --tensor-parallel-size 1 \
+          --prefill-context-parallel-size 16 \
+          --decode-context-parallel-size 1 \
+          --distributed-executor-backend mp \
+          --enable-expert-parallel \
+          --served-model-name glm5.4 \
+          --dtype bfloat16 \
+          --kv-cache-dtype int8 \
+          --attention-config '{"indexer_kv_dtype": "int8"}' \
+          --safetensors-load-strategy prefetch \
+          --language-model-only \
+          --max-num-seqs 32 \
+          --max-model-len 1048576 \
+          --max-num-batched-tokens 16384 \
+          --gpu-memory-utilization 0.95 \
+          --additional-config '{"enable_fused_mc2": 2}' \
+          --block-size 128 \
+          --cp-kv-cache-interleave-size 128 \
+          --enable-chunked-prefill \
+          --enable-prefix-caching \
+          --enforce-eager \
+          --speculative-config '{
+            "num_speculative_tokens": 1,
+            "method": "mtp",
+            "enforce_eager": true,
+            "quantization": "ascend"
+          }' \
+          --kv-transfer-config '{
+            "kv_connector": "MultiConnector",
+            "kv_role": "kv_producer",
+            "engine_id": "0",
+            "kv_port": "30100",
+            "kv_load_failure_policy": "fail",
+            "kv_connector_extra_config": {
+              "connectors": [
+                {
+                  "kv_connector": "MooncakeConnectorV2",
+                  "kv_role": "kv_producer",
+                  "kv_port": "30100",
+                  "kv_connector_extra_config": {
+                    "prefill": {"dp_size": 2, "tp_size": 1, "pcp_size": 16},
+                    "decode": {"dp_size": 32, "tp_size": 1, "pcp_size": 1},
+                    "transfer_backend": "memfabric",
+                    "memfabric_transfer_protocol": "sdma",
+                    "use_layerwise": true
+                  }
+                },
+                {
+                  "kv_connector": "AscendStoreConnector",
+                  "kv_role": "kv_producer",
+                  "kv_connector_extra_config": {
+                    "backend": "memcache",
+                    "use_layerwise": true,
+                    "enable_lookup": true,
+                    "lookup_rpc_port": "0",
+                    "layerwise_num_shared_buffers": 4,
+                    "layerwise_independent_layers": [0],
+                    "layerwise_prefetch_layers": 3
+                  }
+                }
+              ]
+            }
+          }'
+        ```
+
+    2. Prefill node 1 (P1). Save as `run_a3_1m_p1.sh`.
+
+        ```shell
+        #!/usr/bin/env bash
+        set -eo pipefail
+
+        : "${MODEL_PATH:?Set MODEL_PATH to the INT8 checkpoint directory}"
+        : "${MMC_LOCAL_CONFIG_PATH:?Set the path to mmc-local.conf}"
+        if [[ ! -r "$MMC_LOCAL_CONFIG_PATH" ]]; then
+          echo "Cannot read $MMC_LOCAL_CONFIG_PATH" >&2
+          exit 1
+        fi
+
+        nic_name="<P1_NIC>"
+        local_ip="<P1_IP>"
+        node0_ip="<P0_IP>"
+
+        export HCCL_IF_IP="$local_ip" VLLM_HOST_IP="$local_ip"
+        export GLOO_SOCKET_IFNAME="$nic_name" TP_SOCKET_IFNAME="$nic_name" HCCL_SOCKET_IFNAME="$nic_name"
+        export ASCEND_ENABLE_USE_FABRIC_MEM=1 GLM54_PD_PAGEABLE_STAGING=1
+        export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True,pin_memory_expandable_segments:True
+        export VLLM_ENGINE_READY_TIMEOUT_S=1800 VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=4200
+        export VLLM_USE_V2_MODEL_RUNNER=1
+        export HCCL_OP_EXPANSION_MODE=AIV HCCL_BUFFSIZE=1024 HCCL_CONNECT_TIMEOUT=120 HCCL_EXEC_TIMEOUT=1200
+        export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
+        export OMP_NUM_THREADS=1
+
+        vllm serve "$MODEL_PATH" \
+          --headless \
+          --data-parallel-start-rank 1 \
+          --data-parallel-size 2 \
+          --data-parallel-size-local 1 \
+          --data-parallel-address "$node0_ip" \
+          --data-parallel-rpc-port 29557 \
+          --data-parallel-backend mp \
+          --tensor-parallel-size 1 \
+          --prefill-context-parallel-size 16 \
+          --decode-context-parallel-size 1 \
+          --distributed-executor-backend mp \
+          --enable-expert-parallel \
+          --served-model-name glm5.4 \
+          --dtype bfloat16 \
+          --kv-cache-dtype int8 \
+          --attention-config '{"indexer_kv_dtype": "int8"}' \
+          --safetensors-load-strategy prefetch \
+          --language-model-only \
+          --max-num-seqs 32 \
+          --max-model-len 1048576 \
+          --max-num-batched-tokens 16384 \
+          --gpu-memory-utilization 0.95 \
+          --additional-config '{"enable_fused_mc2": 2}' \
+          --block-size 128 \
+          --cp-kv-cache-interleave-size 128 \
+          --enable-chunked-prefill \
+          --enable-prefix-caching \
+          --enforce-eager \
+          --speculative-config '{
+            "num_speculative_tokens": 1,
+            "method": "mtp",
+            "enforce_eager": true,
+            "quantization": "ascend"
+          }' \
+          --kv-transfer-config '{
+            "kv_connector": "MultiConnector",
+            "kv_role": "kv_producer",
+            "engine_id": "0",
+            "kv_port": "30100",
+            "kv_load_failure_policy": "fail",
+            "kv_connector_extra_config": {
+              "connectors": [
+                {
+                  "kv_connector": "MooncakeConnectorV2",
+                  "kv_role": "kv_producer",
+                  "kv_port": "30100",
+                  "kv_connector_extra_config": {
+                    "prefill": {"dp_size": 2, "tp_size": 1, "pcp_size": 16},
+                    "decode": {"dp_size": 32, "tp_size": 1, "pcp_size": 1},
+                    "transfer_backend": "memfabric",
+                    "memfabric_transfer_protocol": "sdma",
+                    "use_layerwise": true
+                  }
+                },
+                {
+                  "kv_connector": "AscendStoreConnector",
+                  "kv_role": "kv_producer",
+                  "kv_connector_extra_config": {
+                    "backend": "memcache",
+                    "use_layerwise": true,
+                    "enable_lookup": true,
+                    "lookup_rpc_port": "0",
+                    "layerwise_num_shared_buffers": 4,
+                    "layerwise_independent_layers": [0],
+                    "layerwise_prefetch_layers": 3
+                  }
+                }
+              ]
+            }
+          }'
+        ```
+
+    3. Decode node 0 (D0). Save as `run_a3_1m_d0.sh`.
+
+        ```shell
+        #!/usr/bin/env bash
+        set -eo pipefail
+
+        : "${MODEL_PATH:?Set MODEL_PATH to the INT8 checkpoint directory}"
+
+        nic_name="<D0_NIC>"
+        local_ip="<D0_IP>"
+        node0_ip="<D0_IP>"
+
+        export HCCL_IF_IP="$local_ip" VLLM_HOST_IP="$local_ip"
+        export GLOO_SOCKET_IFNAME="$nic_name" TP_SOCKET_IFNAME="$nic_name" HCCL_SOCKET_IFNAME="$nic_name"
+        export ASCEND_ENABLE_USE_FABRIC_MEM=1 GLM54_PD_PAGEABLE_STAGING=1
+        export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True,pin_memory_expandable_segments:True
+        export VLLM_ENGINE_READY_TIMEOUT_S=1800 VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=4200
+        export VLLM_USE_V2_MODEL_RUNNER=1
+        export HCCL_OP_EXPANSION_MODE=AIV HCCL_BUFFSIZE=1024 HCCL_CONNECT_TIMEOUT=120 HCCL_EXEC_TIMEOUT=1200
+        export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
+        export OMP_NUM_THREADS=1
+        export VLLM_ASCEND_HISPARSE_QSMLA_LOGICAL_INDICES=1
+        export VLLM_SERVER_DEV_MODE=1
+
+        vllm serve "$MODEL_PATH" \
+          --host "<D0_API_IP>" \
+          --port 18057 \
+          --api-server-count 1 \
+          --data-parallel-size 32 \
+          --data-parallel-size-local 16 \
+          --data-parallel-address "$node0_ip" \
+          --data-parallel-rpc-port 29557 \
+          --data-parallel-backend mp \
+          --tensor-parallel-size 1 \
+          --prefill-context-parallel-size 1 \
+          --decode-context-parallel-size 1 \
+          --distributed-executor-backend mp \
+          --enable-expert-parallel \
+          --served-model-name glm5.4 \
+          --dtype bfloat16 \
+          --kv-cache-dtype int8 \
+          --safetensors-load-strategy prefetch \
+          --language-model-only \
+          --max-num-seqs 24 \
+          --max-model-len 1048576 \
+          --max-num-batched-tokens 144 \
+          --gpu-memory-utilization 0.94 \
+          --block-size 128 \
+          --cp-kv-cache-interleave-size 128 \
+          --enable-chunked-prefill \
+          --enable-prefix-caching \
+          --enable-auto-tool-choice \
+          --tool-call-parser glm47 \
+          --reasoning-parser glm47 \
+          --compilation-config '{"mode": 0, "cudagraph_mode": "FULL_DECODE_ONLY"}' \
+          --per-request-spec-decode-metrics detailed \
+          --speculative-config '{
+            "num_speculative_tokens": 5,
+            "method": "mtp",
+            "enforce_eager": false,
+            "quantization": "ascend"
+          }' \
+          --additional-config '{
+            "scheduler_config": {"recompute_scheduler_enable": true},
+            "finegrained_tp_config": {"lmhead_tensor_parallel_size": 8},
+            "enable_fused_mc2": 0,
+            "multistream_overlap_shared_expert": true
+          }' \
+          --attention-config '{
+            "indexer_kv_dtype": "int8",
+            "hisparse_config": {"device_buffer_size": 14336, "eager_host_mirror": true}
+          }' \
+          --profiler-config '{
+            "profiler": "torch",
+            "torch_profiler_dir": "/opt/hisparse-qsmla/runs/1m-kvoffload-hisparse/d0/profile",
+            "torch_profiler_with_stack": false,
+            "ignore_frontend": true
+          }' \
+          --kv-transfer-config '{
+            "kv_connector": "MultiConnector",
+            "kv_role": "kv_consumer",
+            "engine_id": "1",
+            "kv_port": "30800",
+            "kv_connector_extra_config": {
+              "connectors": [
+                {
+                  "kv_connector": "HiSparseConnector",
+                  "kv_role": "kv_consumer",
+                  "kv_connector_extra_config": {"transfer_backend": "memfabric", "host_pool_gib": 56, "tp_shared_pool": true}
+                },
+                {
+                  "kv_connector": "MooncakeConnectorV2",
+                  "kv_role": "kv_consumer",
+                  "kv_port": "30800",
+                  "kv_connector_extra_config": {
+                    "prefill": {"dp_size": 2, "tp_size": 1, "pcp_size": 16},
+                    "decode": {"dp_size": 32, "tp_size": 1, "pcp_size": 1},
+                    "transfer_backend": "memfabric",
+                    "memfabric_transfer_protocol": "sdma",
+                    "use_layerwise": true
+                  }
+                }
+              ]
+            }
+          }'
+        ```
+
+    4. Decode node 1 (D1). Save as `run_a3_1m_d1.sh`.
+
+        ```shell
+        #!/usr/bin/env bash
+        set -eo pipefail
+
+        : "${MODEL_PATH:?Set MODEL_PATH to the INT8 checkpoint directory}"
+
+        nic_name="<D1_NIC>"
+        local_ip="<D1_IP>"
+        node0_ip="<D0_IP>"
+
+        export HCCL_IF_IP="$local_ip" VLLM_HOST_IP="$local_ip"
+        export GLOO_SOCKET_IFNAME="$nic_name" TP_SOCKET_IFNAME="$nic_name" HCCL_SOCKET_IFNAME="$nic_name"
+        export ASCEND_ENABLE_USE_FABRIC_MEM=1 GLM54_PD_PAGEABLE_STAGING=1
+        export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True,pin_memory_expandable_segments:True
+        export VLLM_ENGINE_READY_TIMEOUT_S=1800 VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=4200
+        export VLLM_USE_V2_MODEL_RUNNER=1
+        export HCCL_OP_EXPANSION_MODE=AIV HCCL_BUFFSIZE=1024 HCCL_CONNECT_TIMEOUT=120 HCCL_EXEC_TIMEOUT=1200
+        export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
+        export OMP_NUM_THREADS=1
+        export VLLM_ASCEND_HISPARSE_QSMLA_LOGICAL_INDICES=1
+        export VLLM_SERVER_DEV_MODE=1
+
+        vllm serve "$MODEL_PATH" \
+          --headless \
+          --data-parallel-start-rank 16 \
+          --data-parallel-size 32 \
+          --data-parallel-size-local 16 \
+          --data-parallel-address "$node0_ip" \
+          --data-parallel-rpc-port 29557 \
+          --data-parallel-backend mp \
+          --tensor-parallel-size 1 \
+          --prefill-context-parallel-size 1 \
+          --decode-context-parallel-size 1 \
+          --distributed-executor-backend mp \
+          --enable-expert-parallel \
+          --served-model-name glm5.4 \
+          --dtype bfloat16 \
+          --kv-cache-dtype int8 \
+          --safetensors-load-strategy prefetch \
+          --language-model-only \
+          --max-num-seqs 24 \
+          --max-model-len 1048576 \
+          --max-num-batched-tokens 144 \
+          --gpu-memory-utilization 0.94 \
+          --block-size 128 \
+          --cp-kv-cache-interleave-size 128 \
+          --enable-chunked-prefill \
+          --enable-prefix-caching \
+          --enable-auto-tool-choice \
+          --tool-call-parser glm47 \
+          --reasoning-parser glm47 \
+          --compilation-config '{"mode": 0, "cudagraph_mode": "FULL_DECODE_ONLY"}' \
+          --per-request-spec-decode-metrics detailed \
+          --speculative-config '{
+            "num_speculative_tokens": 5,
+            "method": "mtp",
+            "enforce_eager": false,
+            "quantization": "ascend"
+          }' \
+          --additional-config '{
+            "scheduler_config": {"recompute_scheduler_enable": true},
+            "finegrained_tp_config": {"lmhead_tensor_parallel_size": 8},
+            "enable_fused_mc2": 0,
+            "multistream_overlap_shared_expert": true
+          }' \
+          --attention-config '{
+            "indexer_kv_dtype": "int8",
+            "hisparse_config": {"device_buffer_size": 14336, "eager_host_mirror": true}
+          }' \
+          --profiler-config '{
+            "profiler": "torch",
+            "torch_profiler_dir": "/opt/hisparse-qsmla/runs/1m-kvoffload-hisparse/d1/profile",
+            "torch_profiler_with_stack": false,
+            "ignore_frontend": true
+          }' \
+          --kv-transfer-config '{
+            "kv_connector": "MultiConnector",
+            "kv_role": "kv_consumer",
+            "engine_id": "1",
+            "kv_port": "30800",
+            "kv_connector_extra_config": {
+              "connectors": [
+                {
+                  "kv_connector": "HiSparseConnector",
+                  "kv_role": "kv_consumer",
+                  "kv_connector_extra_config": {"transfer_backend": "memfabric", "host_pool_gib": 56, "tp_shared_pool": true}
+                },
+                {
+                  "kv_connector": "MooncakeConnectorV2",
+                  "kv_role": "kv_consumer",
+                  "kv_port": "30800",
+                  "kv_connector_extra_config": {
+                    "prefill": {"dp_size": 2, "tp_size": 1, "pcp_size": 16},
+                    "decode": {"dp_size": 32, "tp_size": 1, "pcp_size": 1},
+                    "transfer_backend": "memfabric",
+                    "memfabric_transfer_protocol": "sdma",
+                    "use_layerwise": true
+                  }
+                }
+              ]
+            }
+          }'
+        ```
+
+    ##### Start the Engines
+
+    Run one command per node in separate containers. The built-in vLLM
+    launcher starts all local ranks via `--data-parallel-size-local`.
+    Start all four nodes before waiting for P0 and D0 to become healthy.
+
+    1. Prefill node 0 (P0)
+
+        ```shell
+        export MODEL_PATH=/root/.cache/GLM-5-1119-Provider-int8
+        export MMC_LOCAL_CONFIG_PATH="<ABSOLUTE_PATH_TO_MMC_LOCAL_CONF>"
+        bash run_a3_1m_p0.sh
+        ```
+
+    2. Prefill node 1 (P1)
+
+        ```shell
+        export MODEL_PATH=/root/.cache/GLM-5-1119-Provider-int8
+        export MMC_LOCAL_CONFIG_PATH="<ABSOLUTE_PATH_TO_MMC_LOCAL_CONF>"
+        bash run_a3_1m_p1.sh
+        ```
+
+    3. Decode node 0 (D0)
+
+        ```shell
+        export MODEL_PATH=/root/.cache/GLM-5-1119-Provider-int8
+        bash run_a3_1m_d0.sh
+        ```
+
+    4. Decode node 1 (D1)
+
+        ```shell
+        export MODEL_PATH=/root/.cache/GLM-5-1119-Provider-int8
+        bash run_a3_1m_d1.sh
+        ```
+
+    ##### Start the Proxy
+
+    Run the layerwise proxy on a separate host. D0 and D1 must be able to
+    reach `<PROXY_IP>:8000/v1/metaserver`. Register the P0 and D0 APIs only.
+
+    ```shell
+    PROXY_IP="<PROXY_IP>"
+    P0_API_IP="<P0_API_IP>"
+    D0_API_IP="<D0_API_IP>"
+
+    python /vllm-workspace/vllm-ascend/examples/disaggregated_prefill_v1/load_balance_proxy_layerwise_server_example.py \
+        --host "$PROXY_IP" --port 8000 \
+        --prefiller-hosts "$P0_API_IP" --prefiller-ports 18056 \
+        --decoder-hosts "$D0_API_IP" --decoder-ports 18057
+    ```
+
+    **Key Parameter Descriptions — A3 series**
+
+    - Prefill uses one MTP token and up to 32 sequences. Decode uses five MTP tokens and up to 24 sequences per engine.
+    - The Mooncake base KV ports are `30100` on Prefill and `30800` on Decode.
+    - Each role uses INT8 KV cache and an INT8 indexer. Decode sets `device_buffer_size` to `14336` and `host_pool_gib` to `56`.
+
 ## 6 Functional Verification {: #6-functional-verification }
 
-Send a completion request to the proxy using the served model name `glm54`.
+Send a completion request to the proxy for your platform.
 
-```shell
-BASE_URL="http://<PROXY_IP>:8000"
-curl --fail-with-body -sS -i "$BASE_URL/v1/completions" \
-    -H "Content-Type: application/json" \
-    -d '{
-        "model": "glm54",
-        "prompt": "The future of AI is",
-        "max_tokens": 50,
-        "temperature": 0
-    }'
-```
+=== "Jiguang A5"
+
+    ```shell
+    BASE_URL="http://<PROXY_IP>:8000"
+    curl --fail-with-body -sS -i "$BASE_URL/v1/completions" \
+        -H "Content-Type: application/json" \
+        -d '{
+            "model": "glm54",
+            "prompt": "The future of AI is",
+            "max_tokens": 50,
+            "temperature": 0
+        }'
+    ```
+
+=== "A3 series"
+
+    ```shell
+    BASE_URL="http://<PROXY_IP>:8000"
+    curl --fail-with-body -sS -i "$BASE_URL/v1/completions" \
+        -H "Content-Type: application/json" \
+        -d '{
+            "model": "glm5.4",
+            "prompt": "The future of AI is",
+            "max_tokens": 50,
+            "temperature": 0
+        }'
+    ```
 
 Check for HTTP 200, generated text in `choices[0].text` and token counts
 in `usage`. Check the Prefill and Decode logs for successful KV transfer.
-For 1M pooling, repeat a prompt with the same prefix and inspect the
+For 1M pooling on either platform, repeat a prompt with the same prefix and inspect the
 MemCache write and subsequent lookup results separately.
 
 ## 7 Accuracy Evaluation
@@ -1614,17 +2600,17 @@ MemCache write and subsequent lookup results separately.
 ### 7.1 Using AISBench
 
 Follow [Using AISBench](../../developer_guide/evaluation/using_ais_bench.md)
-and point the client at the proxy. Use `glm54` as the served model name.
+and point the client at the proxy. Use `glm5.4` on A3 and `glm54` on Jiguang A5.
 
-### 7.2 GLM-5.4 MXFP8 PD Reference
+### 7.2 GLM-5.4 PD Reference
 
 Evaluate the 135K and 1M deployments separately. Keep the dataset split,
 sample count and generation settings fixed when comparing runs.
 No GLM-5.4 accuracy scores are reported for these configurations.
 
-### 7.3 MXFP8 Jiguang A5 Validation Records
+### 7.3 A3 and Jiguang A5 Validation Records
 
-Record the checkpoint revision, image digest, vLLM and vLLM Ascend commits,
+Record the platform, checkpoint revision, image digest, vLLM and vLLM Ascend commits,
 context length, dataset, sample count and score for each run. Include the
 MemCache and HiSparse settings for the 1M case.
 
@@ -1637,7 +2623,8 @@ Record input length, output length, concurrency and prefix reuse for each run.
 
 ### 8.2 Using vLLM Benchmark
 
-Run `vllm bench serve` against the proxy on port `8000`. Use the same
+Run `vllm bench serve` against the proxy on port `8000`. Set the served
+model name to `glm5.4` on A3 or `glm54` on Jiguang A5. Use the same
 request distribution across runs and report time to first token,
 inter-token latency and throughput separately for each configuration.
 
@@ -1648,12 +2635,16 @@ inter-token latency and throughput separately for each configuration.
 The table summarizes the [deployment scripts](#5-online-service-deployment).
 Sequence and batched-token limits apply to each engine.
 
-| Context | Role | DP | PCP | Max sequences | Batched tokens | Memory utilization | MTP tokens |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 135K | Prefill | 2 | 8 | 500 | 16,384 | 0.95 | 1 |
-| 135K | Decode | 16 | 1 | 60 | 360 | 0.92 | 3 |
-| 1M | Prefill | 2 | 8 | 32 | 16,384 | 0.90 | 1 |
-| 1M | Decode | 16 | 1 | 60 | 360 | 0.92 | 5 |
+| Platform | Context | Role | DP | PCP | Max sequences | Batched tokens | Memory utilization | MTP tokens |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Jiguang A5 | 135K | Prefill | 2 | 8 | 500 | 16,384 | 0.95 | 1 |
+| Jiguang A5 | 135K | Decode | 16 | 1 | 60 | 360 | 0.92 | 3 |
+| Jiguang A5 | 1M | Prefill | 2 | 8 | 32 | 16,384 | 0.90 | 1 |
+| Jiguang A5 | 1M | Decode | 16 | 1 | 60 | 360 | 0.92 | 5 |
+| A3 | 135K | Prefill | 2 | 16 | 32 | 16,384 | 0.95 | 1 |
+| A3 | 135K | Decode | 32 | 1 | 24 | 144 | 0.94 | 5 |
+| A3 | 1M | Prefill | 2 | 16 | 32 | 16,384 | 0.95 | 1 |
+| A3 | 1M | Decode | 32 | 1 | 24 | 144 | 0.94 | 5 |
 
 ### 9.2 Tuning Guidelines {: #92-performance-workloads }
 
@@ -1664,7 +2655,7 @@ configuration, monitor host memory on D0 and D1 alongside device memory.
 ### 9.3 TurboQuant KV Cache for GLM-5.4
 
 Both Jiguang configurations use `--kv-cache-dtype fp8` and an MXFP8
-indexer. Neither configuration uses TurboQuant.
+indexer. The A3 examples use INT8 for both. None of these configurations uses TurboQuant.
 
 ## 10 FAQ
 
@@ -1672,16 +2663,16 @@ For common installation issues, see the [public FAQs](../../faqs.md).
 
 ### Q: How do I enable function calling for GLM-5.4?
 
-All four node scripts in each configuration already set
+The Jiguang A5 scripts and the A3 1M Decode scripts set
 `--enable-auto-tool-choice`, `--tool-call-parser glm47` and
 `--reasoning-parser glm47`.
 
 ### Q: Which quantization settings match the GLM-5.4 checkpoint?
 
-Use `--quantization mxfp8` for the GLM-5.4-OPD-MXFP8 checkpoint. The KV
+On A3, use the INT8 checkpoint with INT8 KV cache and indexer. On Jiguang A5,
+use `--quantization mxfp8` for the GLM-5.4-OPD-MXFP8 checkpoint. The KV
 cache uses FP8 and the indexer uses MXFP8 on both Prefill and Decode.
 
 ### Q: Can thinking be disabled for GLM-5.4?
 
-The examples use the `glm47` reasoning parser. They do not establish
-whether this checkpoint supports disabling thinking.
+The examples do not establish whether the checkpoints support disabling thinking.
