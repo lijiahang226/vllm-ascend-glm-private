@@ -2699,13 +2699,10 @@ def _mla_prolog_kernel(
         if tla.const_expr(short_d192):
             next_b = tla.allocate(256 * 256, token_x.ptr.dtype, tla.AddressSpace.l1, 512)
             next_sb = tla.allocate(8 * 256, tla.Float8E8M0, tla.AddressSpace.l1, 512)
-            if tla.const_expr(strided_d192 and page == 0):
-                # Cq reserved K512 B buffers. Both the K256 up-projection and
-                # BF16 Wuk use only the lower 64 KiB after the input barrier.
-                # Prefetch K panel 1 and its scales in the spare upper halves.
-                next_head_weight = (next_b, next_sb, l1b2 + 256 * 256, l1sb2 + 8 * 256)
-            else:
-                next_head_weight = (next_b, next_sb)
+            # Cq reserved K512 B buffers. Both the K256 up-projection and
+            # BF16 Wuk use only the lower 64 KiB after the input barrier.
+            # Prefetch K panel 1 and its scales in the spare upper halves.
+            next_head_weight = (next_b, next_sb, l1b2 + 256 * 256, l1sb2 + 8 * 256)
             _mx_tiles(
                 query_norm,
                 weight_uq,
@@ -2748,10 +2745,10 @@ def _mla_prolog_kernel(
                 tile_m=16,
                 c1v1=True,
                 next_head_weight=next_head_weight,
-                # On 28 Cubes with physical slots, keep the 16x256 projection and
-                # 16x512 absorb result disjoint in the existing 128x128 FP32 L0C.
+                # Keep the 16x256 projection and 16x512 absorb result disjoint
+                # in the existing 128x128 FP32 L0C for every short D192 tile.
                 # Wait for the previous FIX write only when reusing the latter.
-                decode_absorb_slot=16 * 256 if strided_d192 and page == 0 else 0,
+                decode_absorb_slot=16 * 256,
                 rotary=rotary,
             )
         elif tla.const_expr(staged_heads):

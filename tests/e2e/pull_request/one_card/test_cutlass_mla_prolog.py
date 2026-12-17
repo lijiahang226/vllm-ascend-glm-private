@@ -137,16 +137,15 @@ def test_d192_mla_prolog_query_precision():
             target = torch.full(slab.shape, 103, dtype=torch.uint8)
             target[dest[valid] // block, 7, dest[valid] % block] = packed[valid]
             assert torch.equal(slab.cpu(), target)
-            if cubes == 28 and m <= 16:
-                # Same inputs and math, but the paged path keeps the original
-                # writeback ordering. Check all heads, including the last eight.
+            if (cubes == 28 and m <= 16) or (cubes == 32 and m <= 8):
+                # Slot translation must leave every query head unchanged.
                 for dense, paged in zip(physical, outputs):
                     assert torch.equal(dense.view(torch.uint8).cpu(), paged.view(torch.uint8).cpu()), m
             for got, ref in zip(outputs, expected):
                 actual = got.view(torch.uint8).cpu().view(got.dtype).reshape(m, -1)
                 assert _relative_error(actual, ref[:m]) < 1e-3
 
-    for m in (6, 10, 16, 17, 36, 60, 64, 65, 66, 96, 192, 360):
+    for m in (6, 8, 10, 16, 17, 36, 60, 64, 65, 66, 96, 192, 360):
         check_draft(m, torch.int32 if m == 16 else torch.int64)
 
     # Decode graph replay must use the new input and its live rotary workspace.
