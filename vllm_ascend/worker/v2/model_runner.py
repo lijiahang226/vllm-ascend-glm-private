@@ -692,7 +692,15 @@ class NPUModelRunner(GPUModelRunner):
         if self.vllm_config.attention_config.hisparse_config is not None:
             from vllm_ascend.hisparse.binding import bind_hisparse_prolog_slots
 
-            bind_hisparse_prolog_slots(self.block_tables, self.compilation_config.static_forward_context.values())
+            bind_hisparse_prolog_slots(
+                self.block_tables,
+                self.compilation_config.static_forward_context.values(),
+                query_start_loc=(
+                    self.input_buffers.query_start_loc
+                    if self.pcp_manager is None and self.adaptive_verification is None
+                    else None
+                ),
+            )
             self.kv_connector = adapt_pcp_hisparse_connector(self)
             self.kv_connector = overlap_target_host_mirror(self)
 

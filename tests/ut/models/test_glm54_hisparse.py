@@ -17,7 +17,7 @@ from vllm_ascend.attention.sfa_v1 import AscendSFAImpl
 from vllm_ascend.core.kv_cache_compat import get_group_layer_layouts, get_group_layout
 from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.device.device_op import DeviceOperator
-from vllm_ascend.hisparse.binding import _bind_glm54_window_views
+from vllm_ascend.hisparse.binding import _bind_glm54_window_views, bind_hisparse_prolog_slots
 from vllm_ascend.models.glm54.cache_config import Glm54WindowCacheSpec
 from vllm_ascend.models.glm54.config import Glm54Config, validate_glm54_config
 from vllm_ascend.models.glm54.hisparse import two_bank_mla_hisparse
@@ -50,15 +50,56 @@ def test_window_alias_preserves_offset_and_neighbor_bytes(dtype, stride):
     )
     layer = NS()
     caches = {"window": cache}
-    _bind_glm54_window_views(
-        NS(kv_cache_groups=[NS(layer_names=["window"], kv_cache_spec=spec)]), caches, {"window": layer}
-    )
+    group = NS(layer_names=["window"], kv_cache_spec=spec, uses_slot_mapping=True)
+    _bind_glm54_window_views(NS(kv_cache_groups=[group]), caches, {"window": layer})
+    assert (layer.window_prolog_slots is not None) == (dtype == torch.float8_e4m3fn and stride > 1)
     (alias,) = caches["window"]
     assert alias.data_ptr() == cache.data_ptr()
     assert layer.hisparse_block_stride == stride
     alias.view(torch.uint8)[stride, 7, 0].fill_(9)
     original[offset + stride * page + 7 * width : offset + stride * page + 8 * width] = 9
     torch.testing.assert_close(raw, original, atol=0, rtol=0)
+
+
+def test_window_prolog_group_shares_only_slots_and_clears_them_on_rebind():
+    spec = Glm54WindowCacheSpec(
+        block_size=128,
+        num_kv_heads=1,
+        head_size=656,
+        dtype=torch.float8_e4m3fn,
+        sliding_window=128,
+        uses_packed_sfa_main_cache=True,
+    )
+    slab = torch.empty(3, 3, 1, 128, 656, dtype=spec.dtype)
+    layers = {"a": NS(), "b": NS()}
+    group = NS(layer_names=list(layers), kv_cache_spec=spec, uses_slot_mapping=True)
+    other = NS(layer_names=["other"], kv_cache_spec=object())
+    config = NS(kv_cache_groups=[other, group])
+    caches = {"a": slab[:, 0], "b": slab[:, 2]}
+    _bind_glm54_window_views(config, caches, layers)
+    assert caches["a"][0].data_ptr() != caches["b"][0].data_ptr()
+    mapping = layers["a"].window_prolog_slots
+    assert mapping is not None and mapping is layers["b"].window_prolog_slots
+    slots = torch.full((2, 12), -1, dtype=torch.int32)
+    tables = NS(slot_mappings=slots, block_sizes=[128, 128], cp_size=1)
+    starts = torch.tensor([0, 6, 12], dtype=torch.int32)
+    bind_hisparse_prolog_slots(tables, layers.values(), query_start_loc=starts)
+    assert tables.prolog_strides.tolist() == [0, 384]
+    assert mapping.logical.data_ptr() == slots[1].data_ptr()
+    assert mapping.physical.data_ptr() == tables.prolog_slots[1].data_ptr()
+    assert mapping.physical.data_ptr() != mapping.logical.data_ptr()
+    assert mapping.physical.eq(-1).all()
+
+    for cp, block, boundary in [(2, 128, starts), (1, 256, starts), (1, 128, None)]:
+        tables.cp_size, tables.block_sizes[1] = cp, block
+        bind_hisparse_prolog_slots(tables, layers.values(), query_start_loc=boundary)
+        assert tables.prolog_slots is tables.prolog_strides is None
+        assert mapping.physical is mapping.logical is mapping.query_start_loc is None
+
+    for enabled, second in [(False, slab[:, 2]), (True, slab[::2, 2])]:
+        group.uses_slot_mapping = enabled
+        _bind_glm54_window_views(config, {"a": slab[:, 0], "b": second}, layers)
+        assert layers["a"].window_prolog_slots is layers["b"].window_prolog_slots is None
 
 
 def test_second_pass_uses_slot_local_forward_and_window_writes():

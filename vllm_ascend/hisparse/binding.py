@@ -13,6 +13,7 @@ from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroupRole, KVCacheS
 
 from vllm_ascend.core.kv_cache_compat import get_group_layer_layouts, get_group_layout
 from vllm_ascend.core.kv_cache_interface import AlignedKVCacheTensor, AscendSFAIndexerCacheSpec
+from vllm_ascend.hisparse.c8 import WindowPrologSlots
 from vllm_ascend.utils import vllm_version_is
 
 if vllm_version_is("0.34.0"):
@@ -86,15 +87,19 @@ def prepare_hisparse_cache_views(
         tensor.size = tensor.logical_size
 
 
-def bind_hisparse_prolog_slots(tables, layers) -> None:
-    """Pair Core's flat Resident views with per-group physical write slots."""
+def bind_hisparse_prolog_slots(tables, layers, *, query_start_loc: torch.Tensor | None = None) -> None:
+    """Pair flat Resident and Window views with per-group physical write slots."""
     tables.prolog_slots = tables.prolog_strides = None
     slots = tables.slot_mappings
     groups = {row.data_ptr(): i for i, row in enumerate(slots)}
     strides = [0] * len(groups)
+    windows: dict[int, WindowPrologSlots] = {}
     for layer in layers:
         handle = getattr(layer, "hisparse_cache", None)
         if handle is None:
+            window = getattr(layer, "window_prolog_slots", None)
+            if isinstance(window, WindowPrologSlots):
+                windows[window.group] = window
             continue
         # A cache handle can survive a rebind with a different slab layout.
         handle.prolog_slots = None
@@ -111,6 +116,24 @@ def bind_hisparse_prolog_slots(tables, layers) -> None:
         if tables.prolog_slots is None:
             tables.prolog_slots = torch.full_like(slots, -1)
         handle.prolog_slots = tables.prolog_slots[group]
+    for group, window in windows.items():
+        # A profiling bind must not retain its output when the worker rebinds.
+        window.logical = window.physical = window.query_start_loc = None
+        if (
+            tables.cp_size != 1
+            or query_start_loc is None
+            or group >= len(strides)
+            or strides[group]
+            or tables.block_sizes[group] != window.page
+        ):
+            continue
+        if tables.prolog_slots is None:
+            tables.prolog_slots = torch.full_like(slots, -1)
+        # The Triton output stride is in token rows, not physical pages.
+        strides[group] = window.page * window.stride
+        window.logical = slots[group]
+        window.physical = tables.prolog_slots[group]
+        window.query_start_loc = query_start_loc
     if any(strides):
         tables.prolog_strides = torch.tensor(strides, dtype=torch.int32, device=slots.device)
 
@@ -456,8 +479,10 @@ def _bind_glm54_window_views(kv_cache_config, kv_caches, forward_context) -> Non
     from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
     from vllm_ascend.models.glm54.cache_config import Glm54WindowCacheSpec
 
-    for group in kv_cache_config.kv_cache_groups:
-        for name, spec in get_group_layer_layouts(group).items():
+    for group_id, group in enumerate(kv_cache_config.kv_cache_groups):
+        layouts = get_group_layer_layouts(group)
+        windows = []
+        for name, spec in layouts.items():
             if not isinstance(spec, Glm54WindowCacheSpec):
                 continue
             cache = kv_caches[name]
@@ -484,4 +509,22 @@ def _bind_glm54_window_views(kv_cache_config, kv_caches, forward_context) -> Non
                     (page_bytes, C8_ROW_BYTES, C8_ROW_BYTES, 1),
                 ),
             )
-            forward_context[name].hisparse_block_stride = stride
+            layer = forward_context[name]
+            layer.hisparse_block_stride = stride
+            layer.window_prolog_slots = None
+            if (
+                cache.dtype == torch.float8_e4m3fn
+                and stride > 1
+                and max(pages, stride) * spec.block_size <= torch.iinfo(torch.int32).max
+            ):
+                windows.append((layer, spec.block_size, stride))
+
+        # The kernel has a single row stride per group. Reject the entire
+        # group if any member uses another layout or has no token mapping.
+        if not windows or len(windows) != len(layouts) or not getattr(group, "uses_slot_mapping", False):
+            continue
+        _, page, stride = windows[0]
+        if all((p, s) == (page, stride) for _, p, s in windows):
+            mapping = WindowPrologSlots(group_id, page, stride)
+            for layer, _, _ in windows:
+                layer.window_prolog_slots = mapping

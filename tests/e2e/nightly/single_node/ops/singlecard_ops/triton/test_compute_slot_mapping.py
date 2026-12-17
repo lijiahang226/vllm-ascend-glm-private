@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 from vllm.triton_utils import triton
@@ -8,6 +10,8 @@ from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 
 from vllm_ascend.device.device_config import get_ascend_device_type
 from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.hisparse.binding import bind_hisparse_prolog_slots
+from vllm_ascend.hisparse.c8 import WindowPrologSlots
 from vllm_ascend.ops.triton.block_table.compute_slot_mappings import (
     _compute_slot_mappings_kernel as ascend_compute_slot_mappings_kernel,
 )
@@ -240,3 +244,72 @@ def test_compute_slot_mapping_deepseek_v4_prefill(disabled_group: int | None) ->
         disabled_slots = block_tables.slot_mappings[disabled_group].cpu()
         torch.testing.assert_close(disabled_slots, torch.full_like(disabled_slots, PAD_SLOT_ID), rtol=0, atol=0)
     torch.testing.assert_close(result.cpu(), expected.to(torch.int32), rtol=0, atol=0)
+
+
+@pytest.mark.skipif(get_ascend_device_type() != AscendDeviceType.A5, reason="FP8 HiSparse on Ascend A5")
+@pytest.mark.parametrize("mtp", [0, 1, 3, 5, 7])
+def test_glm54_window_prolog_slots_replay(mtp: int) -> None:
+    """Run the V2 producer before each replay, including fewer and shorter live requests."""
+    page, stride, batch = 128, 3, 4
+    width = 1 << 13
+    queries = mtp + 1
+    capacity = batch * queries
+    device = torch.device("npu")
+    table_cpu = torch.arange(batch * width, dtype=torch.int32).view(batch, width) % 17
+    table = table_cpu.to(device)
+    tables = object.__new__(AscendBlockTables)
+    tables.num_kv_cache_groups = 1
+    tables.slot_mappings = torch.empty((1, capacity), dtype=torch.int32, device=device)
+    tables.block_table_ptrs = torch.tensor([table.data_ptr()], dtype=torch.uint64, device=device)
+    tables.block_table_strides = torch.tensor([width], dtype=torch.int64, device=device)
+    tables.block_sizes = [page]
+    tables.block_sizes_tensor = torch.tensor([page], dtype=torch.int32, device=device)
+    tables.cp_rank, tables.cp_size, tables.cp_interleave = 0, 1, 1
+    tables._triton_block_size = 1024
+    tables._block_table_window_size = 16
+    tables.slot_mapping_enabled = torch.tensor([True], device=device)
+    tables.dcp_sharded = torch.tensor([False], device=device)
+
+    starts = torch.arange(batch + 1, dtype=torch.int32, device=device) * queries
+    mapping = WindowPrologSlots(0, page, stride)
+    layer = SimpleNamespace(window_prolog_slots=mapping)
+    bind_hisparse_prolog_slots(tables, [layer], query_start_loc=starts)
+    assert tables.prolog_strides.cpu().tolist() == [page * stride]
+    logical = tables.get_dummy_slot_mappings(capacity)[0]
+    metadata = SimpleNamespace(
+        num_prefills=0, num_decode_tokens=capacity, num_reqs=batch, hisparse_for_capture=True, query_start_loc=starts
+    )
+    slots = mapping.for_decode(logical, page, stride, metadata, metadata)
+    assert slots is not None and slots.data_ptr() == tables.prolog_slots[0].data_ptr()
+    observed = slots.clone()
+    torch.npu.synchronize()
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        observed.copy_(slots)
+    for live, lengths in [
+        ([0, 1, 2, 3], [queries] * batch),
+        ([3, -1, 0], [queries, 1, 1]),
+        ([-1], [queries]),
+        ([1], [1]),
+        ([2, 1, 3, 0], [queries] * batch),
+    ]:
+        positions = []
+        expected = []
+        offsets = [0]
+        for row, length in zip(live, lengths):
+            start = [0, 127, 131071, 1048576 - queries][row]
+            pos = torch.arange(start, start + length)
+            positions.append(pos)
+            offsets.append(offsets[-1] + length)
+            expected.extend(_cpu_slot_ids(table_cpu, row, pos, page).tolist() if row >= 0 else [-1] * length)
+        starts.copy_(torch.tensor(offsets + [capacity] * (batch - len(live)), dtype=torch.int32))
+        tables.compute_slot_mappings(
+            torch.tensor(live, dtype=torch.int32, device=device), starts, torch.cat(positions).to(device), capacity
+        )
+        graph.replay()
+        expected.extend([-1] * (capacity - len(expected)))
+        assert logical.tolist() == expected
+        assert observed.tolist() == [s // page * (page * stride) + s % page if s >= 0 else -1 for s in expected]
+    tables.get_dummy_slot_mappings(capacity)
+    graph.replay()
+    assert observed.tolist() == [-1] * capacity
