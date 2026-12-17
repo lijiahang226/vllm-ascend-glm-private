@@ -1,0 +1,6 @@
+pr: 224
+entries:
+  - category: bugfix
+    text: >-
+      Fixed a source of inconsistent responses when GLM-5.4 MXFP8 reused cached
+      prefixes on Ascend 950 with eight-way prefill context parallelism.
