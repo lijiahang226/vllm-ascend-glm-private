@@ -224,7 +224,7 @@ ge::graphStatus TilingForVllmAscendQuantLightningIndexer(gert::TilingContext* co
             kSelector = QLI_ARCH22_PA_B1_LONG_SELECTOR;
         } else if (q6 && bSize >= 2) {
             qSelector = QLI_ARCH22_Q_B8_MID_SEED_SELECTOR;
-        } else if (bSize == 1 && maxBlocks == 64 && (tSize == 4096 || tSize == 8192)) {
+        } else if (bSize == 1 && maxBlocks >= 64 && (tSize == 4096 || tSize == 8192)) {
             kSelector = QLI_ARCH22_PA_KV8K_PREFILL_SELECTOR;
         } else if (tSize >= 608 * bSize) {
             qSelector = QLI_ARCH22_Q_B8_PREFILL_SELECTOR;

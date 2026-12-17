@@ -264,11 +264,11 @@ protected:
     __aicore__ inline void InitWorkspaceBase(__gm__ uint8_t* workspace, bool sixRowLayout,
                                              GlobalTensor<MM1_OUT_T>& mm1ResGm, GlobalTensor<float>& vec1ResGm,
                                              GlobalTensor<int64_t>& vec1ParamGm,
-                                             GlobalTensor<half>& weightWorkspaceGm)
+                                             GlobalTensor<half>& weightWorkspaceGm, uint32_t mm1RingDepth = WS_DOUBLE)
     {
         uint64_t offset = 0;
         const uint64_t singleCoreMm1ResSize =
-            WS_DOUBLE * constInfo.s1BaseSize * constInfo.s2BaseSize * sizeof(MM1_OUT_T);
+            static_cast<uint64_t>(mm1RingDepth) * constInfo.s1BaseSize * constInfo.s2BaseSize * sizeof(MM1_OUT_T);
         mm1ResGm.SetGlobalBuffer(reinterpret_cast<__gm__ MM1_OUT_T*>(workspace + aiCoreIdx * singleCoreMm1ResSize));
         offset += GetBlockNum() * singleCoreMm1ResSize;
 
@@ -449,15 +449,16 @@ protected:
         CrossCoreSetFlag<ConstInfo::FIA_SYNC_MODE2, PIPE_MTE2>(constInfo.syncV1C1);
     }
 
-    template <bool NonEmpty = false>
+    template <bool NonEmpty = false, uint32_t Mm1RingDepth = WS_DOUBLE>
     __aicore__ inline void ProcessMainBase()
     {
         if (aiCoreIdx >= usedCoreNum) {
             return;
         }
         if ASCEND_IS_AIV {
-            CrossCoreSetFlag<ConstInfo::FIA_SYNC_MODE2, PIPE_MTE2>(constInfo.syncV1C1);
-            CrossCoreSetFlag<ConstInfo::FIA_SYNC_MODE2, PIPE_MTE2>(constInfo.syncV1C1);
+            for (uint32_t c = 0; c < Mm1RingDepth; ++c) {
+                CrossCoreSetFlag<ConstInfo::FIA_SYNC_MODE2, PIPE_MTE2>(constInfo.syncV1C1);
+            }
         } else {
             matmulService.AllocEventID();
             CrossCoreSetFlag<ConstInfo::FIA_SYNC_MODE2, PIPE_FIX>(constInfo.syncC1V0);
@@ -495,8 +496,9 @@ protected:
             CrossCoreWaitFlag(constInfo.syncC1V0);
         } else {
             matmulService.FreeEventID();
-            CrossCoreWaitFlag(constInfo.syncV1C1);
-            CrossCoreWaitFlag(constInfo.syncV1C1);
+            for (uint32_t c = 0; c < Mm1RingDepth; ++c) {
+                CrossCoreWaitFlag(constInfo.syncV1C1);
+            }
         }
     }
 

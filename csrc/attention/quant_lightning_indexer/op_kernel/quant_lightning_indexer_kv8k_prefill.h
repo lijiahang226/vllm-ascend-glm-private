@@ -17,7 +17,7 @@
 
 namespace QLIKernel {
 
-// Specialized B=1, pages=64 (KV=8K), Q=4096/8192 prefill helpers.
+// Specialized B=1, actual KV <= 8K (any physical table width >= 64), Q=4096/8192 prefill helpers.
 namespace Kv8kPrefix {
 constexpr uint32_t LEAVES = BASE_TOPK / 32;
 constexpr uint32_t GROUPS = LEAVES / 4;
@@ -398,11 +398,10 @@ class Kv8kPrefillCube : public QLICubeBase<QLIT> {
 public:
     using Base = QLICubeBase<QLIT>;
 
-    __aicore__ inline void InitParams(const ConstInfo& constInfo, bool packedPrefill, uint64_t totalQueries)
+    __aicore__ inline void InitParams(const ConstInfo& constInfo, uint64_t totalQueries)
     {
         this->constInfo_ = constInfo;
-        packedPrefill_ = packedPrefill;
-        this->cachePackedPrefillKeys_ = packedPrefill && constInfo.batchSize == 1 && totalQueries == 4096;
+        this->cachePackedPrefillKeys_ = (constInfo.batchSize == 1 && totalQueries == 4096);
     }
 
     __aicore__ inline void InitBuffers(TPipe* pipe)
@@ -414,7 +413,7 @@ public:
 
     __aicore__ inline bool CanPrefetchKv8kQuery(const RunInfo& runInfo) const
     {
-        return packedPrefill_ && runInfo.isFirstS2InnerLoop && this->constInfo_.batchSize == 1 &&
+        return runInfo.isFirstS2InnerLoop && this->constInfo_.batchSize == 1 &&
                runInfo.actS1Size == 8192 && this->template GetCausalPanelCount<1024>(runInfo) >= 2;
     }
 
@@ -435,15 +434,8 @@ public:
 
     __aicore__ inline void ComputeMm1(const RunInfo& runInfo)
     {
-        if (packedPrefill_) {
-            this->template ComputeMm1N128FourRows<true, false, 1024>(runInfo, true, CanPrefetchKv8kQuery(runInfo));
-            return;
-        }
-        this->template ComputeMm1Tiles<false, 1024>(runInfo);
+        this->template ComputeMm1N128FourRows<true, false, 1024>(runInfo, true, CanPrefetchKv8kQuery(runInfo));
     }
-
-private:
-    bool packedPrefill_ = false;
 };
 
 template <typename QLIT>
@@ -453,27 +445,18 @@ public:
     static constexpr int32_t PREFILL_SCALE_COUNT = 8192;
     static constexpr uint32_t PREFILL_SCALE_OFFSET = 32 * 1024 / sizeof(half);
 
-    __aicore__ inline void InitParams(const ConstInfo& constInfo, bool packedPrefill)
+    __aicore__ inline void InitParams(const ConstInfo& constInfo)
     {
         this->InitParamsBase(constInfo);
-        packedPrefill_ = packedPrefill;
     }
 
     __aicore__ inline void InitBuffers(TPipe* pipe)
     {
-        if (!packedPrefill_) {
-            pipe->InitBuffer(this->paramBuf_, LD_PARAM_NUM * sizeof(int64_t));
-        }
-        pipe->InitBuffer(this->inQueue_, 2, this->s2BaseSize_ * sizeof(float) * (packedPrefill_ ? 1 : 2));
+        pipe->InitBuffer(this->inQueue_, 2, this->s2BaseSize_ * sizeof(float));
         pipe->InitBuffer(this->outQueue_, 1, BASE_TOPK * sizeof(float));
         pipe->InitBuffer(this->indexBuf_, this->s2BaseSize_ * sizeof(int32_t));
-        if (packedPrefill_) {
-            pipe->InitBuffer(this->tmpBuf_, 48 * 1024);
-            pipe->InitBuffer(this->sortOutBuf_, 3 * 32 * 1024);
-        } else {
-            pipe->InitBuffer(this->tmpBuf_, 64 * 1024);
-            pipe->InitBuffer(this->sortOutBuf_, CeilDiv(this->s1BaseSize_, 2) * BASE_TOPK_VALUE_IDX_SIZE * sizeof(float));
-        }
+        pipe->InitBuffer(this->tmpBuf_, 48 * 1024);
+        pipe->InitBuffer(this->sortOutBuf_, 3 * 32 * 1024);
 
         this->globalTopkIndice_ = this->indexBuf_.template Get<int32_t>();
         this->globalTopkUb_ = this->sortOutBuf_.template Get<float>();
@@ -484,18 +467,14 @@ public:
 
     __aicore__ inline void ProcessVec0(const RunInfo& info)
     {
-        this->template ProcessVec0Base<true>(info, packedPrefill_);
+        this->template ProcessVec0Base<true>(info, true);
     }
 
     // Both the steady-state and drain paths consume a completed tile. Share
     // one copy of the sort and merge code across those call sites.
     __aicore__ __attribute__((noinline)) void ProcessVec1(const RunInfo& info)
     {
-        if (packedPrefill_) {
-            ProcessPackedPrefillVec1(info);
-        } else {
-            this->template ProcessBaselineVec1<false>(info);
-        }
+        ProcessPackedPrefillVec1(info);
     }
 
     __aicore__ inline void ProcessLD() { this->ProcessLDBase(); }
@@ -503,10 +482,6 @@ public:
 private:
     __aicore__ inline void ResetRolling()
     {
-        if (!packedPrefill_) {
-            QLIVecOps::InitSortOutBuf(this->globalTopkUb_, CeilDiv(this->s1BaseSize_, 2) * BASE_TOPK_VALUE_IDX_SIZE);
-            return;
-        }
         rollingOwner_[0] = 0;
         rollingOwner_[1] = 1;
         rollingFree_ = 2;
@@ -514,7 +489,7 @@ private:
         hasRolling_[1] = false;
     }
 
-    __aicore__ __attribute__((noinline)) void ProcessPackedPrefillVec1(const RunInfo& info)
+    __aicore__ inline void ProcessPackedPrefillVec1(const RunInfo& info)
     {
         const int32_t cuBaseS1Idx = static_cast<int32_t>(info.gS1Idx) * this->s1BaseSize_;
         const int32_t cuBaseS2Idx = static_cast<int32_t>(info.s2Idx) * this->s2BaseSize_;
@@ -551,8 +526,12 @@ private:
         if ((scaleStamp_ >> stampShift) != batch + 1) {
             auto scratch = this->tmpBuf_.template Get<half>();
             auto scaleCache = scratch[PREFILL_SCALE_OFFSET];
+            if (info.actS2Size < static_cast<uint32_t>(PREFILL_SCALE_COUNT)) {
+                Duplicate(scaleCache, static_cast<half>(0), PREFILL_SCALE_COUNT);
+                PipeBarrier<PIPE_V>();
+            }
             QLIVecOps::SetWaitFlag<HardEvent::V_MTE2>(HardEvent::V_MTE2);
-            this->template GetKeyScale<false>(info, scaleCache, batch, 0, PREFILL_SCALE_COUNT);
+            this->template GetKeyScale<false>(info, scaleCache, batch, 0, info.actS2Size);
             QLIVecOps::SetWaitFlag<HardEvent::MTE2_V>(HardEvent::MTE2_V);
             auto stats = this->inQueue_.template AllocTensor<half>();
             const bool finite = Kv8kPrefix::FiniteHalf<PREFILL_SCALE_COUNT>(scaleCache, scratch, stats);
@@ -769,7 +748,6 @@ private:
         }
     }
 
-    bool packedPrefill_ = false;
     int32_t scaleStamp_ = 0;
     bool finiteLineage_[2] = {false, false};
     uint32_t rollingOwner_[2] = {0, 1};
@@ -794,9 +772,7 @@ public:
         this->InitTilingDataBase(tiling);
         this->InitActualSeqLen(actualSeqLengthsQ, actualSeqLengthsK);
 
-        const bool packedPrefill = IsUniformKv8kB1(tiling);
-        const bool isB1Q8192 = (this->constInfo.batchSize == 1 && tiling->tSize == 8192);
-        prepackUniformKv8k_ = packedPrefill && isB1Q8192;
+        prepackUniformKv8k_ = (this->constInfo.batchSize == 1 && tiling->tSize == 8192);
         this->SplitCoreBase(this->aiCoreIdx, this->usedCoreNum, this->splitCoreInfo, prepackUniformKv8k_);
         this->pipe = tPipe;
 
@@ -809,7 +785,7 @@ public:
         if ASCEND_IS_AIV {
             GlobalTensor<half> qScaleGm;
             GlobalTensor<half> kScaleGm;
-            this->vectorService.InitParams(this->constInfo, packedPrefill);
+            this->vectorService.InitParams(this->constInfo);
             this->indiceOutGm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(sparseIndices));
             this->weightsGm.SetGlobalBuffer(reinterpret_cast<__gm__ half*>(weights));
             qScaleGm.SetGlobalBuffer(reinterpret_cast<__gm__ half*>(queryScale));
@@ -820,7 +796,7 @@ public:
             this->vectorService.InitVecWorkspaceTensor(weightWorkspaceGm, mm1ResGm, vec1ResGm, vec1ParamGm);
             this->vectorService.InitBuffers(this->pipe);
         } else {
-            this->matmulService.InitParams(this->constInfo, packedPrefill, tiling->tSize);
+            this->matmulService.InitParams(this->constInfo, tiling->tSize);
             this->queryGm.SetGlobalBuffer(reinterpret_cast<__gm__ Q_T*>(query));
             this->blockTableGm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(blockTable));
             this->keyGm.SetGlobalBuffer(reinterpret_cast<__gm__ K_T*>(key));
@@ -848,21 +824,6 @@ public:
     }
 
 private:
-    __aicore__ inline bool IsUniformKv8kB1(const QLITilingData* __restrict tiling)
-    {
-        if (this->constInfo.batchSize != 1 || (tiling->tSize != 4096 && tiling->tSize != 8192) ||
-            this->constInfo.kSeqSize != 8192 || this->constInfo.kCacheBlockSize != 128 ||
-            this->constInfo.maxBlockNumPerBatch != 64 || this->constInfo.gSize != 32 ||
-            this->constInfo.kHeadNum != 1 || this->constInfo.headDim != 128 || this->constInfo.s1BaseSize != 4 ||
-            this->constInfo.s2BaseSize != BASE_TOPK || !this->constInfo.attenMaskFlag ||
-            this->constInfo.sparseCount != BASE_TOPK || this->constInfo.actualLenQDims != 1 ||
-            this->constInfo.actualLenDims != 1 || this->usedCoreNum != 24 || GetBlockNum() != 24 ||
-            this->aiCoreIdx >= 24) {
-            return false;
-        }
-        return this->actualSeqLengthsGmQ.GetValue(0) == tiling->tSize && this->actualSeqLengthsGm.GetValue(0) == 8192;
-    }
-
     __aicore__ inline void ProcessBaseBlockKv8k(uint32_t loop, uint32_t s2LoopIdx, RunInfo runInfo[Base::TASK_CACHE_SIZE],
                                                 bool prepackNextWeights)
     {
