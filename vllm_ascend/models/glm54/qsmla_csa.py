@@ -86,6 +86,61 @@ def _launch_prebuilt(query, window_cache, history, desc, scale, *, compile_only=
     return output[:, :heads]
 
 
+def _launch_single_wave(q, rope, window, history, window_rows, slots, live, scale, *, compile_only=False):
+    rows = q.shape[0]
+    if (
+        q.shape != (rows, 64, 512)
+        or q.dtype != torch.bfloat16
+        or rope.shape != (rows, 64, 64)
+        or rope.dtype != q.dtype
+        or slots.shape != (rows, 2048)
+        or slots.dtype != torch.int32
+        or window_rows.shape != (rows, _WINDOW)
+        or window_rows.dtype != torch.int32
+        or live.shape != (rows,)
+        or live.dtype != torch.bool
+        or not all(
+            t.device == q.device and t.is_contiguous() for t in (q, rope, window, history, window_rows, slots, live)
+        )
+    ):
+        return None
+    try:
+        import catlass.tla as tla
+
+        from vllm_ascend.ops.cutlass.qsmla_csa_updated import glm_attention as csa
+        from vllm_ascend.ops.cutlass.qsmla_csa_updated.decode import csa_decode_kernel
+    except ImportError:
+        return None
+
+    base = csa.base
+    if not 1 <= rows <= base._cube_cores(q.device):
+        return None
+    output = torch.empty_like(q)
+    tensors = (
+        q,
+        rope,
+        window.view(torch.uint8),
+        history.view(torch.uint8),
+        window_rows,
+        slots,
+        # Reinterpret the device mask for a signed scalar load on replay.
+        live.view(torch.int8),
+        output,
+    )
+    executor, args = csa.launch_args(
+        base._EXECUTOR_CACHE,
+        (id(csa_decode_kernel), str(q.device)),
+        csa_decode_kernel,
+        tensors,
+        (tla.Float32(scale),),
+        (),
+        base.NPU_ARCH,
+    )
+    if not compile_only:
+        executor(*args, block_num=rows)
+    return output
+
+
 def try_decode(impl, q_latent, q_rope, metadata, window_cache, window_table, window, cache):
     tokens, heads, latent_dim = q_latent.shape
     if window != _WINDOW or impl.sfa_qsfa_tile_size != _WINDOW or not tokens:
@@ -114,6 +169,10 @@ def try_decode(impl, q_latent, q_rope, metadata, window_cache, window_table, win
     if impl.hisparse_cache.runtime.cache_ops.attention_capacity == 0:
         slots = map_c8_physical_indices(slots, block, stride, capacity)
     window_rows, live = _window_rows(window_table, metadata, tokens, cache, num_pages=window_cache.shape[0])
+    output = _launch_single_wave(q_latent, q_rope, window_cache, history, window_rows, slots, live, impl.scale)
+    if output is not None:
+        impl._loop_decode_kv = None
+        return output
     desc = torch.cat((window_rows, slots.masked_fill(~live[:, None], -1)), dim=1)
     output = _launch_prebuilt(torch.cat((q_latent, q_rope), dim=-1), window_cache, history, desc, impl.scale)
     if output is None:
