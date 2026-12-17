@@ -55,7 +55,7 @@ from .store_first_stage import _decoded_nz, _read_decoded
 
 
 @tla.jit
-def _pipeline_buffers():
+def _pipeline_buffers(descriptor_count: tla.Constexpr[int] = _MODE2_TOPK):
     dt = tla.BFloat16
     bufs = alloc_buffers(
         dt,
@@ -70,7 +70,7 @@ def _pipeline_buffers():
     )
     sync = declare_sync(need_fused_dequant=True, direct_kv=True)
     table = tla.allocate(_MODE2_MAX_PAGES_PER_SEQ, tla.Int32, tla.AddressSpace.ub, 256)
-    resolved = tla.allocate(_MODE2_TOPK, tla.UInt32, tla.AddressSpace.ub, 256)
+    resolved = tla.allocate(descriptor_count, tla.UInt32, tla.AddressSpace.ub, 256)
     weights = tla.allocate(2 * KV_BLOCK, tla.Float32, tla.AddressSpace.ub, 256)
     q_l1 = tla.make_tensor(bufs.l1_q, tla.make_layout_with_tag((Q_ROWS, _MODE2_QUERY_DIM - D_CHUNK), dt, tla.arch.zN))
     prob_l0_free = tla.flag("mode2_prob_l0_free", tla.pipes.CUBE, tla.pipes.MTE1, id=6)
@@ -332,6 +332,7 @@ def _online_tiles(
     has_sinks: tla.Constexpr[bool],
     want_lse: tla.Constexpr[bool],
     decoded: tla.Constexpr[bool],
+    window=None,
 ):
     rows = Q_ROWS // 2
     with tla.vector():
@@ -343,9 +344,12 @@ def _online_tiles(
                 tla.recast_ptr(bufs.ub_otmp_full + 8192, dtype=tla.UInt8), kv.ptr, resolved + start + 16, sync.m_dq_rec1
             )
         else:
-            _read32(kv, resolved + start, raw, sync.m_dq_rec0, cache_mode, paired)
+            # CSA primes the first 128 rows from the window. Every prefetch
+            # in _pack_prefetched then reads the history bank in TopK order.
+            first_bank = kv if window is None else window
+            _read32(first_bank, resolved + start, raw, sync.m_dq_rec0, cache_mode, paired)
             _read32(
-                kv,
+                first_bank,
                 resolved + start + 32,
                 tla.recast_ptr(bufs.ub_otmp_full + 8192, dtype=tla.UInt8),
                 sync.m_dq_rec1,
