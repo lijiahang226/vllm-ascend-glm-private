@@ -1,6 +1,6 @@
-# Standalone CATLASS gather + QSFA
+# CATLASS gather + QSFA
 
-This module imports the gather + quant-mode-2 sparse attention operator from
+The original gather + quant-mode-2 sparse attention operator comes from
 `maomaodedipan/flashinfer-ascend` commit
 `d4c369e48b6a509c71031300c41d32f005201a0c`, directory
 `flashinfer/catlass_dsl/attention/mixed_quant_sparse_flash_sfa_gather`.
@@ -10,7 +10,7 @@ The scope is the operator and its independent entry points. Model dispatch,
 HiSparse Loop1 integration, residency planning, stream dependencies, workspace
 profiling and connector integration belong to the caller.
 
-## Interface
+## Standalone interface
 
 ```python
 from vllm_ascend.ops.cutlass.qsfa_gather_kernel import run_full_miss_fused
@@ -54,13 +54,44 @@ copy list is not automatically a complete per-query attention selection.
 The caller must construct the full plan and preserve the intended attention
 references; this module performs no union expansion or resolver adaptation.
 
+## Single-wave HiSparse graph decode
+
+With CATLASS QSFA enabled, HiSparse can send the two contiguous BF16 query
+tensors directly to `try_gather_qsfa_decode`. It accepts `[T, 64, 512]` NoPE
+and `[T, 64, 64]` RoPE on the same NPU, for two or more rows fitting in one
+wave of Cube cores. The resolver supplies the same physical plan, including
+a live int32 miss count for each row. The int32 tensor `num_valid_rows` has
+shape `[1]` and points to the last query offset on the device. Keep it live
+along with the plan across graph replays.
+
+For target verification with MTP depth `m`, a full request contributes
+`1 + m` rows. The kernel reads physical slots after TopK selection. Longer
+sequences can change these addresses and the number of misses, while the
+plan width stays at 2,048. Each block combines one query in L1 and processes
+up to sixteen 128-column tiles. When the last source is negative, both
+Vector cores scan the resolved IDs and tell the Cube core where to stop.
+A hit has source zero. Holes before the last valid tile stay masked. An
+empty selection runs one masked tile and returns zero.
+
+The kernel loads each selected KV record from Host or Hot and writes owned
+misses once. A negative miss destination suppresses that write. Online softmax
+maintains FP32 running maxima and sums and rescales earlier PV results
+when the maximum changes. Large scores require no second attention pass.
+Rows outside the live boundary write zeros without reading the plan or
+writing to Hot.
+
+The graph caller falls back to `run_full_miss_fused` and masks padding for
+unsupported layouts, a single row or multiple waves. This keeps cross-row
+prefetch for larger batches. Eager decode and compact draft decode with
+per-row `valid_counts` retain their existing dispatch.
+
 ## Compilation and graph helpers
 
 Use CATLASS DSL 2.3.1 on Ascend950/A5 (architecture 3510).
-Both compilation sites
-reuse `compile_with_cache_lock` from the existing `compiler.py`.
-Compilation happens on the first invocation of a new specialization. There is
-no model-startup registration, configuration flag or automatic serving call.
+Compilation uses `compile_with_cache_lock` from `compiler.py`. The HiSparse
+decode warmup prepares the single-wave executable with two rows when the
+configured capacity allows it. Each graph capture binds its own tensors
+and registered Host address.
 
 The upstream `run` dispatcher and `capture_full_miss_graph` helper are retained.
 The latter warms and captures a standalone `torch.npu.NPUGraph`. Keep input
@@ -72,26 +103,14 @@ ACLGraph integration or acceptance.
 The upstream process-level executor, metadata and pointer caches are retained.
 Use a fixed device and serialized caller for the standalone entry points;
 concurrent multithreaded/multistream use is unvalidated. Compile variants depend
-on query/head geometry and pipeline options. Compilation counts, memory and
-latency have not been measured in this repository.
+on query/head geometry and pipeline options.
 
-## Local changes and validation
+## Validation
 
-The upstream source retains its Host/Hot layout and prefix-miss ABI. Local
-changes are source attribution, repository formatting, and reuse of the existing
-compile lock at the two Python compilation sites. The upstream DSL functions,
-pipeline, bounds checks, grid selection and caches retain their original
-implementation. No operator algorithm or correctness fixes are included.
-
-There is no Triton metadata bridge, HiSparse callback, profiling workspace,
-model configuration or Loop1 call site in this change. There is no separate
-release-note fragment because this imports an operator for subsequent caller
-integration without changing serving behavior.
-
-**Hardware testing is pending.** NPU JIT compilation, operator accuracy,
-byte-exact refill, standalone graph replay and performance have not been run
-locally. Static source checks do not prove these properties. Validation on A5
-should compare exact Hot bytes and attention output against a reference for
-full/partial/zero misses, 8/64 heads, two-/three-wave execution, pool boundaries,
-large query values and fixed-buffer graph replay. No runtime or speedup claim
-is made.
+In `tests/e2e/pull_request/one_card/test_hisparse_attention.py`,
+`test_gather_qsfa_decode_graph` exercises the HiSparse graph entry on
+Ascend 950 for MTP depths 3 and 5 on both sides of the wave boundary.
+It compares per-head results with FP32 attention and checks
+all Hot bytes and adjacent pages. The same graph replays different live
+boundaries, mixed misses and hits, invalid entries, large scores and NaN
+padding. `test_mtp_qsfa_replay_uses_per_row_lengths` covers compact MTP.

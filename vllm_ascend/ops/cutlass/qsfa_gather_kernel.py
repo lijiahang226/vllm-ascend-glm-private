@@ -27,6 +27,7 @@ import torch_npu
 from catlass.tla.runtime import from_dlpack
 
 from vllm_ascend.ops.cutlass.compiler import compile_with_cache_lock
+from vllm_ascend.ops.cutlass.qsfa.updated.qsfa_online_pipeline import _online_step, _pipeline_buffers
 
 
 def _vector_layout(count, stride):
@@ -3900,6 +3901,235 @@ def _full_miss_metadata(device, rows, host_rows, decode_batch=False):
         cached = (table, cu_q, used)
         _FULL_MISS_META[key] = cached
     return cached
+
+
+# Each Vector core publishes one 32-byte report through _store_decode_guard.
+_GATHER_REPORT_STRIDE = 8
+
+
+@tla.jit
+def _gather_tile_count(indices, start, resolved, scratch, reports, task):
+    tiles = tla.Int32(_MODE2_TOPK // KV_BLOCK)
+    # Hits have source zero, non-owner misses have negative destinations.
+    # Inspect source validity across both halves, including after interior holes.
+    if indices[start + _MODE2_TOPK - 1] < 0:
+        written = tla.cross_flag("gather_extent_written", mode=4)
+        visible = tla.cross_flag("gather_extent_visible", mode=4)
+        shared = reports.ptr + task * (2 * _GATHER_REPORT_STRIDE)
+        with tla.vector():
+            sub = tla.arch.sub_block_idx()
+            source = _vector_tensor(resolved, _MODE2_TOPK, 1)
+            result = _vector_tensor(scratch, VL, 1)
+            with tla.vec.func(mode="simd"):
+                zero = tla.full(0, dtype=tla.Int32)
+                # A fully masked row goes through one tile to produce zeros.
+                last = tla.full(1, dtype=tla.Int32)
+                for tile in tla.range(_MODE2_TOPK // KV_BLOCK):
+                    ids = _vector_view(source, tile * 2 + sub, VL).load().bitcast(tla.Int32)
+                    last = tla.where(tla.cmp(ids, zero, mode="ge"), tla.full(tile + 1, dtype=tla.Int32), last)
+                full = tla.create_mask(pattern=tla.mask.ALL, dtype=tla.Int32)
+                result.store(tla.gather(last.reduce(tla.ReductionOp.MAX, mask=full), zero))
+        # Cube and both Vector cores must drain the same number of stages.
+        _store_decode_guard(scratch, shared, written)
+        _wait_decode_guard(written, visible)
+        report = _vector_tensor(shared, 2 * _GATHER_REPORT_STRIDE, 1)
+        left = report[0]
+        right = report[_GATHER_REPORT_STRIDE]
+        tiles = left if left > right else right
+    return tiles
+
+
+@tla.jit
+def _gather_load_query(sync, bufs, q_l1, q, rope, task):
+    prefix = _mode2_query_prefix(bufs, KV_SLOTS - 1, False)
+    # MLA Prolog already emits separate contiguous NoPE and RoPE tensors.
+    # Join the two pieces in L1 without materializing a 576-wide GM tensor.
+    with tla.cube():
+        nope = _matrix_tensor(q.ptr + task * Q_ROWS * HEAD_DIM, Q_ROWS, HEAD_DIM, HEAD_DIM, 1, tla.arch.RowMajor)
+        pos_q = _matrix_tensor(rope.ptr + task * Q_ROWS * ROPE_DIM, Q_ROWS, ROPE_DIM, ROPE_DIM, 1, tla.arch.RowMajor)
+        tla.wait_flag(sync.q_l0a_free)
+        tla.copy(prefix, _matrix_tile(nope, 0, 0, Q_ROWS, D_CHUNK))
+        remaining = HEAD_DIM - D_CHUNK
+        tla.copy(_matrix_tile(q_l1, 0, 0, Q_ROWS, remaining), _matrix_tile(nope, 0, D_CHUNK, Q_ROWS, remaining))
+        tla.copy(_matrix_tile(q_l1, 0, remaining, Q_ROWS, ROPE_DIM), pos_q)
+        tla.set_flag(sync.q_l1_ready)
+    _mode2_install_query(sync, bufs, prefix)
+
+
+@tla.jit
+def _gather_prefetch(sync, kv, resolved, raw_left, raw_right, right_lock, cache_mode, hot, dst, miss, pos):
+    _mode2_prefetch_half(
+        kv,
+        resolved + pos,
+        raw_left,
+        raw_right,
+        sync.m_dq_rec0,
+        right_lock,
+        cache_mode,
+        False,
+        hot,
+        dst + pos,
+        sync.kv_mte2_mte3_0,
+        sync.kv_mte3_mte2_0,
+        False,
+        miss,
+        pos,
+    )
+
+
+@tla.kernel
+def gather_qsfa_online_kernel(
+    q: tla.Tensor,
+    rope: tla.Tensor,
+    kv: tla.Tensor,
+    indices: tla.Tensor,
+    hot: tla.Tensor,
+    destinations: tla.Tensor,
+    miss_counts: tla.Tensor,
+    num_valid_rows: tla.Tensor,
+    reports: tla.Tensor,
+    out: tla.Tensor,
+    scale: tla.Float32,
+    pages: tla.Int32,
+):
+    """One physical decode row per block. Gather, refill and attend once."""
+    sync, bufs, table, resolved, weights, q_l1, prob_l0_free, right_lock = _pipeline_buffers()
+    task = tla.arch.block_idx()
+    if task >= num_valid_rows[0]:
+        # A padded row can contain stale or nonfinite query and plan data.
+        # Do not read it or scatter anything, even on graph replay.
+        with tla.vector():
+            rows = Q_ROWS // 2
+            width = 2 * VL
+            row = task * Q_ROWS + tla.arch.sub_block_idx() * rows
+            buffer = _vector_tensor(bufs.ub_o16, rows * HEAD_DIM, 1)
+            with tla.vec.func(mode="simd"):
+                zero = tla.full(0, dtype=tla.BFloat16)
+                for chunk in tla.range(rows * HEAD_DIM // width):
+                    _vector_view(buffer, chunk, width).store(zero)
+            _signal_pipe(sync.init_v_mte3)
+            tla.copy(_vector_tensor(out.ptr + row * HEAD_DIM, rows * HEAD_DIM, 1), buffer)
+    else:
+        tiles = _MODE2_TOPK // KV_BLOCK
+        start = task * _MODE2_TOPK
+        miss = _clamp_row_count(miss_counts[task], _MODE2_TOPK)
+        dst = destinations.ptr + start
+        cache_mode = tla.Int32(0)
+        _gather_load_query(sync, bufs, q_l1, q, rope, task)
+
+        # Keep the lower half of ub_otmp_full free for each 32 x 256 FP32 PV
+        # transfer. The two 32-record raw banks hold one tile per Vector pair.
+        raw_left = tla.recast_ptr(bufs.ub_kv0, dtype=tla.UInt8)
+        raw_right = tla.recast_ptr(bufs.ub_otmp_full + (Q_ROWS // 2) * (HEAD_DIM // 2), dtype=tla.UInt8)
+        _mode2_resolve_query(
+            sync,
+            (raw_left, raw_right),
+            indices,
+            table,
+            resolved,
+            start,
+            None,
+            tiles,
+            pages * _MODE2_PAGE_SIZE,
+            pages,
+            False,
+            True,
+        )
+        tiles = _gather_tile_count(indices, start, resolved, table, reports, task)
+        with tla.vector():
+            _gather_prefetch(
+                sync, kv, resolved, raw_left, raw_right, right_lock, cache_mode, hot, dst, miss, tla.as_numeric(0)
+            )
+        # No sinks or LSE for fused decode. Tile zero reads the initial stats in slot one.
+        vec_init_from_sinks(
+            sync, bufs, out, task, Q_ROWS, Q_ROWS // 2, tla.BFloat16, has_sinks=0, slot_sum=1, slot_max=1
+        )
+        for step in tla.range(tiles + 2):
+            if step < tiles:
+                offset = step * KV_BLOCK
+                mask = weights + (step % 2) * KV_BLOCK
+                with tla.vector():
+                    _mode2_tile_weights(resolved + offset, mask)
+                    _mode2_pack_half(
+                        sync,
+                        bufs,
+                        raw_left,
+                        raw_right,
+                        sync.m_dq_rec0,
+                        right_lock,
+                        mask,
+                        step % KV_SLOTS,
+                        cache_mode,
+                    )
+                    if step + 1 < tiles:
+                        pos = offset + KV_BLOCK
+                        _gather_prefetch(
+                            sync, kv, resolved, raw_left, raw_right, right_lock, cache_mode, hot, dst, miss, pos
+                        )
+            _online_step(sync, bufs, q_l1, weights, out, out, scale, task, step, tiles, prob_l0_free, False)
+
+
+def try_gather_qsfa_decode(
+    q,
+    rope,
+    host_address,
+    host_rows,
+    hot,
+    source,
+    destination,
+    miss_counts,
+    num_valid_rows,
+    scale,
+    *,
+    compile_only=False,
+):
+    """Launch single-wave HiSparse graph decode with one block per row."""
+    rows = q.shape[0]
+    device = q.device
+    if (
+        device.type != "npu"
+        or not 1 < rows <= _cube_cores(device)
+        or q.shape != (rows, Q_ROWS, HEAD_DIM)
+        or rope.shape != (rows, Q_ROWS, ROPE_DIM)
+        or q.dtype != torch.bfloat16
+        or rope.dtype != torch.bfloat16
+        or hot.dtype != torch.uint8
+        or hot.ndim != 4
+        or hot.shape[1:] != (_MODE2_PAGE_SIZE, 1, _MODE2_RECORD_BYTES)
+        or source.shape != (rows, _MODE2_TOPK)
+        or destination.shape != source.shape
+        or miss_counts.shape != (rows,)
+        or num_valid_rows.shape != (1,)
+        or any(t.dtype != torch.int32 for t in (source, destination, miss_counts, num_valid_rows))
+        or any(
+            t.device != device or not t.is_contiguous()
+            for t in (q, rope, hot, source, destination, miss_counts, num_valid_rows)
+        )
+    ):
+        return None
+    pages = (int(host_rows) + _MODE2_PAGE_SIZE - 1) // _MODE2_PAGE_SIZE
+    if not 0 < pages <= _MODE2_MAX_HOST_PAGES:
+        raise ValueError(f"registered Host KV exceeds the {_MODE2_MAX_HOST_PAGES}-page fused Host limit")
+    out = torch.empty((rows, Q_ROWS, HEAD_DIM), dtype=q.dtype, device=device)
+    # Bind the current layer's addresses at capture. Only the executable is
+    # cached. Every replay reads the live request boundary and refill counts.
+    reports = torch.empty((rows, 2 * _GATHER_REPORT_STRIDE), dtype=torch.int32, device=device)
+    inputs = (q, rope, source, hot, destination, miss_counts, num_valid_rows, reports, out)
+    bound = tuple(
+        from_dlpack(t, layout_tag=tla.arch.RowMajor, origin_shape=(t.numel(),)).mark_layout_dynamic() for t in inputs
+    )
+    host = _bind_registered_host(host_address, int(host_rows))
+    args = (*bound[:2], host, *bound[2:], tla.Float32(scale), tla.Int32(pages))
+    key = ("gather_online", str(device))
+    executor = _EXECUTOR_CACHE.get(key)
+    if executor is None:
+        executor = compile_with_cache_lock(gather_qsfa_online_kernel, *args, options=NPU_ARCH)
+        if len(_EXECUTOR_CACHE) >= _EXECUTOR_CACHE_LIMIT:
+            _EXECUTOR_CACHE.pop(next(iter(_EXECUTOR_CACHE)))
+        _EXECUTOR_CACHE[key] = executor
+    if not compile_only:
+        executor(*args, block_num=rows)
+    return out
 
 
 def run_full_miss_fused(

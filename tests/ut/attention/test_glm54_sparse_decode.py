@@ -769,6 +769,7 @@ def test_hisparse_qsfa_gather_fuses_the_deferred_refill(monkeypatch, for_graph):
             refill_inputs=(packed_source, packed_target, packed_counts),
             for_graph=for_graph,
             valid_counts=valid_counts,
+            num_valid_rows=torch.tensor([2], dtype=torch.int32),
         )
         is result
     )
@@ -785,6 +786,51 @@ def test_hisparse_qsfa_gather_fuses_the_deferred_refill(monkeypatch, for_graph):
     assert args[4][:, 0].tolist() == [71, 71]
     assert args[5][:, 0].tolist() == [256, -1]
     assert kwargs["miss_counts"].tolist() == [1, 1]
+
+
+@pytest.mark.parametrize("supported", [True, False])
+def test_hisparse_qsfa_graph_masks_only_on_fallback(monkeypatch, supported):
+    module_name = "vllm_ascend.ops.cutlass.qsfa_gather_kernel"
+    module = ModuleType(module_name)
+    result = torch.ones((2, 64, 512), dtype=torch.bfloat16)
+    result[-1] = 0
+    module.try_gather_qsfa_decode = Mock(return_value=result if supported else None)
+    module.run_full_miss_fused = Mock(return_value=torch.ones_like(result))
+    monkeypatch.setitem(sys.modules, module_name, module)
+    monkeypatch.setattr(glm54_sparse_decode, "_is_npu", lambda query: True)
+    q = torch.zeros((2, 64, 512), dtype=torch.bfloat16)
+    rope = torch.zeros((2, 64, 64), dtype=torch.bfloat16)
+    hot = torch.empty((1, 128, 656), dtype=torch.float8_e4m3fn)
+    source = torch.zeros((2, 2048), dtype=torch.int32)
+    dest = source.clone()
+    misses = torch.zeros(2, dtype=torch.int32)
+    live = torch.tensor([1], dtype=torch.int32)
+    ops = Mock(host_mapping=Mock(address_of=Mock(return_value=1234)))
+    actual = glm54_sparse_decode.try_hisparse_qsfa_gather(
+        q,
+        rope,
+        hot,
+        dest,
+        (hot.view(-1, 656),),
+        ops,
+        None,
+        None,
+        0.0625,
+        refill_inputs=(source, dest, misses),
+        for_graph=True,
+        num_valid_rows=live,
+    )
+    module.try_gather_qsfa_decode.assert_called_once()
+    args = module.try_gather_qsfa_decode.call_args.args
+    assert args[0] is q and args[1] is rope
+    assert args[5] is source and args[6] is dest and args[7] is misses and args[8] is live
+    if supported:
+        assert actual is result
+        module.run_full_miss_fused.assert_not_called()
+    else:
+        module.run_full_miss_fused.assert_called_once()
+        assert module.run_full_miss_fused.call_args.args[0].shape == (2, 64, 576)
+    torch.testing.assert_close(actual, result)
 
 
 def test_hisparse_gather_pass_replaces_refill_and_attention():

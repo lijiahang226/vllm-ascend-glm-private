@@ -1,0 +1,9 @@
+pr: 229
+entries:
+  - category: performance
+    text: >-
+      GLM-5.4 HiSparse decode on Ascend 950 now avoids repeating attention
+      for large scores and skips empty trailing blocks on eligible CATLASS
+      graphs. With MTP depth 3 or 5, a synthetic 128K single-request test
+      with 18 replay triggers in 78 Gather + QSFA calls reduced their combined
+      time by about 28%. No configuration changes are needed.
