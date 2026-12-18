@@ -202,7 +202,8 @@ def test_catlass_qli_pcp_prefill_routes_only_live_rows(monkeypatch, offsets, exa
     assert not result.catlass_qli_pa128_graph
 
 
-def test_catlass_csa_uses_separate_banks_and_logical_indices(monkeypatch):
+@pytest.mark.parametrize("prefill", [False, True])
+def test_catlass_csa_uses_separate_banks_and_logical_indices(monkeypatch, prefill):
     q = torch.ones((2, 64, 512), dtype=torch.bfloat16)
     rope = torch.full((2, 64, 64), 2, dtype=torch.bfloat16)
     main_cache = (torch.empty((3, 128, 1, 656), dtype=torch.float8_e4m3fn),)
@@ -212,6 +213,8 @@ def test_catlass_csa_uses_separate_banks_and_logical_indices(monkeypatch):
     indices = torch.arange(4096, dtype=torch.int32).view(2, 1, 2048)
     main = SimpleNamespace(
         block_size=128,
+        num_prefills=int(prefill),
+        pcp_has_global_prefill=False,
         block_table=main_table,
         seq_lens=torch.tensor([138], dtype=torch.int32),
         catlass_csa_batch=csa.CatlassCsaBatch((0, 2), (138,)),
@@ -237,7 +240,13 @@ def test_catlass_csa_uses_separate_banks_and_logical_indices(monkeypatch):
     assert cmp_lengths is ori_lengths
     torch.testing.assert_close(topk, indices.view(2, 2048))
     assert offsets == (0, 2)
-    assert run.call_args.kwargs == {"scale": 0.0625, "want_lse": False, "cmp_causal": True, "query_positions": None}
+    assert run.call_args.kwargs == {
+        "scale": 0.0625,
+        "prefill": prefill,
+        "want_lse": False,
+        "cmp_causal": True,
+        "query_positions": None,
+    }
 
     window.catlass_csa_batch = csa.CatlassCsaBatch((0, 2), (129,))
     assert csa.try_catlass_csa(q, rope, main_cache, window_cache, indices, main, window, 128, 0.0625, 128) is None
@@ -282,6 +291,8 @@ def test_catlass_csa_pcp_prefill_reuses_validated_lengths_only_within_a_batch(mo
     indices = torch.zeros((3, 2048), dtype=torch.int32)
     table = torch.tensor([[0, 1], [0, 1]], dtype=torch.int32)
     main = SimpleNamespace(block_size=128, block_table=table, seq_lens=common.seq_lens, catlass_csa_batch=plan)
+    main.num_prefills = 0
+    main.pcp_has_global_prefill = True
     window = SimpleNamespace(**vars(main))
     window.catlass_csa_batch = csa.CatlassCsaBatch((0, 2, 3), (18, 233), plan.device_kv_lengths.clone())
     run = Mock(return_value=(q, None))
@@ -293,6 +304,7 @@ def test_catlass_csa_pcp_prefill_reuses_validated_lengths_only_within_a_batch(mo
         ori_lengths, cmp_lengths, offsets = run.call_args.args[6:]
         assert ori_lengths is cmp_lengths is plan.device_kv_lengths
         assert offsets == (0, 2, 3)
+        assert run.call_args.kwargs["prefill"] is True
     upload.assert_called_once()
 
     common.seq_lens_cpu[1] = 234
