@@ -10,7 +10,7 @@ import torch
 
 from vllm_ascend.ops.cutlass.compiler import compile_with_cache_lock
 
-from .kernels.launch import bind_launch
+from .kernels.launch import bind_launch, prefill_block_limit
 from .kernels.ld_merge import choose_parts_per_round
 from .kernels.main import (
     INIT,
@@ -998,7 +998,9 @@ def _prepare_main_prefill(
     cache_16k = max_key_length <= pa128.CONTEXT_BUCKETS[0]
     score_cols = pa128.CONTEXT_BUCKETS[0] if cache_16k else (max_key_length + 32767) // 32768 * 32768
     tile_rows = FP32_PREFILL_TILE_ROWS if fp32_qk else PREFILL_TILE_ROWS
-    scores = torch.empty((32 * tile_rows, score_cols), dtype=torch.bfloat16, device=device)
+    # Each block strides over whole query tiles and owns one private score ring.
+    blocks = min(rows // tile_rows, prefill_block_limit(device))
+    scores = torch.empty((blocks * tile_rows, score_cols), dtype=torch.bfloat16, device=device)
     lengths = keys if isinstance(keys, torch.Tensor) else torch.tensor(keys, dtype=torch.int32, device=device)
     if q_prefix is None:
         q_prefix = torch.tensor(tuple(accumulate(queries, initial=0)), dtype=torch.int32, device=device)
@@ -1022,7 +1024,7 @@ def _prepare_main_prefill(
                 qli_v2_prefill_main, *views, cache_16k, fp32_qk, options="--npu-arch 3510"
             )
             _cache_put(_PREFILL_CACHE, cache_key, artifact, _COMPILE_CACHE_LIMIT)
-    launch = bind_launch(artifact, views, block_num=32, stream=stream)
+    launch = bind_launch(artifact, views, block_num=blocks, stream=stream)
     output = (indices.unsqueeze(1), values.unsqueeze(1) if return_value else values.reshape(-1)[:0])
     return _PreparedSingle(device, stream, None, (launch,), output)
 
