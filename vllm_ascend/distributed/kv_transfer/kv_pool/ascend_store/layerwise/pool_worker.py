@@ -2076,11 +2076,6 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
                 self.kv_recv_thread.raise_if_failed()
             elif self.external_slot_release_waiter is not None:
                 self.external_slot_release_waiter(self.current_layer)
-            if self.glm54_window_groups:
-                with self._invalid_block_ids_lock:
-                    restore_failed = bool(self._failed_requests or self._invalid_block_ids)
-                if restore_failed or self.kv_recv_thread.load_disabled.is_set():
-                    raise RuntimeError("GLM-5.4 cannot use a partially restored KV prefix")
             if getattr(self, "layerwise_offload", False) or getattr(self, "block_key_hybrid", False):
                 self._check_hybrid_load_errors()
         except Exception:

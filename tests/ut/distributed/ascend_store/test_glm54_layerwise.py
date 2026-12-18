@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
+from contextlib import nullcontext
 from threading import Event, Lock
 from types import SimpleNamespace as NS
 from unittest import TestCase
@@ -108,8 +109,14 @@ def test_sparse_window_masks_freed_pages_before_pool_allocation(selected):
 
 
 @pytest.mark.parametrize("failure", ["request", "block", "receiver"])
-def test_glm54_rejects_incomplete_resident_prefix(failure):
+@pytest.mark.parametrize("offload", [False, True])
+def test_glm54_memcache_load_failure(failure, offload):
     worker = setup_worker()
+    worker.use_layerwise_transfer = True
+    worker.layerwise_offload = offload
+    worker._save_disabled = Event()
+    worker._enable_early_tail_save = False
+    worker.use_kvpp = False
     worker.layer_load_tasks = [[]]
     worker.layer_load_finished_events = [Event()]
     worker.prefetch_layer_map = {}
@@ -123,9 +130,11 @@ def test_glm54_rejects_incomplete_resident_prefix(failure):
     if failure == "receiver":
         worker.kv_recv_thread.load_disabled.set()
 
-    with pytest.raises(RuntimeError, match="partially restored KV prefix"):
+    with pytest.raises(RuntimeError, match="Layerwise transfer failed") if offload else nullcontext():
         worker.wait_for_layer_load()
-    assert worker._layer_load_aborted.is_set()
+    assert worker._layer_load_aborted.is_set() == offload
+    if failure == "request":
+        assert worker._failed_requests == {"r"}
 
 
 def test_cold_prefix_requires_live_window_destinations():
