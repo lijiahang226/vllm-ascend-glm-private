@@ -99,6 +99,73 @@ def test_window_spec_accepts_core_mla_spec():
     assert cache.hisparse_cache is None
 
 
+@pytest.mark.parametrize("case", ["decode", "capture", "different_end", "custom_out", "prefill"])
+def test_loop_window_uses_only_matching_physical_slots(monkeypatch, case):
+    impl = AscendHiSparseImpl.__new__(AscendHiSparseImpl)
+    impl.pcp_enabled = False
+    impl.c8_cache_dtype = torch.float8_e4m3fn
+    impl.kv_reuse_prolog_weight_uk = torch.empty(0)
+    impl.enable_sparse_sfa_c8 = True
+    impl.enable_sparse_sfa_turboquant = False
+    impl.sfa_qsfa_tile_size = 128
+    impl.scale = 0.0625
+    impl._start_o_proj_weight_gather = Mock()
+    impl._v_up_proj = impl._finalize_o_proj = Mock()
+    impl.topk_indices_buffer = torch.zeros(6, 1, dtype=torch.int32)
+    impl.hisparse_cache = Mock()
+    impl._loop_decode_kv = (torch.empty(0), impl.topk_indices_buffer)
+    starts = torch.tensor([0, 6], dtype=torch.int32)
+    logical = torch.tensor([127, 128, 129, -1, 255, 256], dtype=torch.int32)
+    physical = torch.tensor([127, 384, 385, -1, 511, 768], dtype=torch.int32)
+    mapping = c8.WindowPrologSlots(1, 128, 3, logical, physical, starts)
+    table = torch.tensor([[0, 1, 2]], dtype=torch.int32)
+    local = SimpleNamespace(
+        slot_mapping=logical.clone() if case == "custom_out" else logical[:],
+        block_table=table,
+        query_start_loc=starts[:],
+    )
+    hidden = torch.zeros(6, 4)
+    metadata = SimpleNamespace(
+        num_actual_tokens=6,
+        num_decode_tokens=0 if case == "prefill" else 6,
+        num_reqs=1,
+        num_prefills=int(case == "prefill"),
+        hisparse_for_capture=case != "decode",
+        query_start_loc=torch.tensor([0, 4], dtype=torch.int32) if case == "different_end" else starts[:],
+        block_table=table,
+        seq_lens=starts[1:],
+        cos=hidden,
+        sin=hidden,
+    )
+    prolog = Mock(return_value=(hidden, hidden))
+    cache = SimpleNamespace(
+        layer_name="window",
+        _source_ref=lambda: SimpleNamespace(impl=impl),
+        window=128,
+        kv_cache=(torch.empty(7, 128, 1, 656, dtype=torch.float8_e4m3fn),),
+        hisparse_block_stride=3,
+        window_prolog_slots=mapping,
+        impl=SimpleNamespace(preprocess_kv_reuse=prolog),
+    )
+    context = SimpleNamespace(attn_metadata={"window": local}, additional_kwargs={})
+    monkeypatch.setattr(loop_module, "get_forward_context", lambda: context)
+    bank = Mock(return_value=hidden)
+    monkeypatch.setattr("vllm_ascend.models.glm54.hisparse.two_bank_mla_hisparse", bank)
+    scale = Mock(wraps=loop_module._scale_window_slots)
+    monkeypatch.setattr(loop_module, "_scale_window_slots", scale)
+    loop_module.LoopKVCache._attend(cache, hidden, None, metadata, torch.empty_like(hidden))
+    slots = prolog.call_args.kwargs["slot_mapping"]
+    direct = case in ("decode", "capture")
+    assert scale.call_count == int(not direct)
+    assert (slots.data_ptr() == physical.data_ptr()) == direct
+    expected = physical.clone()
+    if case == "different_end":
+        expected[4:] = -1
+    torch.testing.assert_close(slots, expected)
+    torch.testing.assert_close(bank.call_args.kwargs["local_block_table"], table * 3)
+    assert prolog.call_args.kwargs["target_cache"][0].data_ptr() == cache.kv_cache[0].data_ptr()
+
+
 @pytest.mark.parametrize("use_prolog", [False, True])
 @pytest.mark.parametrize(
     "fused_enabled,pcp_enabled,kernel_view,actual_tokens,catlass_requested",

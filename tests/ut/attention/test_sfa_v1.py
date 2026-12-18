@@ -1924,6 +1924,35 @@ class TestAscendSFAImpl(TestBase):
                 self.assertEqual(result[3][0].data_ptr(), query_norm.data_ptr())
                 self.assertEqual(result[3][1].data_ptr(), query_scale.data_ptr())
 
+    def test_window_catlass_only_casts_physical_slots_on_native_fallback(self):
+        impl = AscendSFAImpl.__new__(AscendSFAImpl)
+        hidden, token_x, mx_scale, query, tail, *_ = self._setup_mxfp_prolog(impl)
+        impl.use_rope = impl.enable_sparse_sfa_c8 = True
+        impl.pcp_enabled = False
+        impl.sfa_qsfa_tile_size = 128
+        impl.sfa_qsfa_k_nope_clip_alpha = None
+        impl.kv_reuse_prolog_weight_uk = impl.W_UK_T
+        impl.vllm_config = MagicMock()
+        physical = torch.tensor([127, 384, -1], dtype=torch.int32)
+        cache = (torch.empty(4, 128, 1, 656, dtype=torch.float8_e4m3fn),)
+        rope = torch.ones(3, 16)
+        metadata = SimpleNamespace(slot_mapping=torch.tensor([127, 128, -1], dtype=torch.int32))
+        with (
+            patch("torch_npu.npu_dynamic_mx_quant", create=True, return_value=(token_x, mx_scale)),
+            patch(
+                "vllm_ascend.attention.sfa_v1.try_glm54_mla_prolog", side_effect=[(query, tail, None, None), None]
+            ) as attempt,
+        ):
+            args = dict(target_cache=cache, slot_mapping=physical, attn_metadata=metadata)
+            impl.preprocess_kv_reuse(hidden, rope, rope, **args)
+            self.assertEqual(attempt.call_args.args[4].data_ptr(), physical.data_ptr())
+            self.assertFalse(hasattr(metadata, "kv_slots_i64"))
+            impl._prolog_v3_op.assert_not_called()
+            impl.preprocess_kv_reuse(hidden, rope, rope, **args)
+            native = impl._prolog_v3_op.call_args.kwargs
+            self.assertIs(native["kv_cache"], cache[0])
+            torch.testing.assert_close(native["cache_index"], physical.long())
+
     def test_hisparse_catlass_fallback_preserves_native_write_target(self):
         from vllm_ascend.attention.sfa_hisparse import AscendHiSparseImpl
 

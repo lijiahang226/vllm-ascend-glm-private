@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 """C8 payload packing, shared-slab views and physical index conversion."""
 
+from dataclasses import dataclass
+
 import torch
 
 _LATENT = 512
@@ -9,6 +11,58 @@ _ROPE_BYTES = 128
 _SCALE_BYTES = 16
 C8_ROW_BYTES = _LATENT + _ROPE_BYTES + _SCALE_BYTES
 _INT32_MAX = 2**31 - 1
+
+
+def _is_prefix(view: torch.Tensor | None, buffer: torch.Tensor | None) -> bool:
+    """Check the identity of a live 1-D buffer prefix without reading device values."""
+    return (
+        view is not None
+        and buffer is not None
+        and view.stride() == (1,)
+        and view.numel() <= buffer.numel()
+        and view.dtype == buffer.dtype
+        and view.device == buffer.device
+        and view.data_ptr() == buffer.data_ptr()
+    )
+
+
+@dataclass(eq=False)
+class WindowPrologSlots:
+    """One V2 block-table output shared by Window layers with identical page geometry."""
+
+    group: int
+    page: int
+    stride: int
+    logical: torch.Tensor | None = None
+    physical: torch.Tensor | None = None
+    query_start_loc: torch.Tensor | None = None
+
+    def for_decode(self, slots, page, stride, metadata, window_metadata) -> torch.Tensor | None:
+        # Only a prefix of this group's canonical mapping has a paired output.
+        # PCP, alternate out buffers and shifted views must keep their own slots.
+        if (
+            self.physical is None
+            or page != self.page
+            or stride != self.stride
+            or not _is_prefix(slots, self.logical)
+            or metadata.num_prefills
+            or metadata.num_decode_tokens != slots.numel()
+        ):
+            return None
+        if metadata.hisparse_for_capture:
+            # V2 fills from query_start_loc[num_reqs] to capacity with -1.
+            # Uniform decode can append padded requests, so the captured end
+            # is at or beyond that boundary. An independent end still needs
+            # Loop's original device mask, even when the values happen to match.
+            source = metadata.query_start_loc
+            if (
+                not _is_prefix(source, self.query_start_loc)
+                or source.numel() != metadata.num_reqs + 1
+                or not _is_prefix(window_metadata.query_start_loc, source)
+                or window_metadata.query_start_loc.shape != source.shape
+            ):
+                return None
+        return self.physical[: slots.numel()]
 
 
 def scaled_window_table(table, stride, step_cache):

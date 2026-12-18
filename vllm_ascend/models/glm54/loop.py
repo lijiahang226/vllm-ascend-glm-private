@@ -36,6 +36,7 @@ from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.hisparse import cache_ops
 from vllm_ascend.hisparse.c8 import (
     C8_ROW_BYTES,
+    WindowPrologSlots,
     pack_c8_components,
     scaled_window_table,
 )
@@ -413,6 +414,7 @@ class LoopKVCache(AscendMLAAttention):
         self.window = window
         self.window_sinks: torch.Tensor | None = None
         self.hisparse_block_stride = 1
+        self.window_prolog_slots: WindowPrologSlots | None = None
         self.saved_physical_indices = None
         if isinstance(source.impl, AscendHiSparseImpl) and source.impl.c8_cache_dtype == torch.int8:
             source.impl.on_hisparse_decode_selected = self.save_physical_topk
@@ -723,9 +725,12 @@ class LoopKVCache(AscendMLAAttention):
             else:
                 packed_window = local_cache.squeeze(1) if local_cache.ndim == 4 else local_cache
             local_cache = (packed_window,)
+        physical_slots = None
         if hisparse and stride != 1:
             page = local_cache[0].shape[1]
-            slots = _scale_window_slots(slots, page, stride)
+            if use_fp8_prolog and not gather_kv and self.window_prolog_slots is not None:
+                physical_slots = self.window_prolog_slots.for_decode(slots, page, stride, metadata, local_metadata)
+            slots = physical_slots if physical_slots is not None else _scale_window_slots(slots, page, stride)
             if int8_hisparse:
                 window_table = window_table * stride
             else:
@@ -740,7 +745,12 @@ class LoopKVCache(AscendMLAAttention):
                         local_metadata.pcp_prolog_global_slots, page, stride
                     )
         if use_fp8_prolog or (int8_hisparse and not gather_kv):
-            if use_fp8_prolog and not gather_kv and getattr(metadata, "hisparse_for_capture", False):
+            if (
+                physical_slots is None
+                and use_fp8_prolog
+                and not gather_kv
+                and getattr(metadata, "hisparse_for_capture", False)
+            ):
                 rows = torch.arange(input_tokens, device=slots.device)
                 slots = slots.masked_fill(rows >= metadata.query_start_loc[-1:], -1)
             q_latent, q_rope = self.impl.preprocess_kv_reuse(

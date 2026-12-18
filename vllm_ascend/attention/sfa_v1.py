@@ -637,7 +637,7 @@ def needs_pcp_kv_gather(attn_metadata: AscendSFAMetadata, is_decode_sharded: boo
     return is_decode_sharded or attn_metadata.num_prefills > 0 or attn_metadata.pcp_has_global_prefill
 
 
-def _int64_kv_slots(slots: torch.Tensor, attn_metadata: M) -> torch.Tensor:
+def _int64_kv_slots(slots: torch.Tensor, attn_metadata: M | None) -> torch.Tensor:
     """Convert the KV slot mapping to int64 once per scheduling step.
 
     ``npu_kv_rmsnorm_rope_cache`` requires int64 cache indices while the SFA
@@ -648,6 +648,8 @@ def _int64_kv_slots(slots: torch.Tensor, attn_metadata: M) -> torch.Tensor:
     """
     if slots.dtype == torch.int64:
         return slots
+    if attn_metadata is None:
+        return slots.to(torch.int64)
     cached = getattr(attn_metadata, "kv_slots_i64", None)
     if cached is None or (
         cached[0].data_ptr() != slots.data_ptr()
@@ -2016,10 +2018,9 @@ class AscendSFAImpl(MLAAttentionImpl):
             sin = sin.view(sin.shape[0], sin.shape[-1])
         else:
             cos = sin = None
-        # Cache the cast once per step, including equivalent DCP slot views.
-        cache_index = (
-            _int64_kv_slots(slot_mapping, attn_metadata) if attn_metadata is not None else slot_mapping.to(torch.int64)
-        ).view(-1)
+        # Loop2 already supplies physical rows in the Window cache's coordinates.
+        # CATLASS accepts int32 directly. Keep the existing index type for MTP.
+        cache_index = _int64_kv_slots(slot_mapping, attn_metadata) if use_indexer else slot_mapping
 
         if qt is not None:
             if qt is AscendW8A8MXFP8DynamicLinearMethod:
@@ -2062,11 +2063,13 @@ class AscendSFAImpl(MLAAttentionImpl):
             and self.sfa_qsfa_tile_size == 128
             and self.sfa_qsfa_k_nope_clip_alpha is None
         ):
-            catlass_cache, catlass_index = catlass_target or (kv_cache_nope, cache_index)
+            catlass_cache, catlass_index = catlass_target or (kv_cache_nope, cache_index.view(-1))
             catlass_output = try_glm54_mla_prolog(
                 self.vllm_config, token_x, sin, cos, catlass_index, catlass_cache, common, branch, owner=self
             )
         if catlass_output is None:
+            # Native Prolog always needs int64, including a rejected Window fast path.
+            cache_index = _int64_kv_slots(cache_index, attn_metadata).view(-1)
             ql_nope, q_pe, _, q_c, q_c_scale = self._prolog_v3_op(
                 token_x=token_x,
                 rope_sin=sin,
