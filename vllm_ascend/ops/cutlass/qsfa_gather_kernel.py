@@ -1912,6 +1912,7 @@ def _mode2_resolve_query(
         raw = tla.recast_ptr(resolved, dtype=tla.Int32)
         record_lock = sync.m_dq_rec0
         width = tiles * KV_BLOCK
+        _signal_pipe(sync.bc_v2m)
         layout = _vector_layout(width, 1)
         record_lock.lock(pipe=tla.pipes.MTE2)
         tla.copy(tla.make_tensor(raw, layout), tla.make_tensor(indices.ptr + first, layout))
