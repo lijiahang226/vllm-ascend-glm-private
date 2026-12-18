@@ -603,7 +603,7 @@ class AscendW8A8MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
             if self.group_size != 32:
                 raise ValueError("DeepInfer W8A8 requires MXFP8 group_size=32")
             prepare_weights(layer)
-            layer._mxfp8_transformed = True
+            layer._already_called_process_weights_after_loading = True
             return
         if not use_mega_moe and not self.use_expert_weight_list:
             self._process_batched_weights(layer)

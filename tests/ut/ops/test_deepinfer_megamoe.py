@@ -182,9 +182,12 @@ class TestDeepInferWeightLifecycle(unittest.TestCase):
         cls = next(
             n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "AscendW8A8MXFP8DynamicFusedMoEMethod"
         )
-        method = next(
-            n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "process_weights_after_loading"
-        )
+        methods = [
+            n
+            for n in cls.body
+            if isinstance(n, ast.FunctionDef)
+            and n.name in ("process_weights_after_loading", "restore_weights_for_rl_loading")
+        ]
         self.enabled = True
         scope = {
             "get_ascend_config": lambda: SimpleNamespace(megamoe_backend="deepinfer"),
@@ -192,8 +195,9 @@ class TestDeepInferWeightLifecycle(unittest.TestCase):
             "use_cann_megamoe": lambda _: self.enabled,
             "DynamicMXQuantScaleAlg": SimpleNamespace(MAX_EXPONENT=0),
         }
-        exec(compile(ast.Module(body=[method], type_ignores=[]), str(path), "exec"), scope)
+        exec(compile(ast.Module(body=methods, type_ignores=[]), str(path), "exec"), scope)
         self.process = scope["process_weights_after_loading"]
+        self.restore = scope["restore_weights_for_rl_loading"]
         self.scheme = SimpleNamespace(_dynamic_mx_quant_scale_alg=0, group_size=32)
         self.layer = SimpleNamespace(
             w13_weight=torch.empty((2, 512, 256)),
@@ -216,7 +220,13 @@ class TestDeepInferWeightLifecycle(unittest.TestCase):
         self.execute()
         self.execute()
         self.prepare.assert_called_once_with(self.layer)
-        self.assertTrue(self.layer._mxfp8_transformed)
+        self.assertTrue(self.layer._already_called_process_weights_after_loading)
+
+    def test_transformed_deepinfer_weights_reject_rl_reload(self):
+        self.execute()
+        self.layer.deepinfer_moe_shape = (2, 256, 256)
+        with self.assertRaisesRegex(RuntimeError, "Reloading transformed DeepInfer"):
+            self.restore(self.scheme, self.layer)
 
     def test_ceil_does_not_silently_change_quantization(self):
         self.scheme._dynamic_mx_quant_scale_alg = 1
