@@ -21,6 +21,7 @@ from vllm_ascend.attention.glm54_sparse_decode import (
 )
 from vllm_ascend.attention.sfa_v1 import AscendSFAImpl, AscendSFAMetadataBuilder
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
+from vllm_ascend.utils import vllm_version_is
 
 
 def _metadata(query_tokens: int, kv_length: int) -> AscendCommonAttentionMetadata:
@@ -206,7 +207,8 @@ def test_hisparse_catlass_decode_uses_resolved_rows(monkeypatch, enabled, pages,
     logical = torch.zeros(3, 2048, dtype=torch.int32)
     slots = torch.full_like(logical, -1)
     slots[:2, 0] = (pages - 1) * 128 + 1
-    impl.hisparse_cache.swap_in.return_value = slots
+    resolver = impl.hisparse_cache.swap_in if vllm_version_is("0.35.0") else impl.hisparse_cache.resolve_residency
+    resolver.return_value = slots
     impl._attention_physical.return_value = query
     offsets = (0, 1, 3)
     metadata = SimpleNamespace(

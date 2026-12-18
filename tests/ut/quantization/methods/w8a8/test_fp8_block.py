@@ -451,8 +451,8 @@ class TestAscendFp8BlockFusedMoEMethod(TestBase):
             self.assertIs(adapter.supports_eplb, True)  # Queried before loading the checkpoint.
             adapter.process_weights_after_loading(layer)
 
-        self.assertFalse(hasattr(layer, "w13_weight_scale_inv"))
-        self.assertFalse(hasattr(layer, "w2_weight_scale_inv"))
+        self.assertIsNone(get_live_param(layer, "w13_weight_scale_inv"))
+        self.assertIsNone(get_live_param(layer, "w2_weight_scale_inv"))
         registered = AscendRoutedExperts.get_expert_weights(layer)
         self.assertEqual(len(registered), 4)
         for group, weights in enumerate(registered):

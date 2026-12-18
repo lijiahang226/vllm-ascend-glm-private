@@ -41,7 +41,7 @@ def test_upstream_linear_dispatch_preserves_prepared_matrix(rows, dtype, strided
     assert calls[0][0] is main and calls[0][1] is hidden_states
     assert type(prepared) is QsaPreparedLinearInput
     assert isinstance(prepared, PreparedLinearInput)
-    assert "ndim" not in vars(PreparedLinearInput)
+    assert prepared.ndim == base.ndim == quantized.ndim
     expected = torch.zeros((rows, 4), dtype=torch.bfloat16, device="cpu")
     received = []
 

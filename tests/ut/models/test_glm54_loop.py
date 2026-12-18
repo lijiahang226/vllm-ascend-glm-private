@@ -196,6 +196,7 @@ def test_hisparse_fp8_loop_uses_resolved_history_and_its_own_window(
 
     assert impl._loop_decode_kv is None
     impl.hisparse_cache.swap_in.assert_not_called()
+    impl.hisparse_cache.resolve_residency.assert_not_called()
     if actual_tokens:
         impl._stage_prefill_topk.assert_called_once()
         if fused_enabled:
@@ -224,7 +225,11 @@ def test_hisparse_fp8_loop_uses_resolved_history_and_its_own_window(
     torch.testing.assert_close(output, torch.full_like(output, 3 if actual_tokens else 0))
 
 
-def test_hisparse_loop1_retains_exact_decode_view_and_indices():
+@pytest.mark.parametrize("legacy", [False, True])
+def test_hisparse_loop1_retains_exact_decode_view_and_indices(monkeypatch, legacy):
+    monkeypatch.setattr(
+        "vllm_ascend.attention.sfa_hisparse.vllm_version_is", lambda version: legacy and version == "0.35.0"
+    )
     impl = AscendHiSparseImpl.__new__(AscendHiSparseImpl)
     impl.has_kv_reuse_cache = True
     impl.enable_sparse_sfa_c8 = False
@@ -232,11 +237,13 @@ def test_hisparse_loop1_retains_exact_decode_view_and_indices():
     cache, physical = torch.empty(2, 2, 3), torch.tensor([[1, 0]], dtype=torch.int32)
     impl.index_group = Mock()
     impl.index_group.physical_kv_cache.return_value = cache
-    impl.hisparse_cache = SimpleNamespace(
-        source_block_table=torch.tensor([[0]]),
-        swap_in=Mock(return_value=physical),
-        runtime=SimpleNamespace(cache_ops=SimpleNamespace(attention_capacity=0)),
-    )
+    table = torch.tensor([[0]])
+    resolver = Mock(return_value=physical)
+    runtime = SimpleNamespace(cache_ops=SimpleNamespace(attention_capacity=0))
+    if legacy:
+        impl.hisparse_cache = SimpleNamespace(runtime=runtime, source_block_table=table, swap_in=resolver)
+    else:
+        impl.hisparse_cache = SimpleNamespace(runtime=runtime, host_block_table=table, resolve_residency=resolver)
     query = torch.ones(1, 1, 2)
     impl._attention_physical = Mock(return_value=query)
     metadata = SimpleNamespace(
@@ -249,7 +256,8 @@ def test_hisparse_loop1_retains_exact_decode_view_and_indices():
 
     impl._execute_sparse_flash_attention_process(query, None, None, physical, metadata, None, None)
 
-    impl.hisparse_cache.swap_in.assert_called_once()
+    resolver.assert_called_once()
+    assert resolver.call_args.kwargs["block_table"] is table
     retained_cache, retained_indices = impl._loop_decode_kv
     assert retained_cache is cache and retained_indices is physical
 
@@ -285,6 +293,7 @@ def test_hisparse_tilelang_decode_reuses_physical_history(monkeypatch, indices_a
     assert result is query and impl._loop_decode_kv is None
     impl._c8_physical_attention.assert_not_called()
     impl.hisparse_cache.swap_in.assert_not_called()
+    impl.hisparse_cache.resolve_residency.assert_not_called()
     (history_view,), (window_view,), rows = fused.call_args.args[2:5]
     assert history_view.data_ptr() == history.data_ptr()
     assert history_view.shape == (384, 128, 1, 656) and history_view.stride(1) == 0

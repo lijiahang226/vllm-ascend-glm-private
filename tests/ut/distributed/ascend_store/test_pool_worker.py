@@ -44,6 +44,7 @@ from vllm_ascend.core.kv_cache_compat import (
     KVCacheGroupSpec,
     LegacyMambaSpec,
     UniformTypeKVCacheSpecs,
+    get_group_layout,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import (
     AscendStoreConnector,
@@ -2987,12 +2988,12 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
         worker.page_size_bytes = 64
         worker.head_or_tp_rank = 0
         if num_groups > 1:
-            # Re-bind the key layout so multi-group keys embed group_id
-            # (model@group@hash@rank) exactly as production hybrid models
-            # get at init. The worker was constructed with a single-group
-            # config, so without this the overridden groups would share the
-            # legacy single-group key format and collide, which the store
-            # never sees in production.
+            # The key builder derives DCP ownership from each group's spec.
+            # Give every simulated attention group its own layout entry.
+            spec = get_group_layout(worker.kv_cache_config.kv_cache_groups[0])
+            worker.kv_cache_config.kv_cache_groups = [
+                KVCacheGroupSpec([f"model.layers.{index}.attn"], spec) for index in range(num_groups)
+            ]
             worker.layerwise_keys = worker.layerwise_backend.bind_layerwise_keys(
                 vllm_config=worker.vllm_config,
                 kv_cache_config=worker.kv_cache_config,
