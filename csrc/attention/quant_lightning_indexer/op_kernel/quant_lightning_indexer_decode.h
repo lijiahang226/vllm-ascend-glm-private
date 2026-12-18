@@ -24,14 +24,15 @@ constexpr uint32_t MIN_PRIOR_WINDOWS = 4;
 constexpr uint32_t EXTRA_BYTES = 8 * 1024;
 constexpr uint32_t RANK_OFFSETS_WORD = 4 * 1024 / sizeof(uint32_t);
 constexpr uint32_t KEEP_MASK_BYTE = 6 * 1024;
-constexpr uint32_t PERSISTENT_WORD = 48 * 1024 / sizeof(float);
+constexpr uint32_t PERSISTENT_WORD = 36 * 1024 / sizeof(float);
 constexpr uint32_t QUALIFY_WORD = 24 * 1024 / sizeof(float);
+constexpr uint32_t WORK_BYTES = 40 * 1024;
 constexpr int16_t RANK_EXPONENT_MASK = 0x7F80;
 
 static_assert(BASE_TOPK * sizeof(int16_t) == RANK_OFFSETS_WORD * sizeof(uint32_t));
 static_assert((RANK_OFFSETS_WORD + WIDTH) * sizeof(uint32_t) == KEEP_MASK_BYTE);
 static_assert(KEEP_MASK_BYTE + BASE_TOPK / 8 <= EXTRA_BYTES);
-static_assert((PERSISTENT_WORD + 2 * BASE_TOPK) * sizeof(float) == 64 * 1024);
+static_assert((PERSISTENT_WORD + 2 * WIDTH) * sizeof(float) == WORK_BYTES);
 
 __aicore__ inline bool RegularRankEligible(const LocalTensor<float>& raw, const LocalTensor<float>& scratch,
                                            const LocalTensor<int16_t>& rankExponentMask, uint32_t bits)
@@ -160,8 +161,8 @@ struct B1LongPolicy {
     static constexpr bool ENABLE_R58_PRUNING = true;
     static constexpr bool CHECK_PREPARE_CUTOFF = true;
     static constexpr bool ENABLE_FALLBACK_LD = true;
-    static constexpr bool USE_SHARED_SCALE = false;
-    static constexpr bool EARLY_STOP_MERGE = false;
+    static constexpr bool USE_SHARED_SCALE = true;
+    static constexpr bool EARLY_STOP_MERGE = true;
     static constexpr bool USE_LOCAL_TAIL_MASK = false;
 };
 
@@ -191,8 +192,8 @@ struct SeedSixPolicy {
     static constexpr bool ENABLE_R58_PRUNING = true;
     static constexpr bool CHECK_PREPARE_CUTOFF = false;
     static constexpr bool ENABLE_FALLBACK_LD = false;
-    static constexpr bool USE_SHARED_SCALE = false;
-    static constexpr bool EARLY_STOP_MERGE = false;
+    static constexpr bool USE_SHARED_SCALE = true;
+    static constexpr bool EARLY_STOP_MERGE = true;
     static constexpr bool USE_LOCAL_TAIL_MASK = false;
 };
 
@@ -206,6 +207,7 @@ public:
         this->constInfo_ = constInfo;
         if constexpr (Policy::ENABLE_SIX_ROW) {
             useSixRow_ = Policy::ALWAYS_SIX_ROW ? true : useSixRow;
+            this->scoreRingMask_ = 3U;
         } else {
             (void)useSixRow;
             useLongQPair_ =
@@ -218,7 +220,14 @@ public:
         }
     }
 
-    __aicore__ inline void InitBuffers(TPipe* pipe) { this->InitBuffersBase(pipe); }
+    __aicore__ inline void InitBuffers(TPipe* pipe)
+    {
+        if constexpr (Policy::ENABLE_SIX_ROW) {
+            this->InitBuffersBase(pipe, 2 * Base::DOUBLE_BUF_NUM);
+        } else {
+            this->InitBuffersBase(pipe);
+        }
+    }
 
     __aicore__ inline void ComputeMm1(const RunInfo& runInfo)
     {
@@ -252,7 +261,9 @@ public:
                 for (uint32_t i = 0; i < 4; ++i) {
                     WaitFlag<HardEvent::M_MTE1>(Base::M_MTE1_EVENT + i);
                 }
-                PipeBarrier<PIPE_ALL>();
+                if (!full || !six || !previousResidentL0A_) {
+                    PipeBarrier<PIPE_ALL>();
+                }
                 for (uint32_t i = 0; i < 4; ++i) {
                     SetFlag<HardEvent::M_MTE1>(Base::M_MTE1_EVENT + i);
                 }
@@ -264,10 +275,10 @@ public:
                 if (full) {
                     this->ComputeMm1N256(runInfo);
                 } else {
-                    this->template ComputeMm1Tiles<true>(runInfo);
+                    this->template ComputeMm1Tiles<true>(runInfo, six);
                 }
             } else {
-                this->template ComputeMm1Tiles<true>(runInfo);
+                this->template ComputeMm1Tiles<true>(runInfo, true);
             }
         }
     }
@@ -300,7 +311,7 @@ public:
         __aicore__ inline uint32_t start(uint32_t c) const { return size * c + (c < extra ? c : extra); }
     };
 
-    static constexpr bool UNIFORM_FOUR = Policy::USE_SHARED_SCALE && Policy::ENABLE_KNOWN_LD;
+    static constexpr bool UNIFORM_FOUR = !Policy::ENABLE_SIX_ROW && Policy::USE_SHARED_SCALE && Policy::ENABLE_KNOWN_LD;
     bool prepareCutoff = true;
     Grid six;
     Grid native;
@@ -318,10 +329,18 @@ public:
     __aicore__ inline void InitBuffers(TPipe* pipe)
     {
         pipe->InitBuffer(this->paramBuf_, LD_PARAM_NUM * sizeof(int64_t));
-        pipe->InitBuffer(this->inQueue_, 2, this->s2BaseSize_ * sizeof(float) * 2);
+        if constexpr (Policy::ENABLE_SIX_ROW) {
+            pipe->InitBuffer(this->inQueue_, 2, this->s2BaseSize_ * sizeof(float));
+        } else {
+            pipe->InitBuffer(this->inQueue_, 2, this->s2BaseSize_ * sizeof(float) * 2);
+        }
         pipe->InitBuffer(this->outQueue_, 1, BASE_TOPK * sizeof(float));
         pipe->InitBuffer(this->indexBuf_, this->s2BaseSize_ * sizeof(int32_t));
-        pipe->InitBuffer(this->tmpBuf_, 64 * 1024);
+        if constexpr (Policy::ENABLE_SIX_ROW) {
+            pipe->InitBuffer(this->tmpBuf_, B32Fixed512::WORK_BYTES);
+        } else {
+            pipe->InitBuffer(this->tmpBuf_, 64 * 1024);
+        }
         if constexpr (Policy::USE_SHARED_SCALE) {
             pipe->InitBuffer(sharedScale_, 8192);
         }
@@ -332,16 +351,33 @@ public:
                 Duplicate(extra.ReinterpretCast<int16_t>(), B32Fixed512::RANK_EXPONENT_MASK, BASE_TOPK);
                 ArithProgression<int32_t>(extra.ReinterpretCast<int32_t>()[B32Fixed512::RANK_OFFSETS_WORD], 0, 8,
                                           B32Fixed512::WIDTH);
-                QLIVecOps::InitSortOutBuf(this->tmpBuf_.template Get<float>()[B32Fixed512::PERSISTENT_WORD],
-                                          BASE_TOPK_VALUE_IDX_SIZE);
                 PipeBarrier<PIPE_V>();
             }
         }
-        pipe->InitBuffer(this->sortOutBuf_, CeilDiv(this->s1BaseSize_, 2) * BASE_TOPK_VALUE_IDX_SIZE * sizeof(float));
+        if constexpr (Policy::ENABLE_SIX_ROW) {
+            // 6 x 16 KiB = 96 KiB: 5-mod ring + 1 overflow tail for 3 rows (6-row) or 3 x 32 KiB banks (4-row).
+            pipe->InitBuffer(this->sortOutBuf_, 6 * BASE_TOPK_VALUE_IDX_SIZE * sizeof(float));
+            if (Policy::ALWAYS_SIX_ROW || this->s1BaseSize_ == 6) {
+                ringOwner_[0] = 0U;
+                ringOwner_[1] = 1U;
+                ringOwner_[2] = 2U;
+                ringCursor_ = 3U;
+            } else {
+                ringOwner_[0] = 0U;
+                ringOwner_[1] = 2U;
+                ringOwner_[2] = 4U;
+                ringCursor_ = 4U;
+            }
+        } else {
+            pipe->InitBuffer(this->sortOutBuf_, CeilDiv(this->s1BaseSize_, 2) * BASE_TOPK_VALUE_IDX_SIZE * sizeof(float));
+        }
 
         this->globalTopkIndice_ = this->indexBuf_.template Get<int32_t>();
         this->globalTopkUb_ = this->sortOutBuf_.template Get<float>();
         ArithProgression<int32_t>(this->globalTopkIndice_, 0, 1, this->s2BaseSize_);
+        if constexpr (Policy::ENABLE_SIX_ROW) {
+            PipeBarrier<PIPE_V>();
+        }
 
         if constexpr (Policy::ENABLE_FALLBACK_LD) {
             if ((!Policy::ENABLE_KNOWN_LD || !knownLd_) && (!Policy::ENABLE_SIX_ROW || this->s1BaseSize_ != 6)) {
@@ -350,7 +386,14 @@ public:
         }
     }
 
-    __aicore__ inline void ProcessVec0(const RunInfo& info) { this->template ProcessVec0Base<false>(info); }
+    __aicore__ inline void ProcessVec0(const RunInfo& info)
+    {
+        if constexpr (Policy::ENABLE_SIX_ROW) {
+            this->template ProcessVec0Base<false, true>(info, false, Policy::ALWAYS_SIX_ROW || this->s1BaseSize_ == 6);
+        } else {
+            this->template ProcessVec0Base<false>(info);
+        }
+    }
 
     __aicore__ inline void ProcessVec1(const RunInfo& info)
     {
@@ -367,7 +410,8 @@ public:
     {
         const int32_t cuBaseS1Idx = static_cast<int32_t>(info.gS1Idx) * this->s1BaseSize_;
         const int32_t cuBaseS2Idx = static_cast<int32_t>(info.s2Idx) * this->s2BaseSize_;
-        int64_t mmGmOffset = (info.loop % 2) * (static_cast<int64_t>(this->s1BaseSize_) * this->s2BaseSize_);
+        constexpr uint32_t mmRingDepth = Policy::ENABLE_SIX_ROW ? 4U : 2U;
+        int64_t mmGmOffset = (info.loop % mmRingDepth) * (static_cast<int64_t>(this->s1BaseSize_) * this->s2BaseSize_);
 
         int32_t cuS1BeginIdxPerAiv = cuBaseS1Idx;
         const int32_t cuS1ProcNum =
@@ -408,7 +452,22 @@ public:
                 DataCopyPadExtParams<float> padParams{false, 0, 0, 0};
                 DataCopyExtParams copyInParams{1, static_cast<uint32_t>(cuS2Len * sizeof(float)), 0, 0, 0};
                 DataCopyPad(mmInUb, this->mm1ResGm[mmGmOffset + innerS1Idx * this->s2BaseSize_], copyInParams, padParams);
-                if constexpr (Policy::USE_SHARED_SCALE) {
+                if constexpr (Policy::USE_SHARED_SCALE && Policy::ENABLE_SIX_ROW) {
+                    kScaleUb = sharedScale_.Get<float>();
+                    LocalTensor<half> kScaleTUb = kScaleUb.template ReinterpretCast<half>()[cuS2LenVecAlign];
+                    const bool load = innerS1Idx == 0 || cuS2Len < static_cast<int32_t>(BASE_TOPK) ||
+                                      cuRealAcSeq - cuBaseS2Idx == static_cast<int32_t>(BASE_TOPK);
+                    if (load) {
+                        QLIVecOps::SetWaitFlag<HardEvent::V_MTE2>(HardEvent::V_MTE2);
+                        this->template GetKeyScale<false>(info, kScaleTUb, info.bIdx, cuBaseS2Idx, cuS2Len);
+                    }
+                    this->inQueue_.template EnQue<float>(mmInUb);
+                    mmInUb = this->inQueue_.template DeQue<float>();
+                    if (load) {
+                        Cast(kScaleUb, kScaleTUb, RoundMode::CAST_NONE, cuS2Len);
+                        PipeBarrier<PIPE_V>();
+                    }
+                } else if constexpr (Policy::USE_SHARED_SCALE) {
                     kScaleUb = sharedScale_.Get<float>();
                     LocalTensor<half> kScaleTUb = mmInUb[cuS2LenVecAlign].template ReinterpretCast<half>();
                     const bool load = innerS1Idx == 0 || cuS2Len < static_cast<int32_t>(BASE_TOPK) ||
@@ -435,8 +494,10 @@ public:
                 [[maybe_unused]] uint32_t nc = 0;
                 bool newSegment = false;
                 [[maybe_unused]] bool lastSegment = false;
+                [[maybe_unused]] const bool sixRowActive =
+                    Policy::ENABLE_SIX_ROW && (Policy::ALWAYS_SIX_ROW || this->s1BaseSize_ == 6);
                 if constexpr (Policy::ENABLE_SIX_ROW) {
-                    if (Policy::ALWAYS_SIX_ROW || this->s1BaseSize_ == 6) {
+                    if (sixRowActive) {
                         const uint32_t origin = start4[info.bIdx] + (cuS1Idx < 4 ? 0U : (info.actS2Size + 2045U) / 2048U);
                         nc = native.id(origin + info.s2Idx);
                         newSegment = (native.start(nc) == origin + info.s2Idx);
@@ -446,17 +507,28 @@ public:
 
                 const bool firstTile =
                     (info.isFirstS2InnerLoop || newSegment) && cuS2LenVecAlign == static_cast<int32_t>(BASE_TOPK);
-                LocalTensor<float> rolling = this->globalTopkUb_[innerS1Idx * BASE_TOPK_VALUE_IDX_SIZE];
+                [[maybe_unused]] uint32_t oldSlot = static_cast<uint32_t>(innerS1Idx);
+                [[maybe_unused]] uint32_t newSlot = static_cast<uint32_t>(innerS1Idx);
+                if constexpr (Policy::ENABLE_SIX_ROW) {
+                    oldSlot = ringOwner_[innerS1Idx];
+                    newSlot = ringCursor_;
+                }
+                LocalTensor<float> rolling = this->globalTopkUb_[oldSlot * BASE_TOPK_VALUE_IDX_SIZE];
+                LocalTensor<float> nextRolling = this->globalTopkUb_[newSlot * BASE_TOPK_VALUE_IDX_SIZE];
                 LocalTensor<float> work = this->tmpBuf_.template Get<float>();
-                LocalTensor<float> sortBuff = firstTile ? rolling : work;
+                LocalTensor<float> sortBuff = firstTile ? nextRolling : work;
                 LocalTensor<float> sortIndiceUb = sortBuff[cuS2LenVecAlign];
-                PipeBarrier<PIPE_V>();
+                if constexpr (!Policy::ENABLE_SIX_ROW) {
+                    PipeBarrier<PIPE_V>();
+                }
                 if (cuS2Len != cuS2LenVecAlign) {
                     Duplicate(sortBuff.template ReinterpretCast<int32_t>(), QLIVecOps::NEG_INF, cuS2LenVecAlign);
                     PipeBarrier<PIPE_V>();
                 }
                 Mul(sortBuff, mmInUb, kScaleUb, cuS2Len);
-                PipeBarrier<PIPE_V>();
+                if constexpr (!Policy::ENABLE_SIX_ROW) {
+                    PipeBarrier<PIPE_V>();
+                }
                 this->inQueue_.FreeTensor(mmInUb);
 
                 bool compact = false;
@@ -472,6 +544,9 @@ public:
                         !disabled_[innerS1Idx] && info.s2Idx >= segmentStart_[innerS1Idx] + B32Fixed512::MIN_PRIOR_WINDOWS &&
                         cuS2Len == static_cast<int32_t>(BASE_TOPK) && !info.isLastS2InnerLoop && !info.isAllLoopEnd &&
                         static_cast<uint64_t>(cuBaseS2Idx) + BASE_TOPK + 5 <= info.actS2Size;
+                    if (attempt) {
+                        PipeBarrier<PIPE_V>();
+                    }
                     compact = attempt &&
                               B32Fixed512::Prepare(work, rolling, this->globalTopkIndice_,
                                                    cutoffScratch_.Get<uint8_t>(), static_cast<uint32_t>(cuBaseS2Idx),
@@ -488,9 +563,14 @@ public:
                 if (compact) {
                     if constexpr (Policy::ENABLE_R58_PRUNING) {
                         auto persistent = work[B32Fixed512::PERSISTENT_WORD];
-                        auto tmp = work[2 * BASE_TOPK];
-                        QLIVecOps::MergeSort(rolling, BASE_TOPK, persistent, BASE_TOPK, tmp, false);
-                        PipeBarrier<PIPE_V>();
+                        if constexpr (Policy::ENABLE_SIX_ROW) {
+                            QLIVecOps::MergeToFree(rolling, BASE_TOPK, persistent, B32Fixed512::WIDTH, nextRolling,
+                                                   false);
+                        } else {
+                            auto tmp = work[2 * BASE_TOPK];
+                            QLIVecOps::MergeSort(rolling, BASE_TOPK, persistent, B32Fixed512::WIDTH, tmp, false);
+                            PipeBarrier<PIPE_V>();
+                        }
                     }
                 } else {
                     if constexpr (Policy::ENABLE_R58_PRUNING) {
@@ -506,25 +586,42 @@ public:
                     LocalTensor<float> tmpSortBuf = firstTile ? work : sortBuff[2 * cuS2LenVecAlign];
                     QLIVecOps::SortAll(sortBuff, tmpSortBuf, sortIndiceUbInt.template ReinterpretCast<uint32_t>(),
                                        cuS2LenVecAlign);
-                    PipeBarrier<PIPE_V>();
                     if (!firstTile) {
-                        QLIVecOps::MergeSort(rolling, BASE_TOPK, sortBuff, cuS2LenVecAlign, tmpSortBuf,
-                                             Policy::EARLY_STOP_MERGE);
+                        if constexpr (Policy::ENABLE_SIX_ROW) {
+                            QLIVecOps::MergeToFree(rolling, BASE_TOPK, sortBuff, cuS2LenVecAlign, nextRolling,
+                                                   Policy::EARLY_STOP_MERGE);
+                        } else {
+                            PipeBarrier<PIPE_V>();
+                            QLIVecOps::MergeSort(rolling, BASE_TOPK, sortBuff, cuS2LenVecAlign, tmpSortBuf,
+                                                 Policy::EARLY_STOP_MERGE);
+                            PipeBarrier<PIPE_V>();
+                        }
+                    } else if constexpr (!Policy::ENABLE_SIX_ROW) {
                         PipeBarrier<PIPE_V>();
                     }
                 }
+
+                if constexpr (Policy::ENABLE_SIX_ROW) {
+                    ringOwner_[innerS1Idx] = newSlot;
+                    if (sixRowActive) {
+                        ringCursor_ = (newSlot + 1U == 5U) ? 0U : (newSlot + 1U);
+                    } else {
+                        ringCursor_ = oldSlot;
+                    }
+                }
+                LocalTensor<float> outRolling = Policy::ENABLE_SIX_ROW ? nextRolling : rolling;
 
                 const bool isS2End = cuBaseS2Idx + this->s2BaseSize_ >= cuRealAcSeq;
                 [[maybe_unused]] const bool needCopyOutGm = (this->blockS2StartIdx_ == 0) && isS2End;
                 const bool needCopyWsGm = info.isAllLoopEnd || isS2End;
                 if constexpr (Policy::ENABLE_SIX_ROW) {
-                    if (Policy::ALWAYS_SIX_ROW || this->s1BaseSize_ == 6) {
+                    if (sixRowActive) {
                         if (needCopyWsGm || lastSegment) {
                             const uint32_t slot = (info.bIdx + nc + static_cast<uint32_t>(this->blockId_ / 2)) * 6 +
                                                   static_cast<uint32_t>(cuS1Idx);
                             QLIVecOps::SetWaitFlag<HardEvent::V_MTE3>(HardEvent::V_MTE3);
                             QLIVecOps::CopyOut(this->vec1ResGm[static_cast<uint64_t>(slot) * BASE_TOPK_VALUE_IDX_SIZE],
-                                               rolling, BASE_TOPK_VALUE_IDX_SIZE);
+                                               outRolling, BASE_TOPK_VALUE_IDX_SIZE);
                             QLIVecOps::SetWaitFlag<HardEvent::MTE3_V>(HardEvent::MTE3_V);
                         }
                         continue;
@@ -534,7 +631,7 @@ public:
                     const uint64_t outOffset =
                         info.indiceOutOffset + static_cast<uint64_t>(cuS1Idx) * this->constInfo_.sparseCount;
                     if (needCopyOutGm) {
-                        this->WriteRowIndices(rolling, outOffset);
+                        this->WriteRowIndices(outRolling, outOffset);
                     } else if (needCopyWsGm) {
                         if constexpr (Policy::ENABLE_KNOWN_LD) {
                             if (UNIFORM_FOUR || knownLd_) {
@@ -548,7 +645,7 @@ public:
                                     wsOffset += BASE_TOPK_VALUE_IDX_SIZE;
                                 }
                                 QLIVecOps::SetWaitFlag<HardEvent::V_MTE3>(HardEvent::V_MTE3);
-                                QLIVecOps::CopyOut(this->vec1ResGm[wsOffset], rolling, BASE_TOPK_VALUE_IDX_SIZE);
+                                QLIVecOps::CopyOut(this->vec1ResGm[wsOffset], outRolling, BASE_TOPK_VALUE_IDX_SIZE);
                                 QLIVecOps::SetWaitFlag<HardEvent::MTE3_V>(HardEvent::MTE3_V);
                                 continue;
                             }
@@ -560,16 +657,37 @@ public:
                             }
                         }
                         LocalTensor<int64_t> paramUb = this->paramBuf_.template Get<int64_t>();
-                        this->PublishLdRecord(rolling, paramUb, ldS1Offset, innerS1Idx, isS2End, outOffset);
+                        this->PublishLdRecord(outRolling, paramUb, ldS1Offset, innerS1Idx, isS2End, outOffset);
                     }
                 }
-            } else if (!UNIFORM_FOUR && cuRealAcSeq <= 0) {
-                this->CleanInvalidOutput(static_cast<int64_t>(
-                    info.indiceOutOffset + static_cast<uint64_t>(cuS1Idx) * this->constInfo_.sparseCount));
+            } else {
+                if constexpr (Policy::ENABLE_SIX_ROW) {
+                    if (Policy::ALWAYS_SIX_ROW || this->s1BaseSize_ == 6) {
+                        ringOwner_[innerS1Idx] = ringCursor_;
+                        ringCursor_ = (ringCursor_ + 1U == 5U) ? 0U : (ringCursor_ + 1U);
+                    }
+                }
+                if (!UNIFORM_FOUR && cuRealAcSeq <= 0) {
+                    this->CleanInvalidOutput(static_cast<int64_t>(
+                        info.indiceOutOffset + static_cast<uint64_t>(cuS1Idx) * this->constInfo_.sparseCount));
+                }
             }
         }
         if (info.isLastS2InnerLoop) {
             this->blockS2StartIdx_ = 0;
+        }
+    }
+
+    __aicore__ inline void InitLDBuffers(TPipe* pipe)
+    {
+        if constexpr (Policy::ENABLE_SIX_ROW) {
+            pipe->Reset();
+            pipe->InitBuffer(this->ldToBeMrgBuf_, BASE_TOPK_VALUE_IDX_SIZE * this->mrgListNum_ * sizeof(float));
+            pipe->InitBuffer(this->ldTmpBuf_, BASE_TOPK_VALUE_IDX_SIZE * this->mrgListNum_ * sizeof(float));
+            pipe->InitBuffer(ldPrefetchBuf_, BASE_TOPK_VALUE_IDX_SIZE * (this->mrgListNum_ - 1) * sizeof(float));
+            pipe->InitBuffer(this->ldOutIdxBuf_, BASE_TOPK * sizeof(int32_t));
+        } else {
+            Base::InitLDBuffers(pipe);
         }
     }
 
@@ -605,65 +723,158 @@ public:
             LocalTensor<float> lists = this->ldToBeMrgBuf_.template Get<float>();
             LocalTensor<float> merged = this->ldTmpBuf_.template Get<float>();
 
-            QLIVecOps::SetWaitFlag<HardEvent::V_MTE2>(HardEvent::V_MTE2);
-            QLIVecOps::SetWaitFlag<HardEvent::S_MTE2>(HardEvent::S_MTE2);
-            DataCopyPad(lists, this->vec1ResGm[firstOffset + list], {1, static_cast<uint16_t>(bytes), 0, 0},
-                        {true, 0, 0, 0});
+            if constexpr (UNIFORM_FOUR || !Policy::ENABLE_SIX_ROW) {
+                QLIVecOps::SetWaitFlag<HardEvent::V_MTE2>(HardEvent::V_MTE2);
+                QLIVecOps::SetWaitFlag<HardEvent::S_MTE2>(HardEvent::S_MTE2);
+                DataCopyPad(lists, this->vec1ResGm[firstOffset + list], {1, static_cast<uint16_t>(bytes), 0, 0},
+                            {true, 0, 0, 0});
 
-            for (int32_t next = cube + 1; next <= last;) {
-                const int32_t remaining = last - next + 1;
-                const uint16_t heads = static_cast<uint16_t>(remaining < 3 ? remaining : 3);
-                const uint64_t headOffset = static_cast<uint64_t>(next) * producerStride + rowOffset;
-                const DataCopyExtParams copy{heads, bytes, (producerStride - list) * static_cast<uint32_t>(sizeof(float)),
-                                             0, 0};
+                for (int32_t next = cube + 1; next <= last;) {
+                    const int32_t remaining = last - next + 1;
+                    const uint16_t heads = static_cast<uint16_t>(remaining < 3 ? remaining : 3);
+                    const uint64_t headOffset = static_cast<uint64_t>(next) * producerStride + rowOffset;
+                    const DataCopyExtParams copy{
+                        heads, bytes, (producerStride - list) * static_cast<uint32_t>(sizeof(float)), 0, 0};
+                    const DataCopyPadExtParams<float> pad{false, 0, 0, 0};
+                    QLIVecOps::SetWaitFlag<HardEvent::V_MTE2>(HardEvent::V_MTE2);
+                    QLIVecOps::SetWaitFlag<HardEvent::S_MTE2>(HardEvent::S_MTE2);
+                    DataCopyPad(lists[list], this->vec1ResGm[headOffset], copy, pad);
+
+                    MrgSort4Info params;
+                    params.elementLengths[0] = BASE_TOPK;
+                    params.elementLengths[1] = BASE_TOPK;
+                    params.elementLengths[2] = BASE_TOPK;
+                    params.elementLengths[3] = BASE_TOPK;
+                    params.ifExhaustedSuspension = true;
+                    params.validBit = static_cast<uint8_t>((1U << (heads + 1)) - 1U);
+                    params.repeatTimes = 1;
+
+                    MrgSortSrcList<float> inputs;
+                    inputs.src1 = lists[0];
+                    inputs.src2 = lists[list];
+                    inputs.src3 = lists[2 * list];
+                    inputs.src4 = lists[3 * list];
+                    QLIVecOps::SetWaitFlag<HardEvent::MTE2_V>(HardEvent::MTE2_V);
+                    MrgSort(merged, inputs, params);
+                    PipeBarrier<PIPE_V>();
+                    next += heads;
+                    if (!UNIFORM_FOUR || next <= last) {
+                        DataCopy(lists, merged, list);
+                        PipeBarrier<PIPE_V>();
+                    }
+                }
+
+                if (cube == last) {
+                    QLIVecOps::SetWaitFlag<HardEvent::MTE2_V>(HardEvent::MTE2_V);
+                }
+                LocalTensor<float> outValues = this->ldOutValueBuf_.template Get<float>();
+                LocalTensor<uint32_t> outIndices = this->ldOutIdxBuf_.template Get<uint32_t>();
+                Extract(outValues, outIndices, !UNIFORM_FOUR || cube == last ? lists : merged, BASE_TOPK / 32);
+                QLIVecOps::SetWaitFlag<HardEvent::V_MTE3>(HardEvent::V_MTE3);
+                QLIVecOps::SetWaitFlag<HardEvent::S_MTE3>(HardEvent::S_MTE3);
+                DataCopyPad(this->indiceOutGm[out], outIndices.template ReinterpretCast<int32_t>(),
+                            {1, static_cast<uint16_t>(this->constInfo_.sparseCount * sizeof(int32_t)), 0, 0});
+                QLIVecOps::SetWaitFlag<HardEvent::MTE3_V>(HardEvent::MTE3_V);
+            } else {
+                LocalTensor<float> prefetch = ldPrefetchBuf_.Get<float>();
+                LocalTensor<uint32_t> outIndices = this->ldOutIdxBuf_.template Get<uint32_t>();
                 const DataCopyPadExtParams<float> pad{false, 0, 0, 0};
                 QLIVecOps::SetWaitFlag<HardEvent::V_MTE2>(HardEvent::V_MTE2);
                 QLIVecOps::SetWaitFlag<HardEvent::S_MTE2>(HardEvent::S_MTE2);
-                DataCopyPad(lists[list], this->vec1ResGm[headOffset], copy, pad);
+                DataCopyPad(lists, this->vec1ResGm[firstOffset + list], {1, static_cast<uint16_t>(bytes), 0, 0},
+                            {true, 0, 0, 0});
+                if (cube == last) {
+                    QLIVecOps::SetWaitFlag<HardEvent::MTE2_V>(HardEvent::MTE2_V);
+                    QLIVecOps::ExtractIndex(outIndices, lists.template ReinterpretCast<uint32_t>(), BASE_TOPK);
+                    QLIVecOps::SetWaitFlag<HardEvent::V_MTE3>(HardEvent::V_MTE3);
+                    QLIVecOps::SetWaitFlag<HardEvent::S_MTE3>(HardEvent::S_MTE3);
+                    DataCopyPad(this->indiceOutGm[out], outIndices.template ReinterpretCast<int32_t>(),
+                                {1, static_cast<uint16_t>(this->constInfo_.sparseCount * sizeof(int32_t)), 0, 0});
+                    QLIVecOps::SetWaitFlag<HardEvent::MTE3_V>(HardEvent::MTE3_V);
+                    return;
+                }
 
-                MrgSort4Info params;
-                params.elementLengths[0] = BASE_TOPK;
-                params.elementLengths[1] = BASE_TOPK;
-                params.elementLengths[2] = BASE_TOPK;
-                params.elementLengths[3] = BASE_TOPK;
-                params.ifExhaustedSuspension = true;
-                params.validBit = static_cast<uint8_t>((1U << (heads + 1)) - 1U);
-                params.repeatTimes = 1;
+                const event_t m2vEvt[2] = {EVENT_ID6, EVENT_ID7};
+                const event_t v2mEvt[2] = {EVENT_ID6, EVENT_ID7};
+                int32_t cur = cube + 1;
+                uint16_t heads = static_cast<uint16_t>(last - cur + 1 < 3 ? last - cur + 1 : 3);
+                const uint64_t initOffset = static_cast<uint64_t>(cur) * producerStride + rowOffset;
+                const DataCopyExtParams initCopy{
+                    heads, bytes, (producerStride - list) * static_cast<uint32_t>(sizeof(float)), 0, 0};
+                DataCopyPad(lists[list], this->vec1ResGm[initOffset], initCopy, pad);
+                SetFlag<HardEvent::MTE2_V>(m2vEvt[0]);
+                SetFlag<HardEvent::V_MTE2>(v2mEvt[1]);
 
-                MrgSortSrcList<float> inputs;
-                inputs.src1 = lists[0];
-                inputs.src2 = lists[list];
-                inputs.src3 = lists[2 * list];
-                inputs.src4 = lists[3 * list];
-                QLIVecOps::SetWaitFlag<HardEvent::MTE2_V>(HardEvent::MTE2_V);
-                MrgSort(merged, inputs, params);
-                PipeBarrier<PIPE_V>();
-                next += heads;
-                if (!UNIFORM_FOUR || next <= last) {
+                uint32_t bank = 0U;
+                while (true) {
+                    const int32_t nextPos = cur + static_cast<int32_t>(heads);
+                    const bool hasNext = nextPos <= last;
+                    uint16_t nextHeads = 0U;
+                    const uint32_t nextBank = bank ^ 1U;
+                    if (hasNext) {
+                        nextHeads = static_cast<uint16_t>(last - nextPos + 1 < 3 ? last - nextPos + 1 : 3);
+                        LocalTensor<float> nextStage = nextBank == 0U ? lists[list] : prefetch;
+                        const uint64_t nextOffset = static_cast<uint64_t>(nextPos) * producerStride + rowOffset;
+                        const DataCopyExtParams nextCopy{
+                            nextHeads, bytes, (producerStride - list) * static_cast<uint32_t>(sizeof(float)), 0, 0};
+                        WaitFlag<HardEvent::V_MTE2>(v2mEvt[nextBank]);
+                        QLIVecOps::SetWaitFlag<HardEvent::S_MTE2>(HardEvent::S_MTE2);
+                        DataCopyPad(nextStage, this->vec1ResGm[nextOffset], nextCopy, pad);
+                        SetFlag<HardEvent::MTE2_V>(m2vEvt[nextBank]);
+                    }
+
+                    LocalTensor<float> curStage = bank == 0U ? lists[list] : prefetch;
+                    MrgSort4Info params;
+                    params.elementLengths[0] = BASE_TOPK;
+                    params.elementLengths[1] = BASE_TOPK;
+                    params.elementLengths[2] = BASE_TOPK;
+                    params.elementLengths[3] = BASE_TOPK;
+                    params.ifExhaustedSuspension = true;
+                    params.validBit = static_cast<uint8_t>((1U << (heads + 1)) - 1U);
+                    params.repeatTimes = 1;
+
+                    MrgSortSrcList<float> inputs;
+                    inputs.src1 = lists[0];
+                    inputs.src2 = curStage[0];
+                    inputs.src3 = curStage[list];
+                    inputs.src4 = curStage[2 * list];
+                    WaitFlag<HardEvent::MTE2_V>(m2vEvt[bank]);
+                    MrgSort(merged, inputs, params);
+                    PipeBarrier<PIPE_V>();
+                    SetFlag<HardEvent::V_MTE2>(v2mEvt[bank]);
+
+                    if (!hasNext) {
+                        WaitFlag<HardEvent::V_MTE2>(v2mEvt[0]);
+                        WaitFlag<HardEvent::V_MTE2>(v2mEvt[1]);
+                        break;
+                    }
                     DataCopy(lists, merged, list);
                     PipeBarrier<PIPE_V>();
+                    cur = nextPos;
+                    heads = nextHeads;
+                    bank = nextBank;
                 }
-            }
 
-            if (cube == last) {
-                QLIVecOps::SetWaitFlag<HardEvent::MTE2_V>(HardEvent::MTE2_V);
+                QLIVecOps::ExtractIndex(outIndices, merged.template ReinterpretCast<uint32_t>(), BASE_TOPK);
+                QLIVecOps::SetWaitFlag<HardEvent::V_MTE3>(HardEvent::V_MTE3);
+                QLIVecOps::SetWaitFlag<HardEvent::S_MTE3>(HardEvent::S_MTE3);
+                DataCopyPad(this->indiceOutGm[out], outIndices.template ReinterpretCast<int32_t>(),
+                            {1, static_cast<uint16_t>(this->constInfo_.sparseCount * sizeof(int32_t)), 0, 0});
+                QLIVecOps::SetWaitFlag<HardEvent::MTE3_V>(HardEvent::MTE3_V);
             }
-            LocalTensor<float> outValues = this->ldOutValueBuf_.template Get<float>();
-            LocalTensor<uint32_t> outIndices = this->ldOutIdxBuf_.template Get<uint32_t>();
-            Extract(outValues, outIndices, !UNIFORM_FOUR || cube == last ? lists : merged, BASE_TOPK / 32);
-            QLIVecOps::SetWaitFlag<HardEvent::V_MTE3>(HardEvent::V_MTE3);
-            QLIVecOps::SetWaitFlag<HardEvent::S_MTE3>(HardEvent::S_MTE3);
-            DataCopyPad(this->indiceOutGm[out], outIndices.template ReinterpretCast<int32_t>(),
-                        {1, static_cast<uint16_t>(this->constInfo_.sparseCount * sizeof(int32_t)), 0, 0});
-            QLIVecOps::SetWaitFlag<HardEvent::MTE3_V>(HardEvent::MTE3_V);
         }
     }
 
     __aicore__ inline void OrderedLD()
     {
         if constexpr (Policy::ENABLE_SIX_ROW) {
+            constexpr uint32_t list = BASE_TOPK_VALUE_IDX_SIZE;
             auto src = this->ldToBeMrgBuf_.template Get<float>();
             auto tmp = this->ldTmpBuf_.template Get<float>();
+            auto prefetch = ldPrefetchBuf_.Get<float>();
+            auto idx = this->ldOutIdxBuf_.template Get<uint32_t>();
+            const event_t m2vEvt[2] = {EVENT_ID6, EVENT_ID7};
+            const event_t v2mEvt[2] = {EVENT_ID6, EVENT_ID7};
             #pragma clang loop unroll(disable)
             for (uint32_t t = static_cast<uint32_t>(this->blockId_); t < 6 * this->constInfo_.batchSize;
                  t += 2 * GetBlockNum()) {
@@ -671,48 +882,90 @@ public:
                 const uint32_t row = t % 6;
                 const uint32_t base6 = start6[b];
                 const uint32_t base4 = start4[b] + (row < 4 ? 0U : start4[b + 1] - start4[b] - (start6[b + 1] - base6));
-                uint32_t act = 0;
                 const uint32_t count = (length[b] + row - 5 + 2047) / 2048;
+                uint32_t slots[64];
+                uint32_t total = 0U;
                 uint32_t nc = native.id(base4);
-                uint32_t pos = 0;
+                uint32_t pos = 0U;
                 while (pos < count) {
                     const uint32_t limit = native.start(nc + 1) - base4;
                     const uint32_t next = limit < count ? limit : count;
                     const int32_t first = static_cast<int32_t>(six.id(base6 + pos));
                     for (int32_t sc = static_cast<int32_t>(six.id(base6 + next - 1)); sc >= first; --sc) {
-                        const uint32_t slot = (b + nc + static_cast<uint32_t>(sc)) * 6 + row;
-                        QLIVecOps::SetWaitFlag<HardEvent::V_MTE2>(HardEvent::V_MTE2);
-                        DataCopy(src[act * BASE_TOPK_VALUE_IDX_SIZE],
-                                 this->vec1ResGm[static_cast<uint64_t>(slot) * BASE_TOPK_VALUE_IDX_SIZE],
-                                 BASE_TOPK_VALUE_IDX_SIZE);
-                        ++act;
-                        if (act == 4 || (next == count && sc == first)) {
-                            QLIVecOps::SetWaitFlag<HardEvent::MTE2_V>(HardEvent::MTE2_V);
-                            if (act > 1) {
-                                MrgSort4Info p;
-                                p.elementLengths[0] = p.elementLengths[1] = p.elementLengths[2] = p.elementLengths[3] =
-                                    BASE_TOPK;
-                                p.ifExhaustedSuspension = true;
-                                p.validBit = static_cast<uint8_t>((1U << act) - 1U);
-                                p.repeatTimes = 1;
-                                MrgSortSrcList<float> lst;
-                                lst.src1 = src;
-                                lst.src2 = src[4096];
-                                lst.src3 = src[8192];
-                                lst.src4 = src[12288];
-                                MrgSort(tmp, lst, p);
-                                PipeBarrier<PIPE_V>();
-                                DataCopy(src, tmp, BASE_TOPK_VALUE_IDX_SIZE);
-                                PipeBarrier<PIPE_V>();
-                            }
-                            act = 1;
-                        }
+                        slots[total++] = (b + nc + static_cast<uint32_t>(sc)) * 6 + row;
                     }
                     ++nc;
                     pos = next;
                 }
-                auto idx = this->ldOutIdxBuf_.template Get<uint32_t>();
-                QLIVecOps::ExtractIndex(idx, src.template ReinterpretCast<uint32_t>(), BASE_TOPK);
+                if (total == 0U) {
+                    continue;
+                }
+                QLIVecOps::SetWaitFlag<HardEvent::V_MTE2>(HardEvent::V_MTE2);
+                DataCopy(src, this->vec1ResGm[static_cast<uint64_t>(slots[0]) * list], list);
+                if (total == 1U) {
+                    QLIVecOps::SetWaitFlag<HardEvent::MTE2_V>(HardEvent::MTE2_V);
+                    QLIVecOps::ExtractIndex(idx, src.template ReinterpretCast<uint32_t>(), BASE_TOPK);
+                    QLIVecOps::SetWaitFlag<HardEvent::V_MTE3>(HardEvent::V_MTE3);
+                    DataCopy(this->indiceOutGm[static_cast<uint64_t>(t) * BASE_TOPK],
+                             idx.template ReinterpretCast<int32_t>(), BASE_TOPK);
+                    QLIVecOps::SetWaitFlag<HardEvent::MTE3_V>(HardEvent::MTE3_V);
+                    continue;
+                }
+
+                uint32_t cur = 1U;
+                uint32_t heads = total - cur < 3U ? total - cur : 3U;
+                for (uint32_t i = 0U; i < heads; ++i) {
+                    DataCopy(src[(i + 1U) * list], this->vec1ResGm[static_cast<uint64_t>(slots[cur + i]) * list], list);
+                }
+                SetFlag<HardEvent::MTE2_V>(m2vEvt[0]);
+                SetFlag<HardEvent::V_MTE2>(v2mEvt[1]);
+
+                uint32_t bank = 0U;
+                while (true) {
+                    const uint32_t nextPos = cur + heads;
+                    const bool hasNext = nextPos < total;
+                    uint32_t nextHeads = 0U;
+                    const uint32_t nextBank = bank ^ 1U;
+                    if (hasNext) {
+                        nextHeads = total - nextPos < 3U ? total - nextPos : 3U;
+                        LocalTensor<float> nextStage = nextBank == 0U ? src[list] : prefetch;
+                        WaitFlag<HardEvent::V_MTE2>(v2mEvt[nextBank]);
+                        for (uint32_t i = 0U; i < nextHeads; ++i) {
+                            DataCopy(nextStage[i * list],
+                                     this->vec1ResGm[static_cast<uint64_t>(slots[nextPos + i]) * list], list);
+                        }
+                        SetFlag<HardEvent::MTE2_V>(m2vEvt[nextBank]);
+                    }
+
+                    LocalTensor<float> curStage = bank == 0U ? src[list] : prefetch;
+                    MrgSort4Info p;
+                    p.elementLengths[0] = p.elementLengths[1] = p.elementLengths[2] = p.elementLengths[3] = BASE_TOPK;
+                    p.ifExhaustedSuspension = true;
+                    p.validBit = static_cast<uint8_t>((1U << (heads + 1U)) - 1U);
+                    p.repeatTimes = 1;
+                    MrgSortSrcList<float> lst;
+                    lst.src1 = src;
+                    lst.src2 = curStage[0];
+                    lst.src3 = curStage[list];
+                    lst.src4 = curStage[2 * list];
+                    WaitFlag<HardEvent::MTE2_V>(m2vEvt[bank]);
+                    MrgSort(tmp, lst, p);
+                    PipeBarrier<PIPE_V>();
+                    SetFlag<HardEvent::V_MTE2>(v2mEvt[bank]);
+
+                    if (!hasNext) {
+                        WaitFlag<HardEvent::V_MTE2>(v2mEvt[0]);
+                        WaitFlag<HardEvent::V_MTE2>(v2mEvt[1]);
+                        break;
+                    }
+                    DataCopy(src, tmp, list);
+                    PipeBarrier<PIPE_V>();
+                    cur = nextPos;
+                    heads = nextHeads;
+                    bank = nextBank;
+                }
+
+                QLIVecOps::ExtractIndex(idx, tmp.template ReinterpretCast<uint32_t>(), BASE_TOPK);
                 QLIVecOps::SetWaitFlag<HardEvent::V_MTE3>(HardEvent::V_MTE3);
                 DataCopy(this->indiceOutGm[static_cast<uint64_t>(t) * BASE_TOPK], idx.template ReinterpretCast<int32_t>(),
                          BASE_TOPK);
@@ -747,6 +1000,7 @@ public:
 
 private:
     [[maybe_unused]] TBuf<TPosition::VECCALC> sharedScale_;
+    [[maybe_unused]] TBuf<> ldPrefetchBuf_;
     [[maybe_unused]] TBuf<TPosition::VECCALC> cutoffScratch_;
     [[maybe_unused]] uint32_t segmentStart_[3] = {};
     [[maybe_unused]] uint32_t rejected_[3] = {};
@@ -754,6 +1008,8 @@ private:
     [[maybe_unused]] bool disabled_[3] = {};
     [[maybe_unused]] bool knownLd_ = false;
     [[maybe_unused]] uint32_t localTailMask_ = 0;
+    [[maybe_unused]] uint32_t ringOwner_[3] = {0U, 1U, 2U};
+    [[maybe_unused]] uint32_t ringCursor_ = 3U;
 };
 
 template <typename QLIT, typename Policy>
@@ -767,7 +1023,8 @@ public:
                                 __gm__ uint8_t* queryScale, __gm__ uint8_t* keyScale,
                                 __gm__ uint8_t* actualSeqLengthsQ, __gm__ uint8_t* actualSeqLengthsK,
                                 __gm__ uint8_t* blockTable, __gm__ uint8_t* sparseIndices, __gm__ uint8_t* workspace,
-                                const QLITilingData* __restrict tiling, TPipe* tPipe)
+                                const QLITilingData* __restrict tiling, TPipe* tPipe,
+                                const uint32_t* offsets = nullptr)
     {
         this->InitCoreIds();
         this->InitTilingDataBase(tiling);
@@ -797,8 +1054,8 @@ public:
         }
 
         if constexpr (DecodeVector<QLIT, Policy>::UNIFORM_FOUR) {
-            knownLdWindows_ = CeilDiv(this->actualSeqLengthsGm.GetValue(0), BASE_TOPK);
-            SplitUniform();
+            offsets_ = offsets;
+            SplitKnown();
         } else if (knownLdWindows_ != 0) {
             SplitUniform();
         } else if constexpr (Policy::ENABLE_KNOWN_LD) {
@@ -822,8 +1079,9 @@ public:
         GlobalTensor<float> vec1ResGm;
         GlobalTensor<int64_t> vec1ParamGm;
         GlobalTensor<half> weightWorkspaceGm;
+        constexpr uint32_t mmRingDepth = Policy::ENABLE_SIX_ROW ? 4U : Base::WS_DOUBLE;
         this->InitWorkspaceBase(workspace, Policy::ENABLE_SIX_ROW && useSixRow, mm1ResGm, vec1ResGm, vec1ParamGm,
-                                weightWorkspaceGm);
+                                weightWorkspaceGm, mmRingDepth);
 
         if ASCEND_IS_AIV {
             GlobalTensor<half> qScaleGm;
@@ -884,8 +1142,16 @@ public:
                 return;
             }
         }
-        this->template ProcessMainBase<DecodeVector<QLIT, Policy>::UNIFORM_FOUR>();
+        constexpr uint32_t mmRingDepth = Policy::ENABLE_SIX_ROW ? 4U : Base::WS_DOUBLE;
+        this->template ProcessMainBase<DecodeVector<QLIT, Policy>::UNIFORM_FOUR, mmRingDepth>();
         if ASCEND_IS_AIV {
+            if constexpr (DecodeVector<QLIT, Policy>::UNIFORM_FOUR) {
+                for (uint32_t t = this->tmpBlockIdx; t < this->constInfo.tSize; t += 2 * GetBlockNum()) {
+                    if (offsets_[2 * (t / 6)] == offsets_[2 * (t / 6) + 2]) {
+                        this->vectorService.CleanInvalidOutput(t * BASE_TOPK);
+                    }
+                }
+            }
             this->vectorService.InitLDBuffers(this->pipe);
             ICachePreLoad(Base::LD_PREFETCH_LEN);
             SyncAll();
@@ -894,9 +1160,20 @@ public:
                     for (uint32_t t = this->tmpBlockIdx; t < this->constInfo.tSize; t += 2 * GetBlockNum()) {
                         const uint32_t row = t % 6;
                         const uint32_t group = 2 * (t / 6) + (row >= 4);
-                        const uint32_t begin = group * knownLdWindows_;
+                        uint32_t begin = group * knownLdWindows_;
+                        uint32_t count = knownLdWindows_;
+                        if constexpr (DecodeVector<QLIT, Policy>::UNIFORM_FOUR) {
+                            const uint32_t batch = t / 6;
+                            const uint32_t n = this->actualSeqLengthsGm.GetValue(batch);
+                            if (n <= BASE_TOPK) {
+                                continue;
+                            }
+                            // The last causal window can differ even within a four-row group.
+                            begin = offsets_[group];
+                            count = CeilDiv(n + row - 5, BASE_TOPK);
+                        }
                         const uint32_t first = grid_.id(begin);
-                        const uint32_t last = grid_.id(begin + knownLdWindows_ - 1);
+                        const uint32_t last = grid_.id(begin + count - 1);
                         if (first == last) {
                             continue; // The producer wrote the complete row directly.
                         }
@@ -928,6 +1205,34 @@ private:
     __aicore__ __attribute__((noinline)) void SplitIrregular()
     {
         this->SplitCoreBase(this->aiCoreIdx, this->usedCoreNum, this->splitCoreInfo);
+    }
+
+    const uint32_t* offsets_ = nullptr;
+
+    __aicore__ inline void SplitKnown()
+    {
+        const uint32_t tiles = offsets_[2 * this->constInfo.batchSize];
+        grid_.setup(tiles);
+        this->usedCoreNum = Min(this->usedCoreNum, tiles);
+        if (this->aiCoreIdx >= this->usedCoreNum) {
+            return;
+        }
+        auto& split = this->splitCoreInfo;
+        const uint32_t first = grid_.start(this->aiCoreIdx);
+        const uint32_t last = grid_.start(this->aiCoreIdx + 1) - 1;
+        uint32_t group = 0;
+        while (offsets_[group + 1] <= first) {
+            ++group;
+        }
+        split.bN2Start = group / 2;
+        split.gS1Start = group % 2;
+        split.s2Start = first - offsets_[group];
+        while (offsets_[group + 1] <= last) {
+            ++group;
+        }
+        split.bN2End = group / 2;
+        split.gS1End = group % 2;
+        split.s2End = last - offsets_[group];
     }
 
     __aicore__ inline void SplitUniform()

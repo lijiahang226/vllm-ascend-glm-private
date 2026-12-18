@@ -638,6 +638,9 @@ class BaseDeviceAdaptor:
                 and actual_seq_lengths_key.ndim == 1
                 and block_table.ndim == 2
                 and actual_seq_lengths_query.shape[0] == actual_seq_lengths_key.shape[0] == block_table.shape[0]
+                # Route T == B to native QLI to bypass custom single-token decode
+                # without reading sequence lengths from the device.
+                and query.shape[0] != block_table.shape[0]
             ):
                 return torch.ops._C_ascend.glm54_quant_lightning_indexer(
                     query,

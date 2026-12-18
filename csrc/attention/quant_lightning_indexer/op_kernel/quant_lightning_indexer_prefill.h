@@ -19,33 +19,56 @@ namespace QLIKernel {
 
 __aicore__ inline bool UsePrefillFourRowN128(const ConstInfo& c, const RunInfo& r)
 {
-    return r.actS1Size >= 608 && (r.actS1Size >= 1024 || r.actS2Size > 8192) && r.actS2Size >= r.actS1Size &&
-           r.actS2Size <= c.kSeqSize && r.actMBaseSize == 128 && (r.actS2Size % 2048) == 0 && c.s1BaseSize == 4 &&
-           c.s2BaseSize == 2048;
+    const uint64_t tableCap = static_cast<uint64_t>(c.maxBlockNumPerBatch) * c.kCacheBlockSize;
+    const uint64_t maxK = c.kSeqSize < tableCap ? c.kSeqSize : tableCap;
+    return r.actS1Size >= 512 && (r.actS1Size >= 1024 || r.actS2Size > 8192) && r.actS2Size >= r.actS1Size &&
+           static_cast<uint64_t>(r.actS2Size) <= maxK && r.actMBaseSize == 128 && c.s1BaseSize == 4 &&
+           c.s2BaseSize == 2048 && c.kCacheBlockSize == 128 && c.gSize == 32 && c.headDim == 128;
 }
 
 namespace PrefillAdvance {
 constexpr uint32_t PAIR_WORDS = BASE_TOPK * 2;
 
-// Advance rolling Top-2048 using 3-bank B8Rotate, SeedCached on first full
-// window, and exact rolling[4094] GE threshold pruning on subsequent full windows.
-template <typename = void>
+// Advance rolling Top-2048 using 4 fixed 16 KiB rolling slots + a dedicated
+// 32 KiB merge/scratch buffer, SeedCached on first full window, and exact
+// rolling[4094] GE threshold pruning on subsequent full windows.
+template <auto CoreType = g_coreType>
 __aicore__ __attribute__((noinline)) bool Advance(
-    LocalTensor<float> raw, LocalTensor<float> previous, LocalTensor<float> next,
-    LocalTensor<int32_t> relative, int32_t origin, int32_t len, bool first, bool& finite)
+    LocalTensor<float> raw, LocalTensor<float> rolling, LocalTensor<float> mergeBuf,
+    LocalTensor<int32_t> relative, int32_t origin, int32_t len, bool first, bool skipCopyBack, bool& finite)
 {
     if (first && len == static_cast<int32_t>(BASE_TOPK)) {
-        finite = QLIVecOps::SeedCached(raw, next, previous, relative, origin);
-        return true;
+        auto leaves = raw[PAIR_WORDS];
+        auto stats = mergeBuf[PAIR_WORDS];
+        QLIVecOps::FiniteWord(stats, raw, mergeBuf);
+        QLIVecOps::SortLeaves(raw, relative, origin);
+        QLIVecOps::MergeFourRuns(raw, leaves, 32, 16);
+        QLIVecOps::MergeFourRuns(leaves, raw, 128, 4);
+        QLIVecOps::SetWaitFlag<HardEvent::V_S>(HardEvent::V_S);
+        finite = stats.ReinterpretCast<uint32_t>().GetValue(0) < 0x3fc00000U;
+        QLIVecOps::SetWaitFlag<HardEvent::S_V>(HardEvent::S_V);
+        if (finite) {
+            QLIVecOps::MergeFourRuns(rolling, leaves, 512, 1);
+            return false;
+        }
+        QLIVecOps::MergeFourRuns(raw, leaves, 512, 1);
+        QLIVecOps::InitSortOutBuf(rolling, PAIR_WORDS);
+        QLIVecOps::MergeToFree(rolling, BASE_TOPK, raw, BASE_TOPK, mergeBuf, true);
+        if (skipCopyBack) {
+            return true;
+        }
+        DataCopy(rolling, mergeBuf, PAIR_WORDS);
+        PipeBarrier<PIPE_V>();
+        return false;
     }
     auto tmp = raw[4096];
     auto indices = raw[2048].ReinterpretCast<int32_t>();
     if (finite && !first && len == static_cast<int32_t>(BASE_TOPK)) {
-        auto stats = next[4096];
-        QLIVecOps::FiniteWord(stats, raw, next);
+        auto stats = mergeBuf[PAIR_WORDS];
+        QLIVecOps::FiniteWord(stats, raw, mergeBuf);
         QLIVecOps::SetWaitFlag<HardEvent::V_S>(HardEvent::V_S);
-        const uint32_t bits = previous.ReinterpretCast<uint32_t>().GetValue(4094);
-        const float cutoff = previous.GetValue(4094);
+        const uint32_t bits = rolling.ReinterpretCast<uint32_t>().GetValue(4094);
+        const float cutoff = rolling.GetValue(4094);
         finite = stats.ReinterpretCast<uint32_t>().GetValue(0) < 0x3fc00000U;
         QLIVecOps::SetWaitFlag<HardEvent::S_V>(HardEvent::S_V);
         const uint32_t exponent = bits & 0x7f800000U;
@@ -78,13 +101,19 @@ __aicore__ __attribute__((noinline)) bool Advance(
                     PipeBarrier<PIPE_V>();
                     QLIVecOps::SortAll(packed, tmp, ids.ReinterpretCast<uint32_t>(), bucket);
                     PipeBarrier<PIPE_V>();
-                    auto offsets = next[4096].ReinterpretCast<int32_t>();
+                    auto offsets = mergeBuf[PAIR_WORDS].ReinterpretCast<int32_t>();
                     ArithProgression<int32_t>(offsets, 0, 8, static_cast<int32_t>(bucket));
                     PipeBarrier<PIPE_V>();
-                    if (!QLIVecOps::SurvivingTie(packed, next, offsets.ReinterpretCast<uint32_t>(),
+                    if (!QLIVecOps::SurvivingTie(packed, mergeBuf, offsets.ReinterpretCast<uint32_t>(),
                                                  static_cast<uint32_t>(count))) {
-                        QLIVecOps::MergeToFree(previous, BASE_TOPK, packed, static_cast<int32_t>(bucket), next, false);
-                        return true;
+                        QLIVecOps::MergeToFree(rolling, BASE_TOPK, packed, static_cast<int32_t>(bucket), mergeBuf,
+                                               false);
+                        if (skipCopyBack) {
+                            return true;
+                        }
+                        DataCopy(rolling, mergeBuf, PAIR_WORDS);
+                        PipeBarrier<PIPE_V>();
+                        return false;
                     }
                 }
             }
@@ -100,10 +129,15 @@ __aicore__ __attribute__((noinline)) bool Advance(
     QLIVecOps::SortAll(raw, tmp, indices.ReinterpretCast<uint32_t>(), BASE_TOPK);
     PipeBarrier<PIPE_V>();
     if (first) {
-        QLIVecOps::InitSortOutBuf(previous, PAIR_WORDS);
+        QLIVecOps::InitSortOutBuf(rolling, PAIR_WORDS);
     }
-    QLIVecOps::MergeToFree(previous, BASE_TOPK, raw, BASE_TOPK, next, false);
-    return true;
+    QLIVecOps::MergeToFree(rolling, BASE_TOPK, raw, BASE_TOPK, mergeBuf, false);
+    if (skipCopyBack) {
+        return true;
+    }
+    DataCopy(rolling, mergeBuf, PAIR_WORDS);
+    PipeBarrier<PIPE_V>();
+    return false;
 }
 } // namespace PrefillAdvance
 
@@ -112,18 +146,22 @@ class PrefillCube : public QLICubeBase<QLIT> {
 public:
     using Base = QLICubeBase<QLIT>;
 
-    __aicore__ inline void InitParams(const ConstInfo& constInfo) { this->constInfo_ = constInfo; }
+    static constexpr uint32_t MM1_RING_DEPTH = 8U;
+
+    __aicore__ inline void InitParams(const ConstInfo& constInfo)
+    {
+        this->constInfo_ = constInfo;
+        this->scoreSlotRows_ = 2 * constInfo.s1BaseSize;
+        this->scoreRingMask_ = MM1_RING_DEPTH - 1;
+        this->weightSlotM_ = 2 * constInfo.mBaseSize;
+    }
     __aicore__ inline void InitBuffers(TPipe* pipe) { this->InitBuffersBase(pipe); }
 
-    __aicore__ inline void ComputeMm1(const RunInfo& runInfo)
+    __aicore__ __attribute__((noinline)) void ComputeMm1ColdFallback(const RunInfo& runInfo)
     {
-        if (UsePrefillFourRowN128(this->constInfo_, runInfo)) {
-            this->template ComputeMm1N128FourRows<false, true, 608>(runInfo, !runInfo.isFirstS2InnerLoop, false);
-            return;
-        }
         const uint64_t end = (static_cast<uint64_t>(runInfo.s2Idx) + 1) * Base::LONGQ_PAIR_WINDOW;
         const uint64_t first = static_cast<uint64_t>(runInfo.gS1Idx) * 4 + 1;
-        const bool pair = runInfo.actS1Size >= 608 && runInfo.actS2Size >= runInfo.actS1Size &&
+        const bool pair = runInfo.actS1Size >= 512 && runInfo.actS2Size >= runInfo.actS1Size &&
                           runInfo.actS2Size <= this->constInfo_.kSeqSize && runInfo.actMBaseSize == 128 &&
                           runInfo.actualSingleProcessSInnerSize == Base::LONGQ_PAIR_WINDOW &&
                           first + 3 <= runInfo.actS1Size &&
@@ -138,6 +176,21 @@ public:
         } else {
             this->template ComputeMm1Tiles<false>(runInfo);
         }
+    }
+
+    __aicore__ inline void ComputeMm1(const RunInfo& runInfo)
+    {
+        if (runInfo.actMBaseSize == 2 * this->constInfo_.mBaseSize) {
+            n256Resident_ = false;
+            this->template ComputeMm1N128EightRows<512>(runInfo, !runInfo.isFirstS2InnerLoop);
+            return;
+        }
+        if (UsePrefillFourRowN128(this->constInfo_, runInfo)) {
+            n256Resident_ = false;
+            this->template ComputeMm1N128FourRows<false, true, 512>(runInfo, !runInfo.isFirstS2InnerLoop, false);
+            return;
+        }
+        ComputeMm1ColdFallback(runInfo);
     }
 
 private:
@@ -160,7 +213,8 @@ public:
         pipe->InitBuffer(this->tmpBuf_, 32768);
         pipe->InitBuffer(scales_, 2, 4096);
         pipe->InitBuffer(fp32_, 8192);
-        pipe->InitBuffer(this->sortOutBuf_, 3 * 32768);
+        pipe->InitBuffer(this->sortOutBuf_, 4 * 16384);
+        pipe->InitBuffer(mergeBuf_, 32768);
         pipe->InitBuffer(this->paramBuf_, 128);
 
         this->globalTopkIndice_ = this->indexBuf_.template Get<int32_t>();
@@ -169,9 +223,12 @@ public:
         this->InitLdParamsSentinel();
     }
 
-    __aicore__ inline void Direct(uint32_t rows, uint32_t prefix)
+    __aicore__ __attribute__((noinline)) void DirectBatch(uint64_t qBase, uint32_t rows, uint32_t prefix,
+                                                          uint32_t rowPhase)
     {
-        for (uint32_t row = static_cast<uint32_t>(this->blockId_); row < rows; row += GetBlockNum() * 2) {
+        const uint32_t stride = GetBlockNum() * 2;
+        const uint32_t start = (static_cast<uint32_t>(this->blockId_) + stride - rowPhase % stride) % stride;
+        for (uint32_t row = start; row < rows; row += stride) {
             auto dst = this->outQueue_.template AllocTensor<int32_t>();
             const uint32_t visible = prefix + row + 1;
             Duplicate(dst, QLIVecOps::INVALID_INDEX, BASE_TOPK);
@@ -180,37 +237,104 @@ public:
             PipeBarrier<PIPE_V>();
             this->outQueue_.template EnQue<int32_t>(dst);
             dst = this->outQueue_.template DeQue<int32_t>();
-            DataCopy(this->indiceOutGm[static_cast<uint64_t>(row) * BASE_TOPK], dst, BASE_TOPK);
+            DataCopy(this->indiceOutGm[(qBase + row) * BASE_TOPK], dst, BASE_TOPK);
             this->outQueue_.FreeTensor(dst);
         }
     }
 
     __aicore__ inline void ProcessVec0(const RunInfo& info)
     {
-        this->template ProcessVec0Base<true>(info, UsePrefillFourRowN128(this->constInfo_, info));
+        if (this->blockId_ % 2 != 0) {
+            return;
+        }
+        const bool paired = (info.actMBaseSize == 2 * this->constInfo_.mBaseSize);
+        const bool packFourRows = paired || UsePrefillFourRowN128(this->constInfo_, info);
+        const int32_t cuBaseS1Idx = static_cast<int32_t>(info.gS1Idx) * this->s1BaseSize_;
+        const int64_t vec0OutGmOffset =
+            (info.loop % 2) * (static_cast<int64_t>(2 * this->s1BaseSize_) * this->gSize_ * BLOCK_CUBE);
+        const int64_t weightGmOffset =
+            static_cast<int64_t>(info.tensorWeightsOffset) + static_cast<int64_t>(cuBaseS1Idx) * this->qHeadNum_;
+        const int32_t cuS1ProcNum =
+            paired ? (2 * this->s1BaseSize_)
+                   : (cuBaseS1Idx + this->s1BaseSize_ > static_cast<int32_t>(info.actS1Size)
+                          ? static_cast<int32_t>(info.actS1Size) % this->s1BaseSize_
+                          : this->s1BaseSize_);
+        const int32_t cuProcEleNum =
+            static_cast<int32_t>(QLICommon::Align(static_cast<uint32_t>(cuS1ProcNum * this->gSize_), 32U));
+
+        LocalTensor<half> inWeightsUb = this->inQueue_.template AllocTensor<half>();
+        LocalTensor<half> inQScaleUb = inWeightsUb[cuProcEleNum];
+        DataCopyPadExtParams<half> padParams{false, 0, 0, 0};
+        DataCopyExtParams copyInParams;
+        copyInParams.blockCount = 1;
+        copyInParams.blockLen = static_cast<uint32_t>(cuS1ProcNum * this->gSize_ * sizeof(half));
+        copyInParams.srcStride = 0;
+        copyInParams.dstStride = 0;
+        copyInParams.rsv = 0;
+        DataCopyPad(inWeightsUb, this->weightsGm[weightGmOffset], copyInParams, padParams);
+        DataCopyPad(inQScaleUb, this->qScaleGm[weightGmOffset], copyInParams, padParams);
+
+        this->inQueue_.template EnQue<half>(inWeightsUb);
+        inWeightsUb = this->inQueue_.template DeQue<half>();
+        Mul(inWeightsUb, inWeightsUb, inQScaleUb, cuProcEleNum);
+        PipeBarrier<PIPE_V>();
+
+        LocalTensor<half> resUb = this->outQueue_.template AllocTensor<half>();
+        if (packFourRows) {
+            constexpr uint32_t rowElements = 32 * 16;
+            constexpr uint64_t masks[4] = {0xFFFEFFFEFFFEFFFEULL, 0xFFFDFFFDFFFDFFFDULL,
+                                           0xFFFBFFFBFFFBFFFBULL, 0xFFF7FFF7FFF7FFF7ULL};
+            Brcb(resUb, inWeightsUb, static_cast<uint8_t>(paired ? 32 : 16), {1, 8});
+            PipeBarrier<PIPE_V>();
+            for (uint32_t row = 0; row < 4; ++row) {
+                uint64_t mask[2] = {masks[row], masks[row]};
+                Duplicate(resUb[row * rowElements], static_cast<half>(0), mask, 4, 1, 8);
+                if (paired) {
+                    Duplicate(resUb[(4 + row) * rowElements], static_cast<half>(0), mask, 4, 1, 8);
+                }
+            }
+        } else {
+            Brcb(resUb, inWeightsUb, static_cast<uint8_t>(cuProcEleNum / 8), {1, 8});
+        }
+        this->inQueue_.FreeTensor(inWeightsUb);
+
+        this->outQueue_.template EnQue<half>(resUb);
+        resUb = this->outQueue_.template DeQue<half>();
+        DataCopyParams copyOutParams;
+        copyOutParams.blockCount = 1;
+        copyOutParams.blockLen = static_cast<uint16_t>(cuS1ProcNum * this->gSize_ * BLOCK_CUBE * sizeof(half));
+        copyOutParams.srcStride = 0;
+        copyOutParams.dstStride = 0;
+        DataCopyPad(this->vec0OutGm[vec0OutGmOffset], resUb, copyOutParams);
+        this->outQueue_.FreeTensor(resUb);
+    }
+
+    __aicore__ __attribute__((noinline)) void LoadKeyScaleTail(const RunInfo& info, LocalTensor<half> h,
+                                                               int32_t cuBaseS2Idx, int32_t scaleLen)
+    {
+        this->template GetKeyScale<false>(info, h, info.bIdx, cuBaseS2Idx, scaleLen);
     }
 
     __aicore__ inline void ProcessVec1(const RunInfo& info)
     {
+        const bool paired = (info.actMBaseSize == 2 * this->constInfo_.mBaseSize);
         const int32_t cuBaseS1Idx = static_cast<int32_t>(info.gS1Idx) * this->s1BaseSize_;
         const int32_t cuBaseS2Idx = static_cast<int32_t>(info.s2Idx) * this->s2BaseSize_;
-        int64_t mmGmOffset = (info.loop % 2) * (static_cast<int64_t>(this->s1BaseSize_) * this->s2BaseSize_);
+        int64_t mmGmOffset = (info.loop & 7U) * (static_cast<int64_t>(2 * this->s1BaseSize_) * this->s2BaseSize_);
 
         int32_t cuS1BeginIdxPerAiv = cuBaseS1Idx;
         const int32_t cuS1ProcNum =
-            cuS1BeginIdxPerAiv + this->s1BaseSize_ > static_cast<int32_t>(info.actS1Size)
-                ? static_cast<int32_t>(info.actS1Size) % this->s1BaseSize_
-                : this->s1BaseSize_;
+            paired ? (2 * this->s1BaseSize_)
+                   : (cuS1BeginIdxPerAiv + this->s1BaseSize_ > static_cast<int32_t>(info.actS1Size)
+                          ? static_cast<int32_t>(info.actS1Size) % this->s1BaseSize_
+                          : this->s1BaseSize_);
         const int32_t cuS1ProcNumPerAiv =
             (this->blockId_ % 2 == 0) ? CeilDiv(cuS1ProcNum, 2) : (cuS1ProcNum / 2);
         cuS1BeginIdxPerAiv += (this->blockId_ % 2) * CeilDiv(cuS1ProcNum, 2);
         mmGmOffset += (this->blockId_ % 2) * CeilDiv(cuS1ProcNum, 2) * this->s2BaseSize_;
 
         if (info.isFirstS2InnerLoop) {
-            owner_[0] = 0;
-            owner_[1] = 1;
-            free_ = 2;
-            finite_[0] = finite_[1] = false;
+            finite_[0] = finite_[1] = finite_[2] = finite_[3] = false;
             this->blockS2StartIdx_ = info.s2Idx;
         }
         int32_t cuRealAcSeq = static_cast<int32_t>(info.actS2Size);
@@ -218,14 +342,30 @@ public:
             cuRealAcSeq = static_cast<int32_t>(info.actS2Size) - (static_cast<int32_t>(info.actS1Size) - cuS1BeginIdxPerAiv);
         }
         const uint32_t ldS1Offset =
-            (this->blockId_ % 2 == 0) ? static_cast<uint32_t>(this->s1BaseSize_ / 2 - cuS1ProcNumPerAiv) : 0U;
+            (!paired && this->blockId_ % 2 == 0) ? static_cast<uint32_t>(this->s1BaseSize_ / 2 - cuS1ProcNumPerAiv) : 0U;
 
         auto scale = fp32_.Get<float>();
         const int32_t visible = cuRealAcSeq + cuS1ProcNumPerAiv - cuBaseS2Idx;
         const int32_t scaleLen = visible < 2048 ? visible : 2048;
         if (cuS1ProcNumPerAiv > 0 && scaleLen > 0) {
             auto h = scales_.AllocTensor<half>();
-            this->template GetKeyScale<false>(info, h, info.bIdx, cuBaseS2Idx, scaleLen);
+            if (scaleLen == static_cast<int32_t>(BASE_TOPK) && (cuBaseS2Idx & 127) == 0 &&
+                this->kCacheBlockSize_ == 128) {
+                const int64_t btBase =
+                    static_cast<int64_t>(info.bIdx) * this->maxBlockNumPerBatch_ + (cuBaseS2Idx >> 7);
+                const uint64_t ksStride = this->constInfo_.keyDequantScaleStride0;
+                const event_t sMte2Evt = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::S_MTE2));
+                const DataCopyPadExtParams<half> padH{false, 0, 0, 0};
+                const DataCopyExtParams cpH{1, 128U * sizeof(half), 0, 0, 0};
+                for (int32_t p = 0; p < 16; ++p) {
+                    const uint64_t blockId = static_cast<uint64_t>(this->blockTableGm.GetValue(btBase + p));
+                    SetFlag<HardEvent::S_MTE2>(sMte2Evt);
+                    WaitFlag<HardEvent::S_MTE2>(sMte2Evt);
+                    DataCopyPad(h[p * 128], this->kScaleGm[blockId * ksStride], cpH, padH);
+                }
+            } else {
+                LoadKeyScaleTail(info, h, cuBaseS2Idx, scaleLen);
+            }
             scales_.EnQue<half>(h);
             h = scales_.DeQue<half>();
             PipeBarrier<PIPE_V>();
@@ -234,25 +374,32 @@ public:
             scales_.FreeTensor(h);
         }
 
+        auto mergeBuf = mergeBuf_.Get<float>();
+        const int32_t s2Base = this->s2BaseSize_;
+        const bool attenMask = this->constInfo_.attenMaskFlag;
+        const bool isFirst = info.isFirstS2InnerLoop;
+        const bool isLast = info.isLastS2InnerLoop;
+        const bool isAllEnd = info.isAllLoopEnd;
+        const bool blockStartsAtZero = (this->blockS2StartIdx_ == 0);
+        const uint64_t outStride = this->constInfo_.sparseCount;
+        uint64_t outOffset = info.indiceOutOffset + static_cast<uint64_t>(cuS1BeginIdxPerAiv) * outStride;
+        int64_t mmOffset = mmGmOffset;
+        const DataCopyPadExtParams<float> padF{false, 0, 0, 0};
         #pragma clang loop unroll(disable)
         for (int32_t innerS1Idx = 0; innerS1Idx < cuS1ProcNumPerAiv; ++innerS1Idx) {
-            if (this->constInfo_.attenMaskFlag) {
+            if (attenMask) {
                 cuRealAcSeq += 1;
             }
-            const int32_t cuS2Len =
-                cuBaseS2Idx + this->s2BaseSize_ >= cuRealAcSeq ? cuRealAcSeq - cuBaseS2Idx : this->s2BaseSize_;
-            const int32_t cuS1Idx = cuS1BeginIdxPerAiv + innerS1Idx;
+            const int32_t cuS2Len = cuBaseS2Idx + s2Base >= cuRealAcSeq ? cuRealAcSeq - cuBaseS2Idx : s2Base;
             if (cuRealAcSeq > 0 && cuS2Len > 0) {
                 auto mm = this->inQueue_.template AllocTensor<float>();
-                DataCopyPadExtParams<float> pad{false, 0, 0, 0};
-                DataCopyExtParams cp{1, static_cast<uint32_t>(cuS2Len * sizeof(float)), 0, 0, 0};
-                DataCopyPad(mm, this->mm1ResGm[mmGmOffset + innerS1Idx * this->s2BaseSize_], cp, pad);
+                const DataCopyExtParams cpF{1, static_cast<uint32_t>(cuS2Len * sizeof(float)), 0, 0, 0};
+                DataCopyPad(mm, this->mm1ResGm[mmOffset], cpF, padF);
                 this->inQueue_.template EnQue<float>(mm);
                 mm = this->inQueue_.template DeQue<float>();
 
                 auto raw = this->tmpBuf_.template Get<float>();
-                auto previous = this->globalTopkUb_[8192 * owner_[innerS1Idx]];
-                auto next = this->globalTopkUb_[8192 * free_];
+                auto rolling = this->globalTopkUb_[4096 * innerS1Idx];
                 PipeBarrier<PIPE_V>();
                 if (cuS2Len < 2048) {
                     Duplicate(raw.template ReinterpretCast<int32_t>(), QLIVecOps::NEG_INF, 2048);
@@ -262,42 +409,40 @@ public:
                 PipeBarrier<PIPE_V>();
                 this->inQueue_.FreeTensor(mm);
 
-                if (PrefillAdvance::Advance(raw, previous, next, this->globalTopkIndice_, cuBaseS2Idx, cuS2Len,
-                                            info.isFirstS2InnerLoop, finite_[innerS1Idx])) {
-                    const uint32_t old = owner_[innerS1Idx];
-                    owner_[innerS1Idx] = free_;
-                    free_ = old;
-                }
-                auto result = this->globalTopkUb_[8192 * owner_[innerS1Idx]];
-                const bool isS2End = cuBaseS2Idx + this->s2BaseSize_ >= cuRealAcSeq;
-                const bool needCopyOutGm = wholeGroups ? info.isLastS2InnerLoop : (this->blockS2StartIdx_ == 0 && isS2End);
-                const bool needCopyWsGm = !wholeGroups && (info.isAllLoopEnd || isS2End);
-                const uint64_t outOffset =
-                    info.indiceOutOffset + static_cast<uint64_t>(cuS1Idx) * this->constInfo_.sparseCount;
+                const bool isS2End = cuBaseS2Idx + s2Base >= cuRealAcSeq;
+                // A rotated first window can be invisible to the shorter rows of a group.
+                const bool rowFirst =
+                    isFirst || (wholeGroups && cuBaseS2Idx == 0 &&
+                                static_cast<int32_t>(this->blockS2StartIdx_) * s2Base >= cuRealAcSeq);
+                const bool needCopyOutGm = (blockStartsAtZero && isS2End) || (wholeGroups && isLast);
+                const bool inMerge = PrefillAdvance::Advance(
+                    raw, rolling, mergeBuf, this->globalTopkIndice_, cuBaseS2Idx, cuS2Len, rowFirst, needCopyOutGm,
+                    finite_[innerS1Idx]);
+                const bool needCopyWsGm = !wholeGroups && !paired && (isAllEnd || isS2End);
                 if (needCopyOutGm) {
-                    this->WriteRowIndices(result, outOffset);
+                    this->WriteRowIndices(inMerge ? mergeBuf : rolling, outOffset);
                 } else if (needCopyWsGm) {
                     LocalTensor<int64_t> paramUb = this->paramBuf_.template Get<int64_t>();
-                    this->PublishLdRecord(result, paramUb, ldS1Offset, innerS1Idx, isS2End, outOffset);
+                    this->PublishLdRecord(rolling, paramUb, ldS1Offset, innerS1Idx, isS2End, outOffset);
                 }
             } else if (cuRealAcSeq <= 0) {
-                this->CleanInvalidOutput(static_cast<int64_t>(
-                    info.indiceOutOffset + static_cast<uint64_t>(cuS1Idx) * this->constInfo_.sparseCount));
+                this->CleanInvalidOutput(static_cast<int64_t>(outOffset));
             }
+            mmOffset += s2Base;
+            outOffset += outStride;
         }
-        if (info.isLastS2InnerLoop) {
+        if (isLast) {
             this->blockS2StartIdx_ = 0;
         }
     }
 
-    __aicore__ inline void ProcessLD() { this->ProcessLDBase(); }
+    __aicore__ __attribute__((noinline)) void ProcessLD() { this->ProcessLDBase(); }
 
 private:
     TQue<QuePosition::VECIN, 1> scales_;
     TBuf<TPosition::VECCALC> fp32_;
-    uint32_t owner_[2] = {0, 1};
-    uint32_t free_ = 2;
-    bool finite_[2] = {};
+    TBuf<TPosition::VECCALC> mergeBuf_;
+    bool finite_[4] = {};
 };
 
 template <typename QLIT>
@@ -323,7 +468,24 @@ public:
         GlobalTensor<float> vec1ResGm;
         GlobalTensor<int64_t> vec1ParamGm;
         GlobalTensor<half> weightWorkspaceGm;
-        this->InitWorkspaceBase(workspace, false, mm1ResGm, vec1ResGm, vec1ParamGm, weightWorkspaceGm);
+        uint64_t wsOffset = 0;
+        const uint64_t singleCoreMm1ResSize =
+            static_cast<uint64_t>(PrefillCube<QLIT>::MM1_RING_DEPTH) * (2ULL * this->constInfo.s1BaseSize) *
+            this->constInfo.s2BaseSize * sizeof(float);
+        mm1ResGm.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(workspace + this->aiCoreIdx * singleCoreMm1ResSize));
+        wsOffset += GetBlockNum() * singleCoreMm1ResSize;
+
+        vec1ResGm.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(workspace + wsOffset));
+        wsOffset += GetBlockNum() * this->constInfo.s1BaseSize * Base::WS_DOUBLE * Base::WS_DOUBLE * BASE_TOPK *
+                    sizeof(float);
+
+        vec1ParamGm.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t*>(workspace + wsOffset));
+        wsOffset += GetBlockNum() * this->constInfo.s1BaseSize * Base::WS_DOUBLE * LD_PARAM_NUM * sizeof(int64_t);
+
+        const uint64_t weightMemSize =
+            BLOCK_CUBE * (2ULL * this->constInfo.mBaseSize) * Base::WS_DOUBLE * sizeof(half);
+        weightWorkspaceGm.SetGlobalBuffer(
+            reinterpret_cast<__gm__ half*>(workspace + wsOffset + this->aiCoreIdx * weightMemSize));
 
         if ASCEND_IS_AIV {
             GlobalTensor<half> qScaleGm;
@@ -357,8 +519,15 @@ public:
             return;
         }
         if ASCEND_IS_AIV {
-            if (directRows_ != 0) {
-                this->vectorService.Direct(directRows_, prefix_);
+            if (wholeGroups_) {
+                uint32_t rowPhase = 0;
+                for (uint32_t b = 0; b < directBatchCount_; ++b) {
+                    if (batchDirectRows_[b] != 0) {
+                        this->vectorService.DirectBatch(this->GetQPrefix(b), batchDirectRows_[b], batchPrefix_[b],
+                                                        rowPhase);
+                        rowPhase += batchDirectRows_[b];
+                    }
+                }
             }
         }
         ProcessMainPrefill();
@@ -376,57 +545,218 @@ public:
     }
 
 private:
-    __aicore__ inline uint64_t Cost(uint64_t g) const
+    static constexpr uint32_t MAX_DIRECT_BATCH = 32;
+
+    __aicore__ inline uint64_t BatchTiles(uint64_t g, uint32_t prefix) const
     {
-        const uint64_t t = g + (prefix_ + 3) / 4;
+        const uint64_t t = g + (prefix + 3) / 4;
         const uint64_t d = t / 512;
-        return g + 256 * d * (d + 1) + (d + 1) * (t % 512);
+        return 256 * d * (d + 1) + (d + 1) * (t % 512);
     }
 
-    __aicore__ inline uint32_t Boundary(uint32_t id, uint32_t cores, uint32_t lo, uint32_t hi) const
+    __aicore__ inline uint64_t BatchCost(uint64_t g, uint32_t prefix) const
+    {
+        return g + BatchTiles(g, prefix);
+    }
+
+    __aicore__ inline void MultiBatchBoundary(
+        uint32_t id, uint32_t cores, uint32_t batchCount, const uint32_t* gStart, const uint32_t* gEnd,
+        const uint64_t* cumCost, uint32_t& outB, uint32_t& outG) const
     {
         if (id == 0) {
-            return lo;
+            for (uint32_t b = 0; b < batchCount; ++b) {
+                if (gEnd[b] > gStart[b]) {
+                    outB = b;
+                    outG = gStart[b];
+                    return;
+                }
+            }
         }
         if (id == cores) {
-            return hi;
+            for (uint32_t b = batchCount; b > 0; --b) {
+                if (gEnd[b - 1] > gStart[b - 1]) {
+                    outB = b - 1;
+                    outG = gEnd[b - 1];
+                    return;
+                }
+            }
         }
-        const uint64_t goal = Cost(lo) + (Cost(hi) - Cost(lo)) * id / cores;
+        const uint64_t goal = cumCost[batchCount] * id / cores;
+        uint32_t b = 0;
+        while (b + 1 < batchCount && cumCost[b + 1] < goal) {
+            ++b;
+        }
+        uint32_t lo = gStart[b];
+        uint32_t hi = gEnd[b];
+        const uint64_t baseCost = BatchCost(lo, batchPrefix_[b]);
         while (lo < hi) {
             const uint32_t mid = (lo + hi) >> 1;
-            if (Cost(mid) < goal) {
+            if (cumCost[b] + BatchCost(mid, batchPrefix_[b]) - baseCost < goal) {
                 lo = mid + 1;
             } else {
                 hi = mid;
             }
         }
-        return lo;
+        outB = b;
+        outG = lo;
     }
 
-    __aicore__ inline void SplitCorePrefill()
+    template <auto CoreType = g_coreType>
+    __aicore__ __attribute__((noinline)) void SplitCorePrefill()
     {
-        if (this->constInfo.batchSize == 1 && this->constInfo.attenMaskFlag && this->usedCoreNum == 24) {
-            uint32_t q = 0;
-            uint32_t n = 0;
-            this->GetS1S2ActualSeqLen(0, q, n);
-            if (q >= 4096 && (q % 4) == 0 && (n % 4) == 0 && n >= q && n - q < 2048 && n <= this->constInfo.kSeqSize) {
+        const uint64_t tableCap =
+            static_cast<uint64_t>(this->constInfo.maxBlockNumPerBatch) * this->constInfo.kCacheBlockSize;
+        const uint32_t maxK = static_cast<uint32_t>(
+            this->constInfo.kSeqSize < tableCap ? this->constInfo.kSeqSize : tableCap);
+        if (this->constInfo.batchSize >= 1 && this->constInfo.batchSize <= MAX_DIRECT_BATCH &&
+            this->constInfo.kHeadNum == 1 && this->constInfo.attenMaskFlag && this->usedCoreNum == 24 &&
+            this->constInfo.sparseCount == BASE_TOPK && this->constInfo.s1BaseSize == 4 && maxK > 0) {
+            const uint32_t batchCount = static_cast<uint32_t>(this->constInfo.batchSize);
+            uint32_t batchQ[MAX_DIRECT_BATCH];
+            uint32_t batchN[MAX_DIRECT_BATCH];
+            uint32_t gStart[MAX_DIRECT_BATCH];
+            uint32_t gEnd[MAX_DIRECT_BATCH];
+            uint64_t cumCost[MAX_DIRECT_BATCH + 1];
+            cumCost[0] = 0;
+
+            bool eligible = true;
+            bool hasAnyDirect = false;
+            uint64_t totalTiles = 0;
+            uint64_t totalRemGroups = 0;
+            uint32_t maxS2BlockNum = 0;
+
+            for (uint32_t b = 0; b < batchCount; ++b) {
+                uint32_t q = 0;
+                uint32_t n = 0;
+                this->GetS1S2ActualSeqLen(b, q, n);
+                n = Min(n, maxK);
+                if (q == 0 || n == 0 || n < q || n > maxK) {
+                    eligible = false;
+                    break;
+                }
+                batchQ[b] = q;
+                batchN[b] = n;
+                const uint32_t prefix = n - q;
+                batchPrefix_[b] = prefix;
+                const uint32_t directRows =
+                    n <= BASE_TOPK ? q : (prefix < BASE_TOPK ? ((BASE_TOPK - prefix) / 4 * 4) : 0U);
+                batchDirectRows_[b] = directRows;
+                hasAnyDirect |= (directRows > 0);
+                gStart[b] = CeilDiv(directRows, 4U);
+                gEnd[b] = CeilDiv(q, 4U);
+                batchTileBase_[b] = totalTiles;
+                const uint64_t endTiles = BatchTiles(gEnd[b] - 1, prefix) + CeilDiv(n, BASE_TOPK);
+                totalTiles += endTiles - BatchTiles(0, prefix);
+                if (gEnd[b] > gStart[b]) {
+                    totalRemGroups += gEnd[b] - gStart[b];
+                    cumCost[b + 1] = cumCost[b] + (gEnd[b] - gStart[b]) + endTiles - BatchTiles(gStart[b], prefix);
+                    const uint32_t s2Max = this->GetS2BaseBlockNumOnMask(gEnd[b] - 1, q, n);
+                    if (s2Max > maxS2BlockNum) {
+                        maxS2BlockNum = s2Max;
+                    }
+                } else {
+                    cumCost[b + 1] = cumCost[b];
+                }
+            }
+
+            if (eligible && hasAnyDirect && totalRemGroups >= this->usedCoreNum &&
+                cumCost[batchCount] >= static_cast<uint64_t>(this->usedCoreNum) * (maxS2BlockNum + 2) &&
+                totalTiles / this->usedCoreNum >= maxS2BlockNum) {
                 wholeGroups_ = true;
-                prefix_ = n - q;
-                directRows_ = (2048 - prefix_) / 4 * 4;
-                const uint32_t total = static_cast<uint32_t>(Cost(q / 4) - Cost(0) - q / 4);
-                nativeBase_ = total / this->usedCoreNum;
-                nativeExtra_ = total % this->usedCoreNum;
-                this->splitCoreInfo.bN2Start = 0;
-                this->splitCoreInfo.bN2End = 0;
+                directBatchCount_ = batchCount;
+                nativeBase_ = totalTiles / this->usedCoreNum;
+                nativeExtra_ = static_cast<uint32_t>(totalTiles % this->usedCoreNum);
+
+                uint32_t startB = 0;
+                uint32_t startG = 0;
+                uint32_t endB = 0;
+                uint32_t endG = 0;
+                MultiBatchBoundary(this->aiCoreIdx, this->usedCoreNum, batchCount, gStart, gEnd, cumCost, startB,
+                                   startG);
+                MultiBatchBoundary(this->aiCoreIdx + 1, this->usedCoreNum, batchCount, gStart, gEnd, cumCost, endB,
+                                   endG);
+
+                if (startG == gEnd[startB]) {
+                    ++startB;
+                    while (startB < batchCount && gEnd[startB] <= gStart[startB]) {
+                        ++startB;
+                    }
+                    startG = gStart[startB];
+                }
+                if (endG > gStart[endB]) {
+                    --endG;
+                } else {
+                    --endB;
+                    while (endB > 0 && gEnd[endB] <= gStart[endB]) {
+                        --endB;
+                    }
+                    endG = gEnd[endB] - 1;
+                }
+
+                this->splitCoreInfo.bN2Start = startB;
+                this->splitCoreInfo.gS1Start = startG;
                 this->splitCoreInfo.s2Start = 0;
-                this->splitCoreInfo.gS1Start = Boundary(this->aiCoreIdx, this->usedCoreNum, directRows_ / 4, q / 4);
-                this->splitCoreInfo.gS1End = Boundary(this->aiCoreIdx + 1, this->usedCoreNum, directRows_ / 4, q / 4) - 1;
-                this->splitCoreInfo.s2End = this->GetS2BaseBlockNumOnMask(this->splitCoreInfo.gS1End, q, n) - 1;
+                this->splitCoreInfo.bN2End = endB;
+                this->splitCoreInfo.gS1End = endG;
+                this->splitCoreInfo.s2End = this->GetS2BaseBlockNumOnMask(endG, batchQ[endB], batchN[endB]) - 1;
                 this->splitCoreInfo.isLD = false;
                 return;
             }
         }
         this->SplitCoreBase(this->aiCoreIdx, this->usedCoreNum, this->splitCoreInfo);
+    }
+
+    __aicore__ inline uint32_t CalcWholeGroupJump(uint32_t bN2Idx, uint32_t gS1Idx, uint32_t s2BlockNum) const
+    {
+        if (!wholeGroups_) {
+            return 0U;
+        }
+        const uint64_t offset =
+            batchTileBase_[bN2Idx] + BatchTiles(gS1Idx, batchPrefix_[bN2Idx]) - BatchTiles(0, batchPrefix_[bN2Idx]);
+        const uint64_t limit = static_cast<uint64_t>(nativeExtra_) * (nativeBase_ + 1);
+        const uint64_t span = offset < limit ? (nativeBase_ + 1) : nativeBase_;
+        const uint64_t remain = span - (offset < limit ? offset : offset - limit) % span;
+        return remain < s2BlockNum ? static_cast<uint32_t>(remain) : 0U;
+    }
+
+    __aicore__ inline bool IsBatchPairEligible(uint32_t q, uint32_t n) const
+    {
+        const uint64_t tableCap =
+            static_cast<uint64_t>(this->constInfo.maxBlockNumPerBatch) * this->constInfo.kCacheBlockSize;
+        const uint64_t maxK = this->constInfo.kSeqSize < tableCap ? this->constInfo.kSeqSize : tableCap;
+        // Gate 8-row K-reuse on actual KV > 8192 so KV=8K stays on exp3b's fast 4-row direct-prefix path.
+        return this->constInfo.s1BaseSize == 4 && this->constInfo.s2BaseSize == 2048 && this->constInfo.gSize == 32 &&
+               this->constInfo.kCacheBlockSize == 128 && this->constInfo.headDim == 128 && q >= 512 &&
+               n > 8192 && n >= q && static_cast<uint64_t>(n) <= maxK;
+    }
+
+    __aicore__ inline bool CanPairNextGroup(bool batchEligible, uint32_t bN2LoopIdx, uint32_t gS1LoopIdx,
+                                            uint32_t jump) const
+    {
+        if (!batchEligible || this->splitCoreInfo.s2Start != 0 || jump != 0 ||
+            gS1LoopIdx + 1 > this->tempLoopInfo.gS1LoopEnd) {
+            return false;
+        }
+        const uint32_t q = this->tempLoopInfo.actS1Size;
+        const uint32_t n = Min(this->tempLoopInfo.actS2Size, static_cast<uint32_t>(this->constInfo.kSeqSize));
+        if ((gS1LoopIdx + 2) * 4 > q) {
+            return false;
+        }
+        const uint32_t s2BlockNum = this->tempLoopInfo.s2LoopEnd + 1;
+        const uint32_t s2BlockNumNext =
+            this->constInfo.attenMaskFlag ? this->GetS2BaseBlockNumOnMask(gS1LoopIdx + 1, q, n)
+                                          : CeilDiv(n, this->constInfo.s2BaseSize);
+        if (s2BlockNumNext != s2BlockNum) {
+            return false;
+        }
+        if (bN2LoopIdx == this->splitCoreInfo.bN2End && gS1LoopIdx + 1 == this->splitCoreInfo.gS1End &&
+            this->splitCoreInfo.s2End + 1 < s2BlockNumNext) {
+            return false;
+        }
+        if (wholeGroups_ && CalcWholeGroupJump(bN2LoopIdx, gS1LoopIdx + 1, s2BlockNumNext) != 0U) {
+            return false;
+        }
+        return true;
     }
 
     __aicore__ inline void ProcessMainPrefill()
@@ -435,8 +765,9 @@ private:
             return;
         }
         if ASCEND_IS_AIV {
-            CrossCoreSetFlag<ConstInfo::FIA_SYNC_MODE2, PIPE_MTE2>(this->constInfo.syncV1C1);
-            CrossCoreSetFlag<ConstInfo::FIA_SYNC_MODE2, PIPE_MTE2>(this->constInfo.syncV1C1);
+            for (uint32_t i = 0; i < PrefillCube<QLIT>::MM1_RING_DEPTH; ++i) {
+                CrossCoreSetFlag<ConstInfo::FIA_SYNC_MODE2, PIPE_MTE2>(this->constInfo.syncV1C1);
+            }
         } else {
             this->matmulService.AllocEventID();
             CrossCoreSetFlag<ConstInfo::FIA_SYNC_MODE2, PIPE_FIX>(this->constInfo.syncC1V0);
@@ -452,33 +783,36 @@ private:
                 this->DealActSeqLenIsZero(this->tempLoopInfo.bIdx, this->tempLoopInfo.n2Idx, 0U);
                 if ASCEND_IS_AIV {
                     if (bN2LoopIdx == this->splitCoreInfo.bN2End && gloop > 0) {
-                        CrossCoreWaitFlag(this->constInfo.syncC1V1);
-                        this->vectorService.ProcessVec1(runInfo[1 - gloop % Base::TASK_CACHE_SIZE]);
-                        CrossCoreSetFlag<ConstInfo::FIA_SYNC_MODE2, PIPE_MTE2>(this->constInfo.syncV1C1);
+                        this->DrainBeforeEmpty(runInfo[1 - gloop % Base::TASK_CACHE_SIZE]);
                     }
                 }
                 continue;
             }
-            for (uint32_t gS1LoopIdx = this->splitCoreInfo.gS1Start; gS1LoopIdx <= this->tempLoopInfo.gS1LoopEnd;
+            const bool batchPairEligible =
+                IsBatchPairEligible(this->tempLoopInfo.actS1Size, this->tempLoopInfo.actS2Size);
+            const uint32_t gLoopStart = (bN2LoopIdx == this->splitCoreInfo.bN2Start)
+                                            ? this->splitCoreInfo.gS1Start
+                                            : (wholeGroups_ ? CeilDiv(batchDirectRows_[bN2LoopIdx], 4U) : 0U);
+            for (uint32_t gS1LoopIdx = gLoopStart; gS1LoopIdx <= this->tempLoopInfo.gS1LoopEnd;
                  ++gS1LoopIdx) {
                 this->CalcS2LoopParamsBase(bN2LoopIdx, gS1LoopIdx);
-                uint32_t jump = 0;
-                if (wholeGroups_) {
-                    const uint32_t s2BlockNum = this->tempLoopInfo.s2LoopEnd + 1;
-                    const uint32_t offset = static_cast<uint32_t>(Cost(gS1LoopIdx) - Cost(0) - gS1LoopIdx);
-                    const uint32_t limit = nativeExtra_ * (nativeBase_ + 1);
-                    const uint32_t span = offset < limit ? nativeBase_ + 1 : nativeBase_;
-                    const uint32_t remain = span - (offset < limit ? offset : offset - limit) % span;
-                    jump = remain < s2BlockNum ? remain : 0U;
+                const uint32_t jump = CalcWholeGroupJump(bN2LoopIdx, gS1LoopIdx, this->tempLoopInfo.s2LoopEnd + 1);
+                const bool paired = CanPairNextGroup(batchPairEligible, bN2LoopIdx, gS1LoopIdx, jump);
+                if (paired) {
+                    this->tempLoopInfo.actMBaseSize = 2 * this->constInfo.mBaseSize;
                 }
+                const uint32_t lastG = paired ? (gS1LoopIdx + 1) : gS1LoopIdx;
                 const bool isEnd =
-                    (bN2LoopIdx == this->splitCoreInfo.bN2End) && (gS1LoopIdx == this->splitCoreInfo.gS1End);
+                    (bN2LoopIdx == this->splitCoreInfo.bN2End) && (lastG == this->splitCoreInfo.gS1End);
                 const uint32_t extraLoop = isEnd ? (Base::TASK_CACHE_SIZE - 1) : 0U;
                 for (uint32_t s2LoopIdx = this->splitCoreInfo.s2Start;
                      s2LoopIdx <= this->tempLoopInfo.s2LoopEnd + extraLoop; ++s2LoopIdx) {
                     this->ProcessBaseBlockBase(gloop++, s2LoopIdx, runInfo, jump);
                 }
                 this->splitCoreInfo.s2Start = 0;
+                if (paired) {
+                    ++gS1LoopIdx;
+                }
             }
             this->splitCoreInfo.gS1Start = 0;
         }
@@ -488,16 +822,19 @@ private:
             CrossCoreWaitFlag(this->constInfo.syncC1V0);
         } else {
             this->matmulService.FreeEventID();
-            CrossCoreWaitFlag(this->constInfo.syncV1C1);
-            CrossCoreWaitFlag(this->constInfo.syncV1C1);
+            for (uint32_t i = 0; i < PrefillCube<QLIT>::MM1_RING_DEPTH; ++i) {
+                CrossCoreWaitFlag(this->constInfo.syncV1C1);
+            }
         }
     }
 
-    uint32_t nativeBase_ = 0;
+    uint64_t nativeBase_ = 0;
     uint32_t nativeExtra_ = 0;
     bool wholeGroups_ = false;
-    uint32_t directRows_ = 0;
-    uint32_t prefix_ = 0;
+    uint32_t directBatchCount_ = 0;
+    uint32_t batchDirectRows_[MAX_DIRECT_BATCH] = {};
+    uint32_t batchPrefix_[MAX_DIRECT_BATCH] = {};
+    uint64_t batchTileBase_[MAX_DIRECT_BATCH] = {};
 };
 
 } // namespace QLIKernel

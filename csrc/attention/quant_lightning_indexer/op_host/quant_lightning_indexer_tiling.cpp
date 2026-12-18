@@ -184,8 +184,8 @@ ge::graphStatus TilingForVllmAscendQuantLightningIndexer(gert::TilingContext* co
                 return ge::GRAPH_FAILED);
     const int64_t keyStride0 = keyStride0Attr != -1 ? keyStride0Attr : blockSize * n2Size * headDim;
     const int64_t kScaleStride0 = kScaleStride0Attr != -1 ? kScaleStride0Attr : blockSize;
-    OP_CHECK_IF(maxBlocks > static_cast<int64_t>(std::numeric_limits<uint32_t>::max()) / blockSize,
-                OP_LOGE(opName, "maxBlocks * blockSize overflows uint32_t"), return ge::GRAPH_FAILED);
+    OP_CHECK_IF(maxBlocks > 0x7FFFF800LL / blockSize,
+                OP_LOGE(opName, "maxBlocks * blockSize exceeds 0x7FFFF800 for int32 2048-window alignment"), return ge::GRAPH_FAILED);
     const int64_t s2Size = maxBlocks * blockSize;
     OP_CHECK_IF(!FitsUint32(bSize) || !FitsUint32(tSize) || !FitsUint32(n2Size) || !FitsUint32(n1Size) ||
                     !FitsUint32(s2Size) || !FitsUint32(*sparseCountPtr) || !FitsUint32(keyStride0) ||
@@ -224,9 +224,9 @@ ge::graphStatus TilingForVllmAscendQuantLightningIndexer(gert::TilingContext* co
             kSelector = QLI_ARCH22_PA_B1_LONG_SELECTOR;
         } else if (q6 && bSize >= 2) {
             qSelector = QLI_ARCH22_Q_B8_MID_SEED_SELECTOR;
-        } else if (bSize == 1 && maxBlocks == 64 && (tSize == 4096 || tSize == 8192)) {
+        } else if (bSize == 1 && maxBlocks >= 64 && (tSize == 4096 || tSize == 8192)) {
             kSelector = QLI_ARCH22_PA_KV8K_PREFILL_SELECTOR;
-        } else if (tSize >= 608 * bSize) {
+        } else if (tSize >= 512 + 6 * (bSize - 1)) {
             qSelector = QLI_ARCH22_Q_B8_PREFILL_SELECTOR;
         }
         // Single-token decode (tSize == bSize) and all other shapes route cleanly

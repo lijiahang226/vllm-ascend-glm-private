@@ -91,8 +91,9 @@ public:
         outQueue_.FreeTensor(tmpBuff);
     }
 
-    template <bool PACKED_FOUR_ROWS>
-    __aicore__ inline void ProcessVec0Base(const RunInfo& info, bool packFourRows = PACKED_FOUR_ROWS)
+    template <bool PACKED_FOUR_ROWS, bool PACKED_TWO_ROWS = false>
+    __aicore__ inline void ProcessVec0Base(const RunInfo& info, bool packFourRows = PACKED_FOUR_ROWS,
+                                           bool packTwoRows = PACKED_TWO_ROWS)
     {
         if (blockId_ % 2 != 0) {
             return;
@@ -125,6 +126,7 @@ public:
 
         LocalTensor<half> resUb = outQueue_.AllocTensor<half>();
         if constexpr (PACKED_FOUR_ROWS) {
+            (void)packTwoRows;
             if (packFourRows) {
                 constexpr uint32_t rowElements = 32 * 16;
                 constexpr uint64_t masks[4] = {0xFFFEFFFEFFFEFFFEULL, 0xFFFDFFFDFFFDFFFDULL,
@@ -138,8 +140,23 @@ public:
             } else {
                 Brcb(resUb, inWeightsUb, static_cast<uint8_t>(cuProcEleNum / 8), {1, 8});
             }
+        } else if constexpr (PACKED_TWO_ROWS) {
+            (void)packFourRows;
+            if (packTwoRows) {
+                constexpr uint32_t rowElements = 32 * 16;
+                Brcb(resUb, inWeightsUb, static_cast<uint8_t>(cuProcEleNum / 8), {1, 8});
+                PipeBarrier<PIPE_V>();
+                for (uint32_t row = 0; row < static_cast<uint32_t>(cuS1ProcNum); ++row) {
+                    const uint64_t m = (row & 1U) == 0U ? 0xFFFEFFFEFFFEFFFEULL : 0xFFFDFFFDFFFDFFFDULL;
+                    uint64_t mask[2] = {m, m};
+                    Duplicate(resUb[row * rowElements], static_cast<half>(0), mask, 4, 1, 8);
+                }
+            } else {
+                Brcb(resUb, inWeightsUb, static_cast<uint8_t>(cuProcEleNum / 8), {1, 8});
+            }
         } else {
             (void)packFourRows;
+            (void)packTwoRows;
             Brcb(resUb, inWeightsUb, static_cast<uint8_t>(cuProcEleNum / 8), {1, 8});
         }
         inQueue_.FreeTensor(inWeightsUb);
