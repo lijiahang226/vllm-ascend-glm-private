@@ -1,0 +1,8 @@
+pr: 223
+entries:
+  - category: performance
+    text: >-
+      GLM-5.4 on Ascend 950 devices with 28 or 32 Cube cores now overlaps
+      weight prefetch and rotary embeddings with attention head computation
+      for eligible MLA Prolog batches of up to 16 local tokens using physical
+      KV slots. No configuration changes are required.

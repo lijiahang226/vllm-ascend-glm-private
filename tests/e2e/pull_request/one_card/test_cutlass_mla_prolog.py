@@ -20,14 +20,15 @@ def test_d192_draft_schedule():
     for m in range(9, 17):
         assert _d192_schedule(m, 32, True) == (True, False, False)
         assert _d192_schedule(m, 28, True) == (True, True, False)
-        assert _d192_schedule(m, 32, False) == (False, False, False)
+        assert _d192_schedule(m, 32, False) == (True, False, False)
+        assert _d192_schedule(m, 28, False) == (True, False, False)
         assert _d192_schedule(m, 24, True) == (False, False, False)
     for cores in (28, 32):
         assert _d192_schedule(8, cores, True) == (True, True, False)
         assert _d192_schedule(17, cores, True) == (False, False, True)
         assert _d192_schedule(64, cores, True) == (False, False, True)
         assert _d192_schedule(65, cores, True) == (False, False, False)
-    assert _d192_schedule(8, 28, False) == (False, False, False)
+    assert _d192_schedule(8, 28, False) == (True, False, False)
     assert _d192_schedule(8, 32, False) == (True, True, False)
     assert _d192_schedule(128, 32, False) == (False, False, True)
     assert _d192_schedule(129, 32, False) == (False, False, False)
@@ -40,14 +41,6 @@ def test_d192_mla_prolog_query_precision(monkeypatch, rows):
         pytest.skip("Requires Ascend 950")
     pytest.importorskip("catlass.tla")
     from vllm_ascend.ops.cutlass import mla_prolog
-
-    # With a 96-row random fixture, seed 188 exposes a one-ULP RoPE difference
-    # if the 32-Cube draft simply extends the SIMD path past 8 rows.
-    cores = torch.npu.get_device_properties(0).cube_core_num
-    if rows == 96 and cores == 28:
-        # Exercise that schedule on 28-Cube CI too. Keep the actual launch width.
-        schedule = mla_prolog._d192_schedule
-        monkeypatch.setattr(mla_prolog, "_d192_schedule", lambda m, n, draft: schedule(m, 32 if draft else n, draft))
 
     rng = torch.Generator().manual_seed(188)
     fp8 = torch.float8_e4m3fn
@@ -128,9 +121,21 @@ def test_d192_mla_prolog_query_precision(monkeypatch, rows):
     slab = torch.empty((5, 33, 128, 656), dtype=torch.uint8, device="npu")
     view, block, stride, capacity = c8_storage_view(slab[:, 7].view(fp8))
 
+    cubes = torch.npu.get_device_properties(x.device).cube_core_num
+
     def check_draft(m, dtype):
         physical = execute(m)
+        for got, ref in zip(physical, expected):
+            actual = got.view(torch.uint8).cpu().view(got.dtype).reshape(m, -1)
+            assert _relative_error(actual, ref[:m]) < 1e-3, m
         packed = cache.view(torch.uint8).cpu().view(-1, 656)[:m]
+        reference = physical
+        if 9 <= m <= 16 and (cubes == 32 or (cubes == 28 and rows == 96)):
+            # The physical short path now uses SIMD. Compare new drafts with
+            # the generic SIMT schedule they replace, including BF16 tie cases.
+            with monkeypatch.context() as patch:
+                patch.setattr(mla_prolog, "_d192_schedule", lambda *_: (False, False, False))
+                reference = execute(m)
         indices = torch.arange(m, device="npu", dtype=dtype)
 
         def draft():
@@ -167,13 +172,19 @@ def test_d192_mla_prolog_query_precision(monkeypatch, rows):
             target = torch.full(slab.shape, 103, dtype=torch.uint8)
             target[dest[valid] // block, 7, dest[valid] % block] = packed[valid]
             assert torch.equal(slab.cpu(), target)
-            for got, ref, dense in zip(outputs, expected, physical):
+            for got, ref, baseline in zip(outputs, expected, reference):
                 bits = got.view(torch.uint8).cpu()
                 actual = bits.view(got.dtype).reshape(m, -1)
                 assert _relative_error(actual, ref[:m]) < 1e-3
-                # Physical slots retain the generic D192 path across this range.
-                if 9 <= m <= 16 and (cores == 32 or (cores == 28 and rows == 96)):
-                    assert torch.equal(bits, dense.view(torch.uint8).cpu()), (m, dtype, got.shape)
+                if cubes in (28, 32) and m <= 16:
+                    assert torch.equal(bits, baseline.view(torch.uint8).cpu()), (m, dtype, got.shape)
+
+    # With a 96-row random fixture, seed 188 exposes a one-ULP RoPE difference
+    # if the 32-Cube draft simply extends the SIMD path past 8 rows.
+    if rows == 96 and cubes == 28:
+        # Exercise that schedule on 28-Cube CI too. Keep the actual launch width.
+        schedule = mla_prolog._d192_schedule
+        monkeypatch.setattr(mla_prolog, "_d192_schedule", lambda m, n, draft: schedule(m, 32 if draft else n, draft))
 
     for m in range(8, 18):
         check_draft(m, torch.int64)
@@ -183,13 +194,50 @@ def test_d192_mla_prolog_query_precision(monkeypatch, rows):
     for m in (6, 36, 60, 64, 65, 66, 96, 192, 360):
         check_draft(m, torch.int64)
 
-    # Decode graph replay must use the new input and its live rotary workspace.
-    torch.npu.synchronize()
-    graph = torch.npu.NPUGraph()
-    with torch.npu.graph(graph):
-        captured = execute(6)
-    sin[:6].copy_(sin[6:12])
-    graph.replay()
-    eager = execute(6)
-    for got, ref in zip(captured, eager):
-        assert torch.equal(got.view(torch.uint8).cpu(), ref.view(torch.uint8).cpu())
+    # Physical int32 and int64 slots must write the same bytes and return identical query tensors.
+    if cubes in (28, 32):
+        for m in (1, 6, 8, 9, 12, 16):
+            cache.view(torch.uint8).fill_(103)
+            out64 = execute(m)
+            expected_cache = cache.view(torch.uint8).cpu()
+            cache.view(torch.uint8).fill_(103)
+            out32 = mla_prolog.run(*inputs(m), slots[:m].int(), sx[:m], sq, su, sk, eps, eps, owner=owner)
+            assert torch.equal(cache.view(torch.uint8).cpu(), expected_cache)
+            for a, b in zip(out32, out64):
+                assert torch.equal(a.view(torch.uint8).cpu(), b.view(torch.uint8).cpu())
+
+        # Row 162, column 1124 straddles a BF16 rounding boundary with split K.
+        # Crossing the 16-row schedule cutoff must preserve the MXFP8 query.
+        edge = torch.randn(177, 6144, generator=torch.Generator().manual_seed(25))
+        edge_x, edge_sx = quantize(edge[160:].bfloat16().npu())
+
+        def edge_query(m):
+            return mla_prolog.run(edge_x[:m], *inputs(m)[1:], slots[:m], edge_sx[:m], sq, su, sk, eps, eps, owner=owner)
+
+        full = edge_query(17)
+        for m in (9, 12, 16):
+            for got, ref in zip(edge_query(m), full):
+                assert torch.equal(got.view(torch.uint8).cpu(), ref[:m].view(torch.uint8).cpu()), m
+
+    # Replay both 32-Cube Cq schedules with live RoPE inputs and physical slots.
+    for m in (6, 12):
+        slots[:m].copy_(torch.arange(m))
+        torch.npu.synchronize()
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph):
+            captured = execute(m)
+        sin[:m].copy_(sin[m : 2 * m])
+        eager = execute(m)
+        raw = cache.view(torch.uint8).view(-1, 656)
+        packed = raw[:m].cpu()
+        dest = torch.arange(m)
+        dest[:6] = torch.tensor([127, 128, -1, len(raw) - 1, 0, 256])
+        slots[:m].copy_(dest)
+        raw.fill_(103)
+        graph.replay()
+        target = torch.full(raw.shape, 103, dtype=torch.uint8)
+        valid = dest >= 0
+        target[dest[valid]] = packed[valid]
+        assert torch.equal(raw.cpu(), target)
+        for got, ref in zip(captured, eager):
+            assert torch.equal(got.view(torch.uint8).cpu(), ref.view(torch.uint8).cpu())

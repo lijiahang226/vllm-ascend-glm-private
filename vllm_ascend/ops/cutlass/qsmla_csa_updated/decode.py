@@ -117,8 +117,7 @@ def csa_decode_kernel(
                 base._signal_pipe(sync.phy_m2v)
                 base._signal_pipe(sync.phy_vs)
             tiles = _history_tiles(slots, task, width, resolved + _WINDOW, scratch, reports)
-            # One online normalization across both banks. Mode zero reads the
-            # original 656-byte GLM records with four FP32 scale factors.
+            # Both banks use the same 656-byte GLM records as CSA prefill.
             _online_tiles(
                 sync,
                 bufs,
@@ -132,7 +131,7 @@ def csa_decode_kernel(
                 scale,
                 task,
                 1 + tiles,
-                tla.Int32(0),
+                tla.Int32(base._MODE2_CACHE_L2_PACKED),
                 prob_free,
                 paired=False,
                 has_sinks=False,

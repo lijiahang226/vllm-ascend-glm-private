@@ -42,6 +42,7 @@ def fake_torch(monkeypatch):
         float8_e8m0fnu="mxfp8_scale",
         float32="float32",
         int32="int32",
+        int64="int64",
         bfloat16="bfloat16",
     )
     monkeypatch.setitem(sys.modules, "torch", torch)
@@ -218,7 +219,31 @@ def test_unsupported_qli_layout_keeps_lazy_fallback(monkeypatch, fake_torch):
     planner.assert_called_once()
 
 
-@pytest.mark.parametrize("limit", [1, 8, 16, 32, 64, 128, 511, 512, 768, 769, 2048, 8192])
+@pytest.mark.parametrize(
+    "cores, limit, int64_rows",
+    [(28, 16, [1]), (32, 1, [1]), (32, 8, [1]), (32, 9, [1, 9]), (32, 129, [1, 9]), (24, 16, [])],
+)
+def test_mla_warmup_covers_physical_slot_dtypes(monkeypatch, fake_torch, cores, limit, int64_rows):
+    run = Mock()
+    _module(monkeypatch, "vllm_ascend.attention.glm54_mla_prolog", _load_kernel=lambda: run)
+    fake_torch.npu.get_device_properties = lambda device: SimpleNamespace(cube_core_num=cores)
+    fake_torch.empty.side_effect = lambda shape, *, dtype, device: (shape, dtype)
+    impl = Mock(use_rope=True, sfa_qsfa_tile_size=128, sfa_qsfa_k_nope_clip_alpha=None)
+    impl.W_UK_T.shape = (64, 192, 512)
+    impl.weight_dq.shape = (6144, 2048)
+    impl.weight_dq.dtype = fake_torch.float8_e4m3fn
+    impl.vllm_config.model_config.hf_text_config.model_type = "glm_loop_text"
+    cache = Mock(device="npu:0", shape=(8, 128, 1, 656))
+    cache.is_contiguous.return_value = True
+
+    assert warmup._warmup_mla_prolog(impl, cache, limit, prepare_owner=False)
+    expected = [(rows, fake_torch.int32) for rows in warmup._mla_prefill_rows(limit)]
+    expected.extend((rows, fake_torch.int64) for rows in int64_rows)
+    assert [call.args[10] for call in run.call_args_list] == expected
+    assert all(call.kwargs["compile_only"] and call.kwargs["owner"] is None for call in run.call_args_list)
+
+
+@pytest.mark.parametrize("limit", [1, 8, 9, 16, 17, 32, 64, 128, 511, 512, 768, 769, 2048, 8192])
 def test_mla_prefill_prepares_one_representative_per_schedule(limit):
     def schedule(t):
         return t <= 8, 16 < t <= 128, t <= 32, t <= 64, t >= 512, t > 768
