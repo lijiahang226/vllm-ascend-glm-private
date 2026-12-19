@@ -45,7 +45,7 @@ def csa_prefill_kernel(
             scale,
             task,
             tiles,
-            tla.Int32(0),
+            tla.Int32(base._MODE2_CACHE_L2_PACKED),
             prob_free,
             paired=False,
             has_sinks=False,
