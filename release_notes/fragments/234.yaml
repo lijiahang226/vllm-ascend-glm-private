@@ -1,0 +1,7 @@
+pr: 234
+entries:
+  - category: performance
+    text: >-
+      Reduced GLM-5.4 CSA prefill operator latency by 9.5% to 10.2% in a single-card
+      Ascend 950DT benchmark simulating PCP8 rank 0 for chunks 1, 2 and 5 of an
+      80K-token input with 16K-token chunks. No configuration change is required.
