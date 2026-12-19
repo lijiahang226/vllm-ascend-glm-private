@@ -2199,7 +2199,6 @@ def _rotate_owned_head(
     tile_rows=None,
     trig_rows=32,
     head_dim=128,
-    unmasked_gather=False,
 ):
     """Rotate one produced head, with each AIV owning half the token rows."""
     rows, width = mm3.origin_shape
@@ -2267,14 +2266,10 @@ def _rotate_owned_head(
                 if tla.const_expr(head_dim == 192):
                     lanes = tla.arange(dtype=tla.Int32)
                     pairs = tla.add(lanes, lanes)
-                    if tla.const_expr(unmasked_gather):
-                        # Register gathers have no mask on this TLA backend. Only the
-                        # low 32 lanes feed the masked RoPE arithmetic and stores.
-                        even = tla.gather(values, pairs)
-                        odd = tla.gather(values, tla.add(pairs, tla.full(1, dtype=tla.Int32)))
-                    else:
-                        even = tla.gather(values, pairs, mask=active)
-                        odd = tla.gather(values, tla.add(pairs, tla.full(1, dtype=tla.Int32)), mask=active)
+                    # Register gathers do not accept a mask. The RoPE arithmetic
+                    # below uses only the low 32 lanes (pairs 0/1 through 62/63).
+                    even = tla.gather(values, pairs)
+                    odd = tla.gather(values, tla.add(pairs, tla.full(1, dtype=tla.Int32)))
                 else:
                     even = values.to(tla.Float32, even_slot)
                     odd = values.to(tla.Float32, odd_slot)
@@ -2343,7 +2338,6 @@ def _mla_prolog_kernel(
     coarse_cq: tla.Constexpr[bool],
     short_d192: tla.Constexpr[bool],
     decode_d192: tla.Constexpr[bool],
-    strided_d192: tla.Constexpr[bool],
     packed_nz: tla.Constexpr[bool],
     dynamic: tla.Constexpr[bool],
     long_d192: tla.Constexpr[bool],
@@ -2357,8 +2351,7 @@ def _mla_prolog_kernel(
         weight_dkv = _nz_from_storage(weight_dkv)
         weight_uq = _nz_from_storage(weight_uq)
     vectors = 1 if c1v1 else 2
-    # Only the 28-Cube physical-slot path uses strided heads without a page descriptor.
-    short_physical_28 = short_d192 and strided_d192 and page == 0
+    short_physical = short_d192 and page == 0
     # The DSL needs explicit constant inner widths at the SIMT boundary.
     # The views share the input row count and alias existing dense storage.
     if tla.const_expr(dynamic):
@@ -2797,7 +2790,7 @@ def _mla_prolog_kernel(
                 small_q_scale,
                 512,
                 # Nine KV tiles fit alongside the 16 Cq column tiles.
-                tile_n=64 if short_physical_28 else _TN,
+                tile_n=64 if short_physical else _TN,
                 pair_ready=up_second if decode_tuned else None,
                 pair_free=up_second_free if decode_d192 else None,
             )
@@ -2808,9 +2801,9 @@ def _mla_prolog_kernel(
             next_sb = tla.allocate(8 * 256, tla.Float8E8M0, tla.AddressSpace.l1, 512)
             # The upper half of B1 can hold panel 1 across the BF16 absorb.
             next_head_weight = (next_b, next_sb, l1b2 + 256 * 256, l1sb2 + 8 * 256)
-            # On 28 Cubes with physical slots every core owns a first head.
+            # On both 28 and 32 Cubes every core owns a first head.
             # Its weights are independent of Q normalization on Vector.
-            if tla.const_expr(short_physical_28):
+            if tla.const_expr(short_physical):
                 head = tla.arch.block_idx()
                 sb = _mx_weight_scale(scale_uq)
                 _load_next_head_weight(weight_uq, sb, head, next_head_weight, None)
@@ -2865,8 +2858,8 @@ def _mla_prolog_kernel(
                 # in the existing 128x128 FP32 L0C for every short D192 tile.
                 # Wait for the previous FIX write only when reusing the latter.
                 decode_absorb_slot=16 * 256,
-                preload_first=short_physical_28,
-                spare=(mx1, mx2) if short_physical_28 else None,
+                preload_first=short_physical,
+                spare=(mx1, mx2) if short_physical else None,
                 rotary=rotary,
             )
         elif tla.const_expr(staged_heads):
@@ -3272,9 +3265,9 @@ def _mla_prolog_kernel(
                         _head_ready_vector(released[1])
                     else:
                         _head_ready_vector(released[2])
-        elif tla.const_expr(strided_d192):
-            # Match the Cube producer's block-strided head order. Only Cubes
-            # with a third head publish ready[2]. Other vectors must not wait.
+        elif tla.const_expr(short_d192 or (page > 0 and decode_d192)):
+            # Match the producer's 28+28+8 or 32+32 head order. Never wait
+            # for a third head on a core that owns only two.
             head = tla.arch.block_idx()
             step = tla.arch.block_num()
             trig = 16 if short_d192 else 64
@@ -3294,18 +3287,7 @@ def _mla_prolog_kernel(
                         64,
                         trig_rows=trig,
                         head_dim=192,
-                        unmasked_gather=True,
                     )
-        elif tla.const_expr(short_d192):
-            head = tla.arch.block_idx()
-            _wait_head(ready[0], True)
-            _rotate_owned_head(
-                rotary_fp32, sin, cos, query_rope, rope_fp, rope_trig, head, 1, 64, trig_rows=8, head_dim=192
-            )
-            _wait_head(ready[1], True)
-            _rotate_owned_head(
-                rotary_fp32, sin, cos, query_rope, rope_fp, rope_trig, head + 32, 1, 64, trig_rows=8, head_dim=192
-            )
         elif tla.const_expr(decode_d192):
             head = tla.arch.block_idx()
             _wait_head(ready[0], c1v1)
@@ -3487,21 +3469,19 @@ def run(
         split_rows and head_dim == 128 and kv_dim == 512 and low_rank == 1536 and hidden % 1024 == 0 and block_num == 32
     )
     dynamic = (hidden, low_rank, heads, head_dim, kv_dim) == (6144, 2048, 64, 192, 512)
-    d192 = dynamic and block_num == 32
+    d192_32 = dynamic and block_num == 32
     d192_28 = dynamic and block_num == 28
-    short_d192 = (d192 and tokens <= 8) or (d192_28 and tokens <= 16)
-    # Keep the resident-Q decode schedule draft-only on 28 Cubes.
     draft = draft_layout is not None
+    # Preserve each layout's Cq reduction order across the BF16 rounding step.
+    # The new 9-16 row physical schedule on 32 Cubes must still use full K.
+    split_short_cq = (d192_32 and tokens <= 8) or (d192_28 and draft and tokens <= 16)
+    short_physical = (d192_28 or d192_32) and not draft and tokens <= 16
+    short_d192 = short_physical or split_short_cq
+    # Keep the resident-Q decode schedule draft-only on 28 Cubes.
     decode_limit = 64 if draft else 128
-    decode_d192 = (d192 or (d192_28 and draft)) and 16 < tokens <= decode_limit
-    # 28 + 28 + 8 heads need three ready events even when KV slots are already physical.
-    strided_d192 = (short_d192 or decode_d192) and (d192_28 or draft)
+    decode_d192 = (d192_32 or (d192_28 and draft)) and 16 < tokens <= decode_limit
     # Per-call workspaces follow the PyTorch allocator on the current stream.
     # The asynchronous launch never shares a writable workspace across streams.
-    # Keep the original K reduction for each layout. On 28-Cube physical
-    # slots, use 16 column tiles instead of splitting K across Cubes, which
-    # can flip BF16 rounding before MXFP8 quantization.
-    split_short_cq = short_d192 and (d192 or draft)
     split_query = split_cq or split_short_cq
     cq_width = low_rank * (2 if split_query else 1)
     mm1 = torch.empty((tokens, cq_width), dtype=torch.float32, device=device)
@@ -3524,8 +3504,8 @@ def run(
     else:
         prepared.wait_ready(device)
     scalars = prepared.scalars
-    # Narrow physical int64 slots in the Vector loop, avoiding a separate Cast on short 28-Cube graphs.
-    direct_slots = d192_28 and short_d192 and cache_index.dtype == torch.int64
+    # Narrow physical int64 slots in the Vector loop to avoid a separate Cast.
+    direct_slots = short_physical and cache_index.dtype == torch.int64
     index = cache_index.contiguous() if draft or direct_slots else cache_index.to(torch.int32).contiguous()
     cache_bytes = kv_cache.view(torch.uint8).view(-1, _CACHE)
     bound = (
@@ -3581,7 +3561,6 @@ def run(
         coarse_cq,
         short_d192,
         decode_d192,
-        strided_d192,
         True,  # packed_nz
         dynamic,
         dynamic and tokens >= 512,

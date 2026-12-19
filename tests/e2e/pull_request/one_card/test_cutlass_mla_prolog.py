@@ -81,7 +81,8 @@ def test_d192_mla_prolog_query_precision():
         tile_size=128,
     )
     expected = [v.view(torch.uint8).cpu().view(v.dtype).reshape(rows, -1) for v in (q, r, norm, scales)]
-    for m in (rows, 512, 513, 129, 32, 17, 16, 9, 8, 6, 1):
+    # Compile the 32-Cube RoPE schedules in prefill warmup order before reuse.
+    for m in (1, 9, 17, 33, 65, 129, 512, rows, 513, 32, 6):
         actual = [v.view(torch.uint8).cpu().view(v.dtype).reshape(m, -1) for v in execute(m)]
         # Compare codes separately: a changed MX exponent can hide in the
         # dequantized error, and a premature BF16 cast affects RoPE alone.
@@ -100,6 +101,9 @@ def test_d192_mla_prolog_query_precision():
 
     def check_draft(m, dtype):
         physical = execute(m)
+        for got, ref in zip(physical, expected):
+            actual = got.view(torch.uint8).cpu().view(got.dtype).reshape(m, -1)
+            assert _relative_error(actual, ref[:m]) < 1e-3, m
         packed = cache.view(torch.uint8).cpu().view(-1, 656)[:m]
         indices = torch.arange(m, device="npu", dtype=dtype)
 
@@ -145,12 +149,12 @@ def test_d192_mla_prolog_query_precision():
                 actual = got.view(torch.uint8).cpu().view(got.dtype).reshape(m, -1)
                 assert _relative_error(actual, ref[:m]) < 1e-3
 
-    for m in (6, 8, 10, 16, 17, 36, 60, 64, 65, 66, 96, 192, 360):
+    for m in (6, 8, 9, 10, 12, 16, 17, 36, 60, 64, 65, 66, 96, 192, 360):
         check_draft(m, torch.int32 if m == 16 else torch.int64)
 
     # Physical int32 and int64 slots must write the same bytes and return identical query tensors.
-    if cubes == 28:
-        for m in (1, 6, 16):
+    if cubes in (28, 32):
+        for m in (1, 6, 8, 9, 12, 16):
             cache.view(torch.uint8).fill_(103)
             out64 = execute(m)
             expected_cache = cache.view(torch.uint8).cpu()
@@ -168,28 +172,30 @@ def test_d192_mla_prolog_query_precision():
         def edge_query(m):
             return run(edge_x[:m], *inputs(m)[1:], slots[:m], edge_sx[:m], sq, su, sk, eps, eps, owner=owner)
 
-        short = edge_query(16)
         full = edge_query(17)
-        for got, ref in zip(short, full):
-            assert torch.equal(got.view(torch.uint8).cpu(), ref[:16].view(torch.uint8).cpu())
+        for m in (9, 12, 16):
+            for got, ref in zip(edge_query(m), full):
+                assert torch.equal(got.view(torch.uint8).cpu(), ref[:m].view(torch.uint8).cpu()), m
 
-    # Decode graph replay must use the new input and its live rotary workspace.
-    torch.npu.synchronize()
-    graph = torch.npu.NPUGraph()
-    with torch.npu.graph(graph):
-        captured = execute(6)
-    sin[:6].copy_(sin[6:12])
-    eager = execute(6)
-    # Replay with live physical slots across page boundaries, including padding.
-    raw = cache.view(torch.uint8).view(-1, 656)
-    packed = raw[:6].cpu()
-    dest = torch.tensor([127, 128, -1, len(raw) - 1, 0, 256])
-    slots[:6].copy_(dest)
-    raw.fill_(103)
-    graph.replay()
-    target = torch.full(raw.shape, 103, dtype=torch.uint8)
-    valid = dest >= 0
-    target[dest[valid]] = packed[valid]
-    assert torch.equal(raw.cpu(), target)
-    for got, ref in zip(captured, eager):
-        assert torch.equal(got.view(torch.uint8).cpu(), ref.view(torch.uint8).cpu())
+    # Replay both 32-Cube Cq schedules with live RoPE inputs and physical slots.
+    for m in (6, 12):
+        slots[:m].copy_(torch.arange(m))
+        torch.npu.synchronize()
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph):
+            captured = execute(m)
+        sin[:m].copy_(sin[m : 2 * m])
+        eager = execute(m)
+        raw = cache.view(torch.uint8).view(-1, 656)
+        packed = raw[:m].cpu()
+        dest = torch.arange(m)
+        dest[:6] = torch.tensor([127, 128, -1, len(raw) - 1, 0, 256])
+        slots[:m].copy_(dest)
+        raw.fill_(103)
+        graph.replay()
+        target = torch.full(raw.shape, 103, dtype=torch.uint8)
+        valid = dest >= 0
+        target[dest[valid]] = packed[valid]
+        assert torch.equal(raw.cpu(), target)
+        for got, ref in zip(captured, eager):
+            assert torch.equal(got.view(torch.uint8).cpu(), ref.view(torch.uint8).cpu())

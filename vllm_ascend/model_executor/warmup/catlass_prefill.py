@@ -129,8 +129,8 @@ def _warmup_attention(cache, width: int, scale: float, max_rows: int, fusion) ->
 
 
 def _mla_prefill_rows(max_rows: int) -> tuple[int, ...]:
-    # First row of each D192 schedule: split Cq, generic, three decode
-    # schedules, generic prefill, then M256 without/with early Cq publication.
+    # Rows 1 and 9 cover the two Cq reductions on 32 Cubes. Larger
+    # representatives cover decode, generic prefill and both M256 schedules.
     return tuple(t for t in (1, 9, 17, 33, 65, 129, 512, 769) if t <= max_rows)
 
 
@@ -161,9 +161,13 @@ def _warmup_mla_prolog(impl, cache, max_rows: int, *, prepare_owner: bool = True
     # Reuse the live NZ weights and actual cache capacity. No launch, no
     # cache updates and no dummy forward or host/device synchronization.
     schedules = [(rows, torch.int32) for rows in _mla_prefill_rows(max_rows)]
-    # The short 28-Cube kernel accepts both physical slot types. The launch key includes index.dtype.
-    if schedules and torch.npu.get_device_properties(device).cube_core_num == 28:
-        schedules.append((1, torch.int64))
+    # Physical int64 slots need a separate launch for each short Cq reduction.
+    if schedules:
+        cores = torch.npu.get_device_properties(device).cube_core_num
+        if cores in (28, 32):
+            schedules.append((1, torch.int64))
+        if cores == 32 and max_rows >= 9:
+            schedules.append((9, torch.int64))
     for rows, index_dtype in schedules:
         trig = torch.empty((rows, 64), dtype=torch.bfloat16, device=device)
         run(
