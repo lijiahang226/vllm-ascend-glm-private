@@ -1,0 +1,7 @@
+pr: 236
+entries:
+  - category: bugfix
+    text: >-
+      Fixed a CATLASS MLA Prolog compilation error that could prevent
+      GLM-5.4 prefill workers from starting on Ascend 950 devices with
+      32 Cube cores. No configuration changes are required.
