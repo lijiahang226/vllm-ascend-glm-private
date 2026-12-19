@@ -103,6 +103,27 @@ def _check_decode(actual, query, window, history, table, slots, length):
         assert relative.max() < 0.01
 
 
+@torch.no_grad()
+def test_cutlass_csa_prebuilt_decode_eight_heads():
+    pytest.importorskip("torch_npu")
+    if not torch.npu.is_available() or "950" not in torch.npu.get_device_name(0):
+        pytest.skip("Requires Ascend 950")
+    pytest.importorskip("catlass.tla")
+    from vllm_ascend.models.glm54.qsmla_csa import _launch_prebuilt
+
+    rng = torch.Generator().manual_seed(234)
+    window, window_keys = _decode_bank(1, rng)
+    history, history_keys = _decode_bank(16, rng)
+    query = torch.randn(3, 8, 576, generator=rng).bfloat16()
+    slots = torch.randperm(2048, generator=rng, dtype=torch.int32).repeat(3, 1)
+    slots[0].fill_(-1)
+    slots[1, 129:] = -1
+    rows = torch.arange(128, dtype=torch.int32) + torch.arange(-2, 1, dtype=torch.int32)[:, None]
+    desc = torch.cat((rows.clamp_min(-1), slots), dim=1)
+    result = _launch_prebuilt(query.npu(), window, history, desc.npu(), 0.0625)
+    _check_decode(result.cpu().float(), query, window_keys, history_keys, torch.tensor([0]), slots, 128)
+
+
 @pytest.mark.parametrize(
     "mtp, width, batch", [(3, 128, 1), (5, 384, 1), (3, 2048, 1), (5, 2048, 1), (3, 2048, 8), (5, 2048, 10)]
 )

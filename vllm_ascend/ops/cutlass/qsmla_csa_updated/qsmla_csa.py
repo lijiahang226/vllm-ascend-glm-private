@@ -31,6 +31,8 @@ def _csa_online_rows(
     prepared: tla.Constexpr[int] = 0,
 ):
     dt = tla.BFloat16
+    # This backend uses mode 1 for interleaved unpack with normal L2 reads.
+    cache_mode = tla.Int32(1 if prepared == base._MODE2_GLM_FP32 and not want_lse else 0)
     for task in tla.range(tla.arch.block_idx(), rows, tla.arch.block_num()):
         prefix = base._mode2_query_prefix(bufs, 2, False)
         base._mode2_fetch_query(sync, q_l1, prefix, q, task)
@@ -45,7 +47,7 @@ def _csa_online_rows(
             visible = visible if visible > 0 else 0
             row_tiles = 1 + (visible + 127) // 128
         base._mode2_stage_tile(
-            sync, bufs, ori, indices, None, None, resolved, weights, first, None, 0, 0, 0, 0, True, prepared=prepared
+            sync, bufs, ori, indices, None, None, resolved, weights, first, None, 0, 0, 0, cache_mode, True, prepared
         )
         for tile in tla.range(row_tiles):
             slot = tile % 2
@@ -72,7 +74,7 @@ def _csa_online_rows(
                     0,
                     0,
                     other,
-                    0,
+                    cache_mode,
                     True,
                     prepared=prepared,
                 )
