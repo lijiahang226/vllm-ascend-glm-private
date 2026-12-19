@@ -12,15 +12,44 @@ def _relative_error(actual, expected):
     return (actual.float().reshape(-1) - ref).norm() / ref.norm()
 
 
-def test_d192_mla_prolog_query_precision():
+def test_d192_draft_schedule():
+    pytest.importorskip("catlass.tla")
+    from vllm_ascend.ops.cutlass.mla_prolog import _d192_schedule
+
+    # Short, split Cq, resident decode.
+    for m in range(9, 17):
+        assert _d192_schedule(m, 32, True) == (True, False, False)
+        assert _d192_schedule(m, 28, True) == (True, True, False)
+        assert _d192_schedule(m, 32, False) == (False, False, False)
+        assert _d192_schedule(m, 24, True) == (False, False, False)
+    for cores in (28, 32):
+        assert _d192_schedule(8, cores, True) == (True, True, False)
+        assert _d192_schedule(17, cores, True) == (False, False, True)
+        assert _d192_schedule(64, cores, True) == (False, False, True)
+        assert _d192_schedule(65, cores, True) == (False, False, False)
+    assert _d192_schedule(8, 28, False) == (False, False, False)
+    assert _d192_schedule(8, 32, False) == (True, True, False)
+    assert _d192_schedule(128, 32, False) == (False, False, True)
+    assert _d192_schedule(129, 32, False) == (False, False, False)
+
+
+@pytest.mark.parametrize("rows", [769, 96])
+def test_d192_mla_prolog_query_precision(monkeypatch, rows):
     torch_npu = pytest.importorskip("torch_npu")
     if not torch.npu.is_available() or "950" not in torch.npu.get_device_name(0):
         pytest.skip("Requires Ascend 950")
     pytest.importorskip("catlass.tla")
-    from vllm_ascend.ops.cutlass.mla_prolog import run
+    from vllm_ascend.ops.cutlass import mla_prolog
+
+    # With a 96-row random fixture, seed 188 exposes a one-ULP RoPE difference
+    # if the 32-Cube draft simply extends the SIMD path past 8 rows.
+    cores = torch.npu.get_device_properties(0).cube_core_num
+    if rows == 96 and cores == 28:
+        # Exercise that schedule on 28-Cube CI too. Keep the actual launch width.
+        schedule = mla_prolog._d192_schedule
+        monkeypatch.setattr(mla_prolog, "_d192_schedule", lambda m, n, draft: schedule(m, 32 if draft else n, draft))
 
     rng = torch.Generator().manual_seed(188)
-    rows = 769
     fp8 = torch.float8_e4m3fn
 
     def random(*shape, scale=1.0):
@@ -55,7 +84,7 @@ def test_d192_mla_prolog_query_precision():
         return x[:m], dq, uq, uk, dkv, gamma_q, gamma_k, sin[:m], cos[:m], cache
 
     def execute(m):
-        return run(*inputs(m), slots[:m], sx[:m], sq, su, sk, eps, eps, owner=owner)
+        return mla_prolog.run(*inputs(m), slots[:m], sx[:m], sq, su, sk, eps, eps, owner=owner)
 
     # Keep identical inputs through both tile widths, the chained heads and
     # the long prefill schedule. Compare against an independent fused kernel.
@@ -83,6 +112,8 @@ def test_d192_mla_prolog_query_precision():
     expected = [v.view(torch.uint8).cpu().view(v.dtype).reshape(rows, -1) for v in (q, r, norm, scales)]
     # Compile the 32-Cube RoPE schedules in prefill warmup order before reuse.
     for m in (1, 9, 17, 33, 65, 129, 512, rows, 513, 32, 6):
+        if m > rows:
+            continue
         actual = [v.view(torch.uint8).cpu().view(v.dtype).reshape(m, -1) for v in execute(m)]
         # Compare codes separately: a changed MX exponent can hide in the
         # dequantized error, and a premature BF16 cast affects RoPE alone.
@@ -98,12 +129,12 @@ def test_d192_mla_prolog_query_precision():
     view, block, stride, capacity = c8_storage_view(slab[:, 7].view(fp8))
 
     def check_draft(m, dtype):
-        execute(m)
+        physical = execute(m)
         packed = cache.view(torch.uint8).cpu().view(-1, 656)[:m]
         indices = torch.arange(m, device="npu", dtype=dtype)
 
         def draft():
-            return run(
+            return mla_prolog.run(
                 *inputs(m)[:-1],
                 view,
                 indices,
@@ -136,12 +167,21 @@ def test_d192_mla_prolog_query_precision():
             target = torch.full(slab.shape, 103, dtype=torch.uint8)
             target[dest[valid] // block, 7, dest[valid] % block] = packed[valid]
             assert torch.equal(slab.cpu(), target)
-            for got, ref in zip(outputs, expected):
-                actual = got.view(torch.uint8).cpu().view(got.dtype).reshape(m, -1)
+            for got, ref, dense in zip(outputs, expected, physical):
+                bits = got.view(torch.uint8).cpu()
+                actual = bits.view(got.dtype).reshape(m, -1)
                 assert _relative_error(actual, ref[:m]) < 1e-3
+                # Physical slots retain the generic D192 path across this range.
+                if 9 <= m <= 16 and (cores == 32 or (cores == 28 and rows == 96)):
+                    assert torch.equal(bits, dense.view(torch.uint8).cpu()), (m, dtype, got.shape)
 
-    for m in (6, 10, 16, 17, 36, 60, 64, 65, 66, 96, 192, 360):
-        check_draft(m, torch.int32 if m == 16 else torch.int64)
+    for m in range(8, 18):
+        check_draft(m, torch.int64)
+    check_draft(16, torch.int32)
+    if rows == 96:
+        return
+    for m in (6, 36, 60, 64, 65, 66, 96, 192, 360):
+        check_draft(m, torch.int64)
 
     # Decode graph replay must use the new input and its live rotary workspace.
     torch.npu.synchronize()

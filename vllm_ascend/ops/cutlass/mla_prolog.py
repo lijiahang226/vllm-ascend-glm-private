@@ -2031,6 +2031,39 @@ def _store_rope_d192(rotary, sin, cos, query_rope, ub_fp, ub_trig):
 
 
 @tla.jit
+def _rotate_short_d192(rotary, sin, cos, query_rope, ub_fp, ub_trig, head):
+    """Apply the generic D192 SIMT arithmetic as soon as one head is ready."""
+    rows, _ = rotary.origin_shape
+    # SIMT needs static UB shapes. Only the live rows are copied.
+    tile_rows = 16
+    layout = tla.make_layout(tla.make_shape(tile_rows, _KR), tla.make_stride(_KR, 1), layoutTag=tla.arch.RowMajor)
+    values = tla.make_tensor(ub_fp.ptr, layout)
+    sine = tla.make_tensor(ub_trig.ptr, layout)
+    cosine = tla.make_tensor(ub_trig.ptr + tile_rows * _KR, layout)
+    out = tla.make_tensor(tla.recast_ptr(ub_fp.ptr + tile_rows * _KR, dtype=tla.BFloat16), layout)
+    shape = tla.make_shape(rows, _KR)
+    origin = tla.make_coord(0, 0)
+    col = tla.make_coord(0, head * _KR)
+    tla.copy(tla.get_tile(values, origin, shape), tla.get_tile(rotary, col, shape))
+    tla.copy(tla.get_tile(sine, origin, shape), tla.get_tile(sin, origin, shape))
+    tla.copy(tla.get_tile(cosine, origin, shape), tla.get_tile(cos, origin, shape))
+    tla.pipe_barrier(tla.pipes.ALL)
+    with tla.vec.func(mode="simt", thread_block_dim=_THREADS):
+        tid, _, _ = tla.arch.thread_idx()
+        lane = tid % _HALF
+        for row in tla.range(tid // _HALF, rows, _THREADS // _HALF):
+            even = values[row, lane * 2]
+            odd = values[row, lane * 2 + 1]
+            lower = even * cosine[row, lane].to(tla.Float32) - odd * sine[row, lane].to(tla.Float32)
+            upper = even * sine[row, lane + _HALF].to(tla.Float32) + odd * cosine[row, lane + _HALF].to(tla.Float32)
+            out[row, lane] = lower.to(tla.BFloat16)
+            out[row, lane + _HALF] = upper.to(tla.BFloat16)
+    tla.pipe_barrier(tla.pipes.ALL)
+    tla.copy(tla.get_tile(query_rope, col, shape), tla.get_tile(out, origin, shape))
+    tla.pipe_barrier(tla.pipes.ALL)
+
+
+@tla.jit
 def _store_rope(mm3, sin, cos, weight_uk, query_rope, ub_fp, ub_trig):
     """Rotate BF16 MM3 columns and store directly in the requested output layout."""
     aiv = tla.arch.block_idx() * 2 + tla.arch.sub_block_idx()
@@ -2258,6 +2291,9 @@ def _mla_prolog_kernel(
         cos = _dense_rows(cos, rows, _KR)
     else:
         rotary = None
+    # The 256-column Cq tile uses split-K. The 128-column short schedule
+    # keeps the generic reduction order and SIMT RoPE rounding.
+    split_short_cq = short_d192 and cq_tile_n == 256
     reuse_d192 = long_d192 or decode_d192
     decode_tuned = decode_d192 and ltp_m > 64
     wide_input = (input_m == 256) and ((dcp_m != 0) or (staged_heads and ltp_m == 256 and not ltp_ring))
@@ -2380,7 +2416,7 @@ def _mla_prolog_kernel(
         tla.allocate(2048, tla.Float32, tla.AddressSpace.ub, 256),
         tla.make_layout(tla.make_shape(2048), tla.make_stride(1)),
     )
-    if tla.const_expr(split_cq or short_d192):
+    if tla.const_expr(split_cq or split_short_cq):
         cq_partial = tla.make_tensor(
             tla.allocate(2048, tla.Float32, tla.AddressSpace.ub, 256),
             tla.make_layout(tla.make_shape(1, 2048), tla.make_stride(2048, 1)),
@@ -2562,7 +2598,7 @@ def _mla_prolog_kernel(
                 (mm1.origin_shape[1] + cq_tile_n - 1) // cq_tile_n
             )
             cq_k = 896 if coarse_cq else (256 if input_m == 256 and not wide_input else 512)
-            cq_inner = 448 if coarse_cq else (256 if wide_input or short_d192 else 0)
+            cq_inner = 448 if coarse_cq else (256 if wide_input or split_short_cq else 0)
             _mx_tiles(
                 token_x,
                 weight_dq,
@@ -2587,7 +2623,7 @@ def _mla_prolog_kernel(
                 small_q_scale,
                 cq_k,
                 cq_tile_n,
-                split_k=split_cq or short_d192,
+                split_k=split_cq or split_short_cq,
                 tile_m=input_m,
                 inner_k=cq_inner,
                 pair_ready=up_second if decode_tuned else None,
@@ -3149,19 +3185,22 @@ def _mla_prolog_kernel(
                 owned = head + wave * step
                 if owned < 64:
                     _wait_head(ready[wave], c1v1)
-                    _rotate_owned_head(
-                        rotary_fp32,
-                        sin,
-                        cos,
-                        query_rope,
-                        rope_fp,
-                        rope_trig,
-                        owned,
-                        vectors,
-                        64,
-                        trig_rows=trig,
-                        head_dim=192,
-                    )
+                    if tla.const_expr(short_d192 and not split_short_cq):
+                        _rotate_short_d192(rotary_fp32, sin, cos, query_rope, rope_fp, rope_trig, owned)
+                    else:
+                        _rotate_owned_head(
+                            rotary_fp32,
+                            sin,
+                            cos,
+                            query_rope,
+                            rope_fp,
+                            rope_trig,
+                            owned,
+                            vectors,
+                            64,
+                            trig_rows=trig,
+                            head_dim=192,
+                        )
         elif tla.const_expr(short_d192):
             head = tla.arch.block_idx()
             _wait_head(ready[0], True)
@@ -3305,6 +3344,18 @@ def _dynamic_rows(bound):
         tensor.mark_compact_shape_dynamic(mode=0)
 
 
+def _d192_schedule(tokens: int, block_num: int, draft: bool) -> tuple[bool, bool, bool]:
+    """Select the short pipeline, split-Cq projection and resident decode tile."""
+    if block_num != 32 and not (draft and block_num == 28):
+        return False, False, False
+    # Physical-slot RoPE buffers hold 8 rows. The draft buffers hold 16.
+    short = tokens <= (16 if draft else 8)
+    # Preserve the generic Cq reduction for 9-16 draft rows on 32 Cubes.
+    split_short_cq = short and (block_num == 28 or tokens <= 8)
+    decode = 16 < tokens <= (64 if draft else 128)
+    return short, split_short_cq, decode
+
+
 def run(
     token_x,
     weight_dq,
@@ -3353,18 +3404,13 @@ def run(
         split_rows and head_dim == 128 and kv_dim == 512 and low_rank == 1536 and hidden % 1024 == 0 and block_num == 32
     )
     dynamic = (hidden, low_rank, heads, head_dim, kv_dim) == (6144, 2048, 64, 192, 512)
-    d192 = dynamic and block_num == 32
-    # The 28-Cube draft schedule consumes two full waves and eight tail heads.
-    # The split-Cq microtile has room for 16 tokens, including typical MTP batches.
-    draft_28 = dynamic and draft_layout is not None and block_num == 28
-    short_d192 = (d192 and tokens <= 8) or (draft_28 and tokens <= 16)
-    # The draft schedule reuses the resident Q tile only through 64 rows.
-    decode_limit = 64 if draft_layout is not None else 128
-    decode_d192 = (d192 or draft_28) and 16 < tokens <= decode_limit
+    draft = draft_layout is not None
+    short_d192, split_short_cq, decode_d192 = (
+        _d192_schedule(tokens, block_num, draft) if dynamic else (False, False, False)
+    )
     # Per-call workspaces follow the PyTorch allocator on the current stream.
     # The asynchronous launch never shares a writable workspace across streams.
-    # Short D192 splits only the Cq projection, leaving Ckv/Kr unsplit.
-    mm1 = torch.empty((tokens, low_rank * (2 if split_cq or short_d192 else 1)), dtype=torch.float32, device=device)
+    mm1 = torch.empty((tokens, low_rank * (2 if split_cq or split_short_cq else 1)), dtype=torch.float32, device=device)
     mm2 = torch.empty((tokens, (_KV + _KR) * (2 if split_cq else 1)), dtype=torch.float32, device=device)
     mm3 = torch.empty((tokens, heads * (head_dim + _KR)), dtype=torch.bfloat16, device=device)
     # Only D192 needs a separate rotary projection. Other specializations
@@ -3384,7 +3430,7 @@ def run(
     else:
         prepared.wait_ready(device)
     scalars = prepared.scalars
-    index = cache_index.contiguous() if draft_layout is not None else cache_index.to(torch.int32).contiguous()
+    index = cache_index.contiguous() if draft else cache_index.to(torch.int32).contiguous()
     cache_bytes = kv_cache.view(torch.uint8).view(-1, _CACHE)
     bound = (
         _static_fp8(token_x),
@@ -3423,7 +3469,7 @@ def run(
     ltp_m = 256 if staged_heads and tokens > 128 else (32 if tokens <= 32 else (64 if tokens <= 64 else 128))
     c1v1 = short_d192 or bool(dcp_m and tokens <= 32) or staged_heads and tokens <= 64 or decode_d192 and tokens <= 32
     ltp_ring = staged_heads and tokens > ltp_m
-    cq_tile_n = 256 if short_d192 else (192 if dcp_m and tokens > 256 and low_rank % 192 == 0 else _TN)
+    cq_tile_n = 256 if split_short_cq else (192 if dcp_m and tokens > 256 and low_rank % 192 == 0 else _TN)
     coarse_short_cq = hidden == 7168 and low_rank == 1536 and tokens <= 128 and (dcp_m != 0 or staged_heads)
     coarse_cq = coarse_short_cq or (staged_heads and split_cq and 96 < tokens <= 128 and hidden % 1792 == 0)
     tiling = (
