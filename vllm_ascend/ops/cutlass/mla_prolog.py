@@ -2093,7 +2093,6 @@ def _rotate_owned_head(
     tile_rows=None,
     trig_rows=32,
     head_dim=128,
-    draft=False,
 ):
     """Rotate one produced head, with each AIV owning half the token rows."""
     rows, width = mm3.origin_shape
@@ -2161,14 +2160,10 @@ def _rotate_owned_head(
                 if tla.const_expr(head_dim == 192):
                     lanes = tla.arange(dtype=tla.Int32)
                     pairs = tla.add(lanes, lanes)
-                    if tla.const_expr(draft):
-                        # Register gathers have no mask on this TLA backend. Only the
-                        # low 32 lanes feed the masked RoPE arithmetic and stores.
-                        even = tla.gather(values, pairs)
-                        odd = tla.gather(values, tla.add(pairs, tla.full(1, dtype=tla.Int32)))
-                    else:
-                        even = tla.gather(values, pairs, mask=active)
-                        odd = tla.gather(values, tla.add(pairs, tla.full(1, dtype=tla.Int32)), mask=active)
+                    # Register gathers do not accept a mask. The RoPE arithmetic
+                    # below uses only the low 32 lanes (pairs 0/1 through 62/63).
+                    even = tla.gather(values, pairs)
+                    odd = tla.gather(values, tla.add(pairs, tla.full(1, dtype=tla.Int32)))
                 else:
                     even = values.to(tla.Float32, even_slot)
                     odd = values.to(tla.Float32, odd_slot)
@@ -3166,7 +3161,6 @@ def _mla_prolog_kernel(
                         64,
                         trig_rows=trig,
                         head_dim=192,
-                        draft=True,
                     )
         elif tla.const_expr(short_d192):
             head = tla.arch.block_idx()
