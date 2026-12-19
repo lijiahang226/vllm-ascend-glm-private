@@ -1,0 +1,7 @@
+pr: 238
+entries:
+  - category: bugfix
+    text: >-
+      Fixed incorrect rotary query values that could affect GLM-5.4 generation
+      for batches of 65 to 128 tokens on Ascend 950 devices with 32 Cube cores.
+      No configuration changes are required.
