@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import catlass.tla as tla
 
-from .pa128 import FP32_PREFILL_TILE_ROWS
+from .pa128 import FP32_PREFILL_TILE_ROWS, FP32_SPLIT_M_ROWS
 from .pa128.score_common import (
     MX_SCALE_GROUP_NUM,
     WEIGHT_ROW_OFFSETS,
+    _fix_split_m_pf,
     _fix_to_aivs_fp32_pf,
 )
 from .pa128.score_common import (
@@ -93,7 +94,7 @@ def _reduce_score_page(raw, weights, score_full, raw_pitch, query_heads, tile_ro
 
 
 @tla.jit
-def _reduce_score_page_fp32(raw, weights, score_full, raw_pitch, query_heads, tile_rows):
+def _reduce_score_page_fp32(raw, weights, score_full, raw_pitch, query_heads, tile_rows, split_m):
     lanes = tla.make_layout(tla.make_shape(128), tla.make_stride(1))
     scalar = tla.make_layout(tla.make_shape(1), tla.make_stride(1))
     with tla.vec.func(mode="simd"):
@@ -114,16 +115,24 @@ def _reduce_score_page_fp32(raw, weights, score_full, raw_pitch, query_heads, ti
         mask_f32, _ = tla.update_mask(64, tla.Float32)
         mask_bf16, _ = tla.update_mask(128, tla.BFloat16)
         zero_bf16 = tla.full(0.0, tla.BFloat16)
+        if tla.const_expr(split_m):
+            zero = tla.full(0.0, tla.Float32)
         for row in tla.range_constexpr(0, tile_rows // 2, 1):
             row_qk = raw + row * query_heads * raw_pitch
             row_weights = weights + row * query_heads
             first_weight = tla.make_tensor(row_weights, scalar).load(params=broadcast)
             even, odd = tla.make_tensor(row_qk, lanes).load(params=split)
+            if tla.const_expr(split_m):
+                even = tla.max(even, zero)
+                odd = tla.max(odd, zero)
             acc_even = tla.mul(even, first_weight)
             acc_odd = tla.mul(odd, first_weight)
             for head in tla.range(1, query_heads, 1):
                 weight = tla.make_tensor(row_weights + head, scalar).load(params=broadcast)
                 even, odd = tla.make_tensor(row_qk + head * raw_pitch, lanes).load(params=split)
+                if tla.const_expr(split_m):
+                    even = tla.max(even, zero)
+                    odd = tla.max(odd, zero)
                 acc_even = tla.arch.mul_inplace_add(acc_even, even, weight)
                 acc_odd = tla.arch.mul_inplace_add(acc_odd, odd, weight)
             score = tla.where(
@@ -430,7 +439,7 @@ PREFILL_FILTER_MIN_KEYS = 32768
 SHORT_PREFILL_FILTER_MIN_KEYS = 24576
 # The packed lane index is a signed i16, so at most 32768 keys fit.
 FILTER_CHUNKS = 128
-FILTER_ELEMS = FILTER_CHUNKS * CHUNK
+SPLIT_M_FILTER_CHUNKS = 64
 
 
 @tla.jit
@@ -485,7 +494,7 @@ def _sample_cutoff(scores_row, load_t, hist_t, cdf_t, vis, topk, sample_blocks=1
 
 
 @tla.jit
-def _filter_score_block(load_t, packed_lanes, width, raw_cutoff, complete, positive):
+def _filter_score_block(load_t, packed_lanes, width, raw_cutoff, complete, positive, filter_chunks):
     with tla.vec.func(mode="simd"):
         tla.arch.clear_ar()
         target = tla.full(raw_cutoff.to(tla.Int16), tla.Int16)
@@ -493,7 +502,7 @@ def _filter_score_block(load_t, packed_lanes, width, raw_cutoff, complete, posit
         append = tla.params.UnalignStoreParams(
             post_mode=tla.params.PostMode.POST_MODE_UPDATE_NBYTES,
         )
-        for ch in tla.range(0, FILTER_CHUNKS, 1):
+        for ch in tla.range(0, filter_chunks, 1):
             bits = tla.tile_view(load_t, tla.make_shape(CHUNK), tla.make_coord(ch)).load().bitcast(tla.Int16)
             keep = tla.cmp(bits.bitcast(tla.UInt16), target.bitcast(tla.UInt16), "ge")
             if tla.const_expr(not complete):
@@ -526,10 +535,12 @@ def _filter_scores(
     pivot,
     max_k,
     filter_capacity,
+    filter_chunks,
 ):
+    filter_elems = filter_chunks * CHUNK
     src_bits = tla.make_tensor(
         tla.recast_ptr(load_t.ptr, dtype=tla.Int16),
-        tla.make_layout(tla.make_shape(FILTER_ELEMS), tla.make_stride(1)),
+        tla.make_layout(tla.make_shape(filter_elems), tla.make_stride(1)),
     )
     compact_bits = tla.make_tensor(
         tla.recast_ptr(compact_scores.ptr, dtype=tla.Int16),
@@ -543,26 +554,26 @@ def _filter_scores(
     filled = tla.Int32(0)
     for kb in tla.range(first, last, 1):
         if filled <= filter_capacity:
-            _load_score_block(load_t, scores_row, kb, max_k, FILTER_ELEMS)
-            width = vis - kb * FILTER_ELEMS
+            _load_score_block(load_t, scores_row, kb, max_k, filter_elems)
+            width = vis - kb * filter_elems
             count = tla.Int32(0)
             if positive:
-                if width >= FILTER_ELEMS:
-                    count = _filter_score_block(load_t, packed_lanes, width, raw_cutoff, True, True)
+                if width >= filter_elems:
+                    count = _filter_score_block(load_t, packed_lanes, width, raw_cutoff, True, True, filter_chunks)
                 else:
-                    count = _filter_score_block(load_t, packed_lanes, width, raw_cutoff, False, True)
+                    count = _filter_score_block(load_t, packed_lanes, width, raw_cutoff, False, True, filter_chunks)
             else:
-                if width >= FILTER_ELEMS:
-                    count = _filter_score_block(load_t, packed_lanes, width, raw_cutoff, True, False)
+                if width >= filter_elems:
+                    count = _filter_score_block(load_t, packed_lanes, width, raw_cutoff, True, False, filter_chunks)
                 else:
-                    count = _filter_score_block(load_t, packed_lanes, width, raw_cutoff, False, False)
+                    count = _filter_score_block(load_t, packed_lanes, width, raw_cutoff, False, False, filter_chunks)
             if filled + count <= filter_capacity and count > 0:
                 with tla.vec.func(mode="simt", thread_block_dim=SIMT_THREADS):
                     tid, _, _ = tla.arch.thread_idx()
                     for i in tla.range(tid, count, SIMT_THREADS):
                         local = packed_lanes[i].to(tla.Int32)
                         compact_bits[filled + i] = src_bits[local]
-                        compact_idx[filled + i] = offset + kb * FILTER_ELEMS + local
+                        compact_idx[filled + i] = offset + kb * filter_elems + local
                 tla.pipe_barrier(tla.pipes.ALL)
             filled = filled + count
     return filled
@@ -595,19 +606,19 @@ def _tile_topk(
     query_length=None,
     query_offset=None,
     cache_16k=False,
+    split_m=False,
 ):
+    filter_chunks = SPLIT_M_FILTER_CHUNKS if split_m else FILTER_CHUNKS
+    filter_elems = filter_chunks * CHUNK
     topk = 2048
     layout_block = tla.make_layout(tla.make_shape(BLOCK_ELEMS), tla.make_stride(1))
     layout_bins = tla.make_layout(tla.make_shape(N_BINS), tla.make_stride(1))
     layout_topk = tla.make_layout(tla.make_shape(topk), tla.make_stride(1))
     layout_row = tla.make_layout(tla.make_shape(max_k), tla.make_stride(1))
 
-    load_t = tla.make_tensor(tla.allocate(BLOCK_ELEMS, tla.BFloat16, tla.AddressSpace.ub, 256), layout_block)
     hist_t = tla.make_tensor(tla.allocate(N_BINS, tla.Int16, tla.AddressSpace.ub, 256), layout_bins)
     cdf_t = tla.make_tensor(tla.allocate(N_BINS, tla.Int32, tla.AddressSpace.ub, 256), layout_bins)
-    idx_t = tla.make_tensor(tla.allocate(topk, tla.Int32, tla.AddressSpace.ub, 256), layout_topk)
     val_t = tla.make_tensor(tla.allocate(topk, tla.Int16, tla.AddressSpace.ub, 256), layout_topk)
-    eq_idx_t = tla.make_tensor(tla.allocate(topk, tla.Int32, tla.AddressSpace.ub, 256), layout_topk)
 
     # With enough independent queries to occupy the AIVs, each long row
     # can use the larger scan blocks at shorter key lengths as well.
@@ -618,25 +629,44 @@ def _tile_topk(
         use_candidate_filter = max_k >= filter_min_keys
     else:
         use_candidate_filter = True
-    filter_size = FILTER_ELEMS if use_candidate_filter else 1
+    filter_size = filter_elems if use_candidate_filter else 1
     filter_layout = tla.make_layout(tla.make_shape(filter_size), tla.make_stride(1))
-    # The prefilter and output emission run in separate phases. Reuse UB
-    # across them to fit both 32768-element filter buffers.
+    # The 8-row FP32 variant needs another 64 KiB of raw QK per AIV.
+    # Prefiltering finishes before emission, so reuse its temporary space
+    # for two i16 lane lists followed by two i32 output index arrays.
     emit_size = 2 * BLOCK_ELEMS
+    if tla.const_expr(split_m):
+        emit_size = 2 * BLOCK_ELEMS + 4 * topk
     scratch = tla.allocate(max(2 * filter_size, emit_size), tla.Int16, tla.AddressSpace.ub, 256)
     filter_load = tla.make_tensor(tla.recast_ptr(scratch, dtype=tla.BFloat16), filter_layout)
     filter_lanes = tla.make_tensor(scratch + filter_size, filter_layout)
     gt_lane_t = tla.make_tensor(scratch, layout_block)
     eq_lane_t = tla.make_tensor(scratch + BLOCK_ELEMS, layout_block)
+    if tla.const_expr(split_m):
+        output_ids = tla.recast_ptr(scratch + 2 * BLOCK_ELEMS, dtype=tla.Int32)
+        idx_t = tla.make_tensor(output_ids, layout_topk)
+        eq_idx_t = tla.make_tensor(output_ids + topk, layout_topk)
+    else:
+        idx_t = tla.make_tensor(tla.allocate(topk, tla.Int32, tla.AddressSpace.ub, 256), layout_topk)
+        eq_idx_t = tla.make_tensor(tla.allocate(topk, tla.Int32, tla.AddressSpace.ub, 256), layout_topk)
     filter_capacity = SHORT_FILTER_CAPACITY if short_prefill else FILTER_CAPACITY
     compact_size = filter_capacity if use_candidate_filter else 1
     # CDF and emission read a whole block and mask the tail.
     compact_score_size = (compact_size + BLOCK_ELEMS - 1) // BLOCK_ELEMS * BLOCK_ELEMS if use_candidate_filter else 1
+    if tla.const_expr(split_m):
+        compact_score_size = max(BLOCK_ELEMS, compact_score_size)
     compact_score_layout = tla.make_layout(tla.make_shape(compact_score_size), tla.make_stride(1))
     compact_idx_layout = tla.make_layout(tla.make_shape(compact_size), tla.make_stride(1))
     compact_scores = tla.make_tensor(
         tla.allocate(compact_score_size, tla.BFloat16, tla.AddressSpace.ub, 256), compact_score_layout
     )
+    if tla.const_expr(split_m):
+        # The 8-row variant reuses the compact score storage. The first
+        # block holds samples before compaction, or full-scan data after
+        # the compact result was discarded. It is never live with both.
+        load_t = tla.make_tensor(compact_scores.ptr, layout_block)
+    else:
+        load_t = tla.make_tensor(tla.allocate(BLOCK_ELEMS, tla.BFloat16, tla.AddressSpace.ub, 256), layout_block)
     compact_idx = tla.make_tensor(tla.allocate(compact_size, tla.Int32, tla.AddressSpace.ub, 256), compact_idx_layout)
 
     if tla.const_expr(key_length is None):
@@ -674,7 +704,7 @@ def _tile_topk(
                         cut = _sample_cutoff(scores_row, filter_load, hist_t, cdf_t, vis, topk, sample_blocks=2)
                     else:
                         cut = _sample_cutoff(scores_row, load_t, hist_t, cdf_t, vis, topk, short_prefill=short_prefill)
-                    filter_blocks = (vis + FILTER_ELEMS - 1) // FILTER_ELEMS
+                    filter_blocks = (vis + filter_elems - 1) // filter_elems
                     filled = _filter_scores(
                         scores_row,
                         filter_load,
@@ -688,6 +718,7 @@ def _tile_topk(
                         cut,
                         max_k,
                         filter_capacity,
+                        filter_chunks,
                     )
                     if filled >= topk and filled <= filter_capacity:
                         use_filter = tla.Int32(1)
@@ -833,6 +864,7 @@ def _prefill_body(
     q_prefix=None,
     cache_16k: tla.Constexpr[bool] = False,
     fp32_qk: tla.Constexpr[bool] = False,
+    split_m: tla.Constexpr[bool] = False,
 ) -> None:
     dtype_a = q.ptr.dtype
     dtype_b = k.ptr.dtype
@@ -1031,21 +1063,30 @@ def _prefill_body(
                     mutex_l0k.unlock(pipe=tla.pipes.CUBE)
                     mutex_l0q.unlock(pipe=tla.pipes.CUBE)
 
-                    # Each AIV starts as soon as its own copy completes.
+                    # A split transfer owns both destinations until FIX finishes.
                     mutex_l0c.lock(pipe=tla.pipes.FIX)
                     tla.cross_core_wait_flag(free_flags[slot], tla.pipes.FIX, aiv_id=0)
-                    if tla.const_expr(fp32_qk):
-                        _fix_to_aivs_fp32_pf(raw_slots[slot], l0_cs[slot], page_size, raw_pitch, 0, first_m, tile_m, 0)
+                    if tla.const_expr(split_m):
+                        tla.cross_core_wait_flag(free_flags[slot], tla.pipes.FIX, aiv_id=1)
+                        _fix_split_m_pf(raw_slots[slot], l0_cs[slot], page_size, raw_pitch, tile_m)
+                        tla.cross_core_set_flag(ready_flags[slot], tla.pipes.FIX, aiv_id=0)
                     else:
-                        _fix_to_aivs(raw_slots[slot], l0_cs[slot], page_size, raw_pitch, 0, first_m, tile_m, 0)
-                    tla.cross_core_set_flag(ready_flags[slot], tla.pipes.FIX, aiv_id=0)
-                    tla.cross_core_wait_flag(free_flags[slot], tla.pipes.FIX, aiv_id=1)
-                    if tla.const_expr(fp32_qk):
-                        _fix_to_aivs_fp32_pf(
-                            raw_slots[slot], l0_cs[slot], page_size, raw_pitch, first_m, second_m, tile_m, 1
-                        )
-                    else:
-                        _fix_to_aivs(raw_slots[slot], l0_cs[slot], page_size, raw_pitch, first_m, second_m, tile_m, 1)
+                        if tla.const_expr(fp32_qk):
+                            _fix_to_aivs_fp32_pf(
+                                raw_slots[slot], l0_cs[slot], page_size, raw_pitch, 0, first_m, tile_m, 0
+                            )
+                        else:
+                            _fix_to_aivs(raw_slots[slot], l0_cs[slot], page_size, raw_pitch, 0, first_m, tile_m, 0)
+                        tla.cross_core_set_flag(ready_flags[slot], tla.pipes.FIX, aiv_id=0)
+                        tla.cross_core_wait_flag(free_flags[slot], tla.pipes.FIX, aiv_id=1)
+                        if tla.const_expr(fp32_qk):
+                            _fix_to_aivs_fp32_pf(
+                                raw_slots[slot], l0_cs[slot], page_size, raw_pitch, first_m, second_m, tile_m, 1
+                            )
+                        else:
+                            _fix_to_aivs(
+                                raw_slots[slot], l0_cs[slot], page_size, raw_pitch, first_m, second_m, tile_m, 1
+                            )
                     mutex_l0c.unlock(pipe=tla.pipes.FIX)
                     tla.cross_core_set_flag(ready_flags[slot], tla.pipes.FIX, aiv_id=1)
         tla.pipe_barrier(tla.pipes.ALL)
@@ -1138,7 +1179,9 @@ def _prefill_body(
                         ),
                     )
                     if tla.const_expr(fp32_qk):
-                        _reduce_score_page_fp32(raw_slots[slot], w_ub, score_full, raw_pitch, query_heads, tile_rows)
+                        _reduce_score_page_fp32(
+                            raw_slots[slot], w_ub, score_full, raw_pitch, query_heads, tile_rows, split_m
+                        )
                     else:
                         _reduce_score_page(raw_slots[slot], w_bf16_ub, score_full, raw_pitch, query_heads, tile_rows)
                     mutex_score.unlock(pipe=tla.pipes.VECTOR)
@@ -1183,6 +1226,7 @@ def _prefill_body(
                     batch_rows,
                     local_tile * tile_rows + sub * first_rows,
                     cache_16k,
+                    split_m,
                 )
             else:
                 _tile_topk(
@@ -1214,11 +1258,14 @@ def qli_v2_prefill_main(
     q_prefix: tla.Tensor,
     cache_16k: tla.Constexpr[bool] = False,
     fp32_qk: tla.Constexpr[bool] = False,
+    split_m: tla.Constexpr[bool] = False,
 ):
     batches = block_table.origin_shape[0]
     # With half as many query rows the FP32 ping-pong QK buffer has the
     # same UB footprint as the BF16 specialization.
     tile_rows = FP32_PREFILL_TILE_ROWS if fp32_qk else PREFILL_TILE_ROWS
+    if tla.const_expr(split_m):
+        tile_rows = FP32_SPLIT_M_ROWS
     _prefill_body(
         q,
         k,
@@ -1242,4 +1289,5 @@ def qli_v2_prefill_main(
         q_prefix,
         cache_16k,
         fp32_qk,
+        split_m,
     )

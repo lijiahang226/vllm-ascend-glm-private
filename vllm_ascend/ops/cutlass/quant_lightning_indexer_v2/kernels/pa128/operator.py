@@ -547,7 +547,8 @@ def run_graph_decode(q, k, weights, sq, sk, block_table, key_lengths, *, plan_ca
 
             extra = (FILTER_MIN_KEYS, True, rows >= 64)
             if mapping is not None:
-                extra += (True,)
+                # Only the captured PA128 path consumes indices alone.
+                extra += (True, True)  # compact_decode, indices_only
             artifact = _get_dynamic_artifact(qli_topk, views, (None, max_k, TOPK), device, extra)
         return artifact, views, offsets if mapping is None else None
 

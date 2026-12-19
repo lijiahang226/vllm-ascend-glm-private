@@ -137,6 +137,8 @@ def test_page_planner_shares_dynamic_artifacts_across_buckets(graph_decode, quer
         assert row_map.numel() == visible.numel() + operator.decode_plan.ROW_HEADER
         topk = launches[-1].call_args
         assert topk.args[2].tensor is row_map
+        topk_compile = compile_kernel.call_args_list[-1]
+        assert topk_compile.args[-2:] == (True, True)  # compact_decode, indices_only
         assert topk.kwargs["block_num"] == (48 if visible.numel() < 48 else 56)
         assert topk.args[4].tensor.shape == (topk.kwargs["block_num"], 3 * operator.TOPK + 8)
         tiles = batch * (2 if query_len == 8 else 1)
@@ -193,7 +195,7 @@ def test_failed_compact_topk_warmup_keeps_ragged_scores_and_regular_offsets(grap
     original = compile_kernel.side_effect
 
     def compile_or_fail(kernel, *args, **kwargs):
-        if kernel is topk and args[-4:] == (0, True, True, True):
+        if kernel is topk and args[-5:] == (0, True, True, True, True):
             raise RuntimeError("compact variant unavailable")
         return original(kernel, *args, **kwargs)
 

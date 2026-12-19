@@ -152,6 +152,19 @@ extern "C" {
       false, false, false, false);
 }
 
+// 3510 dual destination mode splits M equally. It requires no quantization
+// and no FIX ReLU. Both vector halves apply the same ReLU before weighting.
+[aicore] __attribute__((always_inline)) void qli_fix_split_m_pf(
+    uint64_t dst_addr, uint64_t src_addr, int32_t n, int32_t pitch, int32_t m) {
+  auto dst = reinterpret_cast<__ubuf__ float*>(dst_addr);
+  auto src = reinterpret_cast<__cc__ float*>(src_addr);
+  constexpr uint8_t split_m = 1;
+  copy_matrix_cc_to_ub(
+      dst, src, 0, n, m, pitch, m, split_m, false, 0, 0,
+      0, 0, false, true, 0, 0, false, false, 0, false, false,
+      false, false, false, false);
+}
+
 [aicore] __attribute__((always_inline)) void qli_fix_fp32_pf(
     uint64_t dst_addr, uint64_t src_addr, int32_t n, int32_t pitch,
     int32_t m_offset, int32_t m_size, int32_t src_stride, int32_t sub_block) {
@@ -181,6 +194,16 @@ def _fix_to_aivs_pf(
     m_size: tla.Int32,
     src_stride: tla.Int32,
     sub_block: tla.Int32,
+) -> None: ...
+
+
+@tla.extern(source=_FIX_SOURCE_PF, name="qli_fix_split_m_pf")
+def _fix_split_m_pf(
+    dst: tla.Pointer[tla.Float32, tla.AddressSpace.ub],
+    src: tla.Pointer[tla.Float32, tla.AddressSpace.l0c],
+    n: tla.Int32,
+    pitch: tla.Int32,
+    m: tla.Int32,
 ) -> None: ...
 
 
