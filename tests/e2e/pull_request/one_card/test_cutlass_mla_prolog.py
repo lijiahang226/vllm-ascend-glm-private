@@ -82,7 +82,7 @@ def test_d192_mla_prolog_query_precision():
     )
     expected = [v.view(torch.uint8).cpu().view(v.dtype).reshape(rows, -1) for v in (q, r, norm, scales)]
     # Compile the 32-Cube RoPE schedules in prefill warmup order before reuse.
-    for m in (1, 9, 17, 33, 65, 129, 512, rows, 513, 32, 6):
+    for m in (1, 9, 17, 33, 65, 66, 72, 96, 120, 127, 128, 129, 512, rows, 513, 32, 6):
         actual = [v.view(torch.uint8).cpu().view(v.dtype).reshape(m, -1) for v in execute(m)]
         # Compare codes separately: a changed MX exponent can hide in the
         # dequantized error, and a premature BF16 cast affects RoPE alone.

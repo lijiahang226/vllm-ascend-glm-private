@@ -3031,6 +3031,8 @@ def _mla_prolog_kernel(
                 ),
                 tile_m=_TM,
                 next_head_weight=next_decode_weight,
+                # The 65-128 row Vector path reads FP32 RoPE from rotary_workspace.
+                rotary=rotary,
                 cache_first_panels=5,
                 pair_ready=up_second,
                 pair_free=up_second_free,
