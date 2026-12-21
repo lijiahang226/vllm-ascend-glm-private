@@ -81,22 +81,15 @@ def cann_mega_moe_abi(monkeypatch, mixed_int_abi):
 
 
 @pytest.mark.parametrize(
-    "device,quant_type,mixed_int_abi,model_type,expected",
+    "quant_type,mixed_int_abi,expected",
     [
-        pytest.param(AscendDeviceType.A3, QuantType.W8A8, False, "other", True, id="w8a8-legacy-abi"),
-        pytest.param(AscendDeviceType.A3, QuantType.W4A8, False, "other", False, id="w4a8-legacy-abi"),
-        pytest.param(AscendDeviceType.A3, QuantType.W4A8, True, "other", True, id="w4a8-mixed-int-abi"),
-        pytest.param(AscendDeviceType.A3, QuantType.W8A8, False, "glm_loop", False, id="glm54"),
-        pytest.param(AscendDeviceType.A3, QuantType.W8A8, True, "glm_loop_text", False, id="glm54-text"),
-        pytest.param(AscendDeviceType.A3, QuantType.W8A8, False, "glm_loop_mtp", False, id="glm54-mtp"),
-        pytest.param(AscendDeviceType.A3, QuantType.W4A8, True, "glm_loop_text", True, id="glm54-w4a8"),
-        pytest.param(AscendDeviceType.A5, QuantType.W8A8MXFP, False, "glm_loop_text", True, id="glm54-a5"),
+        pytest.param(QuantType.W8A8, False, True, id="w8a8-legacy-abi"),
+        pytest.param(QuantType.W4A8, False, False, id="w4a8-legacy-abi"),
+        pytest.param(QuantType.W4A8, True, True, id="w4a8-mixed-int-abi"),
     ],
 )
 @pytest.mark.usefixtures("cann_mega_moe_abi")
-def test_setup_megamoe_shared_expert_fusion(device, quant_type, model_type, expected) -> None:
-    text_config = SimpleNamespace(model_type=model_type)
-    config = SimpleNamespace(model_config=SimpleNamespace(hf_text_config=text_config))
+def test_setup_a3_shared_expert_fusion(quant_type, expected) -> None:
     runner = _make_runner(quant_type)
     runner.layer = SimpleNamespace(gate_up_proj=SimpleNamespace(), down_proj=SimpleNamespace())
     runner.moe_config.tp_group = SimpleNamespace(world_size=1)
@@ -105,14 +98,14 @@ def test_setup_megamoe_shared_expert_fusion(device, quant_type, model_type, expe
     runner._wrap_linear_for_megamoe_fusion = Mock()
     with (
         patch(f"{_MODULE}.use_cann_megamoe", return_value=True),
-        patch(f"{_MODULE}.get_current_vllm_config", return_value=config),
+        patch(f"{_MODULE}.get_current_vllm_config", return_value=object()),
         patch(
             f"{_MODULE}.get_ascend_config",
             return_value=SimpleNamespace(megamoe_shared_expert_fusion=True),
         ),
         patch(
             f"{_MODULE}.get_current_hardware_profile",
-            return_value=get_hardware_profile(device),
+            return_value=get_hardware_profile(AscendDeviceType.A3),
         ),
     ):
         runner._setup_megamoe_shared_fusion()

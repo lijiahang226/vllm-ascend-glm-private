@@ -219,8 +219,7 @@ class AscendSharedExperts:
         # MegaMoe's fused shared ABI does not own the DP-axis AG/RS.
         if getattr(self, "finegrained_tp_group", None) is not None:
             return
-        vllm_config = get_current_vllm_config()
-        if not use_cann_megamoe(vllm_config):
+        if not use_cann_megamoe(get_current_vllm_config()):
             return
         # Only enable_fused_mc2=3 opts into fusing the shared expert into the
         # MegaMoe operator; =2 keeps the separate shared-expert forward.
@@ -236,21 +235,12 @@ class AscendSharedExperts:
         if supports_mxfp_fusion:
             self._megamoe_shared_fusion_platform = "A5/MXFP"
         else:
-            # A3 shared INT8 uses the routed (in, out) FRACTAL_NZ layout with
-            # one 2-D weight and a per-output-channel uint64 scale per expert.
+            # A3 (arch22) INT8 shared fusion, enabled by enable_fused_mc2=3. The
+            # arch22 kernel consumes shared_l1/l2 when the INT8 payload uses the
+            # routed (in, out) FRACTAL_NZ layout: a per-expert list of 2-D int8
+            # weights plus a 1-D per-output-channel uint64 scale, matching the
+            # routed-expert INT8 descriptor contract.
             self._megamoe_shared_fusion_platform = "A3/INT8"
-
-            # The R195 arch22 kernel accepts shared weights but ignores them.
-            # Keep the original linears for the separate GLM-5.4 forward and
-            # leave routed MegaMoe and its output scaling intact.
-            text_config = getattr(vllm_config.model_config, "hf_text_config", None)
-            if self.quant_type == QuantType.W8A8 and getattr(text_config, "model_type", None) in (
-                "glm_loop",
-                "glm_loop_text",
-                "glm_loop_mtp",
-            ):
-                self._disable_megamoe_shared_fusion("A3 MegaMoe can omit the GLM-5.4 W8A8 shared expert")
-                return
         # On A3 the routed experts can be W8A8 or W4A8, while the shared
         # linears must supply W8A8 weights.
         supported_quant_types = (
