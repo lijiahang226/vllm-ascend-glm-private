@@ -1,6 +1,0 @@
-pr: 241
-entries:
-  - category: bugfix
-    text: >-
-      Fixed repetitive output and low speculative token acceptance for GLM-5.4 W8A8 on A3 with `enable_fused_mc2=3`.
-      The shared expert now runs separately while routed experts continue to use CANN MegaMoe.
