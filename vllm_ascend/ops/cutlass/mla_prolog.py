@@ -2137,6 +2137,39 @@ def _store_rope_d192(rotary, sin, cos, query_rope, ub_fp, ub_trig):
 
 
 @tla.jit
+def _rotate_short_d192(rotary, sin, cos, query_rope, ub_fp, ub_trig, head):
+    """Apply the generic D192 SIMT arithmetic as soon as one head is ready."""
+    rows, _ = rotary.origin_shape
+    # SIMT needs static UB shapes. Only the live rows are copied.
+    tile_rows = 16
+    layout = tla.make_layout(tla.make_shape(tile_rows, _KR), tla.make_stride(_KR, 1), layoutTag=tla.arch.RowMajor)
+    values = tla.make_tensor(ub_fp.ptr, layout)
+    sine = tla.make_tensor(ub_trig.ptr, layout)
+    cosine = tla.make_tensor(ub_trig.ptr + tile_rows * _KR, layout)
+    out = tla.make_tensor(tla.recast_ptr(ub_fp.ptr + tile_rows * _KR, dtype=tla.BFloat16), layout)
+    shape = tla.make_shape(rows, _KR)
+    origin = tla.make_coord(0, 0)
+    col = tla.make_coord(0, head * _KR)
+    tla.copy(tla.get_tile(values, origin, shape), tla.get_tile(rotary, col, shape))
+    tla.copy(tla.get_tile(sine, origin, shape), tla.get_tile(sin, origin, shape))
+    tla.copy(tla.get_tile(cosine, origin, shape), tla.get_tile(cos, origin, shape))
+    tla.pipe_barrier(tla.pipes.ALL)
+    with tla.vec.func(mode="simt", thread_block_dim=_THREADS):
+        tid, _, _ = tla.arch.thread_idx()
+        lane = tid % _HALF
+        for row in tla.range(tid // _HALF, rows, _THREADS // _HALF):
+            even = values[row, lane * 2]
+            odd = values[row, lane * 2 + 1]
+            lower = even * cosine[row, lane].to(tla.Float32) - odd * sine[row, lane].to(tla.Float32)
+            upper = even * sine[row, lane + _HALF].to(tla.Float32) + odd * cosine[row, lane + _HALF].to(tla.Float32)
+            out[row, lane] = lower.to(tla.BFloat16)
+            out[row, lane + _HALF] = upper.to(tla.BFloat16)
+    tla.pipe_barrier(tla.pipes.ALL)
+    tla.copy(tla.get_tile(query_rope, col, shape), tla.get_tile(out, origin, shape))
+    tla.pipe_barrier(tla.pipes.ALL)
+
+
+@tla.jit
 def _store_rope(mm3, sin, cos, weight_uk, query_rope, ub_fp, ub_trig):
     """Rotate BF16 MM3 columns and store directly in the requested output layout."""
     aiv = tla.arch.block_idx() * 2 + tla.arch.sub_block_idx()
@@ -3277,19 +3310,23 @@ def _mla_prolog_kernel(
                 owned = head + wave * step
                 if owned < 64:
                     _wait_head(ready[wave], c1v1)
-                    _rotate_owned_head(
-                        rotary_fp32,
-                        sin,
-                        cos,
-                        query_rope,
-                        rope_fp,
-                        rope_trig,
-                        owned,
-                        vectors,
-                        64,
-                        trig_rows=trig,
-                        head_dim=192,
-                    )
+                    # Only the unsplit 9-16 row draft needs the generic SIMT rounding.
+                    if tla.const_expr(short_d192 and page > 0 and not split_query):
+                        _rotate_short_d192(rotary_fp32, sin, cos, query_rope, rope_fp, rope_trig, owned)
+                    else:
+                        _rotate_owned_head(
+                            rotary_fp32,
+                            sin,
+                            cos,
+                            query_rope,
+                            rope_fp,
+                            rope_trig,
+                            owned,
+                            vectors,
+                            64,
+                            trig_rows=trig,
+                            head_dim=192,
+                        )
         elif tla.const_expr(decode_d192):
             head = tla.arch.block_idx()
             _wait_head(ready[0], c1v1)
@@ -3423,6 +3460,18 @@ def _dynamic_rows(bound):
         tensor.mark_compact_shape_dynamic(mode=0)
 
 
+def _d192_schedule(tokens: int, block_num: int, draft: bool) -> tuple[bool, bool, bool]:
+    """Select the short pipeline, split-Cq projection and resident decode tile."""
+    if block_num not in (28, 32):
+        return False, False, False
+    # Both layouts pipeline up to 16 rows. Preserve the Cq reduction order
+    # of each layout across the BF16 rounding step.
+    short = tokens <= 16
+    split_short_cq = short and ((block_num == 28 and draft) or (block_num == 32 and tokens <= 8))
+    decode = (block_num == 32 or draft) and 16 < tokens <= (64 if draft else 128)
+    return short, split_short_cq, decode
+
+
 def run(
     token_x,
     weight_dq,
@@ -3471,17 +3520,11 @@ def run(
         split_rows and head_dim == 128 and kv_dim == 512 and low_rank == 1536 and hidden % 1024 == 0 and block_num == 32
     )
     dynamic = (hidden, low_rank, heads, head_dim, kv_dim) == (6144, 2048, 64, 192, 512)
-    d192_32 = dynamic and block_num == 32
-    d192_28 = dynamic and block_num == 28
     draft = draft_layout is not None
-    # Preserve each layout's Cq reduction order across the BF16 rounding step.
-    # The new 9-16 row physical schedule on 32 Cubes must still use full K.
-    split_short_cq = (d192_32 and tokens <= 8) or (d192_28 and draft and tokens <= 16)
-    short_physical = (d192_28 or d192_32) and not draft and tokens <= 16
-    short_d192 = short_physical or split_short_cq
-    # Keep the resident-Q decode schedule draft-only on 28 Cubes.
-    decode_limit = 64 if draft else 128
-    decode_d192 = (d192_32 or (d192_28 and draft)) and 16 < tokens <= decode_limit
+    short_d192, split_short_cq, decode_d192 = (
+        _d192_schedule(tokens, block_num, draft) if dynamic else (False, False, False)
+    )
+    short_physical = short_d192 and not draft
     # Per-call workspaces follow the PyTorch allocator on the current stream.
     # The asynchronous launch never shares a writable workspace across streams.
     split_query = split_cq or split_short_cq

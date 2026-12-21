@@ -1,0 +1,7 @@
+pr: 237
+entries:
+  - category: performance
+    text: >-
+      On Ascend 950 devices with 32 Cube cores, GLM-5.4 MXFP8 decode now
+      overlaps query projection and rotary embedding for MTP draft batches
+      of 9 to 16 local token rows. No configuration change is required.
