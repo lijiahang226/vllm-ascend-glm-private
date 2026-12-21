@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Numerical A3 W8A8 MegaMoe preflight. Run with torchrun on all EP ranks."""
 
-import inspect
 import os
 
 import torch
@@ -42,9 +41,10 @@ def check_shared_expert():
         shared_l2_weights=[matrix(intermediate, hidden, -1)],
         shared_l1_weights_sf=[scale(2 * intermediate, 0.5 / hidden)],
         shared_l2_weights_sf=[scale(hidden, 0.5 / intermediate)],
+        shared_expert_quant_out_dtype=dtype,
+        shared_weight1_type=wtype,
+        shared_weight2_type=wtype,
     )
-    descriptors = dict(shared_expert_quant_out_dtype=dtype, shared_weight1_type=wtype, shared_weight2_type=wtype)
-    shared.update({k: v for k, v in descriptors.items() if k in inspect.signature(mega).parameters})
     values = torch.tensor([0.5, 1.0, 1.5, 2.0, 0.75, 1.25]).unsqueeze(1)
     x = values.expand(-1, hidden).contiguous().to(device="npu", dtype=torch.bfloat16)
     ids = (torch.arange(topk, dtype=torch.int32) + rank * topk).expand(len(values), -1).contiguous().npu()
@@ -76,8 +76,10 @@ def check_shared_expert():
     try:
         torch.testing.assert_close(counts, fused_counts)
         torch.testing.assert_close(routed, control, rtol=0, atol=0)
-        for actual, factor in [(routed, 1.0), (isolated, -0.5), (combined, 2.0)]:
-            torch.testing.assert_close(actual, expected * factor, rtol=0.03, atol=0.005)
+        for name, actual, factor in [("routed", routed, 1.0), ("shared", isolated, -0.5), ("combined", combined, 2.0)]:
+            torch.testing.assert_close(
+                actual, expected * factor, rtol=0.03, atol=0.005, msg=lambda msg, case=name: f"{case}: {msg}"
+            )
     except AssertionError as error:
         print(f"rank={rank}: {error}", flush=True)
         failed.fill_(1)
@@ -90,6 +92,8 @@ def check_shared_expert():
 
 if __name__ == "__main__":
     torch.npu.set_device(int(os.environ["LOCAL_RANK"]))
+    # Match the worker before casting the INT8 weights to FRACTAL_NZ.
+    torch.npu.config.allow_internal_format = True
     dist.init_process_group("hccl")
     try:
         bootstrap_custom_op_env()
