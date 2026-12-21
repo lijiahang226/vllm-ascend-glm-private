@@ -67,11 +67,14 @@ def test_qli_prepares_dynamic_runtime_entry_without_launch(monkeypatch, fake_tor
         prefix + ".kernels.pa128",
         CONTEXT_BUCKETS=(16384, 131072, 262144, 1048576),
         FP32_PREFILL_TILE_ROWS=4,
+        MIN_PREFILL_QUERY_LEN=256,
+        SPLIT_M_MIN_KEYS=8192,
     )
     _module(monkeypatch, prefix + ".quant_lightning_indexer_v2_single", prepare_qli_v2_pcp_prefill=planner)
     key = SimpleNamespace(shape=(16, 128, 1, 128), device="npu:0")
     assert warmup._warmup_qli((key, object()), width, max_model_len) is True
-    assert [call.args[-1] for call in planner.call_args_list] == [((0, 4), bound) for bound in expected]
+    expected_layouts = [((0, rows), bound) for bound in expected for rows in ((4, 512) if bound >= 8192 else (4,))]
+    assert [call.args[-1] for call in planner.call_args_list] == expected_layouts
     planner.return_value.assert_not_called()
 
 
@@ -191,6 +194,8 @@ def test_compiler_failure_is_not_silently_swallowed(monkeypatch, fake_torch):
         prefix + ".kernels.pa128",
         CONTEXT_BUCKETS=(16384, 131072, 262144, 1048576),
         FP32_PREFILL_TILE_ROWS=4,
+        MIN_PREFILL_QUERY_LEN=256,
+        SPLIT_M_MIN_KEYS=8192,
     )
     _module(
         monkeypatch,
@@ -211,6 +216,8 @@ def test_unsupported_qli_layout_keeps_lazy_fallback(monkeypatch, fake_torch):
         prefix + ".kernels.pa128",
         CONTEXT_BUCKETS=(16384, 131072, 262144, 1048576),
         FP32_PREFILL_TILE_ROWS=4,
+        MIN_PREFILL_QUERY_LEN=256,
+        SPLIT_M_MIN_KEYS=8192,
     )
     planner = Mock(return_value=None)
     _module(monkeypatch, prefix + ".quant_lightning_indexer_v2_single", prepare_qli_v2_pcp_prefill=planner)

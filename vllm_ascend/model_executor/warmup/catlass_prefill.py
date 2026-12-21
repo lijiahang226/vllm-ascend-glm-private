@@ -35,6 +35,8 @@ def _warmup_qli(cache, width: int, max_model_len: int) -> bool:
     from vllm_ascend.ops.cutlass.quant_lightning_indexer_v2.kernels.pa128 import (
         CONTEXT_BUCKETS,
         FP32_PREFILL_TILE_ROWS,
+        MIN_PREFILL_QUERY_LEN,
+        SPLIT_M_MIN_KEYS,
     )
     from vllm_ascend.ops.cutlass.quant_lightning_indexer_v2.quant_lightning_indexer_v2_single import (
         prepare_qli_v2_pcp_prefill,
@@ -47,18 +49,22 @@ def _warmup_qli(cache, width: int, max_model_len: int) -> bool:
     if capacity < rows:
         return False
     device = key.device
-    query = torch.empty((rows, 32, 128), dtype=torch.float8_e4m3fn, device=device)
-    weights = torch.empty((rows, 32), dtype=torch.float32, device=device)
-    query_scale = torch.empty((rows, 32, 2, 2), dtype=torch.float8_e8m0fnu, device=device)
     table = torch.empty((1, width), dtype=torch.int32, device=device)
     starts = torch.empty((2,), dtype=torch.int32, device=device)
     lengths = torch.empty((1,), dtype=torch.int32, device=device)
-    # The runtime caches one binary on either side of the short-context
-    # boundary. Use the smallest long-context bound to limit the temporary
-    # score workspace. Runtime calls bind a workspace sized for their own KV.
+    # Warm up both layouts. Two groups of 256 rows exceed three
+    # 4-row waves even at the existing maximum of 32 blocks.
+    wide_rows = 2 * MIN_PREFILL_QUERY_LEN
     short_context = CONTEXT_BUCKETS[0]
-    bounds = (short_context, short_context + 1) if capacity > short_context else (capacity,)
-    for bound in bounds:
+    cases = [(rows, min(capacity, short_context))]
+    if capacity >= SPLIT_M_MIN_KEYS:
+        cases.append((wide_rows, min(capacity, short_context)))
+    if capacity > short_context:
+        cases.extend(((rows, short_context + 1), (wide_rows, short_context + 1)))
+    for rows, bound in cases:
+        query = torch.empty((rows, 32, 128), dtype=torch.float8_e4m3fn, device=device)
+        weights = torch.empty((rows, 32), dtype=torch.float32, device=device)
+        query_scale = torch.empty((rows, 32, 2, 2), dtype=torch.float8_e8m0fnu, device=device)
         prepared = prepare_qli_v2_pcp_prefill(
             query, key, weights, query_scale, key_scale, table, starts, lengths, ((0, rows), bound)
         )

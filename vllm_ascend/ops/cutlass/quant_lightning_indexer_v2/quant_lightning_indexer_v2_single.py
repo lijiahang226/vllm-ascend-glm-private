@@ -28,7 +28,13 @@ from .kernels.metadata import (
     bind_qli_v2_metadata_plan,
     run_qli_v2_metadata_plan,
 )
-from .kernels.pa128 import FP32_PREFILL_TILE_ROWS, host_variant, supports_fp32_prefill_layout
+from .kernels.pa128 import (
+    FP32_PREFILL_TILE_ROWS,
+    FP32_SPLIT_M_ROWS,
+    host_variant,
+    supports_fp32_prefill_layout,
+    use_split_m_prefill,
+)
 from .kernels.pa128 import operator as pa128
 from .kernels.prefill import PREFILL_TILE_ROWS, qli_v2_prefill_main
 from .kernels.s1 import (
@@ -983,11 +989,12 @@ def prepare_qli_v2_pcp_prefill(q, k, w, sq, sk, table, starts, lengths, layout, 
         return_value=return_value,
         fp32_qk=True,
         q_prefix=starts,
+        split_m=use_split_m_prefill(offsets, max_key_length, prefill_block_limit(q.device)),
     )
 
 
 def _prepare_main_prefill(
-    q, k, w, sq, sk, table, queries, keys, *, max_key_length, return_value, fp32_qk, q_prefix=None
+    q, k, w, sq, sk, table, queries, keys, *, max_key_length, return_value, fp32_qk, q_prefix=None, split_m=False
 ):
     rows = q.shape[0]
     device = q.device
@@ -998,6 +1005,8 @@ def _prepare_main_prefill(
     cache_16k = max_key_length <= pa128.CONTEXT_BUCKETS[0]
     score_cols = pa128.CONTEXT_BUCKETS[0] if cache_16k else (max_key_length + 32767) // 32768 * 32768
     tile_rows = FP32_PREFILL_TILE_ROWS if fp32_qk else PREFILL_TILE_ROWS
+    if split_m:
+        tile_rows = FP32_SPLIT_M_ROWS
     # Each block strides over whole query tiles and owns one private score ring.
     blocks = min(rows // tile_rows, prefill_block_limit(device))
     scores = torch.empty((blocks * tile_rows, score_cols), dtype=torch.bfloat16, device=device)
@@ -1016,12 +1025,12 @@ def _prepare_main_prefill(
     )
     # All tensor descriptors are dynamic. The same MXFP8/PA128 binary is
     # valid for different query prefixes, KV extents and workspace strides.
-    cache_key = (str(device), cache_16k, fp32_qk)
+    cache_key = (str(device), cache_16k, fp32_qk, split_m)
     with _PREFILL_COMPILE_LOCK:
         artifact = _PREFILL_CACHE.get(cache_key)
         if artifact is None:
             artifact = compile_with_cache_lock(
-                qli_v2_prefill_main, *views, cache_16k, fp32_qk, options="--npu-arch 3510"
+                qli_v2_prefill_main, *views, cache_16k, fp32_qk, split_m, options="--npu-arch 3510"
             )
             _cache_put(_PREFILL_CACHE, cache_key, artifact, _COMPILE_CACHE_LIMIT)
     launch = bind_launch(artifact, views, block_num=blocks, stream=stream)

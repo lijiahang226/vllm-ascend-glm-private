@@ -8,6 +8,7 @@ import pytest
 import torch
 
 from vllm_ascend.ops.cutlass.quant_lightning_indexer_v2.kernels.launch import prefill_block_limit
+from vllm_ascend.ops.cutlass.quant_lightning_indexer_v2.kernels.pa128 import use_split_m_prefill
 
 
 @pytest.fixture
@@ -30,3 +31,25 @@ def test_prefill_block_limit_cached_per_device(properties):
 def test_prefill_block_limit_without_core_count(properties, props):
     properties.side_effect = [props]
     assert prefill_block_limit(torch.device("cpu", 0)) == 32
+
+
+@pytest.mark.parametrize(
+    "offsets,bound,expected",
+    [
+        ((0, 640, 1280), 81920, True),
+        ((0, 112), 81920, False),
+        ((0, 120), 81920, True),
+        ((0, 224), 8192, True),
+        ((0, 224), 8191, False),
+        ((0, 256), 16385, False),
+        ((0, 128, 256), 131072, True),
+        ((0, 132, 256), 81920, False),
+        ((0, 248), 81920, True),
+        ((0, 256), 16384, False),
+        ((0, 256), 131073, True),
+        ((0, 1280), 524288, True),
+        ((0, 1280), 524289, False),
+    ],
+)
+def test_split_m_dispatch(offsets, bound, expected):
+    assert use_split_m_prefill(offsets, bound, 28) is expected

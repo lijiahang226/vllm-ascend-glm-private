@@ -1,0 +1,10 @@
+pr: 235
+entries:
+  - category: performance
+    text: >-
+      Reduced GLM-5.4 CATLASS QLI time on Ascend 950DT without changing QK precision.
+      In single-card tests at 80K context, QLI time fell by 27.4% across the last
+      four prefill chunks in a simulated PCP8 workload and by 21.2% for graph
+      decode with eight requests and three speculative tokens per request.
+      Existing configurations pick up the improvement automatically.
+    model: glm-5.4
