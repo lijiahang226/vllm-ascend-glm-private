@@ -4,7 +4,7 @@ from copy import copy
 from dataclasses import replace
 from struct import Struct
 
-from .qsfa_launch import _SUPPORTED, FlatBinding
+from .qsfa_launch import _SUPPORTS_PAYLOAD, FlatBinding
 from .qsfa_launch import launch_args as ordinary_args
 
 _POINTERS = Struct("<QQ")
@@ -67,7 +67,7 @@ class _Plan:
 def launch_args(cache, key, kernel, tensors, scalars, constants, arch, limit=None):
     compiled, args = ordinary_args(cache, key, kernel, tensors, scalars, constants, arch, limit)
     n = len(tensors)
-    if not _SUPPORTED or not all(type(b) is FlatBinding for b in args[:n]):
+    if not _SUPPORTS_PAYLOAD or not all(type(b) is FlatBinding for b in args[:n]):
         return compiled, args
     if compiled not in _PLANS:
         if len(_PLANS) >= 16:
