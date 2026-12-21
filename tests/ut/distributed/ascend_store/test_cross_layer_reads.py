@@ -26,6 +26,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.metadata
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes.gva import GvaDataPlane
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_worker import LayerwiseKVPoolWorker
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import LoadSpec
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.transfer_metadata import RequestTransferState
 from vllm_ascend.models.glm54.cache_config import (
     Glm54WindowCacheSpec,
     allocate_glm54_cache,
@@ -118,7 +119,7 @@ def test_bind_reuses_prefix_and_local_save_addresses(replica):
         save_start_token=128,
         load_spec=LoadSpec(145, 145, True, layerwise_previous_step=True),
         target_token_len=259,
-        block_ids_by_group_np=[np.array([2, 7, 9])],
+        get_block_ids_array=lambda group: np.array([2, 7, 9]),
     )
     loaded = SharedBlockData(np.array([2, 7]), np.array([1000, 1500]), [], [])
     w.layer_load_tasks[26].append(LayerTransferTask(26, [], loaded))
@@ -166,6 +167,64 @@ def test_bind_reuses_prefix_and_local_save_addresses(replica):
     w.m_store.batch_write_finish.assert_not_called()
 
 
+@pytest.mark.parametrize("rank", [0, 1])
+@pytest.mark.parametrize("pages", [1, 2])
+def test_pcp_cross_layer_reads_keep_peer_pages_local(rank, pages):
+    # Rank 0 owns key0. Pick a second key for the other rank to exercise a
+    # public write and a private restore in the same group.
+    name = entry(26)
+    w = LayerwiseKVPoolWorker.__new__(LayerwiseKVPoolWorker)
+    w.pcp_size, w.pcp_rank, w.dcp_size = 2, rank, 1
+    w.tp_rank, w.put_step = 0, 1
+    w.use_kvpp = w.save_decode_cache = False
+    w.sharded_mamba_group_ids = set()
+    w.group_uses_align_state = [False]
+    w.kv_role, w.can_put = "kv_producer", True
+    w._restore_sources_by_group = {0: {name: [54]}}
+    w._layerwise_reuse_layout = SimpleNamespace(cache_layer_indices={name: 26})
+    w._global_to_local_layer = {26: 26}
+    w.offsets_by_cache_entry = {name: (0, 2)}
+    w._groups_for_layerwise_transfer = lambda layer: [(0, 0)]
+    w._global_group_alloc_size = Mock(return_value=4096)
+    w.grouped_block_size = [128]
+    w.layerwise_max_transfer_blocks = 8
+    w._write_lease_deadline = 60
+    w.layer_load_tasks = [[] for _ in range(55)]
+    w.layer_save_tasks = [[] for _ in range(55)]
+    w._data_plane = GvaDataPlane(w)
+    w.m_store = Mock()
+    w.m_store.batch_alloc.return_value = [3000]
+    assert w._is_layerwise_save_owner(0)
+    mask = np.array(w._layerwise_save_mask(["key0", "key4"][:pages]))
+    assert mask.tolist() == [rank == 0, rank == 1][:pages]
+    ids = np.array([2, 7, 9])[: pages + 1]
+    req = SimpleNamespace(
+        can_save=True,
+        save_start_token=128,
+        load_spec=LoadSpec(128, 128, True),
+        target_token_len=128 * pages + 1,
+        get_block_ids_array=lambda group: ids,
+    )
+    prefix = SharedBlockData(ids[:1], np.array([1000]), [], [])
+    w.layer_load_tasks[26].append(LayerTransferTask(26, [], prefix))
+    local = SharedBlockData(ids[1:][mask], np.full(mask.sum(), 2000), [], [])
+    w._bind_entry_reads([req], {0: local} if mask.any() else {})
+
+    leased, written = [task.shared_block_data for task in w.layer_load_tasks[54]]
+    assert leased.block_ids_arr.tolist() == [2]
+    assert written.block_ids_arr.tolist() == ids[1:].tolist()
+    assert written.block_gvas_arr.tolist() == np.where(mask, 2000, 3000).tolist()
+    assert written.write_lease_deadline == 60
+    if mask.all():
+        assert not w.layer_save_tasks[26]
+        w.m_store.batch_alloc.assert_not_called()
+    else:
+        (temporary,) = w.layer_save_tasks[26]
+        assert temporary.shared_block_data.block_ids_arr.tolist() == ids[1:][~mask].tolist()
+        assert not temporary.write_finish_keys
+    w.m_store.batch_add_lease.assert_not_called()
+
+
 @pytest.mark.parametrize("snapshot_end", [None, 128, 64])
 def test_already_committed_address_is_leased_without_allocating(snapshot_end):
     store = Mock()
@@ -185,7 +244,7 @@ def test_already_committed_address_is_leased_without_allocating(snapshot_end):
         req_id="r",
         target_token_len=128,
         block_hashes=[b"same"] if snapshot_end is None else [],
-        block_ids_by_group_np=[np.array([2])],
+        get_block_ids_array=lambda group: np.array([2]),
         load_block_gvas_by_group_np=None,
     )
     load_task = None
@@ -228,7 +287,7 @@ def test_temporary_saves_finish_before_removal(monkeypatch):
     worker.m_store.batch_write_finish.side_effect = finish
     worker.m_store.store.remove_batch.return_value = [0]
 
-    worker.get_finished(set(), SimpleNamespace(preempted_req_ids=set()))
+    worker.get_finished(set(), SimpleNamespace(preempted_req_ids=set(), scheduler_gva_read_lease=None))
 
     assert worker.m_store.mock_calls == [
         call.batch_write_finish(["temporary"], [0]),
@@ -265,8 +324,9 @@ def test_temporary_save_plan_failure_discards_only_owned_pages():
         can_save=True,
         save_start_token=0,
         load_spec=None,
+        transfer=RequestTransferState(),
         target_token_len=129,
-        block_ids_by_group_np=[np.array([2, 7])],
+        get_block_ids_array=lambda group: np.array([2, 7]),
     )
 
     with pytest.raises(RuntimeError, match="could not allocate temporary KV pages"):
@@ -279,6 +339,7 @@ def test_temporary_save_plan_failure_discards_only_owned_pages():
 
 def test_prefetch_is_submitted_at_52_and_copies_both_inputs_after_release(monkeypatch):
     worker = LayerwiseKVPoolWorker.__new__(LayerwiseKVPoolWorker)
+    worker._uses_scheduler_lease = False
     worker.current_layer, worker.next_layer_to_submit = 52, 54
     worker.num_prefetch_layers, worker.num_layers = 2, 106
     worker.prefetch_layer_map = {54: (26, 52)}

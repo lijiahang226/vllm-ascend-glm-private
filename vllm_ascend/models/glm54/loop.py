@@ -420,6 +420,14 @@ class LoopAttentionImpl:
     def __getattr__(self, name):
         return getattr(self._cache_ref()._source_ref().impl, name)
 
+    def _has_pcp_prefill_for_o_proj(self, attn_metadata):
+        source = self._cache_ref()._source_ref()
+        # The replicated window has no DCP context. Match the main attention
+        # route on every PCP rank, including ranks with no local queries.
+        if isinstance(source.impl, AscendSFADCPImpl):
+            attn_metadata = get_forward_context().attn_metadata[source.layer_name]
+        return source.impl._has_pcp_prefill_for_o_proj(attn_metadata)
+
     def _forward_impl(self, layer_name, hidden_states, kv_cache, attn_metadata, output):
         if attn_metadata is None:
             return output.zero_()
@@ -653,11 +661,14 @@ class LoopKVCache(AscendMLAAttention):
                 slot_mapping=slots,
                 attn_metadata=local_metadata,
             )
-        impl._start_o_proj_weight_gather()
+        impl._prefetch_o_proj_in_preprocess()
         if gather_kv and isinstance(impl, AscendSFADCPImpl):
             # Pass 1 consumed its gather. Supply the main history again on every
             # PCP rank, including ranks that will skip local window attention.
             impl._record_dcp_kv_gather_context(main_cache, metadata)
+        # DCP must finish the history gather before launching the weight
+        # collective. Empty query ranks must join it before returning too.
+        impl._prefetch_o_proj_before_attention(metadata)
         if num_tokens == 0:
             latent_output = torch.zeros_like(q_latent)
             impl._finalize_o_proj(impl._v_up_proj(latent_output), output[:input_tokens])

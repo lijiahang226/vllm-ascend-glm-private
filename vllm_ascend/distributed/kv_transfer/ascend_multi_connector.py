@@ -1,3 +1,9 @@
+"""[Role] Compose Ascend KV connectors for one engine.
+[Invariants] Only children eligible to load KV can complete a divergent local hit.
+[Timeouts & Locks] Child connectors own transfer synchronization.
+[Side-Effect Policy] Delegate KV movement to the configured children.
+"""
+
 from typing import TYPE_CHECKING, Any, cast
 
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
@@ -14,6 +20,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.layerwis
 )
 from vllm_ascend.distributed.kv_transfer.utils.utils import ASCEND_STORE_CONNECTORS
 from vllm_ascend.models.glm54.cache_config import glm54_pd_child_index, is_glm54_model
+from vllm_ascend.utils import vllm_version_is
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -36,6 +43,28 @@ if TYPE_CHECKING:
 
 
 class AscendMultiConnector(MultiConnector, SupportsHMA):
+    _async_restore_source: "HiSparseConnector | None" = None
+
+    @property
+    def supports_divergent_local_hybrid_hits(self) -> bool:
+        if self._kv_transfer_config.kv_role != "kv_consumer":
+            return super().supports_divergent_local_hybrid_hits
+
+        from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import AscendStoreConnector
+
+        # A lookup-disabled Decode store cannot be selected to supply missing hybrid state.
+        providers = [
+            child
+            for child in self._connectors
+            if not (
+                isinstance(child, AscendStoreConnector)
+                and child.kv_role == "kv_consumer"
+                and child.connector_scheduler is not None
+                and not child.connector_scheduler.enable_lookup
+            )
+        ]
+        return bool(providers) and all(child.supports_divergent_local_hybrid_hits for child in providers)
+
     @classmethod
     def _get_connector_classes_and_configs(
         cls, vllm_config: "VllmConfig"
@@ -97,6 +126,10 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
         return stats
 
     def __init__(self, vllm_config: "VllmConfig", role: KVConnectorRole, kv_cache_config: "KVCacheConfig"):
+        from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.push_scheduler import MooncakePushConnectorScheduler
+        from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.push_worker import MooncakePushConnectorWorker
+        from vllm_ascend.hisparse.host_pool import uses_memfabric_pd
+
         transfer = vllm_config.kv_transfer_config
         assert transfer is not None
         children = transfer.kv_connector_extra_config.get("connectors", ())
@@ -146,6 +179,22 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
             role=role,
             kv_cache_config=kv_cache_config,
         )
+        # Only standalone Push can keep WRITEs in flight across the step boundary.
+        for child in self._connectors:
+            impl = getattr(
+                child, "connector_scheduler" if role == KVConnectorRole.SCHEDULER else "connector_worker", None
+            )
+            if isinstance(impl, (MooncakePushConnectorScheduler, MooncakePushConnectorWorker)):
+                impl.delay_free = False
+
+        if "HiSparseConnector" in names and uses_memfabric_pd(transfer):
+            from vllm_ascend.hisparse.connector import HiSparseConnector
+
+            for child in self._connectors:
+                if isinstance(child, HiSparseConnector):
+                    child.enable_async_restore()
+                    if role == KVConnectorRole.SCHEDULER:
+                        self._async_restore_source = child
 
         self._requires_full_dspark_prompt = (
             uses_sfa_dspark_kv_transfer(vllm_config) and transfer.is_kv_producer and not transfer.is_kv_consumer
@@ -186,6 +235,16 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
         self.requires_mamba_state_copy_after_load = any(
             getattr(connector, "requires_mamba_state_copy_after_load", False) for connector in self._connectors
         )
+
+    def update_connector_output(self, connector_output) -> None:
+        # Pull must ACK the producer as soon as the receive finishes, regardless
+        # of child order. Only delay the scheduler's admission to decode.
+        super().update_connector_output(connector_output)
+        source = self._async_restore_source
+        if source is not None:
+            meta = connector_output.kv_connector_worker_meta
+            child_meta = meta.metadata[self._connectors.index(source)] if meta is not None else None
+            source.filter_restoring_requests(connector_output, child_meta)
 
     def get_hisparse_child(self) -> "HiSparseConnector":
         """Return the HiSparse child of the exact pair while the parent owns its lifecycle."""
@@ -360,8 +419,34 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
                 hook(layer_name)
 
     def update_state_after_alloc(self, request: "Request", blocks: "KVCacheBlocks", num_external_tokens: int):
-        chosen_connector = self._requests_to_connector.get(request.request_id, -1)
+        req_id = request.request_id
+        assignments = {}
+        chosen_connector = -1
+        if not vllm_version_is("0.35.0") and self._range_load:
+            # Resolve only the adopted prefix. Observers need its full length
+            # but must not participate in async load completion.
+            if num_external_tokens > 0:
+                start = self._load_plans[req_id].assignments[0].load_range.start_token
+                plan = self._resolve_plan_for_prefix(request, start + num_external_tokens)
+                self._load_plans[req_id] = plan
+                if plan.is_async:
+                    self._async_load_connectors_to_send[req_id] = plan.connector_indices
+                assignments = {a.connector_index: a for a in plan.assignments}
+                # Prefix truncation may switch to the fallback reader. Only
+                # discard offload pages after the final assignments are known.
+                self._discard_unselected_prefix_loads(request, plan.connector_indices)
+        else:
+            chosen_connector = self._requests_to_connector.get(req_id, -1)
+
         for i, connector in enumerate(self._connectors):
+            assignment = assignments.get(i)
+            if assignment is not None:
+                if assignment.use_range_api:
+                    connector.update_state_after_alloc_for_range(request, blocks, assignment.load_range)
+                else:
+                    connector.update_state_after_alloc(request, blocks, assignment.load_range.num_tokens)
+                continue
+
             # Every child connector observes the request's real blocks, which is
             # the upstream MultiConnector contract (vllm-project/vllm#46865).
             # The offloading scheduler needs them to notice the block IDs that
@@ -381,6 +466,19 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
                 num_external_tokens if needs_external_tokens else 0,
             )
 
+    def _record_exclusive_hit(self, request: "Request", index: int, start: int, tokens: int, load_async: bool) -> None:
+        # DSpark and preempted requests must use their designated provider.
+        if not vllm_version_is("0.35.0") and self._range_load:
+            self._load_plans[request.request_id] = self._single_load_plan(
+                request,
+                index,
+                start,
+                start + tokens,
+                tuple(i == index and load_async for i in range(len(self._connectors))),
+            )
+        else:
+            self._requests_to_connector[request.request_id] = index
+
     def get_num_new_matched_tokens(
         self,
         request: "Request",
@@ -395,13 +493,15 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
             # A D handoff must acknowledge the producer even on a local full hit.
             # Looking up Memcache here can also leave a second, loadable window plan.
             self._requests_to_connector.pop(request.request_id, None)
+            if not vllm_version_is("0.35.0") and self._range_load:
+                self._load_plans.pop(request.request_id, None)
             provider_index = pd_reader
         if provider_index is not None:
             tokens, load_async = self._connectors[provider_index].get_num_new_matched_tokens(
                 request, num_computed_tokens
             )
             if tokens is not None and tokens > 0:
-                self._requests_to_connector[request.request_id] = provider_index
+                self._record_exclusive_hit(request, provider_index, num_computed_tokens, tokens, load_async)
             return tokens, load_async
 
         # Recompute offload may contain an unhashed partial block that other
@@ -415,18 +515,21 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
             if tokens is None:
                 return None, False
             if tokens > 0:
-                self._requests_to_connector[request.request_id] = i
+                self._record_exclusive_hit(request, i, num_computed_tokens, tokens, load_async)
                 return tokens, load_async
             break
 
         result = super().get_num_new_matched_tokens(request, num_computed_tokens)
-        if result[0] is not None and result[0] > 0:
+        if result[0] is not None and result[0] > 0 and (vllm_version_is("0.35.0") or not self._range_load):
             chosen = self._requests_to_connector.get(request.request_id, -1)
-            for index, connector in enumerate(self._connectors):
-                discard = getattr(type(connector), "discard_initial_prefix_load", None)
-                if index != chosen and discard is not None:
-                    discard(connector, request)
+            self._discard_unselected_prefix_loads(request, (chosen,))
         return result
+
+    def _discard_unselected_prefix_loads(self, request: "Request", readers: tuple[int, ...]) -> None:
+        for index, connector in enumerate(self._connectors):
+            discard = getattr(type(connector), "discard_initial_prefix_load", None)
+            if index not in readers and discard is not None:
+                discard(connector, request)
 
     def get_local_cache_hit_limit(self, request: "Request", max_cache_hit_length: int | None = None) -> int | None:
         """Honor existing PD/recompute routing before probing an offload pool."""
@@ -488,6 +591,9 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
             self._extra_async_saves[request.request_id] = async_saves - 1
 
         self._requests_to_connector.pop(request.request_id, None)
+        if not vllm_version_is("0.35.0"):
+            self._load_plans.pop(request.request_id, None)
+            self._async_load_connectors_to_send.pop(request.request_id, None)
 
         return async_saves > 0, kv_txfer_params
 

@@ -256,4 +256,4 @@ jobs:
             vllm_ascend/lib
             vllm_ascend/include
             ${{ startsWith(fromJSON(inputs.target).soc_version, 'ascend950') && 'vllm_ascend/third_party/deep_gemm' || '' }}
-          key: vllm-ascend-build-v2-${{ fromJSON(inputs.target).cache_arch }}-${{ fromJSON(inputs.target).image_tag }}-${{ inputs.csrc_hash }}
+          key: ${{ fromJSON(inputs.target).cache_key }}

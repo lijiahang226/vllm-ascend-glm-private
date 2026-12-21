@@ -131,7 +131,7 @@ def test_hisparse_fp8_loop_uses_resolved_history_and_its_own_window(
     impl._c8_resident_prefill_view = Mock(return_value=None)
     impl._project_native_qkv = Mock(return_value=(None, None))
     impl._finish_native_qkv = Mock(return_value=(q_latent, q_rope))
-    impl._start_o_proj_weight_gather = Mock()
+    impl._parallel_o_proj = None
     impl._v_up_proj = lambda value: value.squeeze(1)
     impl._finalize_o_proj = lambda value, out: out.copy_(value)
     latent = torch.ones(2, 512).to(torch.float8_e4m3fn)
@@ -196,6 +196,7 @@ def test_hisparse_fp8_loop_uses_resolved_history_and_its_own_window(
 
     assert impl._loop_decode_kv is None
     impl.hisparse_cache.swap_in.assert_not_called()
+    impl.hisparse_cache.resolve_residency.assert_not_called()
     if actual_tokens:
         impl._stage_prefill_topk.assert_called_once()
         if fused_enabled:
@@ -224,7 +225,11 @@ def test_hisparse_fp8_loop_uses_resolved_history_and_its_own_window(
     torch.testing.assert_close(output, torch.full_like(output, 3 if actual_tokens else 0))
 
 
-def test_hisparse_loop1_retains_exact_decode_view_and_indices():
+@pytest.mark.parametrize("legacy", [False, True])
+def test_hisparse_loop1_retains_exact_decode_view_and_indices(monkeypatch, legacy):
+    monkeypatch.setattr(
+        "vllm_ascend.attention.sfa_hisparse.vllm_version_is", lambda version: legacy and version == "0.35.0"
+    )
     impl = AscendHiSparseImpl.__new__(AscendHiSparseImpl)
     impl.has_kv_reuse_cache = True
     impl.enable_sparse_sfa_c8 = False
@@ -232,11 +237,13 @@ def test_hisparse_loop1_retains_exact_decode_view_and_indices():
     cache, physical = torch.empty(2, 2, 3), torch.tensor([[1, 0]], dtype=torch.int32)
     impl.index_group = Mock()
     impl.index_group.physical_kv_cache.return_value = cache
-    impl.hisparse_cache = SimpleNamespace(
-        source_block_table=torch.tensor([[0]]),
-        swap_in=Mock(return_value=physical),
-        runtime=SimpleNamespace(cache_ops=SimpleNamespace(attention_capacity=0)),
-    )
+    table = torch.tensor([[0]])
+    resolver = Mock(return_value=physical)
+    runtime = SimpleNamespace(cache_ops=SimpleNamespace(attention_capacity=0))
+    if legacy:
+        impl.hisparse_cache = SimpleNamespace(runtime=runtime, source_block_table=table, swap_in=resolver)
+    else:
+        impl.hisparse_cache = SimpleNamespace(runtime=runtime, host_block_table=table, resolve_residency=resolver)
     query = torch.ones(1, 1, 2)
     impl._attention_physical = Mock(return_value=query)
     metadata = SimpleNamespace(
@@ -249,7 +256,8 @@ def test_hisparse_loop1_retains_exact_decode_view_and_indices():
 
     impl._execute_sparse_flash_attention_process(query, None, None, physical, metadata, None, None)
 
-    impl.hisparse_cache.swap_in.assert_called_once()
+    resolver.assert_called_once()
+    assert resolver.call_args.kwargs["block_table"] is table
     retained_cache, retained_indices = impl._loop_decode_kv
     assert retained_cache is cache and retained_indices is physical
 
@@ -285,6 +293,7 @@ def test_hisparse_tilelang_decode_reuses_physical_history(monkeypatch, indices_a
     assert result is query and impl._loop_decode_kv is None
     impl._c8_physical_attention.assert_not_called()
     impl.hisparse_cache.swap_in.assert_not_called()
+    impl.hisparse_cache.resolve_residency.assert_not_called()
     (history_view,), (window_view,), rows = fused.call_args.args[2:5]
     assert history_view.data_ptr() == history.data_ptr()
     assert history_view.shape == (384, 128, 1, 656) and history_view.stride(1) == 0
@@ -408,7 +417,6 @@ def test_later_slot_dispatches_with_source_bank_and_its_own_metadata(monkeypatch
     impl.scale = 0.5
     query = torch.ones(2, 1, 4)
     impl.preprocess_kv_reuse = Mock(return_value=(query, query))
-    impl._start_o_proj_weight_gather = Mock()
     impl._v_up_proj = lambda value: value.flatten(1)
     impl._finalize_o_proj = lambda value, output: output.copy_(value)
     source = Mock(impl=impl, layer_name="model.layers.2.attn", kv_cache=(torch.empty(1),))
@@ -462,7 +470,6 @@ def test_later_slot_dcp_uses_owner_topk_and_live_window_positions(monkeypatch):
     impl.topk_indices_buffer = torch.tensor([[5], [7], [-1]], dtype=torch.int32)
     query = torch.ones(2, 1, 4)
     impl.preprocess_kv_reuse = Mock(return_value=(query, query))
-    impl._start_o_proj_weight_gather = Mock()
     impl._v_up_proj = lambda value: value.flatten(1)
     impl._finalize_o_proj = lambda value, output: output.copy_(value)
     impl._execute_sparse_flash_attention_process = Mock(return_value=(query * 2, torch.zeros(2, 1, 1)))
@@ -573,7 +580,7 @@ def test_loop2_preprocessing_writes_only_window_slots(monkeypatch, attention_upd
     impl.rope_single = Mock(return_value=rotary)
     impl._on_query_ready = Mock()
     impl._on_kv_cache_written = Mock()
-    impl._start_o_proj_weight_gather = Mock()
+    impl._parallel_o_proj = None
     impl._finalize_o_proj = Mock()
     impl._v_up_proj = Mock()
 
@@ -722,7 +729,8 @@ def test_pcp_loop_preserves_absolute_positions_and_empty_rank_cache_work(monkeyp
         topk_indices_buffer=torch.zeros(4, 1, 2048, dtype=torch.int32),
         _get_sfa_kv_slot_mapping=Mock(return_value=slots),
         preprocess_kv_reuse=Mock(return_value=(query, rotary)),
-        _start_o_proj_weight_gather=Mock(),
+        _prefetch_o_proj_in_preprocess=Mock(),
+        _prefetch_o_proj_before_attention=Mock(),
         _v_up_proj=Mock(),
         _finalize_o_proj=Mock(),
     )

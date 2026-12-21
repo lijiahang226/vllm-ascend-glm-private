@@ -16,6 +16,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.memcache_b
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.planes.gva import GvaDataPlane
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_scheduler import LayerwiseKVPoolScheduler
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_worker import LayerwiseKVPoolWorker
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.transfer_metadata import RequestTransferState
 from vllm_ascend.models.glm54.cache_config import Glm54WindowCacheSpec
 
 
@@ -75,6 +76,7 @@ def test_dcp_scheduler_and_worker_use_each_groups_logical_block_size(monkeypatch
 
 def setup_worker():
     worker = object.__new__(LayerwiseKVPoolWorker)
+    worker.pp_size = 1
     worker.num_layers = 1
     worker.num_kv_cache_groups = 2
     worker.glm54_window_groups = frozenset({1})
@@ -94,12 +96,12 @@ def test_sparse_window_masks_freed_pages_before_pool_allocation(selected):
     worker._build_shared_save_data = Mock()
     worker._build_shared_load_data = Mock()
     worker._data_plane = Mock()
-    request = NS(can_save=True, block_ids_by_group=[[1, 2, 3, 4], [0, 8, 9, 10]])
+    request = NS(transfer=RequestTransferState(), can_save=True, block_ids_by_group=[[1, 2, 3, 4], [0, 8, 9, 10]])
     expected = [False, True, True, True] if selected is None else [False, False, True, True]
 
     def prepare(requests):
         assert requests == [request]
-        assert request.store_masks == (None, expected)
+        assert request.transfer.store_masks == (None, expected)
         return {}
 
     worker._data_plane.prepare_sessions.side_effect = prepare
@@ -146,15 +148,17 @@ def test_cold_prefix_requires_live_window_destinations():
         grouped_block_size=worker.grouped_block_size,
     )
     worker._compute_reachable_load_masks = Mock(return_value=(None, [False, True]))
+    transfer = RequestTransferState(block_ids_by_group_np=[np.array([1, 2]), np.array([0, 3])])
     request = NS(
         req_id="cold",
         load_spec=NS(kvpool_cached_tokens=256, pool_hit_tokens=256, vllm_cached_tokens=0),
         block_hashes=["a", "b"],
-        block_ids_by_group_np=[np.array([1, 2]), np.array([0, 3])],
+        transfer=transfer,
+        get_block_ids_array=transfer.get_block_ids_array,
     )
     plane = GvaDataPlane(worker)
     groups, keys = plane._plan_load_gvas_for_request(request)
     assert [group.block_indices for group in groups] == [[0, 1], [1]]
     assert set(keys) == {"glm54@0@a@0", "glm54@0@b@0", "glm54@1@b@0"}
-    request.block_ids_by_group_np[1][1] = 0
+    transfer.block_ids_by_group_np[1][1] = 0
     assert plane._plan_load_gvas_for_request(request) is None
