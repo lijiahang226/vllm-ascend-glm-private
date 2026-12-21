@@ -333,18 +333,14 @@ class FusedMC2CommImpl(MC2CommImpl):
         if self.enable_fused_mc2 == 1 and is_mega_moe_supported():
             self.mega_moe_symm_buffer = None
             self.get_symm_buffer_for_mega_moe, self.mega_moe = moe_utils.load_cann_mega_moe_ops()
-            # TODO(ZT-AIA): Different CANN versions accept a different set of
-            # shared-expert kwargs, so snapshot the installed signature and drop
-            # the unsupported ones at call time. Remove this ABI filter (and
-            # _mega_moe_supported_kwargs) once every supported CANN build
-            # exposes these knobs (expected by end of November 2026).
-            # Newer CANN adds shared-expert ABI knobs (shared_expert_quant_out_dtype,
-            # shared_weight1_type/shared_weight2_type) that older operator builds
-            # reject outright. Snapshot the accepted kwarg names once so the
-            # forward path can filter the shared-expert payload per ABI.
+            # Only legacy descriptor options may be omitted. A **kwargs
+            # wrapper forwards all arguments to the native binding.
             import inspect as _inspect
 
-            self._mega_moe_supported_kwargs = frozenset(_inspect.signature(self.mega_moe).parameters)
+            params = _inspect.signature(self.mega_moe).parameters
+            self._mega_moe_supported_kwargs = (
+                None if any(p.kind == _inspect.Parameter.VAR_KEYWORD for p in params.values()) else frozenset(params)
+            )
             # Resolve the Python ABI once, before the first collective/capture.
             # The activation and its scalar parameters belong to FusedMoEConfig.
             self.mega_moe_activation_kwargs = moe_utils.select_mega_moe_activation_kwargs(
@@ -664,21 +660,20 @@ class FusedMC2CommImpl(MC2CommImpl):
             if shared_weight_type is not None:
                 shared_kwargs["shared_weight1_type"] = shared_weight_type
                 shared_kwargs["shared_weight2_type"] = shared_weight_type
-        # Older CANN MegaMoe ABI lacks the shared-quant-out-dtype /
-        # shared-weight-type knobs; dropping them is safe on such builds
-        # because the operator infers the shared GMM mode from the shared
-        # weight dtypes themselves.
-        # TODO(ZT-AIA): This ABI filter is retired together with
-        # _mega_moe_supported_kwargs once all CANN builds accept the knobs
-        # (expected by end of November 2026).
-        dropped = [k for k in shared_kwargs if k not in self._mega_moe_supported_kwargs]
-        if dropped:
-            # warning_once caches on *args (must be hashable); format up front.
-            logger.warning_once(
-                "CANN MegaMoe op does not accept shared-expert knobs %s; skipping them.",
-                ",".join(sorted(dropped)),
-            )
-            shared_kwargs = {k: v for k, v in shared_kwargs.items() if k in self._mega_moe_supported_kwargs}
+            # The runner already skipped the standalone shared expert.
+            # Older wrappers can infer the descriptors, never the tensors.
+            supported = self._mega_moe_supported_kwargs
+            if supported is not None:
+                dropped = shared_kwargs.keys() - supported
+                if dropped:
+                    optional = {"shared_expert_quant_out_dtype", "shared_weight1_type", "shared_weight2_type"}
+                    missing = sorted(k for k in dropped - optional if shared_kwargs[k] is not None)
+                    if missing:
+                        raise RuntimeError(
+                            f"CANN MegaMoe cannot fuse the shared expert. Missing tensor arguments: {missing}. "
+                            "Install a matching CANN MegaMoe operator and Python binding."
+                        )
+                    shared_kwargs = {k: v for k, v in shared_kwargs.items() if k in supported}
 
         topk_weights = fused_experts_input.topk_weights.to(torch.float32)
         if weights.shared_w1 is not None:
