@@ -34,7 +34,7 @@ def _make_runner(quant_type: QuantType) -> AscendSharedExperts:
     runner._megamoe_shared_fusion = shared_experts_module.MegamoeSharedExpertFusion()
     # Mirror the remaining __init__ fields so this helper cannot drift again.
     runner._megamoe_shared_weight_dtype = None
-    runner._megamoe_shared_fusion_platform = "A3/INT8"
+    runner._megamoe_shared_payload_family = "INT8"
     runner._megamoe_shared_weights_disposed = False
     return runner
 
@@ -135,7 +135,7 @@ def test_collect_rejects_w4a8_shared_quant_type() -> None:
 def test_collect_rejects_int8_shared_on_a5_mxfp() -> None:
     """An int8 shared linear cannot ride the A5 MXFP-only MegaMoe payload family."""
     runner = _make_runner(QuantType.W8A8MXFP)
-    runner._megamoe_shared_fusion_platform = "A5/MXFP"
+    runner._megamoe_shared_payload_family = "MXFP"
     runner._collect_megamoe_shared_weight("w1", _shared_linear(torch.int8, QuantType.W8A8))
 
     assert runner._megamoe_shared_fusion_disabled is True
@@ -146,6 +146,21 @@ def test_collect_rejects_mxfp_shared_on_a3_int8() -> None:
     """An MXFP shared linear cannot ride the arch22 INT8 MegaMoe payload family."""
     runner = _make_runner(QuantType.W8A8)
     runner._collect_megamoe_shared_weight("w1", _shared_linear(torch.float8_e4m3fn, QuantType.W8A8MXFP))
+
+    assert runner._megamoe_shared_fusion_disabled is True
+    assert runner._megamoe_shared_parts == {}
+
+
+def test_collect_rejects_unresolved_payload_family() -> None:
+    """An unset payload family must not be guessed from the shared weight dtype.
+
+    The gate that assigns the family wraps these linears, so this cannot happen
+    on the normal path; the guard keeps a future reordering from silently
+    treating an INT8 shared weight as MXFP (``None != "INT8"`` was true).
+    """
+    runner = _make_runner(QuantType.W8A8)
+    runner._megamoe_shared_payload_family = None
+    runner._collect_megamoe_shared_weight("w1", _shared_linear(torch.int8, QuantType.W8A8))
 
     assert runner._megamoe_shared_fusion_disabled is True
     assert runner._megamoe_shared_parts == {}
@@ -195,6 +210,7 @@ def test_w4a8_shared_weights_reach_megamoe(monkeypatch, use_expert_weight_list, 
     context = SimpleNamespace(use_mega_moe=use_mega_moe, is_decode_only_node=False)
     monkeypatch.setattr(w4a8, "_EXTRA_CTX", context)
     monkeypatch.setattr(moe_comm_method, "_EXTRA_CTX", context)
+    monkeypatch.setattr(moe_comm_method, "get_ascend_config", lambda: SimpleNamespace(megamoe_backend="cann"))
     monkeypatch.setattr(
         moe_comm_method, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A3)
     )

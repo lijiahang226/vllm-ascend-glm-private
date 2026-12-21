@@ -13,7 +13,7 @@ from vllm.v1.kv_cache_interface import KVCacheConfig
 
 from tests.ut.distributed.ascend_store.cache_config_helpers import make_resolved_cache_config
 from tests.ut.distributed.ascend_store.test_pool_scheduler import make_config
-from tests.ut.kv_offload.utils import create_request
+from tests.ut.distributed.kv_transfer.kv_connector_utils import create_request
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec, SlidingWindowSpec
 from vllm_ascend.core.layerwise_offload_scheduler import LayerwiseOffloadScheduler
 from vllm_ascend.distributed.kv_transfer.ascend_multi_connector import AscendMultiConnector
@@ -187,6 +187,7 @@ def test_multi_preserves_provider_order_and_discards_unselected_offload_load(poo
     other = OtherConnector()
     multi = AscendMultiConnector.__new__(AscendMultiConnector)
     multi._connectors = [store, other] if pool_first else [other, store]
+    multi._range_load = False
     multi._requests_to_connector = {}
     request = create_request(1, num_tokens=96)
     with patch.object(pool, "_lookup_external_hit_tokens_bounded", return_value=StoreLookupResult(48)):
@@ -206,6 +207,7 @@ def test_multi_pd_handoff_does_not_prepare_second_store_window():
 
     multi = AscendMultiConnector.__new__(AscendMultiConnector)
     multi._connectors = [store, PDConnector()]
+    multi._range_load = False
     multi._requests_to_connector = {}
     multi._glm54_pd_reader_index = 1
     request = create_request(1, num_tokens=96, do_remote_prefill=True)
@@ -226,6 +228,7 @@ def test_offload_gva_mask_uses_effective_hit_not_save_skip_boundary():
     )
     request = SimpleNamespace(
         req_id="B",
+        transfer=SimpleNamespace(load_masks=None),
         load_spec=SimpleNamespace(kvpool_cached_tokens=48, pool_hit_tokens=64, layerwise_previous_step=False),
         block_hashes=[],
     )

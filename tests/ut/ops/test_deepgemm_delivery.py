@@ -76,7 +76,7 @@ def test_selection_and_cache(loader, monkeypatch, tmp_path):
     (tmp_path / "deep_gemm.py").write_text("raise AssertionError('external import')")
     monkeypatch.syspath_prepend(str(tmp_path))
     with patch.object(loader.importlib, "import_module", return_value=npu_module()) as imported:
-        assert loader.load_deepgemm() is loader.load_deepgemm()
+        assert loader.load_bundled_deepgemm() is loader.load_bundled_deepgemm()
         imported.assert_called_once_with(loader._BUNDLED)
     cache_dir = tmp_path / "deep_gemm" / "ascend"
     assert os.environ["DG_JIT_CACHE_DIR"] == str(cache_dir)
@@ -90,7 +90,7 @@ def test_native_failure_does_not_load_second_extension(loader):
         ) as imported,
         pytest.raises(RuntimeError, match="native registration failed"),
     ):
-        loader.load_deepgemm()
+        loader.load_bundled_deepgemm()
     imported.assert_called_once_with(loader._BUNDLED)
 
 
@@ -99,7 +99,7 @@ def test_missing_bundled_build_is_actionable(loader):
         patch.object(loader.importlib, "import_module", side_effect=ModuleNotFoundError(name=loader._BUNDLED)),
         pytest.raises(RuntimeError, match="was not built"),
     ):
-        loader.load_deepgemm()
+        loader.load_bundled_deepgemm()
 
 
 def test_missing_tilelang_names_the_runtime_extra(loader):
@@ -107,7 +107,7 @@ def test_missing_tilelang_names_the_runtime_extra(loader):
         patch.object(loader.importlib, "import_module", side_effect=ModuleNotFoundError(name="tilelang")),
         pytest.raises(RuntimeError, match=r"vllm-ascend\[deepgemm\]") as error,
     ):
-        loader.load_deepgemm()
+        loader.load_bundled_deepgemm()
     assert isinstance(error.value.__cause__, ModuleNotFoundError)
 
 
@@ -116,7 +116,7 @@ def test_missing_transitive_dependency_preserves_cause(loader):
         patch.object(loader.importlib, "import_module", side_effect=ModuleNotFoundError(name="missing_dependency")),
         pytest.raises(ModuleNotFoundError) as error,
     ):
-        loader.load_deepgemm()
+        loader.load_bundled_deepgemm()
     assert error.value.name == "missing_dependency"
 
 
@@ -126,7 +126,7 @@ def test_already_loaded_extension_is_not_loaded_twice(loader, monkeypatch):
         patch.object(loader.importlib, "import_module") as imported,
         pytest.raises(RuntimeError, match="already loaded"),
     ):
-        loader.load_deepgemm()
+        loader.load_bundled_deepgemm()
     imported.assert_not_called()
 
 
@@ -135,7 +135,7 @@ def test_default_cache_preserves_existing_setting(loader, monkeypatch):
     with (
         patch.object(loader.importlib, "import_module", return_value=npu_module()),
     ):
-        loader.load_deepgemm()
+        loader.load_bundled_deepgemm()
     assert os.environ["DG_JIT_CACHE_DIR"] == "/existing/cache"
 
 
@@ -143,7 +143,7 @@ def test_default_cache_preserves_the_shared_deepjit_path(loader, monkeypatch):
     shared_cache = "/existing/writable:/existing/warmup"
     monkeypatch.setenv("DJ_JIT_CACHE_DIR", shared_cache)
     with patch.object(loader.importlib, "import_module", return_value=npu_module()):
-        loader.load_deepgemm()
+        loader.load_bundled_deepgemm()
     assert os.environ["DJ_JIT_CACHE_DIR"] == shared_cache
     assert "DG_JIT_CACHE_DIR" not in os.environ
 
@@ -272,7 +272,7 @@ def test_stale_native_binding_is_rejected(loader):
         patch.object(loader.importlib, "import_module", return_value=module),
         pytest.raises(RuntimeError, match="W8A8"),
     ):
-        loader.load_deepgemm()
+        loader.load_bundled_deepgemm()
 
 
 def test_unsupported_cube_count_fails_before_native_registration(loader, monkeypatch):
@@ -280,7 +280,7 @@ def test_unsupported_cube_count_fails_before_native_registration(loader, monkeyp
         sys.modules["torch_npu"].npu, "get_device_properties", lambda _: SimpleNamespace(cube_core_num=28)
     )
     with patch.object(loader.importlib, "import_module") as imported, pytest.raises(RuntimeError, match="32 Cube"):
-        loader.load_deepgemm()
+        loader.load_bundled_deepgemm()
     imported.assert_not_called()
 
 

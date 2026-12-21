@@ -9,7 +9,7 @@ import torch
 import torch_npu
 
 from vllm_ascend.distributed.parallel_state import get_mc2_group
-from vllm_ascend.third_party.deepgemm import load_deepgemm
+from vllm_ascend.third_party.deepgemm import load_bundled_deepgemm as load_deepgemm
 
 
 def prepare_weights(layer):
