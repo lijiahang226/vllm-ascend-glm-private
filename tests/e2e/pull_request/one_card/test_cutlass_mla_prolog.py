@@ -99,11 +99,20 @@ def test_d192_mla_prolog_query_precision():
 
     cubes = torch.npu.get_device_properties(x.device).cube_core_num
 
-    def check_draft(m, dtype):
+    def check_physical(m):
         physical = execute(m)
         for got, ref in zip(physical, expected):
             actual = got.view(torch.uint8).cpu().view(got.dtype).reshape(m, -1)
             assert _relative_error(actual, ref[:m]) < 1e-3, m
+        return physical
+
+    # Exercise the tuned FP32 rotary workspace after warming both adjacent schedules.
+    for m in (66, 72, 96, 120, 127, 128):
+        if m <= rows:
+            check_physical(m)
+
+    def check_draft(m, dtype):
+        physical = check_physical(m)
         packed = cache.view(torch.uint8).cpu().view(-1, 656)[:m]
         indices = torch.arange(m, device="npu", dtype=dtype)
 
