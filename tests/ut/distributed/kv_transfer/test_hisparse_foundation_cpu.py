@@ -33,6 +33,7 @@ from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from tests.ut.kvpp_utils import make_layer_cache_configs
 from vllm_ascend.attention import sfa_hisparse
+from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.indexer import AscendHiSparseIndexerBackend
 from vllm_ascend.attention.sfa_hisparse import (
     AscendHiSparseImpl,
@@ -923,13 +924,93 @@ def test_unsupported_indexer_formats_are_rejected_before_pool_binding(indexer_sp
         AscendHiSparseBackend().validate_kv_cache_config(config)
 
 
+@pytest.fixture
+def short_decode_builder(monkeypatch):
+    builder = AscendHiSparseMetadataBuilder.__new__(AscendHiSparseMetadataBuilder)
+    builder._use_catlass_qsfa_gather = True
+    builder._pd_recompute_gather = True
+    builder.decode_threshold = 6
+    builder._request_row_buffers = {None: torch.empty(8, dtype=torch.int32)}
+    monkeypatch.setattr(AscendSFAMetadataBuilder, "_build", lambda self, common, *args: common.metadata)
+    monkeypatch.setattr(sfa_hisparse, "compute_token_to_req_indices", lambda query, buffer, actual, rows: buffer[:rows])
+
+    def build(width=3, **overrides):
+        rows = width + 1
+        common = NS(
+            attn_state=AscendAttentionState.ChunkedPrefill,
+            offload_dummy=False,
+            pcp_context=None,
+            causal=True,
+            max_query_len=width,
+            num_reqs=2,
+            num_input_tokens=rows,
+            num_actual_tokens=rows,
+            is_prefilling=torch.tensor([False, False]),
+        )
+        common.metadata = NS(
+            num_decodes=2,
+            num_prefills=0,
+            num_decode_tokens=rows,
+            num_input_tokens=rows,
+            query_start_loc=torch.tensor([0, width, rows], dtype=torch.int32),
+        )
+        for key, value in overrides.items():
+            setattr(common if hasattr(common, key) else common.metadata, key, value)
+        return builder._build(common)
+
+    return builder, build
+
+
+@pytest.mark.parametrize("width", [1, 2, 3, 4, 5, 6])
+@pytest.mark.parametrize("state", [AscendAttentionState.ChunkedPrefill, None])
+def test_hisparse_pd_short_decode_gather(short_decode_builder, width, state):
+    builder, build = short_decode_builder
+    assert build(width, attn_state=state).use_qsfa_gather
+    builder._pd_recompute_gather = False
+    assert not build(width, attn_state=state).use_qsfa_gather
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"attn_state": AscendAttentionState.PrefillNoCache},
+        {"attn_state": AscendAttentionState.PrefillCacheHit},
+        {"offload_dummy": True},
+        {"pcp_context": object()},
+        {"causal": False},
+        {"max_query_len": 0},
+        {"width": 7},
+        {"num_reqs": 0, "num_decodes": 0},
+        {"num_input_tokens": 8},
+        {"is_prefilling": torch.tensor([False, True])},
+        {"is_prefilling": None},
+        {"num_decodes": 1},
+        {"num_decode_tokens": 2},
+    ],
+)
+def test_hisparse_pd_short_decode_guards(short_decode_builder, overrides):
+    _, build = short_decode_builder
+    assert not build(**overrides).use_qsfa_gather
+
+
+@pytest.mark.parametrize("state", [AscendAttentionState.DecodeOnly, AscendAttentionState.SpecDecoding])
+def test_hisparse_ordinary_decode_gather(short_decode_builder, state):
+    builder, build = short_decode_builder
+    builder._pd_recompute_gather = False
+    assert build(attn_state=state).use_qsfa_gather
+    dummy = build(attn_state=state, offload_dummy=True)
+    assert dummy.hisparse_dummy and not dummy.use_qsfa_gather
+
+
 def test_capture_metadata_prevents_warmup_host_mirrors(monkeypatch):
-    capture_metadata = NS(hisparse_for_capture=False)
+    capture_metadata = NS(hisparse_for_capture=False, hisparse_dummy=True, qsfa_pd_short_decode=True)
     monkeypatch.setattr(
         AscendSFAMetadataBuilder, "build_for_cudagraph_capture", lambda *args, **kwargs: capture_metadata
     )
     builder = AscendHiSparseMetadataBuilder.__new__(AscendHiSparseMetadataBuilder)
     builder.build_for_cudagraph_capture(NS())
+    assert not capture_metadata.hisparse_dummy
+    assert not capture_metadata.qsfa_pd_short_decode
     real_metadata = NS(hisparse_for_capture=False)
     submitted = []
     cache = NS(finish_kv_update=lambda: submitted.append(True))
@@ -1127,6 +1208,14 @@ def test_hisparse_catlass_qsfa_falls_back_to_separate_refill(
     assert impl.hisparse_cache.prefetch_decode_group
     assert [call[0] for call in fallback_order.mock_calls] == ([] if fused_succeeds else ["refill", "attend"])
     assert warning.call_count == int(not fused_succeeds)
+    if not capture and not mtp:
+        warning.reset_mock()
+        metadata.hisparse_dummy = True
+        metadata.use_qsfa_gather = False
+        result = impl._execute_sparse_flash_attention_process(query, query, (), physical, metadata, None, None)
+        torch.testing.assert_close(result, query)
+        fused.assert_called_once()
+        warning.assert_not_called()
 
 
 def test_prefill_mask_refreshes_for_new_batches_and_draft_owners(prefill_mask_builder):

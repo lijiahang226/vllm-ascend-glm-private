@@ -20,6 +20,7 @@ from vllm.v1.hisparse.runtime import build_hisparse_prefill_staging_plan as buil
 from vllm.v1.worker.workspace import current_workspace_manager
 
 from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.context_parallel.common_cp import get_cp_max_num_reqs
 from vllm_ascend.attention.glm54_sparse_decode import (
     compile_hisparse_gather_qsfa,
@@ -42,6 +43,7 @@ from vllm_ascend.hisparse.c8 import C8_ROW_BYTES, c8_storage_view, prolog_cache_
 from vllm_ascend.hisparse.pcp import hisparse_write_target, prepare_pcp_query_metadata, prepare_pcp_query_states
 from vllm_ascend.models.glm54.qsmla import try_a3_qsmla_hisparse_decode
 from vllm_ascend.ops.triton.hisparse import _TRITON_SCATTER_MIN_REPRESENTATIVES, scatter_min_representatives
+from vllm_ascend.utils import is_pd_decode_recompute_scheduler_enabled
 
 # Bound the temporary D2D packing workspace independently of prefill length.
 _ATTENTION_CHUNK_ROWS = 32
@@ -145,14 +147,37 @@ class AscendHiSparseMetadata(AscendSFAMetadata):
     hisparse_for_capture: bool = False
     use_qsfa_gather: bool = False
     mtp_qsfa_for_capture: bool = False
+    hisparse_dummy: bool = False
+    qsfa_pd_short_decode: bool = False
+
+
+def _is_pd_short_decode(common, metadata, threshold: int) -> bool:
+    # V2 classifies non-uniform speculative verification as ChunkedPrefill.
+    # Draft step zero can have no state yet. Only trust a complete, unpadded
+    # decode split on the PD consumer; never reinterpret actual prefill rows.
+    return (
+        common.attn_state in (AscendAttentionState.ChunkedPrefill, None)
+        and not common.offload_dummy
+        and common.pcp_context is None
+        and common.causal is True
+        and 0 < common.max_query_len <= threshold
+        and 0 < common.num_reqs == metadata.num_decodes
+        and not metadata.num_prefills
+        and 0 < common.num_input_tokens == common.num_actual_tokens == metadata.num_decode_tokens
+        and common.is_prefilling is not None
+        and not common.is_prefilling[: common.num_reqs].any()
+    )
 
 
 class AscendHiSparseMetadataBuilder(AscendSFAMetadataBuilder):
     _use_catlass_qsfa_gather = False
+    _pd_recompute_gather = False
 
     def build_for_cudagraph_capture(self, common_attn_metadata, **kwargs):
         metadata = cast(AscendHiSparseMetadata, super().build_for_cudagraph_capture(common_attn_metadata, **kwargs))
         metadata.hisparse_for_capture = True
+        metadata.hisparse_dummy = False
+        metadata.qsfa_pd_short_decode = False
         metadata.use_qsfa_gather = self._use_catlass_qsfa_gather and not self.use_pcp and not metadata.num_prefills
         return metadata
 
@@ -164,6 +189,7 @@ class AscendHiSparseMetadataBuilder(AscendSFAMetadataBuilder):
             and is_950()
         )
         if self._use_catlass_qsfa_gather:
+            self._pd_recompute_gather = not self.use_pcp and is_pd_decode_recompute_scheduler_enabled(vllm_config)
             compile_hisparse_gather_qsfa()
         _TRITON_SCATTER_MIN_REPRESENTATIVES.register_warmup(vllm_config)
         self._request_row_buffers: dict[int | None, torch.Tensor] = {}
@@ -186,10 +212,14 @@ class AscendHiSparseMetadataBuilder(AscendSFAMetadataBuilder):
     ):
         metadata = cast(AscendHiSparseMetadata, super()._build(common_attn_metadata, draft_index, pcp_context))
         metadata.num_reqs = common_attn_metadata.num_reqs
+        metadata.hisparse_dummy = getattr(common_attn_metadata, "offload_dummy", False)
+        metadata.qsfa_pd_short_decode = self._pd_recompute_gather and _is_pd_short_decode(
+            common_attn_metadata, metadata, self.decode_threshold
+        )
         metadata.use_qsfa_gather = (
             self._use_catlass_qsfa_gather
-            and not common_attn_metadata.offload_dummy
-            and is_unpadded_pcp_decode(common_attn_metadata)
+            and not metadata.hisparse_dummy
+            and (metadata.qsfa_pd_short_decode or is_unpadded_pcp_decode(common_attn_metadata))
         )
         if draft_index not in self._request_row_buffers:
             self._request_row_buffers[draft_index] = torch.empty(
@@ -900,11 +930,34 @@ class AscendHiSparseImpl(AscendSFAImpl):
                 )
                 if decoded is None:
                     ops.hisparse_gather_compact(*refill_plan)
-            if catlass_requested and not metadata.num_prefills and decoded is None:
-                logger.warning_once(
-                    "CATLASS Gather + QSFA needs supported queries and packed HiSparse refill metadata; "
-                    "using separate refill and attention."
-                )
+            if catlass_requested and not metadata.num_prefills:
+                if decoded is not None:
+                    if getattr(metadata, "qsfa_pd_short_decode", False):
+                        logger.info_once(
+                            "CATLASS Gather + QSFA fused PD short decode: state=%s rows=%d",
+                            metadata.attn_state,
+                            num_decode,
+                        )
+                    elif mtp_capture:
+                        logger.info_once("CATLASS Gather + QSFA fused MTP graph path")
+                    elif metadata.hisparse_for_capture:
+                        logger.info_once("CATLASS Gather + QSFA fused target graph path")
+                    else:
+                        logger.info_once("CATLASS Gather + QSFA fused eager decode")
+                elif getattr(metadata, "hisparse_dummy", False):
+                    logger.info_once("HiSparse DP dummy batch: no live requests, skipping Gather + QSFA")
+                else:
+                    logger.warning_once(
+                        "CATLASS Gather + QSFA using separate refill and attention: "
+                        "state=%s eligible=%s mapped=%s packed=%s deferred=%s plan=%s mtp=%s",
+                        getattr(metadata, "attn_state", None),
+                        getattr(metadata, "use_qsfa_gather", False),
+                        mapped,
+                        ops.supports_fused_refill,
+                        fused_refill,
+                        bool(refill_plans),
+                        mtp_capture,
+                    )
             if (
                 decoded is None
                 and lengths is not None
