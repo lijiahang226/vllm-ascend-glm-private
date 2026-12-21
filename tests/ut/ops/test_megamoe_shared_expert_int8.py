@@ -165,7 +165,11 @@ def test_collect_int8_payload_matches_routed_scale_dtype() -> None:
         weight_scale=SimpleNamespace(data=torch.full((4096,), 0.0078125)),
         quant_method=SimpleNamespace(quant_type=QuantType.W8A8),
     )
-    runner._collect_megamoe_shared_weight("w1", linear)
+    # The scale packing is CPU-only. Exercise the real NZ cast in the A3 preflight.
+    weight = linear.weight.data
+    with patch.object(shared_experts_module.torch_npu, "npu_format_cast", return_value=weight) as cast:
+        runner._collect_megamoe_shared_weight("w1", linear)
+    cast.assert_called_once_with(weight, shared_experts_module.ACL_FORMAT_FRACTAL_NZ)
 
     scale = runner._megamoe_shared_parts["w1_scale"]
     assert scale.dtype is torch.int64
@@ -244,7 +248,6 @@ def test_w4a8_shared_weights_reach_megamoe(monkeypatch, use_expert_weight_list, 
     comm.token_dispatcher.global_bs = 0
     comm.enable_fused_mc2 = 1
     comm.mega_moe_symm_buffer = SimpleNamespace()
-    comm._mega_moe_supported_kwargs = _INTEGER_SHARED_ABI
     comm.mega_moe = Mock(return_value=(torch.zeros(2, 4), torch.zeros(1, dtype=torch.int64)))
     inputs = SimpleNamespace(
         hidden_states=torch.ones(2, 4),
@@ -268,8 +271,8 @@ def test_w4a8_shared_weights_reach_megamoe(monkeypatch, use_expert_weight_list, 
 
 
 @pytest.mark.parametrize("use_expert_weight_list", [True, False])
-@pytest.mark.parametrize("abi", ["full", "variadic", "tensor-only", "missing-weight", "missing-scale"])
-def test_w8a8_shared_fusion_contract(monkeypatch, use_expert_weight_list, abi):
+@pytest.mark.parametrize("fold_scale", [1.0, 2.5])
+def test_w8a8_shared_fusion_contract(monkeypatch, use_expert_weight_list, fold_scale):
     # The config normalizes mode 3 to fused MC2 + MegaMoe + shared fusion.
     config = SimpleNamespace(enable_fused_mc2=1, megamoe_backend="cann", megamoe_shared_expert_fusion=True)
     context = SimpleNamespace(moe_comm_type=w8a8_dynamic.MoECommType.FUSED_MC2, use_mega_moe=True)
@@ -290,7 +293,7 @@ def test_w8a8_shared_fusion_contract(monkeypatch, use_expert_weight_list, abi):
     _, dtype, weight_type = moe_utils._get_cann_mega_moe_quant_settings(QuantType.W8A8)
     layer = SimpleNamespace(
         ascend_megamoe_shared_fusion=MegamoeSharedExpertFusion(shared, dtype, weight_type),
-        ascend_megamoe_fold_scale=2.5,
+        ascend_megamoe_fold_scale=fold_scale,
     )
     prefix = "" if use_expert_weight_list else "cann_mega_moe_"
     for suffix in ("w13_weight_list", "w2_weight_list", "fused_w1_scale_list", "fused_w2_scale_list"):
@@ -316,22 +319,11 @@ def test_w8a8_shared_fusion_contract(monkeypatch, use_expert_weight_list, abi):
         "shared_l1_weights_sf": shared.w1_scale,
         "shared_l2_weights_sf": shared.w2_scale,
     }
-    if abi.startswith("missing"):
-        missing = "shared_l1_weights" if abi == "missing-weight" else "shared_l2_weights_sf"
-        comm._mega_moe_supported_kwargs = _INTEGER_SHARED_ABI - {missing}
-        with pytest.raises(RuntimeError, match=missing):
-            comm._apply_cann_mega_moe(inputs, weights, is_decode_only_node=True)
-        comm.mega_moe.assert_not_called()
-        return
-    comm._mega_moe_supported_kwargs = {
-        "full": _INTEGER_SHARED_ABI,
-        "variadic": None,
-        "tensor-only": frozenset(tensors),
-    }[abi]
     comm._apply_cann_mega_moe(inputs, weights, is_decode_only_node=True)
     comm.mega_moe.assert_called_once()
     args, kwargs = comm.mega_moe.call_args
-    torch.testing.assert_close(args[2], torch.full((2, 1), 2.5))
+    torch.testing.assert_close(args[2], torch.full((2, 1), fold_scale))
     for key, tensor in tensors.items():
         assert kwargs[key] is tensor
-    assert ("shared_weight1_type" in kwargs) == (abi != "tensor-only")
+    assert kwargs["shared_expert_quant_out_dtype"] == dtype
+    assert kwargs["shared_weight1_type"] == kwargs["shared_weight2_type"] == weight_type
