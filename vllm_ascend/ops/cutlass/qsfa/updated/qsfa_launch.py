@@ -14,10 +14,10 @@ from vllm_ascend.ops.cutlass.compiler import compile_with_cache_lock
 _installed_version = getattr(catlass, "__version__", None)
 if _installed_version is None:
     _installed_version = version("ascend-catlass-dsl")
-# The cached payload adapter also depends on private executor internals.
-_SUPPORTS_PAYLOAD = _installed_version == "2.2.1"
+# Pin the private executor adapter to builds with a verified payload layout.
+_SUPPORTS_PAYLOAD = _installed_version in ("2.2.1", "2.3.1.dev20261201")
 try:
-    _SUPPORTED = _SUPPORTS_PAYLOAD or Version(_installed_version).release[:2] == (2, 3)
+    _SUPPORTED = _installed_version == "2.2.1" or Version(_installed_version).release[:2] == (2, 3)
 except InvalidVersion:
     _SUPPORTED = False
 

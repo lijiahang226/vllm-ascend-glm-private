@@ -188,6 +188,64 @@ def test_cutlass_qsfa_short_prefill_can_cache_kv_without_changing_output(num_req
     torch.testing.assert_close(actual.cpu(), expected.cpu(), rtol=0, atol=0)
 
 
+def test_cutlass_qsfa_prefill_payload_matches_typed_launch(monkeypatch):
+    pytest.importorskip("torch_npu")
+    if not torch.npu.is_available() or "950" not in torch.npu.get_device_name(0):
+        pytest.skip("Requires Ascend 950")
+    pytest.importorskip("catlass.tla")
+    from vllm_ascend.ops.cutlass.qsfa.updated import qsfa_group_wide, qsfa_launch, qsfa_page_group, qsfa_submit
+
+    if not qsfa_submit._SUPPORTS_PAYLOAD:
+        pytest.skip("Requires a supported CATLASS payload adapter")
+    monkeypatch.setattr(qsfa_submit, "_PLANS", {})
+    monkeypatch.setattr(qsfa_page_group, "_cache", {})
+    monkeypatch.setattr(qsfa_group_wide, "_EXECUTOR_CACHE", {})
+    rng = torch.Generator().manual_seed(551)
+    rows, pages = 256, 32
+    q = torch.randn(rows + 1, 64, 576, generator=rng).bfloat16().npu()[1:]
+    latent = torch.randn(pages, 128, 512, generator=rng).to(torch.float8_e4m3fn)
+    rope = torch.randn(pages, 128, 64, generator=rng).bfloat16()
+    scales = 0.5 + torch.rand(pages, 128, 4, generator=rng)
+    kv = torch.cat([x.view(torch.uint8) for x in (latent, rope, scales)], dim=-1).unsqueeze(2).npu()
+    table = torch.randperm(pages, generator=rng).int()[None, :].npu()
+    indices = torch.randint(0, pages * 128 - rows, (rows, 2048), generator=rng, dtype=torch.int32).npu()
+    starts = torch.tensor([0, rows], dtype=torch.int32).npu()
+    lengths = torch.tensor([pages * 128], dtype=torch.int32).npu()
+
+    def run(query, blocks):
+        return qsfa_group_wide._run_quant_mode2(
+            query,
+            kv,
+            indices,
+            blocks,
+            starts,
+            None,
+            lengths,
+            None,
+            None,
+            0.0625,
+            3,
+            False,
+            False,
+            query_offsets_cpu=(0, rows),
+            share_translation=True,
+        )
+
+    changed_q, changed_table = -q, table.flip(1)
+    with monkeypatch.context() as ref:
+        ref.setattr(qsfa_launch, "_SUPPORTED", False)
+        ref.setattr(qsfa_page_group, "_cache", {})
+        ref.setattr(qsfa_group_wide, "_EXECUTOR_CACHE", {})
+        expected = run(changed_q, changed_table)
+    run(q, table)  # Compile using typed bindings.
+    run(q, table)  # Populate both payload templates.
+    actual = run(changed_q, changed_table)
+    plans = list(qsfa_submit._PLANS.values())
+    assert len(plans) == 2 and all(plan is not None and len(plan.shapes) == 1 for plan in plans)
+    for result, reference in zip(actual, expected):
+        assert torch.equal(result.cpu(), reference.cpu())
+
+
 def _compile_in_worker(cache_dir, barrier):
     # Use CATLASS's existing cache setting to reproduce concurrent cold starts.
     os.environ["CATLASS_DSL_CACHE_DIR"] = cache_dir

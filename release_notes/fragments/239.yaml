@@ -3,5 +3,6 @@ entries:
   - category: performance
     text: >-
       GLM-5.4 on Ascend 950 with CATLASS 2.3 now skips repeated DLPack
-      conversions for eligible QSFA launches after warmup. This applies to
-      page translation and sparse attention without any configuration changes.
+      conversions for eligible QSFA launches after warmup. Page translation
+      and online attention reuse scalar arguments and, on CATLASS
+      2.3.1.dev20261201, cache compatible launch payloads automatically.
