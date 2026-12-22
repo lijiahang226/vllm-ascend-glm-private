@@ -461,7 +461,35 @@ def test_later_slot_dispatches_with_source_bank_and_its_own_metadata(monkeypatch
     assert cache.impl.kv_reuse_prolog_weight_uk is impl.kv_reuse_prolog_weight_uk
 
 
-def test_later_slot_dcp_uses_owner_topk_and_live_window_positions(monkeypatch):
+def test_dcp_window_builder_refreshes_graph_storage_and_keeps_draft_separate(monkeypatch):
+    monkeypatch.setattr(AscendSFAMetadataBuilder, "__init__", lambda *args, **kwargs: None)
+    monkeypatch.setattr(AscendSFAMetadataBuilder, "_build", lambda _self, metadata, **kwargs: metadata)
+    config = SimpleNamespace(
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=2),
+        compilation_config=SimpleNamespace(max_cudagraph_capture_size=4),
+    )
+    builder = loop_module.Glm54DCPWindowMetadataBuilder(
+        SimpleNamespace(sliding_window=3), [], config, torch.device("cpu")
+    )
+    positions = torch.tensor([0, 1, 2, 127])
+    target = builder._build(SimpleNamespace(positions=positions)).window_indices
+    torch.testing.assert_close(target, loop_module.sliding_window_indices(positions, 3))
+
+    draft_positions = torch.tensor([3, 4])
+    draft = builder._build(SimpleNamespace(positions=draft_positions), draft_index=0).window_indices
+    assert draft.data_ptr() != target.data_ptr()
+    torch.testing.assert_close(draft, loop_module.sliding_window_indices(draft_positions, 3))
+    torch.testing.assert_close(target, loop_module.sliding_window_indices(positions, 3))
+
+    next_positions = torch.tensor([1, 2, 3, 128])
+    refreshed = builder._build(SimpleNamespace(positions=next_positions)).window_indices
+    assert refreshed.data_ptr() == target.data_ptr()
+    torch.testing.assert_close(target, loop_module.sliding_window_indices(next_positions, 3))
+    torch.testing.assert_close(draft, loop_module.sliding_window_indices(draft_positions, 3))
+
+
+@pytest.mark.parametrize("with_prebuilt_indices", [False, True], ids=["fallback", "prebuilt"])
+def test_later_slot_dcp_uses_owner_topk_and_window_indices(monkeypatch, with_prebuilt_indices):
     impl = AscendSFADCPImpl.__new__(AscendSFADCPImpl)
     impl._parallel_o_proj = None
     impl.pcp_enabled = False
@@ -478,12 +506,14 @@ def test_later_slot_dcp_uses_owner_topk_and_live_window_positions(monkeypatch):
     cache = loop_module.LoopKVCache(source, "model.layers.4.attn", 3, config)
     cache.kv_cache = (torch.empty(2),)
     main = SimpleNamespace(num_actual_tokens=2, cum_query_lens=torch.tensor([2]), seq_lens=torch.tensor([130]))
+    prebuilt = torch.tensor([[[1, 0, -1]], [[130, 129, 128]], [[2, 1, 0]]], dtype=torch.int32)
     window = SimpleNamespace(
         num_input_tokens=2,
         cos=torch.ones(2, 1, 1, 4),
         sin=torch.zeros(2, 1, 1, 4),
         slot_mapping=torch.tensor([8, 9]),
         positions=torch.tensor([0, 129, 777]),
+        window_indices=prebuilt if with_prebuilt_indices else None,
         cum_query_lens=torch.tensor([2]),
         seq_lens=torch.tensor([130]),
     )
@@ -495,7 +525,7 @@ def test_later_slot_dcp_uses_owner_topk_and_live_window_positions(monkeypatch):
     output = torch.empty(2, 4)
     cache.impl.forward(cache.layer_name, torch.ones(2, 4), cache.kv_cache, window, output)
 
-    assert cache.get_attn_backend().get_builder_cls() is AscendSFAMetadataBuilder
+    assert cache.get_attn_backend().get_builder_cls() is loop_module.Glm54DCPWindowMetadataBuilder
     torch.testing.assert_close(output, torch.full_like(output, 3))
     indexed_args, indexed_kwargs = impl._execute_sparse_flash_attention_process.call_args
     assert indexed_args[2] is source.kv_cache and indexed_kwargs["return_lse"]
@@ -503,7 +533,11 @@ def test_later_slot_dcp_uses_owner_topk_and_live_window_positions(monkeypatch):
     window_args, window_kwargs = window_attention.call_args
     assert window_args[3] is cache.kv_cache and window_args[5] is window
     assert window_kwargs == {"sparse_mode": 0, "return_lse": True}
-    torch.testing.assert_close(window_args[4], torch.tensor([[[0, -1, -1]], [[129, 128, 127]]], dtype=torch.int32))
+    if with_prebuilt_indices:
+        torch.testing.assert_close(window_args[4], prebuilt[:2])
+        assert window_args[4].data_ptr() == prebuilt.data_ptr()
+    else:
+        torch.testing.assert_close(window_args[4], torch.tensor([[[0, -1, -1]], [[129, 128, 127]]], dtype=torch.int32))
 
 
 @pytest.mark.parametrize("use_prolog", [True, False], ids=["prolog", "native"])

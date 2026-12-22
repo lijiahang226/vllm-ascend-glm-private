@@ -1,0 +1,5 @@
+pr: 152
+entries:
+  - category: performance
+    model: glm-5.4
+    text: Reduced repeated sliding-window index preparation across GLM-5.4 layers when decode context parallelism is enabled.
