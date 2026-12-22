@@ -565,7 +565,10 @@ def test_layerwise_reuse_retains_independent_draft_descriptors():
         kv_connector_extra_config={"backend": "memcache", "use_layerwise": True, "layerwise_num_shared_buffers": 1},
     )
     layout = LayerwiseCachePlanner(
-        config, runtime, transfer.kv_connector_extra_config, spec_reuse_rules={AscendMLAAttentionSpec: True}
+        config,
+        runtime,
+        transfer.kv_connector_extra_config,
+        spec_reuse_rules={AscendMLAAttentionSpec: True},
     ).build()
     worker_config = apply_layerwise_kv_cache_plan(config, transfer, layout)
     assert layout.draft_entry_names == frozenset(draft_names)

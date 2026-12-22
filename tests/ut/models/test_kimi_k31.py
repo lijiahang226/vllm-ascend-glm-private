@@ -252,6 +252,7 @@ def test_rope_metadata_lookup_does_not_require_current_config(use_rope):
         patch.object(rotary_embedding, "_sin_mla", sin_buffer),
         patch.object(rotary_embedding, "_cos_cache", cos_cache),
         patch.object(rotary_embedding, "_sin_cache", sin_cache),
+        patch.object(rotary_embedding, "_cos_sin_flat", None),
         patch.object(rotary_embedding, "get_current_vllm_config", side_effect=AssertionError("No forward config")),
     ):
         cos, sin = rotary_embedding.get_cos_and_sin_mla(positions, use_cache=False, use_rope=use_rope)

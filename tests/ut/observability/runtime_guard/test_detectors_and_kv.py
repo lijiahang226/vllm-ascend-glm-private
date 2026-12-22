@@ -440,10 +440,11 @@ def test_multi_group_dump_uses_per_group_block_ids(tmp_path: Path):
     assert torch.equal(by_layer["L1"]["tensor"][0], g1[2])
 
 
-def test_dump_uses_armed_rows_for_estimate_and_delayed_copy(tmp_path):
-    from vllm_ascend.observability.runtime_guard.action.actions import DumpKvAction
+def test_dump_uses_armed_rows_for_estimate_and_delayed_copy(tmp_path, monkeypatch):
+    from vllm_ascend.observability.runtime_guard.action import actions
     from vllm_ascend.observability.runtime_guard.processor import RuntimeGuardProcessor
 
+    monkeypatch.setattr(RequestGuardStore, "_instance", RequestGuardStore())
     pages = torch.arange(8, dtype=torch.float32).view(-1, 1)
     state = SimpleNamespace(block_ids=([1], [2, 3, 4, 5], []))
     guard = MagicMock()
@@ -463,7 +464,9 @@ def test_dump_uses_armed_rows_for_estimate_and_delayed_copy(tmp_path):
         runner=runner,
         kv_reader=reader,
     )
-    DumpKvAction().run(ctx)
+    monkeypatch.setattr(actions, "free_bytes_at", lambda _: actions.DUMP_FREE_HEADROOM_BYTES + 3 * pages.nbytes)
+    actions.DumpKvAction().run(ctx)
+    guard.queue_kv_dump.assert_called_once()
     job = guard.queue_kv_dump.call_args.args[0]
     rows = job["manager_block_ids_by_group"]
     assert rows == [[1], [2, 3, 4, 5], []]
