@@ -17,6 +17,7 @@ from vllm_ascend.ops.fused_moe.moe_comm_method import FusedMC2CommImpl
 from vllm_ascend.ops.fused_moe.shared_experts import AscendSharedExperts
 from vllm_ascend.ops.fused_moe.token_dispatcher import TokenDispatcherWithMC2
 from vllm_ascend.quantization.methods.w4a8 import w4a8
+from vllm_ascend.quantization.methods.w8a8 import w8a8_dynamic
 from vllm_ascend.quantization.quant_type import QuantType
 
 _MODULE = shared_experts_module.__name__
@@ -98,7 +99,12 @@ def test_setup_a3_shared_expert_fusion(quant_type, expected) -> None:
     runner._wrap_linear_for_megamoe_fusion = Mock()
     with (
         patch(f"{_MODULE}.use_cann_megamoe", return_value=True),
-        patch(f"{_MODULE}.get_current_vllm_config", return_value=object()),
+        patch(
+            f"{_MODULE}.get_current_vllm_config",
+            return_value=SimpleNamespace(
+                model_config=SimpleNamespace(hf_text_config=SimpleNamespace(model_type="glm_loop_text"))
+            ),
+        ),
         patch(
             f"{_MODULE}.get_ascend_config",
             return_value=SimpleNamespace(megamoe_shared_expert_fusion=True),
@@ -174,7 +180,11 @@ def test_collect_int8_payload_matches_routed_scale_dtype() -> None:
         weight_scale=SimpleNamespace(data=torch.full((4096,), 0.0078125)),
         quant_method=SimpleNamespace(quant_type=QuantType.W8A8),
     )
-    runner._collect_megamoe_shared_weight("w1", linear)
+    # The scale packing is CPU-only. Exercise the real NZ cast in the A3 preflight.
+    weight = linear.weight.data
+    with patch.object(shared_experts_module.torch_npu, "npu_format_cast", return_value=weight) as cast:
+        runner._collect_megamoe_shared_weight("w1", linear)
+    cast.assert_called_once_with(weight, shared_experts_module.ACL_FORMAT_FRACTAL_NZ)
 
     scale = runner._megamoe_shared_parts["w1_scale"]
     assert scale.dtype is torch.int64
@@ -253,7 +263,6 @@ def test_w4a8_shared_weights_reach_megamoe(monkeypatch, use_expert_weight_list, 
     comm.token_dispatcher.global_bs = 0
     comm.enable_fused_mc2 = 1
     comm.mega_moe_symm_buffer = SimpleNamespace()
-    comm._mega_moe_supported_kwargs = _INTEGER_SHARED_ABI
     comm.mega_moe = Mock(return_value=(torch.zeros(2, 4), torch.zeros(1, dtype=torch.int64)))
     inputs = SimpleNamespace(
         hidden_states=torch.ones(2, 4),
@@ -274,3 +283,62 @@ def test_w4a8_shared_weights_reach_megamoe(monkeypatch, use_expert_weight_list, 
         assert kwargs["shared_weight1_type"] == kwargs["shared_weight2_type"] == weight_type
     else:
         assert not (_INTEGER_SHARED_ABI & kwargs.keys())
+
+
+@pytest.mark.parametrize("use_expert_weight_list", [True, False])
+@pytest.mark.parametrize("fold_scale", [1.0, 2.5])
+def test_w8a8_shared_fusion_contract(monkeypatch, use_expert_weight_list, fold_scale):
+    # The config normalizes mode 3 to fused MC2 + MegaMoe + shared fusion.
+    config = SimpleNamespace(enable_fused_mc2=1, megamoe_backend="cann", megamoe_shared_expert_fusion=True)
+    context = SimpleNamespace(moe_comm_type=w8a8_dynamic.MoECommType.FUSED_MC2, use_mega_moe=True)
+    monkeypatch.setattr(w8a8_dynamic, "_EXTRA_CTX", context)
+    monkeypatch.setattr(w8a8_dynamic, "get_ascend_config", lambda: config)
+    monkeypatch.setattr(moe_comm_method, "get_ascend_config", lambda: config)
+    monkeypatch.setattr(
+        moe_comm_method, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A3)
+    )
+    method = object.__new__(w8a8_dynamic.AscendW8A8DynamicFusedMoEMethod)
+    method.use_expert_weight_list = use_expert_weight_list
+    shared = MegamoeSharedWeights(
+        w1=[torch.ones(4, 4, dtype=torch.int8)],
+        w2=[torch.ones(2, 4, dtype=torch.int8)],
+        w1_scale=[torch.ones(4, dtype=torch.int64)],
+        w2_scale=[torch.ones(4, dtype=torch.int64)],
+    )
+    _, dtype, weight_type = moe_utils._get_cann_mega_moe_quant_settings(QuantType.W8A8)
+    layer = SimpleNamespace(
+        ascend_megamoe_shared_fusion=MegamoeSharedExpertFusion(shared, dtype, weight_type),
+        ascend_megamoe_fold_scale=fold_scale,
+    )
+    prefix = "" if use_expert_weight_list else "cann_mega_moe_"
+    for suffix in ("w13_weight_list", "w2_weight_list", "fused_w1_scale_list", "fused_w2_scale_list"):
+        setattr(layer, prefix + suffix, [torch.zeros(4)])
+    weights = method.get_fused_mc2_weights(layer)
+    comm = object.__new__(FusedMC2CommImpl)
+    comm.token_dispatcher = Mock(spec=TokenDispatcherWithMC2)
+    comm.token_dispatcher.max_num_tokens_per_rank = 4
+    comm.token_dispatcher.global_bs = 0
+    comm.mega_moe_symm_buffer = SimpleNamespace()
+    comm.mega_moe = Mock(return_value=(torch.ones(2, 4), torch.zeros(1, dtype=torch.int64)))
+    inputs = SimpleNamespace(
+        hidden_states=torch.ones(2, 4),
+        topk_ids=torch.zeros(2, 1, dtype=torch.int64),
+        topk_weights=torch.ones(2, 1),
+        routing=SimpleNamespace(mc2_mask=None),
+        quant=SimpleNamespace(quant_type=QuantType.W8A8),
+        layer=layer,
+    )
+    tensors = {
+        "shared_l1_weights": shared.w1,
+        "shared_l2_weights": shared.w2,
+        "shared_l1_weights_sf": shared.w1_scale,
+        "shared_l2_weights_sf": shared.w2_scale,
+    }
+    comm._apply_cann_mega_moe(inputs, weights, is_decode_only_node=True)
+    comm.mega_moe.assert_called_once()
+    args, kwargs = comm.mega_moe.call_args
+    torch.testing.assert_close(args[2], torch.full((2, 1), fold_scale))
+    for key, tensor in tensors.items():
+        assert kwargs[key] is tensor
+    assert kwargs["shared_expert_quant_out_dtype"] == dtype
+    assert kwargs["shared_weight1_type"] == kwargs["shared_weight2_type"] == weight_type
