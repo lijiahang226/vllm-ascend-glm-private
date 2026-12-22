@@ -61,6 +61,8 @@ def state(monkeypatch):
     impl = SimpleNamespace(
         qk_rope_head_dim=0,
         use_rope=True,
+        force_native_preprocess=False,
+        position_rope=None,
         qk_nope_head_dim=256,
         q_lora_rank=1536,
         kv_lora_rank=512,

@@ -1538,6 +1538,11 @@ class TestSubconfigPydanticTypeValidation(TestBase):
         with self.assertRaises(ValueError):
             AscendFusionConfig(unknown_key=1)
 
+    def test_two_bank_mla_fusion_is_opt_in(self):
+        self.assertFalse(AscendFusionConfig().fusion_ops_two_bank_mla)
+        self.assertFalse(AscendFusionConfig(fusion_ops_two_bank_mla="false").fusion_ops_two_bank_mla)
+        self.assertTrue(AscendFusionConfig(fusion_ops_two_bank_mla="true").fusion_ops_two_bank_mla)
+
     def test_ascend_warmup_config_bool_lax_and_forbid(self):
         cfg = AscendWarmupConfig(enable_early_kernel_warmup="true", enable_early_nz_warmup="false")
         self.assertTrue(cfg.enable_early_kernel_warmup)
@@ -2582,7 +2587,7 @@ class TestTopLevelSwitchTypeValidation(TestBase):
             architectures=[],
             enforce_eager=True,
         )
-        vc.kv_transfer_config = SimpleNamespace(is_kv_consumer=True)
+        vc.kv_transfer_config = SimpleNamespace(is_kv_consumer=True, is_kv_producer=False)
         vc.additional_config = {"enable_kv_nz": "true"}
 
         config = init_ascend_config(vc)

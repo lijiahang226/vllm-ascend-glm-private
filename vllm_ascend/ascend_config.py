@@ -220,7 +220,7 @@ class AscendCompilationConfig:
 
 @config
 class AscendFusionConfig:
-    """Configuration for controlling whether to use a fused operator gmmswigluquant.
+    """Configuration for enabling fused operators on Ascend.
 
     Migrated to ``@config`` (pydantic dataclass): bool field gets lax coercion
     (``"false"``→False) and unknown keys are forbidden (``extra="forbid"``),
@@ -228,6 +228,10 @@ class AscendFusionConfig:
     """
 
     fusion_ops_gmmswigluquant: bool = True
+    fusion_ops_two_bank_mla: bool = False
+    fusion_ops_catlass_qsfa: bool = False
+    fusion_ops_tilelang_qsfa: bool = False
+    fusion_ops_tilelang_qli: bool = False
 
 
 @config(config=ConfigDict(frozen=True))
@@ -338,7 +342,9 @@ def validate_expert_placement_path(path: Any, field_name: str = "eplb_config.exp
 # Keys of additional_config.eplb_config (and of its stair_config) that the
 # Model Runner V2 EPLB supports. Any other key is warned about and left out of
 # the typed config.
-_V2_EPLB_CONFIG_FIELDS = frozenset({"load_collection_phase", "mode", "expert_placement_path", "stair_config"})
+_V2_EPLB_CONFIG_FIELDS = frozenset(
+    {"load_collection_phase", "mode", "expert_placement_path", "skip_first_loop_pass", "stair_config"}
+)
 _V2_STAIR_CONFIG_FIELDS = frozenset(StairConfig.__dataclass_fields__)
 
 
@@ -352,6 +358,10 @@ class EplbConfig:
     mode: Literal["dynamic", "static"] = "dynamic"
     stair_config: StairConfig = dataclasses.field(default_factory=StairConfig)
     expert_placement_path: str | None = None
+    # Excludes the loop block's first forward pass from the Ascend EPLB load
+    # window. Only load statistics change; model output is unaffected. Requires
+    # --enable-eplb and a model with a loop block (for example GLM-5.4).
+    skip_first_loop_pass: bool = False
 
     @classmethod
     def from_additional_config(cls, eplb_config: Any) -> EplbConfig:
@@ -365,6 +375,9 @@ class EplbConfig:
         """
         if not isinstance(eplb_config, dict):
             raise TypeError("additional_config.eplb_config must be a dictionary.")
+        validate_additional_config_bool(
+            eplb_config.get("skip_first_loop_pass", False), "additional_config.eplb_config.skip_first_loop_pass"
+        )
         unsupported_fields = sorted(set(eplb_config) - _V2_EPLB_CONFIG_FIELDS)
         stair_config = eplb_config.get("stair_config")
         unsupported_stair_fields = (
@@ -870,6 +883,9 @@ class AscendConfig:
 
     # ---- A-family (envs fallback): default = envs module value, before-validator injects ----
     enable_fused_mc2: int = 0
+    # Prefer DeepInfer for A5 shared-expert MegaMoE prefill. Other paths
+    # resolve an omitted selector to CANN in _validate_deepinfer_megamoe.
+    megamoe_backend: Literal["cann", "deepinfer"] = "deepinfer"
     # Derived from enable_fused_mc2=3: MegaMoE runs the shared expert inside
     # the operator instead of the separate shared-expert forward. enable_fused_mc2=2
     # keeps the shared expert separate. Internal flag, not user-settable.
@@ -1279,6 +1295,7 @@ class AscendConfig:
             # Keep the derived flags until the mode-3 hardware and model checks have run.
             self._megamoe_supported = False
             self.megamoe_shared_expert_fusion = False
+        self._validate_deepinfer_megamoe(vc)
         if is_breakable_cudagraph_enabled(vc.compilation_config):
             # Breakable skips model compilation. The worker only compiles static kernels
             # during graph warmup when enable_npugraph_ex is False.
@@ -1309,6 +1326,8 @@ class AscendConfig:
             # collect EPLB load. Keep target validation strict.
             if self.eplb_config.mode == "static":
                 raise ValueError("additional_config.eplb_config.mode='static' requires --enable-eplb.")
+            if self.eplb_config.skip_first_loop_pass:
+                raise ValueError("additional_config.eplb_config.skip_first_loop_pass requires --enable-eplb.")
             if self.eplb_config.load_collection_phase != "all":
                 raise ValueError("additional_config.eplb_config.load_collection_phase requires --enable-eplb.")
             if self.eplb_config.expert_placement_path is not None:
@@ -1365,6 +1384,42 @@ class AscendConfig:
                 "fused mc2 op cannot be used with hierarchy communication. "
                 "Please set additional_config.enable_fused_mc2 to 0."
             )
+
+    def _validate_deepinfer_megamoe(self, vllm_config: VllmConfig) -> None:
+        """Reject unsupported experimental modes before any weights are transformed."""
+        if self.megamoe_backend != "deepinfer":
+            return
+        transfer = vllm_config.kv_transfer_config
+        decode_only = transfer is not None and transfer.is_kv_consumer and not transfer.is_kv_producer
+        if "megamoe_backend" not in (vllm_config.additional_config or {}):
+            # Changing the MegaMoE default must not opt ordinary MoE, A3 INT8,
+            # or decode-only services into the A5 shared-expert prefill backend.
+            if (
+                not self.megamoe_shared_expert_fusion
+                or not get_current_hardware_profile().supports(HardwareCapability.CANN_MEGAMOE_MXFP)
+                or decode_only
+            ):
+                self.megamoe_backend = "cann"
+                return
+        if not self._megamoe_supported or not self.megamoe_shared_expert_fusion:
+            raise ValueError("megamoe_backend=deepinfer requires enable_fused_mc2=3 and cann_ops_transformer")
+        if not get_current_hardware_profile().supports(HardwareCapability.CANN_MEGAMOE_MXFP):
+            raise ValueError("DeepInfer W8A8 MegaMoE requires Ascend 950 (A5)")
+        parallel = vllm_config.parallel_config
+        if not parallel.enable_expert_parallel or parallel.tensor_parallel_size != 1:
+            raise ValueError("DeepInfer W8A8 currently requires expert parallelism and TP=1")
+        if parallel.enable_eplb or getattr(vllm_config, "lora_config", None) is not None:
+            raise ValueError("DeepInfer W8A8 does not support EPLB or LoRA")
+        # TP=1 already gives each rank full shared weights. The derived SEDP
+        # flag is intentionally false in this case; it only applies to TP>1.
+        if self.multistream_overlap_shared_expert:
+            raise ValueError("DeepInfer W8A8 disables separate shared-expert overlap")
+        if not vllm_config.model_config.enforce_eager:
+            raise ValueError("DeepInfer W8A8 currently requires --enforce-eager; ACLGraph is not qualified")
+        if getattr(vllm_config.model_config, "enable_sleep_mode", False):
+            raise ValueError("DeepInfer W8A8 does not support sleep mode or communicator replacement")
+        if decode_only:
+            raise ValueError("DeepInfer W8A8 supports prefill nodes only; keep the CANN backend on decode nodes")
 
     def _validate_megamoe_shared_expert_fusion(self, vllm_config: VllmConfig) -> None:
         """Reject ``enable_fused_mc2=3`` on unsupported hardware and latent-MoE models.

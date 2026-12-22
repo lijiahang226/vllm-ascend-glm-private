@@ -95,6 +95,7 @@ class AscendInputBatch(InputBatch):
     # InputBatch gained max_query_len default field,
     # requiring the child's first field to also have a default.
     seq_lens_np: np.ndarray = None  # type: ignore[assignment, no-redef]
+    seq_lens_cpu_is_exact: bool = False
     # attn_state is used to build attention metadata.
     attn_state: AscendAttentionState | None = None
     is_dummy: bool = False

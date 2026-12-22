@@ -1,0 +1,6 @@
+pr: 19
+entries:
+  - category: feature
+    text: >-
+      Added an opt-in CATLASS implementation of paged FP8 quantized sparse flash attention
+      for Ascend 950DT. Import the quant_mode=2 operator from vllm_ascend.ops.cutlass.
