@@ -695,6 +695,7 @@ def qli_topk(
     dense_decode: tla.Constexpr[bool] = False,
     compact_decode: tla.Constexpr[bool] = False,
     indices_only: tla.Constexpr[bool] = False,
+    prefill_order: tla.Constexpr[bool] = False,
 ) -> None:
     """Select exact TopK. The indices-only graph specialization may leave values unwritten."""
     layout_block = tla.make_layout(tla.make_shape(BLOCK_ELEMS), tla.make_stride(1))
@@ -954,24 +955,33 @@ def qli_topk(
 
                 if share > 1 and indices_only:
                     if active:
-                        _write_shard_indices(
-                            out_idx,
-                            idx_t,
-                            eq_idx_t,
-                            cdf_t,
-                            high_part,
-                            low_part,
-                            row,
-                            shard,
-                            high_bin,
-                            threshold - high_bin * 256,
-                            quota,
-                            used_gt,
-                            used_eq,
-                            want,
-                            topk,
-                            blocks < 2 * query_rows,
-                        )
+                        # All shards have completed both histogram barriers. A
+                        # short row must keep its original token order, including
+                        # when other rows in the same wave need a radix pass.
+                        if prefill_order and vis <= topk:
+                            if shard == 0:
+                                _write_visible_prefix(
+                                    scores_row, out_idx, out_val, idx_t, val_t, row, vis, offset, max_k, topk
+                                )
+                        else:
+                            _write_shard_indices(
+                                out_idx,
+                                idx_t,
+                                eq_idx_t,
+                                cdf_t,
+                                high_part,
+                                low_part,
+                                row,
+                                shard,
+                                high_bin,
+                                threshold - high_bin * 256,
+                                quota,
+                                used_gt,
+                                used_eq,
+                                want,
+                                topk,
+                                prefill_order or blocks < 2 * query_rows,
+                            )
                 elif share > 1:
                     stride = 3 * topk + 8
                     cand_ptr = candidates.ptr + candidate_base

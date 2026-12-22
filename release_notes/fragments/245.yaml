@@ -1,0 +1,7 @@
+pr: 245
+entries:
+  - category: bugfix
+    text: >-
+      Fixed a precision mismatch that could change long GLM-5.4 OPD MXFP8
+      continuations when prefill and decode run separately on Ascend 950
+      with CATLASS QLI. No configuration change is required.

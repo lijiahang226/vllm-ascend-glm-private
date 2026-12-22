@@ -6,9 +6,11 @@ import catlass.tla as tla
 
 from .score_common import (
     WEIGHT_ROW_OFFSETS,
+    _fix_split_m_pf,
     _fix_to_aivs,
     _init_fix,
     _reduce_score_page,
+    _reduce_score_page_fp32,
 )
 
 MX_SCALE_GROUP_NUM = 32
@@ -16,12 +18,12 @@ MX_SCALE_GROUP_NUM = 32
 
 # ---- TopK 常量（全部与 max_k 无关） ---------------------------------------
 # =========================================================================
-# S1: QK + per-head ReLU 加权 BF16 归约
+# S1: QK + per-head ReLU and weighted reduction
 # =========================================================================
 @tla.kernel
 def qli_scores(
-    q: tla.Tensor,  # fp4 packed [rows*32, 128]
-    k: tla.Tensor,  # fp4 packed, column-major (128, pages*page)
+    q: tla.Tensor,  # MXFP8 packed [rows*32, 128]
+    k: tla.Tensor,  # MXFP8 packed, column-major (128, pages*page)
     sq: tla.Tensor,  # e8m0 [rows*32, 4]
     sk: tla.Tensor,  # e8m0 column-major (4, pages*page)
     w: tla.Tensor,  # f32 [rows, 32]
@@ -36,6 +38,7 @@ def qli_scores(
     batch_count: tla.Constexpr[int],
     key_page_stride: tla.Constexpr[int] = 0,
     scale_page_stride: tla.Constexpr[int] = 0,
+    fp32_qk: tla.Constexpr[bool] = False,
 ) -> None:
     if tla.const_expr(batch_count is None):
         batch_count = block_table.origin_shape[0]
@@ -80,9 +83,9 @@ def qli_scores(
         tla.allocate(tile_m * page_size, tla.Float32, tla.AddressSpace.l0c, 1024),
         tla.allocate(tile_m * page_size, tla.Float32, tla.AddressSpace.l0c, 1024),
     )
-    # FIXP and Vector access different 256-byte halves of each 512-byte
-    # UB row while producing and consuming adjacent 128-key pages.
-    raw_ub = tla.allocate(tile_m // 2 * raw_pitch + page_size, tla.BFloat16, tla.AddressSpace.ub, 512)
+    # Adjacent pages use separate halves of an interleaved UB row.
+    qk_dtype = tla.Float32 if fp32_qk else tla.BFloat16
+    raw_ub = tla.allocate(tile_m // 2 * raw_pitch + page_size, qk_dtype, tla.AddressSpace.ub, 512)
     raw_slots = (raw_ub, raw_ub + page_size)
     score_slots = (
         tla.allocate(
@@ -102,7 +105,8 @@ def qli_scores(
 
     # Separate the rows' broadcast addresses across UB banks.
     weight_ub_size = WEIGHT_ROW_OFFSETS[-1] + 128
-    w_bf16_ub = tla.allocate(weight_ub_size, tla.BFloat16, tla.AddressSpace.ub, 256)
+    if tla.const_expr(not fp32_qk):
+        w_bf16_ub = tla.allocate(weight_ub_size, tla.BFloat16, tla.AddressSpace.ub, 256)
 
     # --- Intra-core buffer ownership ---------------------------------------
     mutex_l1q = tla.mutex(resource="qli_l1q", id=0)
@@ -249,15 +253,18 @@ def qli_scores(
                     tla.cross_core_wait_flag(free_flags[slot], tla.pipes.FIX, aiv_id=0)
                     tla.cross_core_wait_flag(free_flags[slot], tla.pipes.FIX, aiv_id=1)
                     mutex_l0c.lock(pipe=tla.pipes.FIX)
-                    _fix_to_aivs(
-                        raw_slots[slot],
-                        l0_cs[slot],
-                        page_size,
-                        raw_pitch,
-                        first_m,
-                        second_m,
-                        first_m + second_m,
-                    )
+                    if tla.const_expr(fp32_qk):
+                        _fix_split_m_pf(raw_slots[slot], l0_cs[slot], page_size, raw_pitch, tile_m)
+                    else:
+                        _fix_to_aivs(
+                            raw_slots[slot],
+                            l0_cs[slot],
+                            page_size,
+                            raw_pitch,
+                            first_m,
+                            second_m,
+                            first_m + second_m,
+                        )
                     mutex_l0c.unlock(pipe=tla.pipes.FIX)
                     tla.cross_core_set_flag(ready_flags[slot], tla.pipes.FIX, aiv_id=0)
                     tla.cross_core_set_flag(ready_flags[slot], tla.pipes.FIX, aiv_id=1)
@@ -307,25 +314,26 @@ def qli_scores(
             mutex_w.lock(pipe=tla.pipes.MTE2)
             tla.copy(w_ub_t, gm_w)
             mutex_w.unlock(pipe=tla.pipes.MTE2)
-            w_flat = tla.make_tensor(
-                w_ub,
-                tla.make_layout(tla.make_shape(tile_rows * query_heads), tla.make_stride(1)),
-            )
             mutex_w.lock(pipe=tla.pipes.VECTOR)
-            with tla.vec.func(mode="simd"):
-                cast_rint = tla.params.CastParams(
-                    reg_slot=tla.params.RegSlot.ZERO,
-                    sat_mode=tla.params.SatMode.SAT,
-                    round_mode=tla.params.RoundMode.CAST_RINT,
+            if tla.const_expr(not fp32_qk):
+                w_flat = tla.make_tensor(
+                    w_ub,
+                    tla.make_layout(tla.make_shape(tile_rows * query_heads), tla.make_stride(1)),
                 )
-                pack = tla.params.NormalStoreParams(store_dist=tla.params.StoreDist.DIST_PACK_B32)
-                mask_f, _ = tla.update_mask(64, tla.Float32)
-                mask_b, _ = tla.update_mask(128, tla.BFloat16)
-                weights_64 = tla.make_layout(tla.make_shape(64), tla.make_stride(1))
-                for row in tla.range_constexpr(0, tile_rows // 2, 1):
-                    source = tla.make_tensor(w_flat.ptr + row * query_heads, weights_64)
-                    dest = tla.make_tensor(w_bf16_ub + WEIGHT_ROW_OFFSETS[row], weights_64)
-                    dest.store(source.load().to(tla.BFloat16, cast_rint, mask_f), pack, mask=mask_b)
+                with tla.vec.func(mode="simd"):
+                    cast_rint = tla.params.CastParams(
+                        reg_slot=tla.params.RegSlot.ZERO,
+                        sat_mode=tla.params.SatMode.SAT,
+                        round_mode=tla.params.RoundMode.CAST_RINT,
+                    )
+                    pack = tla.params.NormalStoreParams(store_dist=tla.params.StoreDist.DIST_PACK_B32)
+                    mask_f, _ = tla.update_mask(64, tla.Float32)
+                    mask_b, _ = tla.update_mask(128, tla.BFloat16)
+                    weights_64 = tla.make_layout(tla.make_shape(64), tla.make_stride(1))
+                    for row in tla.range_constexpr(0, tile_rows // 2, 1):
+                        source = tla.make_tensor(w_flat.ptr + row * query_heads, weights_64)
+                        dest = tla.make_tensor(w_bf16_ub + WEIGHT_ROW_OFFSETS[row], weights_64)
+                        dest.store(source.load().to(tla.BFloat16, cast_rint, mask_f), pack, mask=mask_b)
             page_n = page_end - page_begin
             pair_n = (page_n + 1) // 2
             for pair_i in tla.range(0, pair_n, 1):
@@ -344,14 +352,12 @@ def qli_scores(
                             tla.make_stride(page_size, 1),
                         ),
                     )
-                    _reduce_score_page(
-                        raw_slots[slot],
-                        w_bf16_ub,
-                        score_full,
-                        raw_pitch,
-                        query_heads,
-                        tile_rows,
-                    )
+                    if tla.const_expr(fp32_qk):
+                        _reduce_score_page_fp32(
+                            raw_slots[slot], w_ub, score_full, raw_pitch, query_heads, tile_rows, True, False
+                        )
+                    else:
+                        _reduce_score_page(raw_slots[slot], w_bf16_ub, score_full, raw_pitch, query_heads, tile_rows)
                     mutex_score.unlock(pipe=tla.pipes.VECTOR)
                     tla.cross_core_set_flag(free_flags[slot], tla.pipes.VECTOR, aiv_id=0)
                     tla.cross_core_set_flag(free_flags[slot], tla.pipes.VECTOR, aiv_id=1)

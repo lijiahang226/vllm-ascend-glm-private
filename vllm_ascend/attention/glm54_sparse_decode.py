@@ -641,7 +641,6 @@ def try_catlass_qli(
     host_variant_name = host_variant(*host_lengths) if host_lengths is not None else None
     long_eager_decode = (
         not pa128_graph_decode
-        and not fp32_qk
         and host_lengths is not None
         and topk == TOPK
         and _is_long_catlass_qli_decode(*host_lengths)
@@ -650,13 +649,14 @@ def try_catlass_qli(
         and rows == table.shape[0] * host_lengths[0][0]
         and table.shape[1] >= (max(host_lengths[1]) + PAGE_SIZE - 1) // PAGE_SIZE
     )
-    strided_eager_decode = (
-        not contiguous_cache and pa128_eager_pages is not None and topk == TOPK and _is_eager_npu(query)
+    # Uniform KV-consumer batches can reach eager execution outside a
+    # recorded graph. Keep both contiguous and HiSparse pages on the FP32 scorer.
+    live_eager_decode = (
+        (fp32_qk or not contiguous_cache) and pa128_eager_pages is not None and topk == TOPK and _is_eager_npu(query)
     )
-    live_pa128_decode = pa128_graph_decode or long_eager_decode or strided_eager_decode
+    live_pa128_decode = pa128_graph_decode or long_eager_decode or live_eager_decode
     host_pa128_decode = (
-        not fp32_qk
-        and host_lengths is not None
+        host_lengths is not None
         and topk == TOPK
         and _is_eager_npu(query)
         and host_variant_name == "decode"
@@ -666,7 +666,9 @@ def try_catlass_qli(
         and table.shape[1] >= (max(host_lengths[1]) + PAGE_SIZE - 1) // PAGE_SIZE
     )
     if host_pa128_decode and not pa128_graph_decode:
-        live_pa128_decode = False
+        live_pa128_decode = fp32_qk
+        if fp32_qk:
+            pa128_eager_pages = (max(host_lengths[1]) + PAGE_SIZE - 1) // PAGE_SIZE
     if (
         not _is_npu(query)
         or query.shape != (rows, CATLASS_QLI_HEADS, CATLASS_QLI_HEAD_DIM)
@@ -717,9 +719,15 @@ def try_catlass_qli(
             lengths.to(torch.int32).contiguous(),
             plan_cache=decode_plan_cache if pa128_graph_decode else None,
             allow_fallback=True,
+            fp32_qk=fp32_qk,
         )
         if indices is not None and torch.npu.is_current_stream_capturing():
-            logger.info_once("CATLASS QLI captured PA128 with live KV lengths (batch=%d, rows=%d)", batch, rows)
+            logger.info_once(
+                "CATLASS QLI captured PA128 with live KV lengths (batch=%d, rows=%d, fp32_qk=%s)",
+                batch,
+                rows,
+                fp32_qk,
+            )
         return indices
 
     try:
