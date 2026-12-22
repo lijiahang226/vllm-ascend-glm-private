@@ -1,0 +1,7 @@
+pr: 36
+entries:
+  - category: feature
+    text: >-
+      GLM-5.4 can now combine prefill and decode context parallelism for long-context
+      serving. Set `--prefill-context-parallel-size` above 1 and set
+      `--decode-context-parallel-size` to the PCP size or the product of the PCP and TP sizes.

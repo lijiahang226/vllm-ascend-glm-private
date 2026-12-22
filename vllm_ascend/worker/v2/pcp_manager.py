@@ -135,6 +135,9 @@ class AscendPCPManager(PCPManager):
     # Draft input buffers and row count overwritten by staged rank-local
     # draft prefill inputs; the rows are stashed in the _draft_*_stash buffers.
     _staged_draft_inputs: tuple[InputBuffers, int] | None = None
+    # Capture only the model against already staged inputs. Runtime staging
+    # and the Python state used to restore global rows remain outside the graph.
+    draft_model_graph_inputs: tuple[InputBuffers, torch.Tensor] | None = None
     # Short prefills that PCP dispatches through the decode path. The runner
     # publishes this before graph dispatch; partition_batch later receives the
     # same mask on AscendInputBatch and keeps the original request phase intact.
@@ -682,6 +685,9 @@ class AscendPCPManager(PCPManager):
         global rows in ``restore_draft_prefill``: the speculator reads its
         global positions again after prefill.
         """
+        graph_inputs = self.draft_model_graph_inputs
+        if graph_inputs is not None:
+            return graph_inputs
         local_batch = self.draft_prefill_batch
         if local_batch is None:
             return super().get_draft_input_buffers(input_buffers, num_tokens)

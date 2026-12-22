@@ -14,10 +14,11 @@ from vllm.v1.worker.gpu.cudagraph_utils import (
     CudaGraphManager,
     prepare_inputs_to_capture,
 )
-from vllm.v1.worker.gpu.input_batch import InputBuffers
+from vllm.v1.worker.gpu.dp_utils import dispatch_cg_and_sync_dp
+from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.model_states.interface import ModelState
 from vllm.v1.worker.gpu.spec_decode.autoregressive.cudagraph_utils import SpeculatorCudaGraphManager
-from vllm.v1.worker.utils import AttentionGroup
+from vllm.v1.worker.utils import AttentionGroup, get_uniform_decode_token_count
 
 from vllm_ascend.ascend_forward_context import (
     MoECommType,
@@ -36,16 +37,37 @@ if TYPE_CHECKING:
     from vllm.v1.worker.gpu.pcp_manager import PCPManager
 
 
-def get_draft_prefill_cudagraph_mode(vllm_config: VllmConfig, cudagraph_mode: CUDAGraphMode) -> CUDAGraphMode:
-    """Keep PCP-sharded draft prefill out of FULL graphs.
+def dispatch_draft_prefill_cg_and_sync_dp(manager, num_reqs, num_tokens, uniform_token_count, *args, **kwargs):
+    """Use the global phase and local padded shape for sharded PCP drafts."""
+    # TODO: Drop once upstream dispatches draft prefill from PCP-local shapes.
+    if getattr(manager, "pcp_model_only", False) and not kwargs.get("need_eager", False):
+        batch = manager.speculator.input_batch
+        assert batch is not None
+        # Upstream propose keeps global requests for sampling but replaces the
+        # token count with the PCP-local count. Empty owners must still select
+        # the same graph path as their peers, using the target's padded shape.
+        query_len = get_uniform_decode_token_count(
+            batch.num_reqs,
+            batch.num_tokens,
+            int(batch.num_scheduled_tokens.max()),
+            batch.decode_graph_eligible,
+        )
+        if query_len is not None:
+            num_reqs = (num_tokens + query_len - 1) // query_len
+            uniform_token_count = query_len
+    return dispatch_cg_and_sync_dp(manager, num_reqs, num_tokens, uniform_token_count, *args, **kwargs)
 
-    An autoregressive draft keeping the target's PCP size shards its prefill
-    through the upstream PCP hooks. Their rank-local input staging and the
-    all-gather in ``restore_draft_prefill`` run outside the model forward,
-    which a FULL graph would skip on replay.
-    """
+
+def get_draft_prefill_cudagraph_mode(vllm_config: VllmConfig, cudagraph_mode: CUDAGraphMode) -> CUDAGraphMode:
+    """Capture uniform PCP draft forwards, keeping mixed prefills eager/PW."""
     if vllm_config.parallel_config.prefill_context_parallel_size <= 1:
         return cudagraph_mode
+    if cudagraph_mode.decode_mode() == CUDAGraphMode.FULL:
+        return (
+            CUDAGraphMode.FULL_AND_PIECEWISE
+            if cudagraph_mode.has_piecewise_cudagraphs()
+            else CUDAGraphMode.FULL_DECODE_ONLY
+        )
     return CUDAGraphMode.PIECEWISE if cudagraph_mode.has_piecewise_cudagraphs() else CUDAGraphMode.NONE
 
 
@@ -84,6 +106,13 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
         # AscendTargetDependentARSpeculator attaches it after construction so replay
         # can rebuild draft metadata and update graph parameters.
         self.speculator: Any = None
+        # PCP restoration has a runtime-dependent gather layout. Capture only
+        # the rank-local model; upstream _prefill still restores and samples.
+        self.pcp_model_only = self.is_draft_model_prefill and (
+            vllm_config.parallel_config.prefill_context_parallel_size > 1
+        )
+        self.model_replay_desc: BatchExecutionDescriptor | None = None
+        self.model_graph_outputs: dict[BatchExecutionDescriptor, tuple[torch.Tensor, torch.Tensor]] = {}
 
     def _exclude_alltoall_full_graphs(self, vllm_config: VllmConfig) -> None:
         full_mode = CUDAGraphMode.FULL
@@ -165,6 +194,39 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
                     pcp_manager=pcp_manager,
                 )
                 if self.is_draft_model_prefill:
+                    if self.pcp_model_only and desc.cg_mode == CUDAGraphMode.FULL:
+                        assert pcp_manager is not None
+                        # Ascend stages PCP rows in the speculator's buffers.
+                        # Keep that staging and its restoration state outside
+                        # the graph, as well as the rank-dependent MoE mask.
+                        draft_buffers = self.speculator.input_buffers
+                        InputBatch.make_dummy(
+                            num_reqs,
+                            num_tokens,
+                            draft_buffers,
+                            max_query_len=desc.max_query_len or desc.uniform_token_count,
+                        )
+                        graph_inputs = (
+                            draft_buffers,
+                            pcp_manager.moe_is_padding(draft_buffers.is_padding[:num_tokens]),
+                        )
+
+                        def model_forward(cg_mode):
+                            previous = getattr(pcp_manager, "draft_model_graph_inputs", None)
+                            pcp_manager.draft_model_graph_inputs = graph_inputs
+                            try:
+                                outputs = self.speculator._run_model(
+                                    num_tokens, attn_metadata, slot_mappings, num_tokens_across_dp, cg_mode
+                                )
+                                if not warmup:
+                                    # Upstream's speculator graph manager only
+                                    # replays; retain the model outputs ourselves.
+                                    self.model_graph_outputs[desc] = outputs
+                                return outputs
+                            finally:
+                                pcp_manager.draft_model_graph_inputs = previous
+
+                        return model_forward
                     return lambda cg_mode: forward_fn(
                         num_reqs, num_tokens, attn_metadata, slot_mappings, num_tokens_across_dp, cg_mode
                     )
@@ -189,6 +251,36 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
             CudaGraphManager.capture(self, create_forward_fn, progress_bar_desc=progress_bar_desc)
 
     def run_fullgraph(self, desc: BatchExecutionDescriptor) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
+        if self.pcp_model_only:
+            return self._run_pcp_prefill(desc)
+        return self.run_model_fullgraph(desc)
+
+    def _run_pcp_prefill(self, desc: BatchExecutionDescriptor) -> None:
+        """Keep upstream PCP restoration and sampling outside the local graph."""
+        speculator = self.speculator
+        pcp_manager = speculator.pcp_manager
+        assert pcp_manager is not None
+        assert speculator.input_batch is not None
+        num_tokens_across_dp = (
+            torch.full((self.dp_size,), desc.num_tokens, dtype=torch.int32) if self.dp_size > 1 else None
+        )
+        assert self.model_replay_desc is None
+        self.model_replay_desc = desc
+        try:
+            # _run_model below replays the graph. All surrounding operations,
+            # including restore_draft_prefill and its AllGather, stay upstream.
+            speculator._prefill(
+                speculator.input_batch.num_reqs,
+                desc.num_tokens,
+                speculator.model_state.attn_metadata,
+                None,
+                num_tokens_across_dp,
+                CUDAGraphMode.FULL,
+            )
+        finally:
+            self.model_replay_desc = None
+
+    def run_model_fullgraph(self, desc: BatchExecutionDescriptor):
         """Replay the draft ACL graph and update its attention parameters."""
         logger.info_once(
             "ACL graph replay is active for the V2 draft model (%s, logged once per phase).",
@@ -200,9 +292,11 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
             desc.num_tokens,
             self.is_draft_model_prefill,
         )
-        if not self.graphs[desc].tasks:
-            return super().run_fullgraph(desc)
-        return self._updatable_graph_replay(desc, draft_attn_metadatas)
+        if self.graphs[desc].tasks:
+            result = self._updatable_graph_replay(desc, draft_attn_metadatas)
+        else:
+            result = super().run_fullgraph(desc)
+        return self.model_graph_outputs[desc] if self.pcp_model_only else result
 
     def _updatable_graph_replay(self, desc, draft_attn_metadatas):
         graph = self.graphs[desc]
