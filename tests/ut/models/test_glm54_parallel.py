@@ -5,6 +5,7 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+import vllm.envs as vllm_envs
 from test_glm54_model import config
 
 from vllm_ascend.attention import sfa_v1
@@ -12,7 +13,20 @@ from vllm_ascend.attention.context_parallel.sfa_cp import AscendSFADCPImpl
 from vllm_ascend.attention.sfa_v1 import AscendSFAImpl, AscendSFAMetadata
 from vllm_ascend.models.glm54 import loop as loop_module
 from vllm_ascend.models.glm54.config import LoopConfig, validate_glm54_config
+from vllm_ascend.models.glm54.layout import (
+    Glm54Layout,
+    default_glm54_pp_partition,
+    expanded_index_pattern,
+    glm54_loop_cuts,
+    glm54_inbound_anchor,
+    glm54_pp_cuts,
+)
 from vllm_ascend.models.glm54.loop import LoopKVCache
+
+
+def checkpoint_indexer_types():
+    """The checkpoint's indexer roles: full at layers 0-2 and at every fourth layer."""
+    return ["full" if index < 3 or index % 4 == 2 else "shared" for index in range(78)]
 
 
 @pytest.mark.parametrize("dcp_size", [1, 8])
@@ -26,7 +40,7 @@ def test_dp8_allows_decode_context_parallelism_with_expert_parallel(dcp_size):
 
 
 @pytest.mark.parametrize(("tp", "pcp", "dcp"), [(1, 8, 1), (1, 8, 8), (2, 2, 2), (2, 2, 4)])
-def test_pcp_dp2_config_allows_sfa_topologies_and_keeps_pp_guard(tp, pcp, dcp):
+def test_pcp_dp2_config_allows_sfa_topologies_and_validates_the_pp_partition(monkeypatch, tp, pcp, dcp):
     value = config()
     value.parallel_config.tensor_parallel_size = tp
     value.parallel_config.prefill_context_parallel_size = pcp
@@ -34,8 +48,216 @@ def test_pcp_dp2_config_allows_sfa_topologies_and_keeps_pp_guard(tp, pcp, dcp):
     value.parallel_config.data_parallel_size = 2
     assert validate_glm54_config(value) == LoopConfig(2, 4, 128)
     value.parallel_config.pipeline_parallel_size = 2
-    with pytest.raises(ValueError, match="PP=1"):
+    # Upstream's even split of the 8 execution slots shares the loop's two layers between the stages.
+    monkeypatch.setattr(vllm_envs, "VLLM_PP_LAYER_PARTITION", None, raising=False)
+    if tp == 1:
+        assert validate_glm54_config(value) == LoopConfig(2, 4, 128)
+    else:
+        with pytest.raises(ValueError, match="stages that share the loop require TP=1"):
+            validate_glm54_config(value)
+    monkeypatch.setattr(vllm_envs, "VLLM_PP_LAYER_PARTITION", "2,6")
+    assert validate_glm54_config(value) == LoopConfig(2, 4, 128)
+
+
+def test_pp_stages_that_share_the_loop_need_tensor_parallel_1_and_eager_execution(monkeypatch):
+    value = config()
+    value.parallel_config.pipeline_parallel_size = 2
+    monkeypatch.setattr(vllm_envs, "VLLM_PP_LAYER_PARTITION", "4,4")
+    assert validate_glm54_config(value) == LoopConfig(2, 4, 128)
+    value.parallel_config.tensor_parallel_size = 2
+    with pytest.raises(ValueError, match="stages that share the loop require TP=1"):
         validate_glm54_config(value)
+    value.parallel_config.tensor_parallel_size = 1
+    value.model_config.enforce_eager = False
+    with pytest.raises(ValueError, match="stages that share the loop require eager execution"):
+        validate_glm54_config(value)
+
+
+@pytest.mark.parametrize(
+    ("partition", "message"),
+    [
+        # The partition counts execution slots, not the 6 physical layers.
+        ("4,4,0", "does not match"),
+        ("2,4", "does not match"),
+        ("0,8", "stage 0 owns no layers; every stage needs at least one"),
+        # A stage that shares the loop runs the same layers in every cycle.
+        ("3,5", "stage 0 runs 1 of the 4 loop executions"),
+    ],
+)
+def test_pp_partition_must_cover_the_slots_and_give_every_stage_whole_cycles(monkeypatch, partition, message):
+    value = config()
+    value.parallel_config.pipeline_parallel_size = 2
+    monkeypatch.setattr(vllm_envs, "VLLM_PP_LAYER_PARTITION", partition)
+    with pytest.raises(ValueError, match=message):
+        validate_glm54_config(value)
+
+
+def test_pp_stages_outside_the_loop_must_start_on_a_full_indexer(monkeypatch):
+    value = config()
+    value.model_config.hf_config.indexer_types = ["full", "shared"] * 3
+    value.parallel_config.pipeline_parallel_size = 2
+    monkeypatch.setattr(vllm_envs, "VLLM_PP_LAYER_PARTITION", "1,7")
+    with pytest.raises(ValueError, match="stage 1 starts at layer 1, which reuses the top-k indices"):
+        validate_glm54_config(value)
+    # Inside the loop the rule bends: the stage before sends the table along.
+    monkeypatch.setattr(vllm_envs, "VLLM_PP_LAYER_PARTITION", "4,4")
+    assert validate_glm54_config(value) == LoopConfig(2, 4, 128)
+    value.parallel_config.pipeline_parallel_size = 4
+    monkeypatch.setattr(vllm_envs, "VLLM_PP_LAYER_PARTITION", "0,0,2,6")
+    with pytest.raises(ValueError, match="stage 0 owns no layers; every stage needs at least one"):
+        validate_glm54_config(value)
+    for partition in ("2,6", "2,4,2"):
+        value.parallel_config.pipeline_parallel_size = partition.count(",") + 1
+        monkeypatch.setattr(vllm_envs, "VLLM_PP_LAYER_PARTITION", partition)
+        assert validate_glm54_config(value) == LoopConfig(2, 4, 128)
+
+
+@pytest.mark.parametrize(
+    ("field", "message"),
+    [
+        ("mtp", "MTP requires PP=1"),
+        ("pd", "PD requires PP=1"),
+        ("hisparse", "HiSparse requires PP=1"),
+        ("vision", "multimodal requires PP=1"),
+    ],
+)
+def test_pp_rejects_the_combinations_that_are_not_validated(monkeypatch, field, message):
+    value = config()
+    value.parallel_config.pipeline_parallel_size = 2
+    monkeypatch.setattr(vllm_envs, "VLLM_PP_LAYER_PARTITION", "2,6")
+    if field == "mtp":
+        value.speculative_config = SimpleNamespace(method="mtp")
+    elif field == "pd":
+        value.kv_transfer_config = SimpleNamespace(kv_connector="MooncakeConnectorV2", kv_role="kv_both")
+    elif field == "hisparse":
+        value.attention_config = SimpleNamespace(hisparse_config=object())
+        value.cache_config.cache_dtype = "fp8"
+    else:
+        value.model_config.hf_text_config = config().model_config.hf_config
+    with pytest.raises(ValueError, match=message):
+        validate_glm54_config(value)
+
+
+def checkpoint_layout_config():
+    """The checkpoint's 78 physical layers: 26 prelude, 28 loop, 24 coda, two cycles."""
+    value = config()
+    text = value.model_config.hf_config
+    text.loop_prelude_layers, text.loop_layers, text.loop_cycles, text.loop_coda_layers = 26, 28, 2, 24
+    text.loop_swa_window, text.num_hidden_layers = 128, 78
+    text.indexer_types = checkpoint_indexer_types()
+    return value
+
+
+@pytest.mark.parametrize("partition", ["26,80", "26,56,24", "14,12,56,24", "1,1,4,4,4,4,4,4,56,4,4,4,4,4,4"])
+def test_checkpoint_layout_accepts_the_balanced_pp_partition(monkeypatch, partition):
+    value = checkpoint_layout_config()
+    value.parallel_config.pipeline_parallel_size = partition.count(",") + 1
+    monkeypatch.setattr(vllm_envs, "VLLM_PP_LAYER_PARTITION", partition)
+    assert validate_glm54_config(value) == LoopConfig(26, 54, 128)
+
+
+@pytest.mark.parametrize(
+    "partition",
+    [
+        "26,32,24,24",
+        "34,24,24,24",
+        "26,32,48",
+        "42,64",
+        "26,8,8,8,32,24",
+        # Cuts inside a group of layers sharing one indexer: the table travels with the hand-off.
+        "54,52",
+        "26,28,28,24",
+        "28,78",
+        "26,26,30,24",
+    ],
+)
+def test_checkpoint_layout_shares_the_loop_even_between_full_indexer_layers(monkeypatch, partition):
+    value = checkpoint_layout_config()
+    value.parallel_config.pipeline_parallel_size = partition.count(",") + 1
+    monkeypatch.setattr(vllm_envs, "VLLM_PP_LAYER_PARTITION", partition)
+    assert validate_glm54_config(value) == LoopConfig(26, 54, 128)
+
+
+@pytest.mark.parametrize(
+    ("partition", "message"),
+    [
+        # Before and after the loop, a stage may not start on a layer that reuses the previous stage's top-k indices.
+        ("3,103", "stage 1 starts at layer 3, which reuses the top-k indices"),
+        ("83,23", "stage 1 starts at layer 83, which reuses the top-k indices"),
+        # Every stage runs whole cycles.
+        ("27,79", "stage 0 runs 1 of the 56 loop executions"),
+    ],
+)
+def test_checkpoint_layout_rejects_cuts_outside_the_loop_that_are_not_full_indexer_layers(monkeypatch, partition, message):
+    value = checkpoint_layout_config()
+    value.parallel_config.pipeline_parallel_size = partition.count(",") + 1
+    monkeypatch.setattr(vllm_envs, "VLLM_PP_LAYER_PARTITION", partition)
+    with pytest.raises(ValueError, match=message):
+        validate_glm54_config(value)
+
+
+@pytest.mark.parametrize(
+    ("partition", "overlapped"),
+    [
+        ("26,28,28,24", True),
+        ("26,32,24,24", True),
+        ("34,24,24,24", True),
+        # The loop's last stage must not be the pipeline's, and must run no coda layers.
+        ("26,32,48", False),
+        ("54,52", False),
+    ],
+)
+def test_overlapped_loop_needs_a_coda_only_stage_after_the_loop(monkeypatch, partition, overlapped):
+    value = checkpoint_layout_config()
+    value.parallel_config.pipeline_parallel_size = partition.count(",") + 1
+    monkeypatch.setattr(vllm_envs, "VLLM_PP_LAYER_PARTITION", partition)
+    monkeypatch.setenv("VLLM_GLM54_LOOP_PIPELINE", "1")
+    if overlapped:
+        assert validate_glm54_config(value) == LoopConfig(26, 54, 128)
+    else:
+        with pytest.raises(ValueError, match="needs a stage after the loop's last one that runs coda layers only"):
+            validate_glm54_config(value)
+    monkeypatch.setenv("VLLM_GLM54_LOOP_PIPELINE", "0")
+    assert validate_glm54_config(value) == LoopConfig(26, 54, 128)
+
+
+def test_pp_partition_errors_name_a_balanced_partition(monkeypatch):
+    value = checkpoint_layout_config()
+    value.parallel_config.pipeline_parallel_size = 4
+    # Upstream's even split hands the second stage 27 of the 56 loop executions.
+    monkeypatch.setattr(vllm_envs, "VLLM_PP_LAYER_PARTITION", None, raising=False)
+    with pytest.raises(
+        ValueError, match="stage 1 runs 27 of the 56 loop executions.*VLLM_PP_LAYER_PARTITION=14,12,56,24"
+    ):
+        validate_glm54_config(value)
+
+
+def test_balanced_pp_partition_cuts_only_outside_the_loop():
+    layout = Glm54Layout(26, 28, 2, 78)
+    pattern = expanded_index_pattern(checkpoint_indexer_types(), layout)
+    # Pass 1 keeps the checkpoint's every-fourth full indexer; pass 2 only reuses them,
+    # so the full slots jump from 50 to 82.
+    assert [slot for slot, role in enumerate(pattern) if role == "F"] == [0, 1, 2, *range(6, 54, 4), *range(82, 106, 4)]
+    assert pattern[54:82] == "S" * 28
+    # A stage sharing the loop starts on one of the loop's full indexers.
+    assert glm54_loop_cuts(layout, pattern) == [*range(30, 54, 4)]
+    cuts = [1, 2, *range(6, 27, 4), *range(82, 103, 4)]
+    assert glm54_pp_cuts(layout, pattern, 0, layout.effective_layers) == cuts
+    assert default_glm54_pp_partition(layout, pattern, 2) == [26, 80]
+    assert default_glm54_pp_partition(layout, pattern, 3) == [26, 56, 24]
+    assert default_glm54_pp_partition(layout, pattern, 4) == [14, 12, 56, 24]
+    widest = default_glm54_pp_partition(layout, pattern, 15)
+    assert widest[8] == 56 and widest.count(4) == 12 and widest.count(1) == 2
+    with pytest.raises(ValueError, match="at most 15 pipeline stages"):
+        default_glm54_pp_partition(layout, pattern, 16)
+    # A stage that continues the loop may start on a shared layer: it then reads layer 38's table.
+    assert glm54_inbound_anchor(layout, pattern, 40) == 38
+    assert glm54_inbound_anchor(layout, pattern, 39) == 38
+    assert [cut for cut in range(28) if glm54_inbound_anchor(layout, pattern, cut) is not None] == [27]
+    for cut in (26, 30, 42, 82, 83, 105):
+        assert glm54_inbound_anchor(layout, pattern, cut) is None
+    assert glm54_pp_cuts(layout, pattern, 0, 26) == [1, 2, *range(6, 26, 4)]
+    assert glm54_pp_cuts(layout, pattern, 82, 106) == [*range(86, 103, 4)]
 
 
 @pytest.mark.parametrize(("num_actual", "prefill"), [(2, True), (0, True), (2, False)])

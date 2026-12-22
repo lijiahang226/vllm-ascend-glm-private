@@ -8,7 +8,10 @@ import torch
 from vllm.config import KVTransferConfig
 from vllm.config.attention import HiSparseConfig
 from vllm.v1.core.block_pool import BlockPool
-from vllm.v1.core.kv_cache_planning import _pool_bytes_per_block_from_builder
+from vllm.v1.core.kv_cache_planning import (
+    _pool_bytes_per_block_from_builder,
+    _project_kv_cache_groups_to_worker,
+)
 from vllm.v1.core.single_type_kv_cache_manager import (
     FullAttentionManager,
     SlidingWindowManager,
@@ -308,7 +311,8 @@ def test_expanded_window_slots_alias_only_their_first_cycle_owners():
         glm54_cache_groups(config, specs)
 
 
-def test_full_checkpoint_uses_two_retention_groups_with_native_page_sizes():
+def make_checkpoint_specs():
+    """The 78-layer checkpoint: full indexers at layers 0-2 and at every fourth layer."""
     specs = make_specs(layers=78, index_stride=4, loop_layers=tuple(range(26, 54)))
     for name in list(specs):
         if name.endswith(".indexer"):
@@ -318,6 +322,15 @@ def test_full_checkpoint_uses_two_retention_groups_with_native_page_sizes():
             specs[f"model.layers.{index}.indexer"] = AscendSFAIndexerCacheSpec(
                 block_size=128, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
             )
+    return specs
+
+
+def layer_index(name):
+    return int(name.split(".")[2])
+
+
+def test_full_checkpoint_uses_two_retention_groups_with_native_page_sizes():
+    specs = make_checkpoint_specs()
     config = make_config(specs)
     config.model_config.hf_config = SimpleNamespace(model_type="glm_loop_text")
     groups = AscendKVCacheConfigBuilder().get_kv_cache_groups(config, specs)
@@ -327,6 +340,63 @@ def test_full_checkpoint_uses_two_retention_groups_with_native_page_sizes():
     plan = glm54_cache_config(config, groups, 8)
     assert len(plan.kv_cache_tensors) == 99
     assert sum(len(tensor.layers) == 2 for tensor in plan.kv_cache_tensors) == 28
+
+
+@pytest.mark.parametrize("stage_layers", [range(2), range(4, 6)])
+def test_pipeline_stage_without_loop_layers_plans_one_cache_group(stage_layers):
+    specs = {name: spec for name, spec in make_specs().items() if layer_index(name) in stage_layers}
+    config = make_config(specs)
+    groups = glm54_cache_groups(config, specs)
+    assert len(groups) == 1
+    assert set(groups[0].layer_names) == specs.keys()
+    assert not is_glm54_cache_groups(groups)
+    cost = sum(spec.page_size_bytes for spec in specs.values())
+    assert glm54_pool_bytes(groups) == cost
+    plan = glm54_cache_config(config, groups, 8)
+    assert sum(tensor.size for tensor in plan.kv_cache_tensors) == 8 * cost
+    assert {name for tensor in plan.kv_cache_tensors for name in tensor.layers} == specs.keys()
+
+
+@pytest.mark.parametrize(
+    ("stage_layers", "pages"), [(range(26), 26 * 144 + 8 * 32), (range(26, 78), 52 * 144 + 13 * 32)]
+)
+def test_pipeline_stage_pays_only_for_its_own_cache_pages(stage_layers, pages):
+    specs = make_checkpoint_specs()
+    config = make_config(specs)
+    config.model_config.hf_config = SimpleNamespace(model_type="glm_loop_text")
+    config.attention_config = SimpleNamespace(hisparse_config=None)
+    config.kv_transfer_config = None
+    builder = AscendKVCacheConfigBuilder()
+    groups = builder.get_kv_cache_groups(config, specs)
+    # PP=2 with the balanced cut 26,80: the first stage owns layers 0-25.
+    worker_spec = {name: spec for name, spec in specs.items() if layer_index(name) in stage_layers}
+    projected = _project_kv_cache_groups_to_worker(groups, worker_spec)
+    assert sum(len(group.layer_names) for group in projected) == len(worker_spec)
+    if stage_layers.start == 0:
+        # The engine keeps the stage's empty window group with the global spec.
+        assert projected[1].layer_names == [] and type(projected[1].kv_cache_spec) is type(groups[1].kv_cache_spec)
+    assert _pool_bytes_per_block_from_builder(builder, config, projected) == pages * 1024
+    plan = builder.get_kv_cache_config_from_groups(config, projected, 8)
+    assert plan.num_blocks == 8
+    assert sum(tensor.size for tensor in plan.kv_cache_tensors) == 8 * pages * 1024
+    assert {name for tensor in plan.kv_cache_tensors for name in tensor.layers} == worker_spec.keys()
+
+
+def test_pipeline_stage_without_loop_layers_keeps_the_worker_kv_budget(monkeypatch):
+    specs = {name: spec for name, spec in make_specs().items() if layer_index(name) < 2}
+    config = make_config(specs)
+    config.attention_config = SimpleNamespace(hisparse_config=None)
+    config.kv_transfer_config = None
+    config.cache_config.get_resolved_kv_cache_layout = lambda: KVCacheLayout.BLNHC
+    groups = glm54_cache_groups(config, specs)
+    worker = NPUWorker.__new__(NPUWorker)
+    worker.vllm_config = config
+    worker.model_config = SimpleNamespace(hf_text_config=SimpleNamespace(model_type="glm_loop_text"))
+    worker.get_kv_cache_spec = lambda: specs
+    monkeypatch.setattr("vllm_ascend.worker.worker.get_kv_cache_groups", lambda *args: groups)
+    monkeypatch.setattr(attn_utils, "can_share_full_and_sliding_kv_cache", lambda *args: False)
+    budget = 128 * 1024 * 1024
+    assert worker._scale_kv_cache_memory_for_multi_group(budget) == budget
 
 
 def test_later_cycles_in_one_group_do_not_share_an_allocation():

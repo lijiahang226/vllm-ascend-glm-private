@@ -33,6 +33,8 @@ class MoECommType(Enum):
 
 _MRV2_IN_PROFILE_RUN: ContextVar[bool] = ContextVar("_MRV2_IN_PROFILE_RUN", default=False)
 
+_MRV2_IN_DUMMY_RUN: ContextVar[bool] = ContextVar("_MRV2_IN_DUMMY_RUN", default=False)
+
 
 _MEGA_MOE_TOKENS_PER_RANK_LIMIT = 16384
 _DISPATCH_FFN_COMBINE_TOKENS_PER_RANK_LIMIT = 512
@@ -82,6 +84,25 @@ def override_mrv2_in_profile_run(enabled: bool):
 
 def get_mrv2_in_profile_run() -> bool:
     return _MRV2_IN_PROFILE_RUN.get()
+
+
+@contextmanager
+def override_mrv2_in_dummy_run(enabled: bool):
+    """Mark one forward path as a dummy run.
+
+    Warmup and profiling runs stay local to a rank, so no peer is listening.
+    A model whose stages exchange tensors inside ``forward`` reads this to skip
+    the exchange.
+    """
+    token = _MRV2_IN_DUMMY_RUN.set(enabled)
+    try:
+        yield
+    finally:
+        _MRV2_IN_DUMMY_RUN.reset(token)
+
+
+def get_mrv2_in_dummy_run() -> bool:
+    return _MRV2_IN_DUMMY_RUN.get()
 
 
 def use_cann_megamoe(vllm_config: VllmConfig) -> bool:

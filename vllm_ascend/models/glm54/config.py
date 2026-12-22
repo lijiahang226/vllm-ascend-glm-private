@@ -1,17 +1,28 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import os
+
 from copy import deepcopy
 from dataclasses import dataclass
 
 import torch
 from transformers import PretrainedConfig
 from vllm.config import CUDAGraphMode, KVTransferConfig
+from vllm.distributed.utils import get_pp_indices
 from vllm.model_executor.models.config import VerifyAndUpdateConfig
 from vllm.transformers_utils.model_arch_config_convertor import ModelArchConfigConvertorBase
 
 from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, get_current_hardware_profile
 from vllm_ascend.distributed.kv_transfer.utils.utils import ASCEND_STORE_CONNECTORS
-from vllm_ascend.models.glm54.layout import Glm54Layout, expand_glm54_config, map_quantization_layers
+from vllm_ascend.models.glm54.layout import (
+    Glm54Layout,
+    default_glm54_pp_partition,
+    expand_glm54_config,
+    expanded_index_pattern,
+    glm54_pp_cuts,
+    glm54_stage_plans,
+    map_quantization_layers,
+)
 
 GLM54_TARGET_TYPES = ("glm_loop", "glm_loop_text")
 GLM54_MTP_TYPE = "glm_loop_mtp"
@@ -215,13 +226,98 @@ def _validate_glm54_transfer(vllm_config, transfer):
         raise ValueError("GLM-5.4 PD requires exactly one KV transfer role")
 
 
+def glm54_pp_slot_counts(layout, pp_size):
+    """Slots per pipeline stage, as upstream's ``VLLM_PP_LAYER_PARTITION`` defines them."""
+    ranges = (get_pp_indices(layout.effective_layers, rank, pp_size) for rank in range(pp_size))
+    return [end - start for start, end in ranges]
+
+
+LOOP_PIPELINE_ENV = "VLLM_GLM54_LOOP_PIPELINE"
+"""Set to 1 to let the stages sharing the loop overlap consecutive microbatches."""
+
+
+def glm54_loop_pipeline(plans):
+    """Whether the stages sharing the loop start each microbatch one step ahead.
+
+    The first loop stage then runs a microbatch's first trip as soon as the engine
+    has issued its step, and every loop stage runs the second trip in the
+    microbatch's own step, handing on the step's own microbatch as usual. The
+    last loop stage hands its result to the stage after it inside that step, so
+    the stage after the loop must have no work of its own in the step to mix it
+    up with: it has to run coda layers only.
+    """
+    if os.environ.get(LOOP_PIPELINE_ENV, "0") != "1" or plans[0].loop_stages < 2:
+        return False
+    last = plans[0].loop_first_rank + plans[0].loop_stages - 1
+    return last < len(plans) - 1 and plans[last].coda == (0, 0)
+
+
+def _validate_glm54_pp_config(vllm_config, config):
+    """Check what every pipeline stage runs.
+
+    A stage's slots are counted in execution order: a stage that shares the
+    loop runs the same layers in every cycle. Every stage starts on a slot
+    that computes its own top-k indices, except a stage that continues the
+    loop: it may start inside a group of layers sharing one indexer, because
+    the stage before it sends that group's table along. The partition comes
+    from upstream's ``VLLM_PP_LAYER_PARTITION`` and is checked here again in
+    every worker.
+    """
+    parallel = vllm_config.parallel_config
+    pp_size = parallel.pipeline_parallel_size
+    if pp_size == 1:
+        return
+    if vllm_config.model_config.hf_config is not config:
+        raise ValueError("GLM-5.4 multimodal requires PP=1")
+    layout = Glm54Layout.from_config(config)
+    indexer_types = getattr(config, "indexer_types", None)
+    pattern = "F" * layout.effective_layers if indexer_types is None else expanded_index_pattern(indexer_types, layout)
+    # Outside the loop a stage must start on a full indexer; inside it may be cut after any layer but the last.
+    cuts = sorted(
+        [
+            *glm54_pp_cuts(layout, pattern, 0, layout.effective_layers),
+            *range(layout.start + 1, layout.first_loop_end),
+        ]
+    )
+    try:
+        example = ",".join(map(str, default_glm54_pp_partition(layout, pattern, pp_size)))
+    except ValueError:
+        example = ""
+    hint = f"; a balanced partition is VLLM_PP_LAYER_PARTITION={example}" if example else ""
+    try:
+        plans = glm54_stage_plans(layout, glm54_pp_slot_counts(layout, pp_size))
+    except ValueError as err:
+        raise ValueError(f"{err}{hint}") from err
+    for rank, plan in enumerate(plans):
+        slots = plan.slots(layout)
+        if not slots:
+            raise ValueError(f"GLM-5.4 pipeline stage {rank} owns no layers; every stage needs at least one{hint}")
+        continues_loop = plan.loop is not None and plan.loop_index > 0
+        if pattern[slots[0]] != "F" and not continues_loop:
+            raise ValueError(
+                f"GLM-5.4 pipeline stage {rank} starts at layer {slots[0]}, which reuses the top-k indices of a "
+                "layer on the previous stage; set VLLM_PP_LAYER_PARTITION so every stage starts on a "
+                "full-indexer layer, or on any layer of the loop once the stages share it "
+                f"(valid cuts: {cuts}{hint})"
+            )
+    if plans[0].loop_stages > 1:
+        if parallel.tensor_parallel_size != 1:
+            raise ValueError("GLM-5.4 pipeline stages that share the loop require TP=1")
+        if not vllm_config.model_config.enforce_eager:
+            raise ValueError("GLM-5.4 pipeline stages that share the loop require eager execution")
+        if os.environ.get(LOOP_PIPELINE_ENV, "0") == "1" and not glm54_loop_pipeline(plans):
+            raise ValueError(
+                f"{LOOP_PIPELINE_ENV}=1 needs a stage after the loop's last one that runs coda layers only; "
+                "e.g. 26,28,28,24 or 26,32,24,24, not 26,32,48"
+            )
+
+
 def validate_glm54_config(vllm_config):
     model = vllm_config.model_config
     config = getattr(model, "hf_text_config", model.hf_config)
     loop = LoopConfig.from_hf_config(config)
     parallel = vllm_config.parallel_config
-    if parallel.pipeline_parallel_size != 1:
-        raise ValueError("GLM-5.4 currently requires PP=1")
+    _validate_glm54_pp_config(vllm_config, config)
     if not getattr(config, "glm54_dummy", False) and (
         getattr(config, "position_embedding_type", "mrope-interleave") != "mrope-interleave"
         or not getattr(config, "rope_interleave", True)
@@ -249,6 +345,8 @@ def validate_glm54_config(vllm_config):
     spec = vllm_config.speculative_config
     if spec is not None and getattr(spec, "method", None) != "mtp":
         raise ValueError("GLM-5.4 supports MTP speculative decoding")
+    if spec is not None and parallel.pipeline_parallel_size != 1:
+        raise ValueError("GLM-5.4 MTP requires PP=1")
     hisparse = getattr(getattr(vllm_config, "attention_config", None), "hisparse_config", None)
     transfer = vllm_config.kv_transfer_config
     if hisparse is not None:
@@ -256,9 +354,13 @@ def validate_glm54_config(vllm_config):
             raise ValueError("GLM-5.4 supports only local HiSparse KV transfer")
         if cache_dtype not in ("int8", "fp8"):
             raise ValueError("GLM-5.4 HiSparse requires packed C8 KV")
+        if parallel.pipeline_parallel_size != 1:
+            raise ValueError("GLM-5.4 HiSparse requires PP=1")
         if parallel.prefill_context_parallel_size != 1 or parallel.decode_context_parallel_size != 1:
             raise ValueError("GLM-5.4 HiSparse requires PCP=1 and DCP=1")
     elif transfer is not None:
+        if parallel.pipeline_parallel_size != 1:
+            raise ValueError("GLM-5.4 PD requires PP=1")
         _validate_glm54_transfer(vllm_config, transfer)
     if getattr(parallel, "enable_dbo", False):
         raise ValueError("GLM-5.4 does not support DBO")
