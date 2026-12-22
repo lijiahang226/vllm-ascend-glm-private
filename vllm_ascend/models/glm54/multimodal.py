@@ -103,7 +103,8 @@ class Glm54ForConditionalGeneration(Glm4vForConditionalGeneration, MixtureOfExpe
         self.set_moe_parameters()
 
     def load_weights(self, weights):
-        loaded = super().load_weights(weights)
+        # The standalone QuaRot matrix belongs to MTP, which loads it separately.
+        loaded = super().load_weights(item for item in weights if item[0] != "rot.weight")
         check_cycle_gate_weights(loaded, self.language_model.model.loop_layout.cycles, prefix="language_model.")
         return loaded
 
