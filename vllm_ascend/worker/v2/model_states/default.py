@@ -40,7 +40,7 @@ from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata,
 from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_ascend.ascend_config import get_ascend_config
-from vllm_ascend.attention.utils import apply_prefill_as_decode_mask
+from vllm_ascend.attention.utils import apply_prefill_as_decode_mask, is_glm_loop_sfa
 from vllm_ascend.core.kv_cache_compat import (
     CircularBufferSpec,
 )
@@ -512,7 +512,24 @@ class AscendModelState(DefaultModelState):
         expert_offload.prepare_inputs(self.model, input_batch)
 
     def prepare_inputs(self, input_batch, req_states) -> dict[str, Any]:
-        model_inputs = super().prepare_inputs(input_batch, req_states)
+        context = self.pcp_context
+        if (
+            self.rope_state is not None
+            and context is not None
+            and context.local_token_indices is not None
+            and is_glm_loop_sfa(self.vllm_config.model_config.hf_text_config)
+        ):
+            # This vLLM version builds MRoPE from each request's computed
+            # token count, so it must run before applying the PCP split.
+            model_inputs = super().prepare_inputs(context.global_batch, req_states)
+            global_positions = model_inputs["positions"]
+            local_positions = global_positions.index_select(1, context.local_token_indices.long())
+            positions = self.rope_state.get_positions(input_batch.num_tokens_after_padding)
+            positions[:, : local_positions.shape[1]].copy_(local_positions)
+            positions[:, local_positions.shape[1] :].zero_()
+            model_inputs["positions"] = positions
+        else:
+            model_inputs = super().prepare_inputs(input_batch, req_states)
         model_inputs.update(self.prepare_engram_inputs(input_batch, req_states))
         return model_inputs
 
@@ -760,6 +777,7 @@ class AscendModelState(DefaultModelState):
             parallel_config=self.vllm_config.parallel_config,
             # extra attributes for ascend npus.
             seq_lens_np=input_batch.seq_lens_np,
+            seq_lens_cpu_is_exact=getattr(input_batch, "seq_lens_cpu_is_exact", False),
             positions=input_batch.positions,
             attn_state=input_batch.attn_state,
             pcp_context=pcp_context,

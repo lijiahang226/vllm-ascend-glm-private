@@ -49,10 +49,17 @@ from vllm_ascend.attention.context_parallel.sfa_dcp_utils import (
     get_sfa_pcp_global_metadata,
 )
 from vllm_ascend.attention.context_parallel.sharded_indexer import use_local_topk_output
+from vllm_ascend.attention.glm54_sparse_decode import (
+    get_fixed_qli_length,
+    supports_glm54_sparse_decode,
+    try_qli,
+)
 from vllm_ascend.attention.utils import (
     KVCacheRuntimeShapes,
     RuntimeComponentShape,
     has_requests_to_run_as_prefill,
+    is_glm_loop_sfa,
+    sfa_uses_model_rope,
     split_decodes_and_prefills,
     uses_pcp_sharded_layout,
 )
@@ -60,6 +67,7 @@ from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.utils import all_gather_async
+from vllm_ascend.models.glm54.layout import indexer_checkpoint_prefix
 from vllm_ascend.ops.rotary_embedding import get_cos_and_sin_mla
 from vllm_ascend.ops.triton.rope import rope_forward_triton_siso
 from vllm_ascend.ops.triton.sfa_indexer_store import store_indexer_key_scale
@@ -243,6 +251,7 @@ class AscendSFAIndexerMetadata:
     qli_metadata: torch.Tensor | None = None
     qli_metadata_group_id: int | None = None
     qli_inputs: QLIMetadata | None = None
+    tilelang_qli_kv_length: int | None = None
     # Temporary full-history read addresses; persistent cache writes stay sharded.
     kv_gather_block_ids: torch.Tensor | None = None
 
@@ -444,23 +453,27 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         self.qk_rope_head_dim = getattr(getattr(vllm_indexer, "config", None), "index_rope_dim", qk_rope_head_dim)
         vllm_indexer.topk_indices_buffer = None  # delete topk_indices_buffer
 
-        self.enable_sparse_li_c8 = get_ascend_config().is_sparse_li_c8_layer(self.k_cache.prefix)
+        vllm_config = get_current_vllm_config()
+        model_config = vllm_config.model_config
+        text_config = getattr(model_config, "hf_text_config", None)
+        quantization_prefix = indexer_checkpoint_prefix(self.k_cache.prefix, text_config)
+
+        self.enable_sparse_li_c8 = get_ascend_config().is_sparse_li_c8_layer(quantization_prefix)
         if self.enable_sparse_li_c8:
             self.c8_k_cache_dtype = kv_cache_dtype_str_to_dtype(
-                get_current_vllm_config().attention_config.indexer_kv_dtype,
-                get_current_vllm_config().model_config,
+                vllm_config.attention_config.indexer_kv_dtype,
+                model_config,
             )
             if self.c8_k_cache_dtype == torch.float8_e4m3fn:
                 self.c8_k_scale_cache_dtype = torch.float32
             elif self.c8_k_cache_dtype == torch.int8:
                 self.c8_k_scale_cache_dtype = torch.float16
 
-        self.enable_sparse_li_c4 = get_ascend_config().is_sparse_li_c4_layer(self.k_cache.prefix)
+        self.enable_sparse_li_c4 = get_ascend_config().is_sparse_li_c4_layer(quantization_prefix)
         if self.enable_sparse_li_c4:
             self.c4_k_cache_dtype, self.c4_k_scale_cache_dtype = torch.uint8, torch.float8_e8m0fnu
             self.c4_k_op_dtype = torch_npu.float4_e2m1fn_x2
 
-        vllm_config = get_current_vllm_config()
         config = self.k_cache.get_kv_cache_config(vllm_config)
         assert config is not None
         source = config.spec
@@ -471,9 +484,10 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         self.k_cache = AscendSFAIndexerCache(self.k_cache, spec, backend_cls=type(self))
         vllm_indexer.k_cache = self.k_cache
 
-        model_type = get_current_vllm_config().model_config.hf_config.model_type
-        self.is_rope_neox_style = model_type not in ["glm_moe_dsa"]
-        self.use_torch_npu_lightning_indexer = model_type in ["glm_moe_dsa", "kimi_k31"]
+        model_type = model_config.hf_config.model_type
+        glm_loop = is_glm_loop_sfa(text_config)
+        self.is_rope_neox_style = not glm_loop and model_type != "glm_moe_dsa"
+        self.use_torch_npu_lightning_indexer = glm_loop or model_type in ("glm_moe_dsa", "kimi_k31")
 
         # Cache-write gathers for parallel layouts: PCP all-gathers every
         # non-replicated token across the CP group. Base layout is a no-op.
@@ -1262,6 +1276,21 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         topk_selector = getattr(indexer_metadata, "topk_selector", None)
         if topk_selector is not None:
             return topk_selector(q_li, weights, self, indexer_metadata, q_li_scale)
+        tilelang_kv_length = getattr(indexer_metadata, "tilelang_qli_kv_length", None)
+        if tilelang_kv_length is not None and self.enable_sparse_li_c8:
+            topk_indices = try_qli(
+                q_li,
+                q_li_scale,
+                q_li_shape_ori,
+                weights,
+                kv_cache[INDEXER_K_CACHE_SLOT],
+                kv_cache[INDEXER_SCALE_CACHE_SLOT],
+                indexer_metadata.block_table,
+                tilelang_kv_length,
+                self.topk_tokens,
+            )
+            if topk_indices is not None:
+                return topk_indices
         if self._sharded_dcp and indexer_metadata.kv_gather_block_ids is None:
             from vllm_ascend.attention.context_parallel.sharded_indexer import distributed_topk
 
@@ -1413,7 +1442,14 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         # Match the logical block size selected for BlockTable.
         self.kernel_block_size = select_common_block_size(kv_cache_spec.block_size, [AscendSFAIndexerBackend])
-        self.use_rope = getattr(vllm_config.model_config.hf_text_config, "index_rope_dim", None) != 0
+        text_config = vllm_config.model_config.hf_text_config
+        self.use_rope = getattr(text_config, "index_rope_dim", None) != 0 and not sfa_uses_model_rope(text_config)
+        self._use_tilelang_qli = (
+            get_ascend_config().ascend_fusion_config.fusion_ops_tilelang_qli is True
+            and getattr(kv_cache_spec, "cache_sparse_li_c8", False)
+            and kv_cache_spec.dtype == torch.float8_e4m3fn
+            and supports_glm54_sparse_decode(vllm_config)
+        )
         scheduler_config = vllm_config.scheduler_config
         self.decode_threshold = 1
         self.speculative_config = vllm_config.speculative_config
@@ -1764,7 +1800,7 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
         **kwargs,
     ) -> AscendSFAIndexerMetadata:
         # common_prefix_len / fast_build are unused; kept for API compatibility.
-        return self._build(
+        metadata = self._build(
             common_attn_metadata,
             buffer_key=self._metadata_buffer_key(common_attn_metadata),
             use_cached_rope=True,
@@ -1775,6 +1811,9 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
             pcp_cache_group_idx=common_attn_metadata.pcp_cache_group_idx,
             **kwargs,
         )
+        if getattr(self, "_use_tilelang_qli", False):
+            metadata.tilelang_qli_kv_length = get_fixed_qli_length(common_attn_metadata)
+        return metadata
 
     def build_for_drafting(
         self,

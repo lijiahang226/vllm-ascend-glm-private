@@ -2848,7 +2848,7 @@ def test_cpu_length_sync_preserves_original_condition_except_v41(model_type, spe
     ):
         runner.postprocess_sampled("idx", "tok", 3, 2)
     assert runner.num_computed_tokens_event.record.call_count == int(expected)
-    runner._update_seq_lens_cpu(output, batch)
+    assert runner._update_seq_lens_cpu(output, batch) is expected
     assert runner.num_computed_tokens_event.synchronize.call_count == int(expected)
     if expected:
         torch.testing.assert_close(runner.req_states.num_computed_tokens_cpu[:2], runner.num_computed_tokens_cpu[:2])
@@ -2869,7 +2869,7 @@ def test_device_only_cpu_lengths_remain_upper_bounds_without_event_wait():
     runner, output, batch, _ = _prepare_inputs_runner(speculator=True)
     runner.model_config.hf_config.model_type = "deepseek_v41"
     before = runner.req_states.num_computed_tokens_cpu.clone()
-    runner._update_seq_lens_cpu(output, batch)
+    assert runner._update_seq_lens_cpu(output, batch) is False
     runner.num_computed_tokens_event.synchronize.assert_not_called()
     torch.testing.assert_close(runner.req_states.num_computed_tokens_cpu, before)
     for i, req_id in enumerate(batch.req_ids):

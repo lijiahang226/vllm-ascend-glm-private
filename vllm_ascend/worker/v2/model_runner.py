@@ -1216,7 +1216,7 @@ class NPUModelRunner(GPUModelRunner):
 
         req_ids = batch_req_state.req_ids
 
-        self._update_seq_lens_cpu(scheduler_output, batch_req_state)
+        seq_lens_cpu_is_exact = self._update_seq_lens_cpu(scheduler_output, batch_req_state)
 
         num_scheduled_tokens_np = batch_req_state.num_scheduled_tokens
         idx_mapping_np = batch_req_state.idx_mapping_np
@@ -1263,6 +1263,7 @@ class NPUModelRunner(GPUModelRunner):
         num_scheduled_tokens_upper_bound = num_scheduled_tokens_np
         num_admitted_draft_tokens = None
         if adaptive_verification_active:
+            seq_lens_cpu_is_exact = False
             num_scheduled_tokens_np, cu_num_logits_np = adaptive_verification_manager.compact_batch(
                 num_draft_tokens_per_req, num_scheduled_tokens_np, cu_num_logits_np
             )
@@ -1369,6 +1370,7 @@ class NPUModelRunner(GPUModelRunner):
         seq_lens = self.input_buffers.seq_lens[:num_reqs_padded]
         if adaptive_verification_active and self.use_fia:
             self.input_buffers.seq_lens_np[:num_reqs] = seq_lens[:num_reqs].cpu().numpy()
+            seq_lens_cpu_is_exact = True
 
         # Pad for full CUDA graph mode.
         self.input_buffers.seq_lens_np[num_reqs:] = 0
@@ -1449,6 +1451,7 @@ class NPUModelRunner(GPUModelRunner):
             prompt_lens=prompt_lens,
             # extra attributes for ascend npus.
             seq_lens_np=self.input_buffers.seq_lens_np,
+            seq_lens_cpu_is_exact=seq_lens_cpu_is_exact,
             attn_state=attn_state,
             **mamba_prefill_checkpoint_fields(scheduler_output, req_ids),
         )
@@ -1815,7 +1818,7 @@ class NPUModelRunner(GPUModelRunner):
         self,
         scheduler_output: SchedulerOutput,
         batch_req_state: BatchReqState,
-    ):
+    ) -> bool:
         req_ids = batch_req_state.req_ids
         req_id_to_index = self.req_states.req_id_to_index
         # The mirrors are CPU tensors; ``.numpy()`` is zero-copy, so bulk writes
@@ -1825,7 +1828,10 @@ class NPUModelRunner(GPUModelRunner):
 
         # Wait for and consume the snapshot only when its producer runs.
         # req_states.num_computed_tokens_cpu also backs the NumPy view used by PCP.
-        if (self.speculator is not None or self.sync_spec_pp_cpu_counts) and not self._can_skip_spec_cpu_length_sync():
+        use_snapshot = (
+            self.speculator is not None or self.sync_spec_pp_cpu_counts
+        ) and not self._can_skip_spec_cpu_length_sync()
+        if use_snapshot:
             # Blocks CPU submission until D2H completes; may stall the async pipeline.
             self._sync_num_computed_tokens()
             cached_req_ids = scheduler_output.scheduled_cached_reqs.req_ids
@@ -1843,6 +1849,7 @@ class NPUModelRunner(GPUModelRunner):
         self.input_buffers.seq_lens_np[: len(req_ids)] = (
             num_computed_tokens_cpu[batch_req_state.idx_mapping_np] + batch_req_state.num_scheduled_tokens
         )
+        return use_snapshot
 
     def _pad_query_start_loc_for_fia(
         self,

@@ -118,6 +118,7 @@ from vllm_ascend.distributed.kv_transfer.sparse_kv_offload.sparse_kv_offload_man
 )
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import global_te
 from vllm_ascend.distributed.parallel_state import init_ascend_model_parallel
+from vllm_ascend.models.glm54.cache_config import is_glm54_cache_groups
 from vllm_ascend.observability.runtime_guard.hooks import runtime_guard_idle_step
 from vllm_ascend.ops.triton.triton_utils import init_device_properties_triton
 from vllm_ascend.patch.worker.patch_async_output import AscendAsyncOutput
@@ -883,14 +884,6 @@ class NPUWorker(GPUWorker):
         # Graph capture runs later in compile_or_warm_up_model().
         if release_peak_increase is not None:
             profile_result.torch_peak_increase = release_peak_increase
-        if self.vllm_config.attention_config.hisparse_config is None:
-            profile_result.non_kv_cache_memory = (
-                profile_result.non_torch_increase + profile_result.torch_peak_increase + profile_result.weights_memory
-            )
-        else:
-            # Reuse Core's measured total, including owners retained from an
-            # earlier profile. Preserve this authority for startup suggestions.
-            self._hisparse_profiled_non_kv_memory = profile_result.non_kv_cache_memory
 
         # Save per-category memory for use in compile_or_warm_up_model() (step 5).
         self.peak_activation_memory = profile_result.torch_peak_increase
@@ -906,6 +899,15 @@ class NPUWorker(GPUWorker):
             "To fix this, ensure consistent GPU memory allocation or "
             "isolate vLLM in its own container."
         )
+        if self.vllm_config.attention_config.hisparse_config is None:
+            # The physical delta already includes persistent runner buffers.
+            profile_result.non_kv_cache_memory = profile_result.total_consumed + max(
+                0,
+                profile_result.before_profile.torch_peak
+                + profile_result.torch_peak_increase
+                - profile_result.after_profile.torch_allocated,
+            )
+        self._profiled_non_kv_memory = profile_result.non_kv_cache_memory
         self.available_kv_cache_memory_bytes = self.requested_memory - profile_result.non_kv_cache_memory
         self.available_kv_cache_memory_bytes = self._scale_kv_cache_memory_for_multi_group(
             self.available_kv_cache_memory_bytes,
@@ -944,6 +946,8 @@ class NPUWorker(GPUWorker):
             return available_memory
         kv_cache_groups = get_kv_cache_groups(self.vllm_config, configs)
         if not kv_cache_groups:
+            return available_memory
+        if is_glm54_cache_groups(kv_cache_groups):
             return available_memory
         # Ascend's DSV4/V4.1 and GLM-Next planners already account for shared
         # physical storage across all groups. Their budgets must not take the
@@ -1325,16 +1329,13 @@ class NPUWorker(GPUWorker):
         # allocations (ACL context, HCCL buffers, driver layer, etc.).
         if self.cache_config.kv_cache_memory_bytes is None and hasattr(self, "peak_activation_memory"):
             redundancy_buffer = 150 * (1 << 20)  # 150 MiB safety margin
-            non_kv_memory = (
-                self.model_runner.model_memory_usage
-                + self.peak_activation_memory
-                + self.non_torch_memory
-                + npugraph_memory_bytes
-            )
-            if self.vllm_config.attention_config.hisparse_config is not None:
-                profiled_non_kv = getattr(self, "_hisparse_profiled_non_kv_memory", None)
-                if profiled_non_kv is not None:
-                    non_kv_memory = profiled_non_kv + npugraph_memory_bytes
+            non_kv_memory = getattr(self, "_profiled_non_kv_memory", None)
+            if non_kv_memory is None:
+                # Workers that override profiling may only expose the category totals.
+                non_kv_memory = (
+                    self.model_runner.model_memory_usage + self.peak_activation_memory + self.non_torch_memory
+                )
+            non_kv_memory += npugraph_memory_bytes
             self.npugraph_memory_bytes = npugraph_memory_bytes
             suggested_to_requested = int(self.requested_memory) - non_kv_memory - redundancy_buffer
             suggested_to_gpu_limit = int(self.init_snapshot.free_memory) - non_kv_memory - redundancy_buffer

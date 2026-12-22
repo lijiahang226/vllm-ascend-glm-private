@@ -961,6 +961,21 @@
 #       Remove this patch once upstream exposes a backend-dispatchable spec-decode
 #       graph manager abstraction.
 #
+#   3. `vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator.dispatch_cg_and_sync_dp`
+#    Why:
+#       Sharded PCP keeps global requests for sampling but supplies local token
+#       counts to draft-prefill dispatch. Empty PCP owners must use the same
+#       graph path as their peers to keep MoE collectives aligned.
+#    How:
+#       Infer the uniform decode phase from the global input batch, normalize
+#       the request count to the local padded shape, and delegate graph
+#       selection and DP synchronization to the upstream implementation.
+#    Related PR:
+#       No upstream PR yet; this adapts the current PCP draft input contract.
+#    Future Plan:
+#       Remove this wrapper once upstream draft-prefill dispatch accepts
+#       PCP-local request/token shapes together with the global decode phase.
+#
 # ** 26. File: worker/patch_input_batch.py**
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 #   1. `vllm.v1.worker.gpu.input_batch.InputBatch`
@@ -1244,6 +1259,20 @@
 #    Future Plan:
 #       Remove the verifier override once native Kimi defaults dispatch through
 #       the platform's attention/cache configuration interface.
+#
+# ** File: platform/patch_glm54_config.py **
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+#   1. `transformers.AutoConfig`, `vllm.transformers_utils.config`,
+#      `vllm.transformers_utils.model_arch_config_convertor`,
+#      `vllm.model_executor.models.config`
+#    Why:
+#       The GLM Loop checkpoint config is not recognized upstream.
+#    How:
+#       Register config types, MLA architecture metadata and model validation.
+#    Related PR (if no, explain why):
+#       No upstream PR; registration accompanies this Ascend model adapter.
+#    Future Plan:
+#       Remove once equivalent config support is available in vLLM.
 #
 # ** File: worker/patch_dummy_weight.py **
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
