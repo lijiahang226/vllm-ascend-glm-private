@@ -207,7 +207,7 @@ def test_hisparse_fp8_loop_uses_resolved_history_and_its_own_window(
     impl._c8_resident_prefill_view = Mock(return_value=None)
     impl._project_native_qkv = Mock(return_value=(None, None))
     impl._finish_native_qkv = Mock(return_value=(q_latent, q_rope))
-    impl._start_o_proj_weight_gather = Mock()
+    impl._parallel_o_proj = None
     impl._v_up_proj = lambda value: value.squeeze(1)
     impl._finalize_o_proj = lambda value, out: out.copy_(value)
     latent = torch.ones(2, 512).to(torch.float8_e4m3fn)
@@ -652,7 +652,6 @@ def test_later_slot_dispatches_with_source_bank_and_its_own_metadata(monkeypatch
     impl.scale = 0.5
     query = torch.ones(2, 1, 4)
     impl.preprocess_kv_reuse = Mock(return_value=(query, query))
-    impl._start_o_proj_weight_gather = Mock()
     impl._v_up_proj = lambda value: value.flatten(1)
     impl._finalize_o_proj = lambda value, output: output.copy_(value)
     source = Mock(impl=impl, layer_name="model.layers.2.attn", kv_cache=(torch.empty(1),))
@@ -719,7 +718,6 @@ def test_later_slot_dcp_uses_owner_topk_and_live_window_positions(monkeypatch):
     impl.topk_indices_buffer = torch.tensor([[5], [7], [-1]], dtype=torch.int32)
     query = torch.ones(2, 1, 4)
     impl.preprocess_kv_reuse = Mock(return_value=(query, query))
-    impl._start_o_proj_weight_gather = Mock()
     impl._v_up_proj = lambda value: value.flatten(1)
     impl._finalize_o_proj = lambda value, output: output.copy_(value)
     impl._execute_sparse_flash_attention_process = Mock(return_value=(query * 2, torch.zeros(2, 1, 1)))
@@ -774,7 +772,8 @@ def test_later_slot_dispatches_qsmla_for_pcp_prefill(monkeypatch, path):
         topk_indices_buffer=torch.zeros(5, 1, dtype=torch.int32),
         _get_sfa_kv_slot_mapping=Mock(return_value=slots),
         preprocess_kv_reuse=Mock(return_value=(query, rope)),
-        _start_o_proj_weight_gather=Mock(),
+        _prefetch_o_proj_in_preprocess=Mock(),
+        _prefetch_o_proj_before_attention=Mock(),
         _v_up_proj=lambda value: value.flatten(1),
         _finalize_o_proj=lambda value, output: output.copy_(value),
     )
@@ -976,7 +975,7 @@ def test_loop2_preprocessing_writes_only_window_slots(monkeypatch, attention_upd
     impl.rope_single = Mock(return_value=rotary)
     impl._on_query_ready = Mock()
     impl._on_kv_cache_written = Mock()
-    impl._start_o_proj_weight_gather = Mock()
+    impl._parallel_o_proj = None
     impl._finalize_o_proj = Mock()
     impl._v_up_proj = Mock()
 
@@ -1126,7 +1125,8 @@ def test_pcp_loop_preserves_absolute_positions_and_empty_rank_cache_work(monkeyp
         topk_indices_buffer=torch.zeros(4, 1, 2048, dtype=torch.int32),
         _get_sfa_kv_slot_mapping=Mock(return_value=slots),
         preprocess_kv_reuse=Mock(return_value=(query, rotary)),
-        _start_o_proj_weight_gather=Mock(),
+        _prefetch_o_proj_in_preprocess=Mock(),
+        _prefetch_o_proj_before_attention=Mock(),
         _v_up_proj=Mock(),
         _finalize_o_proj=Mock(),
     )
