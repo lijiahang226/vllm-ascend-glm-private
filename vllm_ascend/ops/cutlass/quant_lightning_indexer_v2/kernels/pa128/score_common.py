@@ -1,10 +1,8 @@
-"""Shared BF16 score epilogue and fixpipe helpers for PA128 kernels.
+"""Shared PA128 score epilogues and FIX transfers.
 
-The decode and prefill templates differ only in their K-loading schedules;
-the ReLU fixpipe hand-off, per-head BF16 weighted reduction and weight
-staging are identical, so they live here once instead of in every kernel.
-Prefill keeps its own ``_store_score_row``/``_reduce_score_page`` because its
-score rows are encoded with ``_encode_score`` before the radix TopK.
+The split-M path sends unrounded FP32 QK to both AIVs in one transfer.
+Prefill and decode must apply ReLU before the same ordered head reduction.
+Only the final score is rounded to BF16.
 """
 
 from __future__ import annotations
@@ -79,6 +77,69 @@ def _reduce_score_page(raw, weights, score_full, raw_pitch, query_heads, tile_ro
             _store_score_row(score_full, 2, acc2, zero, mask)
         if tla.const_expr(tile_rows >= 8):
             _store_score_row(score_full, 3, acc3, zero, mask)
+
+
+@tla.jit
+def _encode_score(bits):
+    sign = tla.full(-32768, tla.Int16).bitcast(tla.UInt16)
+    return tla.where(tla.cmp(bits, sign, "ge"), tla.bitwise_not(bits), tla.bitwise_xor(bits, sign))
+
+
+@tla.jit
+def _reduce_score_page_fp32(raw, weights, score_full, raw_pitch, query_heads, tile_rows, split_m, encode):
+    lanes = tla.make_layout(tla.make_shape(128), tla.make_stride(1))
+    scalar = tla.make_layout(tla.make_shape(1), tla.make_stride(1))
+    with tla.vec.func(mode="simd"):
+        split = tla.params.NormalLoadParams(load_dist=tla.params.LoadDist.DIST_DINTLV_B32)
+        broadcast = tla.params.NormalLoadParams(load_dist=tla.params.LoadDist.DIST_BRC_B32)
+        cast_even = tla.params.CastParams(
+            reg_slot=tla.params.RegSlot.ZERO,
+            sat_mode=tla.params.SatMode.SAT,
+            round_mode=tla.params.RoundMode.CAST_RINT,
+        )
+        cast_odd = tla.params.CastParams(
+            reg_slot=tla.params.RegSlot.ONE,
+            sat_mode=tla.params.SatMode.SAT,
+            round_mode=tla.params.RoundMode.CAST_RINT,
+        )
+        lane = tla.arange(0, dtype=tla.Int16)
+        even_lanes = tla.cmp(tla.bitwise_and(lane, tla.full(1, tla.Int16)), 0, "eq")
+        mask_f32, _ = tla.update_mask(64, tla.Float32)
+        mask_bf16, _ = tla.update_mask(128, tla.BFloat16)
+        zero_bf16 = tla.full(0.0, tla.BFloat16)
+        if tla.const_expr(split_m):
+            zero = tla.full(0.0, tla.Float32)
+        for row in tla.range_constexpr(0, tile_rows // 2, 1):
+            row_qk = raw + row * query_heads * raw_pitch
+            row_weights = weights + row * query_heads
+            first_weight = tla.make_tensor(row_weights, scalar).load(params=broadcast)
+            even, odd = tla.make_tensor(row_qk, lanes).load(params=split)
+            if tla.const_expr(split_m):
+                even = tla.max(even, zero)
+                odd = tla.max(odd, zero)
+            acc_even = tla.mul(even, first_weight)
+            acc_odd = tla.mul(odd, first_weight)
+            for head in tla.range(1, query_heads, 1):
+                weight = tla.make_tensor(row_weights + head, scalar).load(params=broadcast)
+                even, odd = tla.make_tensor(row_qk + head * raw_pitch, lanes).load(params=split)
+                if tla.const_expr(split_m):
+                    even = tla.max(even, zero)
+                    odd = tla.max(odd, zero)
+                acc_even = tla.arch.mul_inplace_add(acc_even, even, weight)
+                acc_odd = tla.arch.mul_inplace_add(acc_odd, odd, weight)
+            score = tla.where(
+                even_lanes,
+                acc_even.to(tla.BFloat16, cast_even, mask_f32),
+                acc_odd.to(tla.BFloat16, cast_odd, mask_f32),
+            )
+            # Prefill stores radix keys. Decode stores raw BF16 for the paged selector.
+            if tla.const_expr(encode):
+                bits = tla.add(score, zero_bf16, mask=mask_bf16).bitcast(tla.UInt16)
+                tla.tile_view(score_full, tla.make_shape(1, 128), tla.make_coord(row, 0)).store(
+                    _encode_score(bits).bitcast(tla.BFloat16), mask=mask_bf16
+                )
+            else:
+                _store_score_row(score_full, row, score, zero_bf16, mask_bf16)
 
 
 _FIX_SOURCE = r"""
@@ -228,4 +289,7 @@ __all__ = [
     "_fix_to_aivs",
     "_fix_to_aivs_pf",
     "_reduce_score_page",
+    "_reduce_score_page_fp32",
+    "_encode_score",
+    "_fix_split_m_pf",
 ]

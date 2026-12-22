@@ -294,3 +294,39 @@ def test_host_and_graph_decode_reuse_identical_dynamic_artifacts(graph_decode, m
     inp.update(w=torch.empty((12, 32)), scores=stub.expand(12, 16384))
     operator._bind_pipeline(inp, 4, (16384,) * 3, stub, (stub, stub), decode=True)
     assert compile_kernel.call_count == 2
+
+
+@pytest.mark.parametrize("cores", [28, 32])
+@pytest.mark.parametrize("planned", [False, True])
+@pytest.mark.parametrize("query_len", [1, 4, 6])
+def test_fp32_decode_resident_waves_and_cache_isolation(graph_decode, cores, planned, query_len):
+    operator, npu, compiler, _, _, launches = graph_decode
+    npu.get_device_properties.return_value = SimpleNamespace(cube_core_num=cores, vector_core_num=cores * 2)
+    for batch in (1, cores - 1, cores, cores + 1, 60):
+        opts = dict(query_len=query_len, plan_cache={} if planned else None)
+        npu.is_current_stream_capturing.return_value = False
+        _run(operator, batch, **opts)
+        _run(operator, batch, **opts, fp32_qk=True)
+        args = compiler.call_args_list
+        fp32 = [c for c in args if len(c.args) == 18 and c.args[-3:] == (0, 0, True)]
+        assert len(fp32) == 1
+        score = launches[args.index(fp32[0])]
+        npu.is_current_stream_capturing.return_value = True
+        prior = compiler.call_count
+        _run(operator, batch, **opts, fp32_qk=True)
+        assert compiler.call_count == prior
+        assert score.call_args.kwargs["block_num"] == cores
+        if planned:
+            tasks = score.call_args.args[6].tensor
+            assert tasks.shape == (operator._plan_slots(batch, cores), 3)
+        selector = next(
+            launch
+            for call, launch in zip(args, launches)
+            if call.args[0] is graph_decode[4]
+            and call.args[-4:] == (batch * (query_len + query_len % 2) >= 64, planned, True, True)
+            and call.args[-5] is True
+        )
+        assert selector.call_args.kwargs["block_num"] == (48 if batch == 1 else cores * 2)
+        before = score.call_count
+        _run(operator, batch, **opts)
+        assert score.call_count == before

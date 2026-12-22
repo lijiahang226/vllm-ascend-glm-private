@@ -1336,9 +1336,9 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
                 prefill_plan_cache=indexer_metadata.catlass_qli_prefill_plans,
             )
             if indices is not None:
+                if self._sort_native_topk and (pcp_prefill or indexer_metadata.catlass_qli_fp32_qk):
+                    indices = sort_sparse_token_indices(indices)
                 if pcp_prefill:
-                    if self._sort_native_topk:
-                        indices = sort_sparse_token_indices(indices)
                     if pad_rows:
                         logger.info_once(
                             "CATLASS QLI PCP prefill selected live rows (live=%d, padded=%d)",
@@ -1565,11 +1565,14 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
             and self.kernel_block_size == PAGE_SIZE
             and supports_glm54_sparse_decode(vllm_config, allow_pcp=True)
         )
-        self._use_catlass_qli_pa128_graph = (
+        self._use_catlass_qli_consumer = (
             self._use_catlass_qli
             and supports_glm54_sparse_decode(vllm_config)
             and kv_transfer_config is not None
             and kv_transfer_config.kv_role == "kv_consumer"
+        )
+        self._use_catlass_qli_pa128_graph = (
+            self._use_catlass_qli_consumer
             and vllm_config.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
             and not getattr(speculative_config, "enable_adaptive_verification", False)
         )
@@ -1958,7 +1961,7 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
             if offsets is not None and common_attn_metadata.max_seq_len > 0:
                 metadata.catlass_qli_prefill_layout = (offsets, common_attn_metadata.max_seq_len)
         else:
-            metadata.catlass_qli_fp32_qk = pcp_batch
+            metadata.catlass_qli_fp32_qk = pcp_batch or self._use_catlass_qli_consumer
         if (
             self._use_catlass_qli_pcp_prefill
             and metadata.uses_pcp_sharded_layout
@@ -2056,6 +2059,7 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
             and 0 < pages * PAGE_SIZE <= CATLASS_QLI_MAX_CONTEXT_TOKENS
         ):
             metadata.catlass_qli_pa128_graph = True
+            metadata.catlass_qli_fp32_qk = True
             metadata.catlass_qli_decode_plans = {}
             # The Core manager can append columns beyond the model's logical limit.
             metadata.block_table = metadata.block_table[:, :pages]
@@ -2304,6 +2308,8 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
             query_start_loc=query_start_loc,
             kv_gather_block_ids=kv_gather_block_ids,
             catlass_qli_requested=self._catlass_qli_requested,
+            # Draft metadata can bypass build(). Keep the same reduction as PCP.
+            catlass_qli_fp32_qk=self._use_catlass_qli_consumer,
         )
         metadata.use_catlass_qli = self._use_catlass_qli and (
             is_unpadded_pcp_decode(common_attn_metadata)

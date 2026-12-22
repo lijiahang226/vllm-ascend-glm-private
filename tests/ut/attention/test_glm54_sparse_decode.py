@@ -385,7 +385,8 @@ def test_catlass_qli_device_dispatch_preserves_qk_precision(monkeypatch, page_si
     assert kwargs["fp32_qk"] is fp32_qk
 
 
-def test_catlass_qli_strided_eager_reads_live_pa128_lengths(monkeypatch):
+@pytest.mark.parametrize("fp32", [True, False])
+def test_catlass_qli_strided_eager_reads_live_pa128_lengths(monkeypatch, fp32):
     monkeypatch.setattr(glm54_sparse_decode, "_is_npu", lambda _: True)
     monkeypatch.setattr(glm54_sparse_decode, "_is_eager_npu", lambda _: True)
     monkeypatch.setattr(glm54_sparse_decode.torch.npu, "is_current_stream_capturing", lambda: False)
@@ -404,10 +405,11 @@ def test_catlass_qli_strided_eager_reads_live_pa128_lengths(monkeypatch):
     starts = torch.tensor([0, 1, 2], dtype=torch.int32)
     lengths = torch.tensor([235, 97], dtype=torch.int32)
     result = glm54_sparse_decode.try_catlass_qli(
-        query, query_scale, weights, key, key_scale, table, starts, lengths, 2048, pa128_eager_pages=2
+        query, query_scale, weights, key, key_scale, table, starts, lengths, 2048, pa128_eager_pages=2, fp32_qk=fp32
     )
     assert result is indices
     kernel.run_graph_decode.assert_called_once()
+    assert kernel.run_graph_decode.call_args.kwargs["fp32_qk"] is fp32
     args = kernel.run_graph_decode.call_args.args
     assert args[1] is key and args[4] is key_scale
     torch.testing.assert_close(args[5], table[:, :2])

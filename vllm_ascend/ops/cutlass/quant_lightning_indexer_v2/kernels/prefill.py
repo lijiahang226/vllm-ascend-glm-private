@@ -8,8 +8,10 @@ from .pa128 import FP32_PREFILL_TILE_ROWS, FP32_SPLIT_M_ROWS
 from .pa128.score_common import (
     MX_SCALE_GROUP_NUM,
     WEIGHT_ROW_OFFSETS,
+    _encode_score,
     _fix_split_m_pf,
     _fix_to_aivs_fp32_pf,
+    _reduce_score_page_fp32,
 )
 from .pa128.score_common import (
     _fix_to_aivs_pf as _fix_to_aivs,
@@ -93,56 +95,6 @@ def _reduce_score_page(raw, weights, score_full, raw_pitch, query_heads, tile_ro
             _store_score_row(score_full, 3, acc3, zero, mask)
 
 
-@tla.jit
-def _reduce_score_page_fp32(raw, weights, score_full, raw_pitch, query_heads, tile_rows, split_m):
-    lanes = tla.make_layout(tla.make_shape(128), tla.make_stride(1))
-    scalar = tla.make_layout(tla.make_shape(1), tla.make_stride(1))
-    with tla.vec.func(mode="simd"):
-        split = tla.params.NormalLoadParams(load_dist=tla.params.LoadDist.DIST_DINTLV_B32)
-        broadcast = tla.params.NormalLoadParams(load_dist=tla.params.LoadDist.DIST_BRC_B32)
-        cast_even = tla.params.CastParams(
-            reg_slot=tla.params.RegSlot.ZERO,
-            sat_mode=tla.params.SatMode.SAT,
-            round_mode=tla.params.RoundMode.CAST_RINT,
-        )
-        cast_odd = tla.params.CastParams(
-            reg_slot=tla.params.RegSlot.ONE,
-            sat_mode=tla.params.SatMode.SAT,
-            round_mode=tla.params.RoundMode.CAST_RINT,
-        )
-        lane = tla.arange(0, dtype=tla.Int16)
-        even_lanes = tla.cmp(tla.bitwise_and(lane, tla.full(1, tla.Int16)), 0, "eq")
-        mask_f32, _ = tla.update_mask(64, tla.Float32)
-        mask_bf16, _ = tla.update_mask(128, tla.BFloat16)
-        zero_bf16 = tla.full(0.0, tla.BFloat16)
-        if tla.const_expr(split_m):
-            zero = tla.full(0.0, tla.Float32)
-        for row in tla.range_constexpr(0, tile_rows // 2, 1):
-            row_qk = raw + row * query_heads * raw_pitch
-            row_weights = weights + row * query_heads
-            first_weight = tla.make_tensor(row_weights, scalar).load(params=broadcast)
-            even, odd = tla.make_tensor(row_qk, lanes).load(params=split)
-            if tla.const_expr(split_m):
-                even = tla.max(even, zero)
-                odd = tla.max(odd, zero)
-            acc_even = tla.mul(even, first_weight)
-            acc_odd = tla.mul(odd, first_weight)
-            for head in tla.range(1, query_heads, 1):
-                weight = tla.make_tensor(row_weights + head, scalar).load(params=broadcast)
-                even, odd = tla.make_tensor(row_qk + head * raw_pitch, lanes).load(params=split)
-                if tla.const_expr(split_m):
-                    even = tla.max(even, zero)
-                    odd = tla.max(odd, zero)
-                acc_even = tla.arch.mul_inplace_add(acc_even, even, weight)
-                acc_odd = tla.arch.mul_inplace_add(acc_odd, odd, weight)
-            score = tla.where(
-                even_lanes,
-                acc_even.to(tla.BFloat16, cast_even, mask_f32),
-                acc_odd.to(tla.BFloat16, cast_odd, mask_f32),
-            )
-            _store_score_row(score_full, row, score, zero_bf16, mask_bf16)
-
-
 BLOCK_CHUNKS = 32
 BLOCK_ELEMS = BLOCK_CHUNKS * CHUNK
 # Each hardware CDF is i16. Widen after at most 16384 keys.
@@ -167,12 +119,6 @@ def _load_score_block(load_t, scores_row, key_block, max_k, block_elems=BLOCK_EL
             tla.tile_view(scores_row, tla.make_shape(block_elems), tla.make_coord(key_block)),
         )
     tla.pipe_barrier(tla.pipes.ALL)
-
-
-@tla.jit
-def _encode_score(bits):
-    sign = tla.full(-32768, tla.Int16).bitcast(tla.UInt16)
-    return tla.where(tla.cmp(bits, sign, "ge"), tla.bitwise_not(bits), tla.bitwise_xor(bits, sign))
 
 
 @tla.jit
@@ -1180,7 +1126,7 @@ def _prefill_body(
                     )
                     if tla.const_expr(fp32_qk):
                         _reduce_score_page_fp32(
-                            raw_slots[slot], w_ub, score_full, raw_pitch, query_heads, tile_rows, split_m
+                            raw_slots[slot], w_ub, score_full, raw_pitch, query_heads, tile_rows, split_m, True
                         )
                     else:
                         _reduce_score_page(raw_slots[slot], w_bf16_ub, score_full, raw_pitch, query_heads, tile_rows)

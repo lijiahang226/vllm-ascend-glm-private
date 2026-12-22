@@ -324,6 +324,8 @@ def test_qli_graph_capture_uses_configured_width(monkeypatch, num_speculative_to
     captured = builder.build_for_cudagraph_capture(common)
     use_pa128 = uniform
     assert captured.catlass_qli_pa128_graph is use_pa128
+    if use_pa128:
+        assert captured.catlass_qli_fp32_qk is True
     assert (getattr(captured, "catlass_qli_decode_plans", None) is not None) is use_pa128
     assert captured.block_table.shape == (2, 8192 if use_pa128 else 8196)
     assert captured.block_table.data_ptr() == table.data_ptr()

@@ -408,11 +408,14 @@ def _plan_slots(tiles: int, blocks: int) -> int:
     return slots
 
 
-def run_graph_decode(q, k, weights, sq, sk, block_table, key_lengths, *, plan_cache=None, allow_fallback=False):
+def run_graph_decode(
+    q, k, weights, sq, sk, block_table, key_lengths, *, plan_cache=None, allow_fallback=False, fp32_qk=False
+):
     """Run PA128 with live length and page-table tensors bound to replay.
 
     A plan_cache belongs to one graph forward and is shared by its indexer
     layers. Eager callers pass None and keep the direct length-based scorer.
+    fp32_qk uses the PCP split-M reduction and the prefill tie order.
     """
     batch, pages = block_table.shape
     device = q.device
@@ -449,7 +452,7 @@ def run_graph_decode(q, k, weights, sq, sk, block_table, key_lengths, *, plan_ca
     stream = torch.npu.current_stream(device)
     tile = _decode_tile_rows(packed_query_len)
     use_tasks = plan_cache is not None and tile <= decode_plan.MAX_TILE_ROWS
-    cache_key = (stream, batch, packed_query_len, pages, physical_pages, key_stride, scale_stride, use_tasks)
+    cache_key = (stream, batch, packed_query_len, pages, physical_pages, key_stride, scale_stride, use_tasks, fp32_qk)
     kernels = _GRAPH_DECODE_KERNELS.get(cache_key)
     capturing = torch.npu.is_current_stream_capturing()
     if kernels is None and capturing:
@@ -490,8 +493,10 @@ def run_graph_decode(q, k, weights, sq, sk, block_table, key_lengths, *, plan_ca
         aiv = 48 if rows < 48 else 64
         slots = _plan_slots(rows // tile, score_blocks) if use_tasks else 0
         score_config = (PAGE, packed_query_len, HEADS, DIM, tile, None)
-        if key_stride:
+        if key_stride or fp32_qk:
             score_config += (key_stride, scale_stride)
+        if fp32_qk:
+            score_config += (True,)
 
         def warmup_score(task_count):
             planner = _DecodePlanner(packed_query_len, tile, task_count)
@@ -510,10 +515,9 @@ def run_graph_decode(q, k, weights, sq, sk, block_table, key_lengths, *, plan_ca
                 "CATLASS QLI dynamic page warmup failed (%s). Using the regular PA128 scorer.", str(exc)
             )
             planner, visible, score_views, score, row_map = warmup_score(0)
-        if planner.slots:
-            # Compact rows can take the cross-AIV barrier even in a large
-            # bucket. All blocks must be resident at the same time.
-            aiv = min(aiv, int(getattr(props, "vector_core_num", 0) or 2 * score_blocks))
+        # Sharded TopK uses a global barrier. Limit both regular and compact
+        # launches to one resident wave (56 AIVs on 28 cubes, 64 on 32).
+        aiv = min(aiv, int(getattr(props, "vector_core_num", 0) or 2 * score_blocks))
     else:
         score, topk, score_blocks, aiv, planner, block_offsets = kernels
         # Only share within this recording. Replaying the graph always runs
@@ -546,8 +550,10 @@ def run_graph_decode(q, k, weights, sq, sk, block_table, key_lengths, *, plan_ca
             from .topk_radix import FILTER_MIN_KEYS, qli_topk
 
             extra = (FILTER_MIN_KEYS, True, rows >= 64)
-            if mapping is not None:
-                # Only the captured PA128 path consumes indices alone.
+            if fp32_qk:
+                # The graph and eager fallback both return indices alone.
+                extra += (mapping is not None, True, True)  # compact, indices_only, prefill_order
+            elif mapping is not None:
                 extra += (True, True)  # compact_decode, indices_only
             artifact = _get_dynamic_artifact(qli_topk, views, (None, max_k, TOPK), device, extra)
         return artifact, views, offsets if mapping is None else None
