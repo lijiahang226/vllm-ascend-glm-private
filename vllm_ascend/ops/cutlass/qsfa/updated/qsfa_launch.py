@@ -1,4 +1,4 @@
-"""Warm, flat GM bindings for the Catlass DSL 2.2.1 launch ABI."""
+"""Warm, flat GM bindings for the CATLASS DSL launch ABI."""
 
 from importlib.metadata import version
 
@@ -7,13 +7,19 @@ import catlass.tla as tla
 import torch
 import torch_npu
 from catlass.tla.runtime import from_dlpack
+from packaging.version import InvalidVersion, Version
 
 from vllm_ascend.ops.cutlass.compiler import compile_with_cache_lock
 
 _installed_version = getattr(catlass, "__version__", None)
 if _installed_version is None:
     _installed_version = version("ascend-catlass-dsl")
-_SUPPORTED = _installed_version == "2.2.1"
+# Pin the private executor adapter to builds with a verified payload layout.
+_SUPPORTS_PAYLOAD = _installed_version in ("2.2.1", "2.3.1.dev20261201")
+try:
+    _SUPPORTED = _installed_version == "2.2.1" or Version(_installed_version).release[:2] == (2, 3)
+except InvalidVersion:
+    _SUPPORTED = False
 
 
 def typed_binding(tensor):

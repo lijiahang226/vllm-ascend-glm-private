@@ -9,6 +9,7 @@
 import catlass.tla as tla
 import torch
 
+from . import qsfa_submit
 from .long_output_store import _mode2_consume_output_halves
 from .qsfa_launch import launch_args
 from .qsfa_native_online import native_online_softmax
@@ -1469,14 +1470,7 @@ def _run_quant_mode2(
         lse if want_lse else dummy,
         guard_ws,
     )
-    scalars = (
-        tla.Float32(scale),
-        tla.Int32(rows),
-        tla.Int32(batch),
-        tla.Int32(q_span),
-        tla.Int32(addressable_pages),
-        tla.Int32(width),
-    )
+    scalars = qsfa_submit.attention_scalars(scale, rows, batch, q_span, addressable_pages, width)
     resident_decode = (
         destination is None
         and q_span == 6
@@ -1508,7 +1502,8 @@ def _run_quant_mode2(
     if decoded:
         constants += (True,)
     key = (id(kernel), str(device), constants)
-    executor, args = launch_args(
+    launch = qsfa_submit.launch_args if kernel is online_attention_kernel and not compile_only else launch_args
+    executor, args = launch(
         _EXECUTOR_CACHE,
         key,
         kernel,

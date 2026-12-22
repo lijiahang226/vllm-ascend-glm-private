@@ -3,6 +3,7 @@
 import catlass.tla as tla
 import torch
 
+from . import qsfa_submit
 from .qsfa_launch import launch_args
 from .qsfa_page_translation import SEG, TOPK, _translate_tile
 from .qsfa_page_translation import resolve as resolve_single
@@ -63,8 +64,9 @@ def resolve(indices, table, cu, lengths, q_span, pages, causal, *, compile_only=
     if q_span <= 0 or q_span % _GROUP or rows < 256:
         return resolve_single(indices, table, cu, lengths, q_span, pages, causal, compile_only=compile_only)
     out = torch.empty_like(indices)
-    scalars = tuple(map(tla.Int32, (rows, q_span, table.shape[1], pages)))
-    executor, args = launch_args(
+    scalars = qsfa_submit.page_scalars(rows, q_span, table.shape[1], pages)
+    launch = launch_args if compile_only else qsfa_submit.launch_args
+    executor, args = launch(
         _cache,
         (str(indices.device), causal),
         qsfa_translate_groups,
