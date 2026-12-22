@@ -1,0 +1,8 @@
+pr: 242
+entries:
+  - category: bugfix
+    text: >-
+      On Ascend 950, GLM-5.4 now keeps HiSparse Gather + QSFA fused during
+      eligible short speculative decode steps in disaggregated deployments
+      with recompute scheduling. Idle decode ranks no longer report spurious
+      fallback warnings. No configuration change is required.
