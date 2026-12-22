@@ -9,6 +9,7 @@ from vllm.model_executor.models.interfaces import MixtureOfExperts
 from vllm.model_executor.models.utils import WeightsMapper, init_vllm_registered_model, maybe_prefix
 from vllm.multimodal import MULTIMODAL_REGISTRY
 
+from vllm_ascend.device import get_current_hardware_profile
 from vllm_ascend.models.glm5next.multimodal import (
     Glm5NextMultiModalProcessor,
     Glm5NextProcessingInfo,
@@ -103,7 +104,9 @@ class Glm54ForConditionalGeneration(Glm4vForConditionalGeneration, MixtureOfExpe
         self.set_moe_parameters()
 
     def load_weights(self, weights):
-        loaded = super().load_weights((name, tensor) for name, tensor in weights if name != "rot.weight")
+        if get_current_hardware_profile().skip_glm54_target_rot_weight:
+            weights = ((name, tensor) for name, tensor in weights if name != "rot.weight")
+        loaded = super().load_weights(weights)
         check_cycle_gate_weights(loaded, self.language_model.model.loop_layout.cycles, prefix="language_model.")
         return loaded
 
