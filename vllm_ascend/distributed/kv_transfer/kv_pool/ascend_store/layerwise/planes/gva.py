@@ -140,7 +140,9 @@ class GvaDataPlane(LayerwiseDataPlane):
 
     # --- save path -----------------------------------------------------------
 
-    def allocate_temporary_saves(self, requests: list[ReqMeta], group_id: int) -> SharedBlockData | None:
+    def allocate_temporary_saves(
+        self, requests: list[ReqMeta], group_id: int, local_saves: SharedBlockData | None = None
+    ) -> SharedBlockData | None:
         """Allocate private write targets for KV that a later layer reads on this rank."""
         worker = self._worker
         block_size = worker.grouped_block_size[group_id]
@@ -166,6 +168,9 @@ class GvaDataPlane(LayerwiseDataPlane):
             return None
         block_ids = np.unique(np.concatenate(blocks_to_save))
         block_ids = block_ids[block_ids != 0]
+        if local_saves is not None:
+            # PCP may have assigned only a subset of the public writes to this rank.
+            block_ids = np.setdiff1d(block_ids, local_saves.block_ids_arr)
         if not block_ids.size:
             return None
 
@@ -372,6 +377,7 @@ class GvaDataPlane(LayerwiseDataPlane):
         group_id: int,
         source_load_task: LayerTransferTask | None,
         step_save_data: SharedBlockData | None,
+        temporary_save_data: SharedBlockData | None = None,
     ) -> tuple[SharedBlockData, SharedBlockData]:
         """Build the reader's ordinary loads and reverse copies from the source layer's addresses."""
         worker = self._worker
@@ -393,7 +399,11 @@ class GvaDataPlane(LayerwiseDataPlane):
         leased_gvas = np.zeros(pages.size, dtype=np.int64)
         written_gvas = np.zeros_like(leased_gvas)
         source_load_data = source_load_task.shared_block_data if source_load_task is not None else None
-        for data, addresses in ((source_load_data, leased_gvas), (step_save_data, written_gvas)):
+        for data, addresses in (
+            (source_load_data, leased_gvas),
+            (step_save_data, written_gvas),
+            (temporary_save_data, written_gvas),
+        ):
             if data is None:
                 continue
             assert data.block_gvas_arr is not None
