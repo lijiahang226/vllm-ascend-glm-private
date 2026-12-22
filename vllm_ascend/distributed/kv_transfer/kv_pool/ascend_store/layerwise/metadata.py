@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 import numpy as np
 import torch
 
+from vllm_ascend.device import get_current_hardware_profile
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import AttentionLoadGate
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     PoolKey,
@@ -95,7 +96,10 @@ def masked_block_runs(
     # True/False map to b"\x01"/b"\x00"; bytes.find scans at C speed and
     # never raises (unlike list.index), so both dense and holey masks skip
     # the per-block Python loop.
-    bits = bytes(mask[start_block:scan_end])
+    if get_current_hardware_profile().normalize_layerwise_bool_masks:
+        bits = np.asarray(mask[start_block:scan_end], dtype=np.uint8).tobytes()
+    else:
+        bits = bytes(mask[start_block:scan_end])
     runs: list[tuple[int, int]] = []
     pos = 0
     while True:
