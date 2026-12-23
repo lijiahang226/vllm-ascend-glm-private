@@ -47,7 +47,7 @@ from vllm.model_executor.models.vision import (
 )
 from vllm.models.common.ops import fused_q_kv_rmsnorm
 from vllm.multimodal.inputs import MultiModalKwargsItems
-from vllm.multimodal.parse import ImageSize, MultiModalDataItems
+from vllm.multimodal.parse import DictEmbeddingItems, ImageSize, MultiModalDataItems
 from vllm.multimodal.processing import PromptReplacement, PromptUpdate, PromptUpdateDetails
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
@@ -55,7 +55,7 @@ from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.device.hardware_profile import get_current_hardware_profile
 from vllm_ascend.models.glm5next.processor import Glm5NextProcessorKwargs
 
-_DEFAULT_VISION_ROPE_MAX_POSITION = 32768
+_VISION_ROPE_MAX_POSITION = 8192
 
 
 def _requires_2d_nz_input(layer: nn.Module) -> bool:
@@ -421,7 +421,7 @@ class Glm5NextVisionTransformer(nn.Module):
         attention_bias = getattr(vision_config, "attention_bias", True)
         self.rotary_pos_emb = get_rope(
             head_size=head_dim,
-            max_position=_DEFAULT_VISION_ROPE_MAX_POSITION,
+            max_position=_VISION_ROPE_MAX_POSITION if apply_swiglu_limit else 32768,
             is_neox_style=True,
             rope_parameters={"partial_rotary_factor": 0.5},
         )
@@ -658,108 +658,98 @@ class Glm5NextProcessingInfo(Glm4vProcessingInfo):
     def _glm5_next_hf_processor(self):
         from vllm_ascend.models.glm5next.processor import Glm5NextProcessor
 
-        return Glm5NextProcessor.from_pretrained(self.ctx.model_config.model)
+        config = self.ctx.model_config
+        return Glm5NextProcessor.from_pretrained(config.model, revision=config.revision, tokenizer=self.ctx.tokenizer)
 
     def get_hf_processor(self, **kwargs: object):
         return self._glm5_next_hf_processor
 
-    def _processor_pixel_budget(self, proc) -> tuple[int, int]:
+    def _processor_pixel_budget(self, proc, max_tokens: int | None = None) -> tuple[int, int]:
         from vllm_ascend.models.glm5next.processor import _pixel_budget
 
         return _pixel_budget(
             proc.min_image_tokens,
-            proc.max_image_tokens,
+            proc.max_image_tokens if max_tokens is None else max_tokens,
             proc.patch_size,
             proc.merge_size,
             proc.temporal_patch_size,
         )
 
-    @staticmethod
-    def _pixels_per_token(proc) -> int:
-        return proc.temporal_patch_size * (proc.patch_size * proc.merge_size) ** 2
+    def get_max_image_tokens(self) -> int:
+        # Only the token limit controls image resizing. Keep the pixel budget
+        # used to construct dummy inputs separate from encoder cache sizing.
+        kwargs = self.ctx.get_merged_mm_kwargs({})
+        images = kwargs.get("images_kwargs") or {}
+        max_tokens = images.get("max_image_tokens", kwargs.get("max_image_tokens"))
+        if max_tokens is None and kwargs.get("max_pixels") is None:
+            return super().get_max_image_tokens()
+
+        proc = self.get_image_processor()
+        if max_tokens is not None and images.get("do_resize", kwargs.get("do_resize", proc.do_resize)):
+            return int(max_tokens)
+        return proc.max_image_tokens
 
     def _get_image_max_pixels(self) -> int:
         mm_kwargs = self.ctx.get_merged_mm_kwargs({})
         if (override := mm_kwargs.get("max_pixels")) is not None:
             return int(override)
-        image_processor = self.get_hf_processor().image_processor
-        image_kwargs = mm_kwargs.get("images_kwargs")
-        if isinstance(image_kwargs, Mapping) and (max_tokens := image_kwargs.get("max_image_tokens")) is not None:
-            return int(max_tokens) * self._pixels_per_token(image_processor)
-        return self._processor_pixel_budget(image_processor)[1]
+        return self._processor_pixel_budget(self.get_hf_processor().image_processor)[1]
 
     def _get_video_max_pixels(self) -> int:
-        mm_kwargs = self.ctx.get_merged_mm_kwargs({})
-        if (override := mm_kwargs.get("max_pixels")) is not None:
-            return int(override)
-        video_processor = self.get_hf_processor().video_processor
-        # Scoped call kwargs do not mutate the cached HF processor's attributes.
-        video_kwargs = mm_kwargs.get("videos_kwargs")
-        if isinstance(video_kwargs, Mapping) and (max_tokens := video_kwargs.get("max_image_tokens")) is not None:
-            return int(max_tokens) * self._pixels_per_token(video_processor)
-        return self._processor_pixel_budget(video_processor)[1]
+        proc = self.get_video_processor()
+        kwargs = self.ctx.get_merged_mm_kwargs({})
+        videos = kwargs.get("videos_kwargs") or {}
+        max_tokens = videos.get("max_image_tokens", kwargs.get("max_image_tokens"))
+        if max_tokens is not None and videos.get("do_resize", kwargs.get("do_resize", proc.do_resize)):
+            # Requests can raise a smaller startup default up to the checkpoint budget.
+            return self._processor_pixel_budget(proc, max(proc.max_image_tokens, int(max_tokens)))[1]
+        return self._processor_pixel_budget(proc)[1]
 
     def get_image_size_with_most_features(self) -> ImageSize:
-        # The inherited square probe strands budget whenever the token
-        # ceiling is not a perfect square: with max_image_tokens=8000 the
-        # square refits to 2492x2492 (89x89 = 7921 tokens) while a
-        # 2800x2240 canvas reaches 100x80 = 8000, so the encoder cache
-        # comes up short of the processor's own maximum and refuses valid
-        # images. Factor the ceiling into aligned spatial cells instead.
-        vision_config = self.get_hf_config().vision_config
-        image_processor = self.get_hf_processor().image_processor
-        factor = vision_config.patch_size * vision_config.spatial_merge_size * image_processor.patch_expand_factor
-        pixels_per_cell = vision_config.temporal_patch_size * factor * factor
-        max_cells = max(1, self._get_image_max_pixels() // pixels_per_cell)
-        short_side = math.isqrt(max_cells)
-        while max_cells % short_side:
-            short_side -= 1
-        return ImageSize(
-            width=(max_cells // short_side) * factor,
-            height=short_side * factor,
-        )
+        # A square probe leaves valid tokens unused, e.g. 89 x 89 instead of 80 x 100.
+        proc = self.get_image_processor()
+        factor = proc.patch_size * proc.merge_size * proc.patch_expand_factor
+        cells = max(1, self._get_image_max_pixels() // (proc.temporal_patch_size * factor**2))
+        # Both patch axes must fit the vision rotary cache. For prime budgets
+        # the only exact factorization may be too wide, so maximize usable area.
+        limit = _VISION_ROPE_MAX_POSITION // (proc.merge_size * proc.patch_expand_factor)
+        best_width = best_height = 1
+        for height in range(min(math.isqrt(cells), limit), 0, -1):
+            width = min(cells // height, limit)
+            if width * height > best_width * best_height:
+                best_width, best_height = width, height
+                if width * height == cells:
+                    break
+        return ImageSize(width=best_width * factor, height=best_height * factor)
 
     def _get_max_video_frames(self, max_tokens: int) -> int:
-        if max_tokens <= 0:
-            return 0
-        video_processor = self.get_hf_processor().video_processor
-        temporal_factor = video_processor.temporal_patch_size
-        expand = video_processor.patch_expand_factor
-        factor = video_processor.patch_size * video_processor.merge_size * expand
+        proc = self.get_video_processor()
+        step = proc.temporal_patch_size
+        factor = proc.patch_size * proc.merge_size * proc.patch_expand_factor
         max_pixels = self._get_video_max_pixels()
-        pixels_per_token = self._pixels_per_token(video_processor)
-        max_video_tokens = max(1, max_pixels // pixels_per_token)
-        target_tokens = min(max_tokens, max_video_tokens)
-
-        # Step by temporal_factor so smart_resize's rounded temporal count
-        # matches _get_vision_info's padded temporal group count, and cap at
-        # _MAX_FRAMES_PER_VIDEO to stay aligned with encoder graph sizing.
+        # max_pixels only limits the dummy canvas. The video processor ignores it.
+        if (probe_limit := self.ctx.get_merged_mm_kwargs({}).get("max_pixels")) is not None:
+            max_pixels = min(max_pixels, int(probe_limit))
+        # Every temporal group needs at least one aligned spatial cell.
         max_frames = min(
-            _MAX_FRAMES_PER_VIDEO,
-            max_pixels // (factor * factor),
-            target_tokens * temporal_factor // (expand * expand),
+            _MAX_FRAMES_PER_VIDEO, max_pixels // factor**2, max_tokens * step // proc.patch_expand_factor**2
         )
-        if max_frames < temporal_factor:
-            return 0
         width, height = self.get_image_size_with_most_features()
-        best_frames, best_tokens = 0, 0
-        for num_frames in range(temporal_factor, max_frames + 1, temporal_factor):
-            _, num_tokens = self._get_vision_info(
-                image_width=width,
-                image_height=height,
-                num_frames=num_frames,
-                max_image_pixels=max_pixels,
+        best_frames, best_tokens = step, 0
+        for frames in range(step, max_frames + 1, step):
+            _, tokens = self._get_vision_info(
+                image_width=width, image_height=height, num_frames=frames, max_image_pixels=max_pixels
             )
-            if best_tokens < num_tokens <= target_tokens:
-                best_frames, best_tokens = num_frames, num_tokens
-                if best_tokens == target_tokens:
+            if best_tokens < tokens <= max_tokens:
+                best_frames, best_tokens = frames, tokens
+                if tokens == max_tokens:
                     break
         return best_frames
 
     def _get_video_second_idx_glm46v(
         self,
         metadata: dict[str, Any],
-        total_frames: int,
+        total_frames: int | None,
         *,
         video_kwargs: Mapping[str, Any] | None = None,
     ) -> list[int]:
@@ -772,17 +762,18 @@ class Glm5NextProcessingInfo(Glm4vProcessingInfo):
             raise ValueError("Video metadata must contain a finite, positive fps.")
 
         if not metadata.get("do_sample_frames", True):
-            frame_indices = [int(index) for index in metadata.get("frames_indices", [])]
-            num_frames = total_frames
-            if len(frame_indices) != num_frames:
+            indices = metadata.get("frames_indices")
+            if indices is None or (total_frames is not None and len(indices) != total_frames):
                 raise ValueError("Pre-sampled video frames and frame indices must have the same length.")
+            frame_indices = [int(index) for index in indices]
+            num_frames = len(frame_indices)
         else:
             # BaseVideoProcessor.preprocess fills omitted kwargs from the
             # processor before calling sample_frames. Match that resolution,
             # including an explicitly supplied fps=None / target_fps pair.
             sampling_kwargs = {
                 key: video_kwargs.get(key, getattr(video_processor, key, None))
-                for key in ("fps", "target_fps", "max_frames")
+                for key in ("fps", "target_fps", "max_frames", "max_frame_count_dynamic")
             }
             frame_indices = video_processor.sample_frames(
                 VideoMetadata(**{key: value for key, value in metadata.items() if key != "do_sample_frames"}),
@@ -846,13 +837,11 @@ class Glm5NextProcessingInfo(Glm4vProcessingInfo):
         """
         from vllm_ascend.models.glm5next.processor import smart_resize
 
-        vision_config = self.get_hf_config().vision_config
-        patch_size = vision_config.patch_size
-        merge_size = vision_config.spatial_merge_size
-        temporal_patch_size = vision_config.temporal_patch_size
-
-        image_processor = self.get_hf_processor().image_processor
-        factor = patch_size * merge_size * image_processor.patch_expand_factor
+        proc = self.get_image_processor() if num_frames == 1 else self.get_video_processor()
+        patch_size = proc.patch_size
+        merge_size = proc.merge_size
+        temporal_patch_size = proc.temporal_patch_size
+        factor = patch_size * merge_size * proc.patch_expand_factor
         # Keep the profiling search viable when the caller's budget is below
         # one aligned canvas of the requested duration.
         max_image_pixels = max(max_image_pixels, temporal_patch_size * factor * factor)
@@ -891,6 +880,21 @@ class Glm5NextMultiModalProcessor(Glm4vMultiModalProcessor):
     prompt-update machinery. Video updates carry request-local sampling
     parameters; image updates retain the inherited behavior."""
 
+    def _with_video_timestamps(self, processed, mm_items, metadata_overrides=None):
+        if not metadata_overrides or "timestamps" in processed:
+            return super()._with_video_timestamps(processed, mm_items, metadata_overrides)
+
+        timestamps = []
+        for i, sampled in enumerate(metadata_overrides):
+            video, metadata = mm_items["video"].get(i)
+            # Only HF sampling pairs a full-length video with a shorter index list.
+            if sampled is not None and metadata.get("do_sample_frames", True):
+                timestamps.append(self.info._get_video_second_idx_glm46v(sampled, None))
+            else:
+                timestamps.append(self.info._video_timestamps(video, metadata))
+        processed["timestamps"] = timestamps
+        return processed
+
     def _get_prompt_updates(
         self,
         mm_items: MultiModalDataItems,
@@ -898,7 +902,9 @@ class Glm5NextMultiModalProcessor(Glm4vMultiModalProcessor):
         out_mm_kwargs: MultiModalKwargsItems,
     ) -> list[PromptUpdate]:
         updates = super()._get_prompt_updates(mm_items, hf_processor_mm_kwargs, out_mm_kwargs)
-        if "video" not in mm_items:
+        # Precomputed video inputs carry timestamps instead of raw frames.
+        # Keep the parent replacement that expands those timestamps directly.
+        if "video" not in mm_items or isinstance(mm_items["video"], DictEmbeddingItems):
             return list(updates)
         hf_processor = self.info.get_hf_processor()
         # Resolve flat and videos_kwargs overrides exactly as the pixel path

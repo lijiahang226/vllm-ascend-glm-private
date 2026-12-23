@@ -10,7 +10,7 @@ from vllm.transformers_utils.configs.speculators import SpeculatorsConfig
 
 from vllm_ascend.models.glm54.config import GLM54_MTP_TYPE, GLM54_TARGET_TYPES
 from vllm_ascend.models.glm54.config import draft_hf_config as glm54_draft_hf_config
-from vllm_ascend.utils import is_deepseek_v41
+from vllm_ascend.utils import is_deepseek_v41, vllm_version_is
 
 _orig_post_init = SpeculativeConfig.__post_init__
 _orig_hf_config_override = SpeculativeConfig.hf_config_override
@@ -279,4 +279,5 @@ def _install_qwen4_exp_speculative_patch() -> None:
     )
 
 
-_install_qwen4_exp_speculative_patch()
+if vllm_version_is("0.35.0"):
+    _install_qwen4_exp_speculative_patch()

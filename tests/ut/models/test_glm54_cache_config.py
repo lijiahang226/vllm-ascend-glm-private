@@ -41,7 +41,6 @@ from vllm_ascend.core.kv_cache_config_builder import AscendKVCacheConfigBuilder
 from vllm_ascend.core.kv_cache_interface import (
     AscendMLAAttentionSpec,
     AscendSFAIndexerCacheSpec,
-    register_ascend_kv_cache_specs,
 )
 from vllm_ascend.hisparse.binding import align_hisparse_indexer_specs
 from vllm_ascend.models.glm54.cache_config import (
@@ -109,7 +108,6 @@ def make_config(specs):
 )
 def test_hisparse_groups_keep_loop_windows_on_device(monkeypatch, use_ascend_store, tp_shared_pool):
     register_all_kvcache_specs(None)
-    register_ascend_kv_cache_specs()
     specs = {
         "model.layers.0.attn": MLAAttentionSpec(
             block_size=128,
@@ -222,7 +220,6 @@ def test_hisparse_groups_keep_loop_windows_on_device(monkeypatch, use_ascend_sto
 @pytest.mark.parametrize("model_type", ["glm_loop_text", "glm_moe_dsa"])
 def test_c8_hisparse_slab_preserves_whole_indexer_pages(monkeypatch, model_type):
     register_all_kvcache_specs(None)
-    register_ascend_kv_cache_specs()
     specs = {}
     indexers = {0, 1, *range(2, 78, 4)}
     for layer in range(78):

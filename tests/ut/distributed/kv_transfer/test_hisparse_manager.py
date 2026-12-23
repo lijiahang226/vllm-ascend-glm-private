@@ -168,6 +168,7 @@ def test_core_pool_plan_selects_memfabric_allocator(
         if shared_mode is not None:
             hisparse["kv_connector_extra_config"] = {"tp_shared_pool": shared_mode}
     config.parallel_config.tensor_parallel_size = config.parallel_config.world_size = tp_size
+    config.attention_config = NS(hisparse_config=NS(auto_total_host_mem_gib=None))
     config.model_config = NS(max_model_len=128)
     monkeypatch.setattr(core_config, "get_current_vllm_config_or_none", lambda: config)
     monkeypatch.setattr(core_hisparse_backend, "current_platform", NPUPlatform)
