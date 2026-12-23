@@ -63,7 +63,7 @@ variants:
             note: Base image only. Install the matching vLLM and glm54-day0 builds before serving.
 
   ascend_w8a8:
-    model_id: Eco-Tech/glm-5.4-w8a8-int8
+    model_id: Eco-Tech/GLM-5.4-w8a8-int8
     hub: modelscope
     label: W8A8 QuaRot (local)
     description: Use the locally mounted W8A8 QuaRot checkpoint with INT8 KV and indexer caches. The ModelScope ID is provisional until release.
@@ -604,7 +604,7 @@ guide_sections:
       unlimited memlock. Budget 60 GiB of host memory per Decode rank
       (480 GiB per host) for HiSparse.
     - **A3 (4 × 16 NPUs).** The planned ModelScope checkpoint
-      [Eco-Tech/glm-5.4-w8a8-int8](https://modelscope.cn/models/Eco-Tech/glm-5.4-w8a8-int8)
+      [Eco-Tech/GLM-5.4-w8a8-int8](https://modelscope.cn/models/Eco-Tech/GLM-5.4-w8a8-int8)
       is provisional. Confirm the ID and availability at release. Mount the
       W8A8 QuaRot weights at the same absolute path on each host and set
       `MODEL_PATH` to that directory inside each container.
