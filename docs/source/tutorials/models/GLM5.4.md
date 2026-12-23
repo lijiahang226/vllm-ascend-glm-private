@@ -373,18 +373,37 @@ Prefill and HiSparse on Decode. The proxy listens on port `8000`.
         export ASCEND_PROCESS_LOG_PATH="$dir"
 
         vllm serve "$MODEL_PATH" \
-          --served-model-name glm54 --api-server-count 1 --host 0.0.0.0 --port 8000 \
-          --distributed-executor-backend mp --data-parallel-backend mp \
-          --data-parallel-size 2 --data-parallel-size-local 1 \
-          --data-parallel-address "$local_ip" --data-parallel-rpc-port 29564 \
-          --tensor-parallel-size 1 --prefill-context-parallel-size 8 --decode-context-parallel-size 1 \
-          --pipeline-parallel-size 1 --enable-expert-parallel \
-          --block-size 128 --cp-kv-cache-interleave-size 128 \
-          --quantization mxfp8 --kv-cache-dtype fp8 --attention_config.indexer_kv_dtype mxfp8 \
-          --max-model-len 1048576 --enable-chunked-prefill \
-          --max-num-seqs 32 --max-num-batched-tokens 16384 --skip-mm-profiling --enforce-eager \
-          --gpu-memory-utilization 0.9 --enable-prefix-caching \
-          --enable-auto-tool-choice --tool-call-parser glm47 --reasoning-parser glm47 \
+          --served-model-name glm54 \
+          --api-server-count 1 \
+          --host 0.0.0.0 \
+          --port 8000 \
+          --distributed-executor-backend mp \
+          --data-parallel-backend mp \
+          --data-parallel-size 2 \
+          --data-parallel-size-local 1 \
+          --data-parallel-address "$local_ip" \
+          --data-parallel-rpc-port 29564 \
+          --tensor-parallel-size 1 \
+          --prefill-context-parallel-size 8 \
+          --decode-context-parallel-size 1 \
+          --pipeline-parallel-size 1 \
+          --enable-expert-parallel \
+          --block-size 128 \
+          --cp-kv-cache-interleave-size 128 \
+          --quantization mxfp8 \
+          --kv-cache-dtype fp8 \
+          --attention_config.indexer_kv_dtype mxfp8 \
+          --max-model-len 1048576 \
+          --enable-chunked-prefill \
+          --max-num-seqs 32 \
+          --max-num-batched-tokens 16384 \
+          --skip-mm-profiling \
+          --enforce-eager \
+          --gpu-memory-utilization 0.9 \
+          --enable-prefix-caching \
+          --enable-auto-tool-choice \
+          --tool-call-parser glm47 \
+          --reasoning-parser glm47 \
           --limit-mm-per-prompt '{"image": 1, "video": 0}' \
           --speculative-config '{
             "num_speculative_tokens": 1,
@@ -505,18 +524,38 @@ Prefill and HiSparse on Decode. The proxy listens on port `8000`.
         export ASCEND_PROCESS_LOG_PATH="$dir"
 
         vllm serve "$MODEL_PATH" \
-          --served-model-name glm54 --headless --data-parallel-start-rank 1 --host 0.0.0.0 --port 8000 \
-          --distributed-executor-backend mp --data-parallel-backend mp \
-          --data-parallel-size 2 --data-parallel-size-local 1 \
-          --data-parallel-address "<P0_IP>" --data-parallel-rpc-port 29564 \
-          --tensor-parallel-size 1 --prefill-context-parallel-size 8 --decode-context-parallel-size 1 \
-          --pipeline-parallel-size 1 --enable-expert-parallel \
-          --block-size 128 --cp-kv-cache-interleave-size 128 \
-          --quantization mxfp8 --kv-cache-dtype fp8 --attention_config.indexer_kv_dtype mxfp8 \
-          --max-model-len 1048576 --enable-chunked-prefill \
-          --max-num-seqs 32 --max-num-batched-tokens 16384 --skip-mm-profiling --enforce-eager \
-          --gpu-memory-utilization 0.9 --enable-prefix-caching \
-          --enable-auto-tool-choice --tool-call-parser glm47 --reasoning-parser glm47 \
+          --served-model-name glm54 \
+          --headless \
+          --data-parallel-start-rank 1 \
+          --host 0.0.0.0 \
+          --port 8000 \
+          --distributed-executor-backend mp \
+          --data-parallel-backend mp \
+          --data-parallel-size 2 \
+          --data-parallel-size-local 1 \
+          --data-parallel-address "<P0_IP>" \
+          --data-parallel-rpc-port 29564 \
+          --tensor-parallel-size 1 \
+          --prefill-context-parallel-size 8 \
+          --decode-context-parallel-size 1 \
+          --pipeline-parallel-size 1 \
+          --enable-expert-parallel \
+          --block-size 128 \
+          --cp-kv-cache-interleave-size 128 \
+          --quantization mxfp8 \
+          --kv-cache-dtype fp8 \
+          --attention_config.indexer_kv_dtype mxfp8 \
+          --max-model-len 1048576 \
+          --enable-chunked-prefill \
+          --max-num-seqs 32 \
+          --max-num-batched-tokens 16384 \
+          --skip-mm-profiling \
+          --enforce-eager \
+          --gpu-memory-utilization 0.9 \
+          --enable-prefix-caching \
+          --enable-auto-tool-choice \
+          --tool-call-parser glm47 \
+          --reasoning-parser glm47 \
           --limit-mm-per-prompt '{"image": 1, "video": 0}' \
           --speculative-config '{
             "num_speculative_tokens": 1,
@@ -692,7 +731,9 @@ Prefill and HiSparse on Decode. The proxy listens on port `8000`.
           --skip-mm-profiling \
           --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}' \
           --gpu-memory-utilization 0.92 \
-          --enable-auto-tool-choice --tool-call-parser glm47 --reasoning-parser glm47 \
+          --enable-auto-tool-choice \
+          --tool-call-parser glm47 \
+          --reasoning-parser glm47 \
           --limit-mm-per-prompt '{"image": 1, "video": 0}' \
           --speculative-config '{
             "num_speculative_tokens": 5,
@@ -868,7 +909,9 @@ Prefill and HiSparse on Decode. The proxy listens on port `8000`.
           --skip-mm-profiling \
           --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}' \
           --gpu-memory-utilization 0.92 \
-          --enable-auto-tool-choice --tool-call-parser glm47 --reasoning-parser glm47 \
+          --enable-auto-tool-choice \
+          --tool-call-parser glm47 \
+          --reasoning-parser glm47 \
           --limit-mm-per-prompt '{"image": 1, "video": 0}' \
           --speculative-config '{
             "num_speculative_tokens": 5,
@@ -1145,18 +1188,33 @@ Prefill and HiSparse on Decode. The proxy listens on port `8000`.
         mkdir -p "$ASCEND_PROCESS_LOG_PATH"
 
         vllm serve "$MODEL_PATH" \
-          --served-model-name glm5.4 --host "$local_ip" --port 18056 --api-server-count 1 \
-          --distributed-executor-backend mp --data-parallel-backend mp \
-          --data-parallel-size 2 --data-parallel-size-local 1 \
-          --data-parallel-address "<P0_IP>" --data-parallel-rpc-port 41000 \
-          --tensor-parallel-size 1 --prefill-context-parallel-size 16 --decode-context-parallel-size 1 \
+          --served-model-name glm5.4 \
+          --host "$local_ip" \
+          --port 18056 \
+          --api-server-count 1 \
+          --distributed-executor-backend mp \
+          --data-parallel-backend mp \
+          --data-parallel-size 2 \
+          --data-parallel-size-local 1 \
+          --data-parallel-address "<P0_IP>" \
+          --data-parallel-rpc-port 41000 \
+          --tensor-parallel-size 1 \
+          --prefill-context-parallel-size 16 \
+          --decode-context-parallel-size 1 \
           --enable-expert-parallel \
-          --block-size 128 --cp-kv-cache-interleave-size 128 \
-          --dtype bfloat16 --kv-cache-dtype int8 --attention-config '{"indexer_kv_dtype":"int8"}' \
+          --block-size 128 \
+          --cp-kv-cache-interleave-size 128 \
+          --dtype bfloat16 \
+          --kv-cache-dtype int8 \
+          --attention-config '{"indexer_kv_dtype":"int8"}' \
           --safetensors-load-strategy prefetch \
-          --max-model-len 1048576 --enable-chunked-prefill \
-          --max-num-seqs 32 --max-num-batched-tokens 16384 --enforce-eager \
-          --gpu-memory-utilization 0.95 --enable-prefix-caching \
+          --max-model-len 1048576 \
+          --enable-chunked-prefill \
+          --max-num-seqs 32 \
+          --max-num-batched-tokens 16384 \
+          --enforce-eager \
+          --gpu-memory-utilization 0.95 \
+          --enable-prefix-caching \
           --limit-mm-per-prompt '{"image":7,"video":0}' \
           --mm-encoder-tp-mode data \
           --allowed-local-media-path "<LOCAL_MEDIA_DIR>" \
@@ -1258,18 +1316,32 @@ Prefill and HiSparse on Decode. The proxy listens on port `8000`.
         mkdir -p "$ASCEND_PROCESS_LOG_PATH"
 
         vllm serve "$MODEL_PATH" \
-          --served-model-name glm5.4 --headless --data-parallel-start-rank 1 \
-          --distributed-executor-backend mp --data-parallel-backend mp \
-          --data-parallel-size 2 --data-parallel-size-local 1 \
-          --data-parallel-address "<P0_IP>" --data-parallel-rpc-port 41000 \
-          --tensor-parallel-size 1 --prefill-context-parallel-size 16 --decode-context-parallel-size 1 \
+          --served-model-name glm5.4 \
+          --headless \
+          --data-parallel-start-rank 1 \
+          --distributed-executor-backend mp \
+          --data-parallel-backend mp \
+          --data-parallel-size 2 \
+          --data-parallel-size-local 1 \
+          --data-parallel-address "<P0_IP>" \
+          --data-parallel-rpc-port 41000 \
+          --tensor-parallel-size 1 \
+          --prefill-context-parallel-size 16 \
+          --decode-context-parallel-size 1 \
           --enable-expert-parallel \
-          --block-size 128 --cp-kv-cache-interleave-size 128 \
-          --dtype bfloat16 --kv-cache-dtype int8 --attention-config '{"indexer_kv_dtype":"int8"}' \
+          --block-size 128 \
+          --cp-kv-cache-interleave-size 128 \
+          --dtype bfloat16 \
+          --kv-cache-dtype int8 \
+          --attention-config '{"indexer_kv_dtype":"int8"}' \
           --safetensors-load-strategy prefetch \
-          --max-model-len 1048576 --enable-chunked-prefill \
-          --max-num-seqs 32 --max-num-batched-tokens 16384 --enforce-eager \
-          --gpu-memory-utilization 0.95 --enable-prefix-caching \
+          --max-model-len 1048576 \
+          --enable-chunked-prefill \
+          --max-num-seqs 32 \
+          --max-num-batched-tokens 16384 \
+          --enforce-eager \
+          --gpu-memory-utilization 0.95 \
+          --enable-prefix-caching \
           --limit-mm-per-prompt '{"image":7,"video":0}' \
           --mm-encoder-tp-mode data \
           --allowed-local-media-path "<LOCAL_MEDIA_DIR>" \
@@ -1373,18 +1445,31 @@ Prefill and HiSparse on Decode. The proxy listens on port `8000`.
         mkdir -p "$ASCEND_PROCESS_LOG_PATH"
 
         vllm serve "$MODEL_PATH" \
-          --served-model-name glm5.4 --host "$local_ip" --port 18057 --api-server-count 1 \
-          --distributed-executor-backend mp --data-parallel-backend mp \
-          --data-parallel-size 32 --data-parallel-size-local 16 \
-          --data-parallel-address "<D0_IP>" --data-parallel-rpc-port 29557 \
-          --tensor-parallel-size 1 --prefill-context-parallel-size 1 --decode-context-parallel-size 1 \
+          --served-model-name glm5.4 \
+          --host "$local_ip" \
+          --port 18057 \
+          --api-server-count 1 \
+          --distributed-executor-backend mp \
+          --data-parallel-backend mp \
+          --data-parallel-size 32 \
+          --data-parallel-size-local 16 \
+          --data-parallel-address "<D0_IP>" \
+          --data-parallel-rpc-port 29557 \
+          --tensor-parallel-size 1 \
+          --prefill-context-parallel-size 1 \
+          --decode-context-parallel-size 1 \
           --enable-expert-parallel \
-          --block-size 128 --cp-kv-cache-interleave-size 128 \
-          --dtype bfloat16 --kv-cache-dtype int8 \
+          --block-size 128 \
+          --cp-kv-cache-interleave-size 128 \
+          --dtype bfloat16 \
+          --kv-cache-dtype int8 \
           --safetensors-load-strategy prefetch \
-          --max-model-len 1048576 --enable-chunked-prefill \
-          --max-num-seqs 24 --max-num-batched-tokens 144 \
-          --gpu-memory-utilization 0.94 --enable-prefix-caching \
+          --max-model-len 1048576 \
+          --enable-chunked-prefill \
+          --max-num-seqs 24 \
+          --max-num-batched-tokens 144 \
+          --gpu-memory-utilization 0.94 \
+          --enable-prefix-caching \
           --limit-mm-per-prompt '{"image":7,"video":0}' \
           --mm-encoder-tp-mode data \
           --allowed-local-media-path "<LOCAL_MEDIA_DIR>" \
@@ -1503,18 +1588,30 @@ Prefill and HiSparse on Decode. The proxy listens on port `8000`.
         mkdir -p "$ASCEND_PROCESS_LOG_PATH"
 
         vllm serve "$MODEL_PATH" \
-          --served-model-name glm5.4 --headless --data-parallel-start-rank 16 \
-          --distributed-executor-backend mp --data-parallel-backend mp \
-          --data-parallel-size 32 --data-parallel-size-local 16 \
-          --data-parallel-address "<D0_IP>" --data-parallel-rpc-port 29557 \
-          --tensor-parallel-size 1 --prefill-context-parallel-size 1 --decode-context-parallel-size 1 \
+          --served-model-name glm5.4 \
+          --headless \
+          --data-parallel-start-rank 16 \
+          --distributed-executor-backend mp \
+          --data-parallel-backend mp \
+          --data-parallel-size 32 \
+          --data-parallel-size-local 16 \
+          --data-parallel-address "<D0_IP>" \
+          --data-parallel-rpc-port 29557 \
+          --tensor-parallel-size 1 \
+          --prefill-context-parallel-size 1 \
+          --decode-context-parallel-size 1 \
           --enable-expert-parallel \
-          --block-size 128 --cp-kv-cache-interleave-size 128 \
-          --dtype bfloat16 --kv-cache-dtype int8 \
+          --block-size 128 \
+          --cp-kv-cache-interleave-size 128 \
+          --dtype bfloat16 \
+          --kv-cache-dtype int8 \
           --safetensors-load-strategy prefetch \
-          --max-model-len 1048576 --enable-chunked-prefill \
-          --max-num-seqs 24 --max-num-batched-tokens 144 \
-          --gpu-memory-utilization 0.94 --enable-prefix-caching \
+          --max-model-len 1048576 \
+          --enable-chunked-prefill \
+          --max-num-seqs 24 \
+          --max-num-batched-tokens 144 \
+          --gpu-memory-utilization 0.94 \
+          --enable-prefix-caching \
           --limit-mm-per-prompt '{"image":7,"video":0}' \
           --mm-encoder-tp-mode data \
           --allowed-local-media-path "<LOCAL_MEDIA_DIR>" \
