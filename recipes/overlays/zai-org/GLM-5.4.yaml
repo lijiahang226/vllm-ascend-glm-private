@@ -90,8 +90,9 @@ presets:
     variants: [default]
     workload: Two Prefill and two Decode hosts with 8 NPUs each, plus a separate layerwise proxy.
     runbook: >-
-      Prepare the Day 0 containers and the DRAM pool as described in the Ascend guide.
-      Each Decode host runs eight independent ranks on ports 8000 to 8007.
+      Run Container on P0, P1, D0 and D1 only. Skip the proxy host.
+      Complete the Day 0 installation before starting the DRAM pool.
+      Run one multi-port vLLM command on each Decode host for eight local ranks on ports 8000 to 8007.
     router_port: 8000
     select:
       frontend: python
@@ -104,6 +105,59 @@ presets:
       proxy: {host: proxy, bind: $HOST_PROXY, mode: layerwise}
       setup_url: https://github.com/lijiahang226/vllm-ascend-glm-private/blob/a693005c9e4c8d53cc795f2735fbdf6d414ef6eb/docs/source/tutorials/models/GLM5.4.md#L146-L213
       memcache_storage: dram
+      container:
+        name: glm54-1m
+        shm_size: 1g
+        note: >-
+          Run only on P0, P1, D0 and D1. Skip the NPU container on the separate proxy host.
+          Set MEMCACHE_CONFIG_DIR to a local absolute directory on each engine host.
+          Install the Day 0 builds and source the runtime environment before starting services.
+        host_prep: mkdir -p "${MEMCACHE_CONFIG_DIR}"
+        reuse_host_prep: test -d "${MEMCACHE_CONFIG_DIR}"
+        volumes:
+          - ${MEMCACHE_CONFIG_DIR}:${MEMCACHE_CONFIG_DIR}
+          - /etc/hccl_rootinfo.json:/etc/hccl_rootinfo.json:ro
+          - /etc/hixlep:/etc/hixlep:ro
+          - /usr/local/sbin:/usr/local/sbin:ro
+          - /lib/route.conf:/lib/route.conf:ro
+        passthrough_env: [MEMCACHE_CONFIG_DIR]
+      pool_config:
+        - id: meta
+          label: mmc-meta.conf
+          host: p0
+          path: ${MEMCACHE_CONFIG_DIR}/mmc-meta.conf
+          memcache_template: false
+          text: |
+            ock.mmc.meta_service_url = tcp://${HOST_P0}:39100
+            ock.mmc.meta_service.config_store_url = tcp://${HOST_P0}:39101
+            ock.mmc.meta_service.metrics_url = http://${HOST_P0}:39102
+            ock.mmc.meta.ha.enable = false
+            ock.mmc.log_level = info
+        - id: local
+          label: mmc-local.conf
+          roles: [prefill]
+          path: ${MMC_LOCAL_CONFIG_PATH}
+          memcache_template: false
+          text: |
+            ock.mmc.log_level = info
+
+            ock.mmc.meta_service_url = tcp://${HOST_P0}:39100
+            ock.mmc.local_service.config_store_url = tcp://${HOST_P0}:39101
+
+            ock.mmc.local_service.world_size = 256
+            ock.mmc.local_service.protocol = device_urma
+            ock.mmc.local_service.dram.size = 64GB
+            ock.mmc.local_service.max.dram.size = 1024GB
+            ock.mmc.local_service.storage.enabled = false
+      pool_service:
+        - id: metaservice
+          label: MetaService
+          host: p0
+          ready_when: Wait for the metadata and configuration store endpoints on P0 (39100 and 39101).
+          command: |-
+            set -eu
+            export MMC_META_CONFIG_PATH="${MEMCACHE_CONFIG_DIR}/mmc-meta.conf"
+            python3 -c 'from memcache_hybrid import MetaService; MetaService.main()'
       unset_env:
         - http_proxy
         - https_proxy
@@ -118,7 +172,7 @@ presets:
         - HCCL_INTRA_ROCE_ENABLE
         - VLLM_PP_LAYER_PARTITION
       stages:
-        - start: [p0, p1, d0, d1, d2, d3, d4, d5, d6, d7, d8, d9, d10, d11, d12, d13, d14, d15]
+        - start: [p0, p1, d0, d1]
           wait: http_ready
         - start: [proxy]
     args:
@@ -249,24 +303,22 @@ presets:
         parallelism: dep
         tp: 1
         dp: 16
-        rank_arg: rank
+        rank_arg: start_rank
         processes:
-          - {id: d0, host: d0, devices: [0], dp_start: 0, local_dp: 1, http_port: 8000, env: {ASCEND_PROCESS_LOG_PATH: $RUN_DIR/plog/dp0}}
-          - {id: d1, host: d0, devices: [1], dp_start: 1, local_dp: 1, http_port: 8001, env: {ASCEND_PROCESS_LOG_PATH: $RUN_DIR/plog/dp1}}
-          - {id: d2, host: d0, devices: [2], dp_start: 2, local_dp: 1, http_port: 8002, env: {ASCEND_PROCESS_LOG_PATH: $RUN_DIR/plog/dp2}}
-          - {id: d3, host: d0, devices: [3], dp_start: 3, local_dp: 1, http_port: 8003, env: {ASCEND_PROCESS_LOG_PATH: $RUN_DIR/plog/dp3}}
-          - {id: d4, host: d0, devices: [4], dp_start: 4, local_dp: 1, http_port: 8004, env: {ASCEND_PROCESS_LOG_PATH: $RUN_DIR/plog/dp4}}
-          - {id: d5, host: d0, devices: [5], dp_start: 5, local_dp: 1, http_port: 8005, env: {ASCEND_PROCESS_LOG_PATH: $RUN_DIR/plog/dp5}}
-          - {id: d6, host: d0, devices: [6], dp_start: 6, local_dp: 1, http_port: 8006, env: {ASCEND_PROCESS_LOG_PATH: $RUN_DIR/plog/dp6}}
-          - {id: d7, host: d0, devices: [7], dp_start: 7, local_dp: 1, http_port: 8007, env: {ASCEND_PROCESS_LOG_PATH: $RUN_DIR/plog/dp7}}
-          - {id: d8, host: d1, devices: [0], dp_start: 8, local_dp: 1, http_port: 8000, env: {ASCEND_PROCESS_LOG_PATH: $RUN_DIR/plog/dp8}}
-          - {id: d9, host: d1, devices: [1], dp_start: 9, local_dp: 1, http_port: 8001, env: {ASCEND_PROCESS_LOG_PATH: $RUN_DIR/plog/dp9}}
-          - {id: d10, host: d1, devices: [2], dp_start: 10, local_dp: 1, http_port: 8002, env: {ASCEND_PROCESS_LOG_PATH: $RUN_DIR/plog/dp10}}
-          - {id: d11, host: d1, devices: [3], dp_start: 11, local_dp: 1, http_port: 8003, env: {ASCEND_PROCESS_LOG_PATH: $RUN_DIR/plog/dp11}}
-          - {id: d12, host: d1, devices: [4], dp_start: 12, local_dp: 1, http_port: 8004, env: {ASCEND_PROCESS_LOG_PATH: $RUN_DIR/plog/dp12}}
-          - {id: d13, host: d1, devices: [5], dp_start: 13, local_dp: 1, http_port: 8005, env: {ASCEND_PROCESS_LOG_PATH: $RUN_DIR/plog/dp13}}
-          - {id: d14, host: d1, devices: [6], dp_start: 14, local_dp: 1, http_port: 8006, env: {ASCEND_PROCESS_LOG_PATH: $RUN_DIR/plog/dp14}}
-          - {id: d15, host: d1, devices: [7], dp_start: 15, local_dp: 1, http_port: 8007, env: {ASCEND_PROCESS_LOG_PATH: $RUN_DIR/plog/dp15}}
+          - id: d0
+            host: d0
+            devices: [0, 1, 2, 3, 4, 5, 6, 7]
+            dp_start: 0
+            local_dp: 8
+            http_port: 8000
+            http_ports: [8000, 8001, 8002, 8003, 8004, 8005, 8006, 8007]
+          - id: d1
+            host: d1
+            devices: [0, 1, 2, 3, 4, 5, 6, 7]
+            dp_start: 8
+            local_dp: 8
+            http_port: 8000
+            http_ports: [8000, 8001, 8002, 8003, 8004, 8005, 8006, 8007]
         args:
           - --data-parallel-rpc-port
           - '16600'
@@ -277,6 +329,7 @@ presets:
           - --gpu-memory-utilization
           - '0.92'
         env:
+          ASCEND_PROCESS_LOG_PATH: $RUN_DIR/plog
           HCCL_DFS_CONFIG: 'task_exception:off,inconsistent_check:off'
           VLLM_ASCEND_DP_ALLREDUCE_ON_NPU: '1'
           HCCL_ALGO: 'level0:fullmesh'
@@ -345,7 +398,8 @@ presets:
     variants: [ascend_w8a8]
     workload: Two Prefill and two Decode hosts with 16 NPUs each, plus a separate layerwise proxy.
     runbook: >-
-      Prepare the Day 0 containers and the DRAM pool as described in the Ascend guide.
+      Run Container on P0, P1, D0 and D1 only. Skip the proxy host.
+      Complete the Day 0 installation before starting the DRAM pool.
       Set MODEL_PATH to the mounted W8A8 QuaRot directory. Only P0 and D0 expose HTTP.
     router_port: 8000
     select:
@@ -361,6 +415,99 @@ presets:
       memcache_storage: dram
       memcache_client_only: true
       model_path: ${MODEL_PATH}
+      container:
+        name: glm54-1m
+        shm_size: 1g
+        note: >-
+          Run only on P0, P1, D0 and D1. Skip the NPU container on the separate proxy host.
+          Set MEMCACHE_CONFIG_DIR to a local absolute directory on each engine host.
+          Install the Day 0 builds and source the runtime environment before starting services.
+        host_prep: mkdir -p "${MEMCACHE_CONFIG_DIR}"
+        reuse_host_prep: test -d "${MEMCACHE_CONFIG_DIR}"
+        volumes:
+          - ${MEMCACHE_CONFIG_DIR}:${MEMCACHE_CONFIG_DIR}
+          - ${MODEL_PATH}:${MODEL_PATH}:ro
+          - ${LOCAL_MEDIA_DIR}:${LOCAL_MEDIA_DIR}:ro
+          - /usr/local/Ascend/driver/tools/hccn_tool:/usr/local/Ascend/driver/tools/hccn_tool:ro
+        passthrough_env: [MEMCACHE_CONFIG_DIR, MODEL_PATH, LOCAL_MEDIA_DIR]
+      pool_config:
+        - id: meta
+          label: mmc-meta.conf
+          host: p0
+          path: ${MEMCACHE_CONFIG_DIR}/mmc-meta.conf
+          memcache_template: false
+          text: |
+            ock.mmc.meta_service_url = tcp://${HOST_P0}:24182
+            ock.mmc.meta_service.config_store_url = tcp://${HOST_P0}:24183
+            ock.mmc.meta_service.metrics_url = http://${HOST_P0}:24184
+            ock.mmc.meta.ha.enable = false
+            ock.mmc.log_level = info
+        - id: local
+          label: mmc-local.conf
+          roles: [prefill]
+          path: ${MMC_LOCAL_CONFIG_PATH}
+          memcache_template: false
+          text: |
+            ock.mmc.log_level = info
+
+            ock.mmc.meta_service_url = tcp://${HOST_P0}:24182
+            ock.mmc.local_service.config_store_url = tcp://${HOST_P0}:24183
+
+            ock.mmc.local_service.world_size = 256
+            ock.mmc.local_service.protocol = device_sdma
+            ock.mmc.local_service.dram.size = 0GB
+            ock.mmc.local_service.max.dram.size = 1024GB
+            ock.mmc.local_service.storage.enabled = false
+        - id: provider
+          label: mmc-standalone.conf
+          roles: [prefill]
+          path: ${MEMCACHE_CONFIG_DIR}/mmc-standalone.conf
+          memcache_template: false
+          text: |
+            ock.mmc.log_level = info
+
+            ock.mmc.meta_service_url = tcp://${HOST_P0}:24182
+            ock.mmc.local_service.config_store_url = tcp://${HOST_P0}:24183
+
+            ock.mmc.local_service.world_size = 256
+            ock.mmc.local_service.protocol = device_sdma
+            ock.mmc.local_service.dram.size = 256GB
+            ock.mmc.local_service.max.dram.size = 1024GB
+            ock.mmc.local_service.storage.enabled = false
+      pool_service:
+        - id: metaservice
+          label: MetaService
+          host: p0
+          ready_when: Wait for the metadata and configuration store endpoints on P0 (24182 and 24183).
+          command: |-
+            set -eu
+            export MMC_META_CONFIG_PATH="${MEMCACHE_CONFIG_DIR}/mmc-meta.conf"
+            python3 -c 'from memcache_hybrid import MetaService; MetaService.main()'
+
+        - &glm54_provider
+          id: provider-p0
+          label: Standalone capacity on P0
+          host: p0
+          memcache_config: provider
+          memcache_storage: dram
+          ready_when: Wait for both providers to report successful initialization before starting the engines.
+          command: |-
+            python3 -u - <<'PY'
+            import time
+            from memcache_hybrid import DistributedObjectStore
+
+            store = DistributedObjectStore()
+            result = store.init(0)
+            if result != 0:
+                raise RuntimeError(f"MemCache initialization failed ({result})")
+            print("Successfully initialized Memcache")
+            while True:
+                time.sleep(1)
+            PY
+        - <<: *glm54_provider
+          id: provider-p1
+          label: Standalone capacity on P1
+          host: p1
       unset_env:
         # This offline preset loads the mounted directory without a hub client.
         - VLLM_USE_MODELSCOPE
@@ -619,13 +766,37 @@ guide_sections:
     Export `MMC_LOCAL_CONFIG_PATH` with the absolute path of the local client
     configuration on P0 and P1.
 
+    Run **Container** on P0, P1, D0 and D1 only. Skip the generated
+    Docker command for the separate proxy. Use the Router environment
+    described below. Complete the Day 0 installation in each engine
+    container. Use a new shell in the same container for each service.
+
+    **Use existing pool** checks configuration and endpoint connectivity.
+    Choose **Prepare new pool** (`pool_mode=new`) to generate files and
+    start services. Before starting containers, set `MEMCACHE_CONFIG_DIR`
+    to an absolute local directory on each engine host. Use an existing
+    directory for a reused pool and unused file paths for a new pool.
+
+    - This example places MetaService on P0 for both platforms.
+      It reads `mmc-meta.conf` from `MEMCACHE_CONFIG_DIR`.
+    - On P0 and P1 set `MMC_LOCAL_CONFIG_PATH` to
+      `$MEMCACHE_CONFIG_DIR/mmc-local.conf`. For A3, place
+      `mmc-standalone.conf` in that directory on both hosts as well.
+    - For a new pool, write all files in **Pool Config** and start
+      MetaService on P0. For A3, start one standalone service on each of P0
+      and P1 in separate shells. Keep the services running. Check readiness
+      before launching the engines. Decode uses HiSparse and does not join
+      this MemCache pool.
+
     - [950DT setup](https://github.com/lijiahang226/vllm-ascend-glm-private/blob/a693005c9e4c8d53cc795f2735fbdf6d414ef6eb/docs/source/tutorials/models/GLM5.4.md#L146-L213) uses `device_urma` with 64 GB
       of DRAM per LocalService. Budget 8 × 64 GB = 512 GB on each Prefill
       host for MemCache alone. Follow the [toolkit, CANN IR and ATB setup](https://github.com/lijiahang226/vllm-ascend-glm-private/blob/a693005c9e4c8d53cc795f2735fbdf6d414ef6eb/docs/source/tutorials/models/GLM5.4.md#L329-L344)
       for the custom operators and library paths. Run `ulimit -n 65535` and
       create `/dev/shm/vllm_metrics`. On D0 and D1, also run `ulimit -l unlimited`.
-      Start eight processes per Decode host in separate shells or use the
-      per-host supervisor in the JSON output. Run only one of these launch methods.
+      Run the Decode command once on each host. The vLLM multi-port DP
+      supervisor starts eight ranks per host. Reserve port 9256 for the
+      supervisor and ports 8000–8007 for the rank APIs. Do not run
+      `launch_online_dp.py` in addition to the supervisor.
     - [A3 setup](https://github.com/lijiahang226/vllm-ascend-glm-private/blob/a693005c9e4c8d53cc795f2735fbdf6d414ef6eb/docs/source/tutorials/models/GLM5.4.md#L1077-L1148) uses `device_sdma` for the pool
       and `sdma` for transfer. Start the metadata service on P0, then start
       the pool with 256 GB per standalone service and 0 GB per embedded
@@ -634,8 +805,8 @@ guide_sections:
 
     Export the host addresses, the local network interface `IFACE_NAME` and
     a writable absolute `RUN_DIR` in each engine shell. Create `$RUN_DIR/plog`.
-    For 950DT Decode, create `plog/dp0` through `plog/dp7` on D0 and
-    `plog/dp8` through `plog/dp15` on D1 under `RUN_DIR`. On A3, create
+    All eight Decode ranks on each 950DT host inherit that host's log path.
+    On A3, create
     `tmp`, `rpc`, `cache/triton` and `profile` under `RUN_DIR`.
     Start all four engine hosts before waiting for readiness.
 
