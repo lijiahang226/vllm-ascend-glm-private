@@ -25,11 +25,13 @@ Both platforms use expert parallelism and multi-token prediction
 
 Place the checkpoint for your platform under `/root/.cache` on every host.
 Section 4 mounts this directory at the same path inside the container.
+Replace `<YOUR_MODEL_PATH>` in the startup commands with the absolute path
+to your checkpoint inside the container.
 
-| Platform | Devices per node | Example checkpoint directory | Served model name |
+| Platform | Devices per node | Example checkpoint | Served model name |
 | --- | ---: | --- | --- |
-| 950DT products | 8 | `/root/.cache/GLM-5.4-OPD-MXFP8` | `glm54` |
-| A3 | 16 | `/root/.cache/GLM-5.4-OPD-w8a8-quarot-fallback8-1215` | `glm5.4` |
+| 950DT products | 8 | `GLM-5.4-OPD-MXFP8` | `glm54` |
+| A3 | 16 | `GLM-5.4-OPD-w8a8-quarot-fallback8-1215` | `glm5.4` |
 
 ### 3.2 Verify Multi-node Communication (Optional)
 
@@ -155,9 +157,17 @@ Prefill and HiSparse on Decode. The proxy listens on port `8000`.
     | D1 | 8–15 | 0–7 | 8000–8007 | D0, port 16600 |
 
     Replace `<P0_IP>`, `<P1_IP>`, `<D0_IP>`, `<D1_IP>` and `<PROXY_IP>` with
-    the corresponding communication addresses. On each node, set `NIC_NAME`
-    to the interface identified in Section 3.2 if it differs from `data0.3001`.
-    The proxy and Decode launcher use the source tree from `glm54-day0`.
+    the corresponding communication addresses. Replace `<NETWORK_INTERFACE>`
+    with the interface identified in Section 3.2. The proxy and Decode
+    launcher use the source tree from `glm54-day0`.
+
+    Use the installation paths inside each container.
+
+    - `<ASCEND_TOOLKIT_DIR>` and `<ATB_INSTALL_DIR>` are the toolkit and ATB
+      directories containing their respective `set_env.sh` scripts.
+    - `<CANN_INSTALL_DIR>` is the CANN directory containing `share/info/ascendnpu-ir`.
+    - The examples use the repository at `/vllm-workspace/vllm-ascend` for the
+      custom operators and proxy. Adjust this path if your checkout is elsewhere.
 
     #### Prepare MemCache
 
@@ -310,32 +320,45 @@ Prefill and HiSparse on Decode. The proxy listens on port `8000`.
         ulimit -n 65535
 
         local_ip="<P0_IP>"
-        nic_name="${NIC_NAME:-data0.3001}"
+        nic_name="<NETWORK_INTERFACE>"
 
         export MMC_LOCAL_CONFIG_PATH="${MMC_LOCAL_CONFIG_PATH:?Set the absolute path to mmc-local.conf}"
         unset PYTHONPATH
-        source /usr/local/Ascend/ascend-toolkit/set_env.sh
-        source /usr/local/Ascend/cann-9.3.0/share/info/ascendnpu-ir/bin/set_env.sh
-        source /usr/local/Ascend/nnal/atb/set_env.sh --cxx_abi=1
+        source "<ASCEND_TOOLKIT_DIR>/set_env.sh"
+        source "<CANN_INSTALL_DIR>/share/info/ascendnpu-ir/bin/set_env.sh"
+        source "<ATB_INSTALL_DIR>/set_env.sh" --cxx_abi=1
 
         custom_opp=/vllm-workspace/vllm-ascend/vllm_ascend/_cann_ops_custom/vendors/custom_transformer
         export ASCEND_CUSTOM_OPP_PATH="$custom_opp${ASCEND_CUSTOM_OPP_PATH:+:$ASCEND_CUSTOM_OPP_PATH}"
 
-        pylib=$(/usr/local/python3.12.13/bin/python3 -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
+        pylib=$(python3 -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
         export LD_LIBRARY_PATH="$custom_opp/op_api/lib:$pylib/torch/lib:$pylib/torch_npu/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
-        unset http_proxy https_proxy ftp_proxy all_proxy HTTP_PROXY HTTPS_PROXY FTP_PROXY ALL_PROXY
-        unset VLLM_CACHE_ROOT VLLM_KV_CACHE_LAYOUT HCCL_INTRA_ROCE_ENABLE VLLM_PP_LAYER_PARTITION
+        unset http_proxy
+        unset https_proxy
+        unset ftp_proxy
+        unset all_proxy
+        unset HTTP_PROXY
+        unset HTTPS_PROXY
+        unset FTP_PROXY
+        unset ALL_PROXY
+        unset VLLM_CACHE_ROOT
+        unset VLLM_KV_CACHE_LAYOUT
+        unset HCCL_INTRA_ROCE_ENABLE
+        unset VLLM_PP_LAYER_PARTITION
 
         export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
-        export VLLM_WORKER_MULTIPROC_METHOD=spawn VLLM_USE_V2_MODEL_RUNNER=1
-        export VLLM_HOST_IP="$local_ip" HCCL_IF_IP="$local_ip"
+        export VLLM_WORKER_MULTIPROC_METHOD=spawn
+        export VLLM_HOST_IP="$local_ip"
+        export HCCL_IF_IP="$local_ip"
         export GLOO_SOCKET_IFNAME="$nic_name"
         export TP_SOCKET_IFNAME="$nic_name"
         export HCCL_SOCKET_IFNAME="$nic_name"
-        export HCCL_OP_EXPANSION_MODE=AIV HCCL_BUFFSIZE=1024
-        export HCCL_CONNECT_TIMEOUT=1800 HCCL_EXEC_TIMEOUT=3600
-        export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=4200 OMP_NUM_THREADS=1
+        export HCCL_BUFFSIZE=1024
+        export HCCL_CONNECT_TIMEOUT=1800
+        export HCCL_EXEC_TIMEOUT=3600
+        export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=4200
+        export OMP_NUM_THREADS=1
         export ASCEND_LOCAL_COMM_RES='{"version": "1.3"}'
         export PYTHONUNBUFFERED=1
         export VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT=1800
@@ -349,7 +372,7 @@ Prefill and HiSparse on Decode. The proxy listens on port `8000`.
         mkdir -p "$dir"
         export ASCEND_PROCESS_LOG_PATH="$dir"
 
-        vllm serve /root/.cache/GLM-5.4-OPD-MXFP8 \
+        vllm serve "$MODEL_PATH" \
           --served-model-name glm54 --api-server-count 1 --host 0.0.0.0 --port 8000 \
           --distributed-executor-backend mp --data-parallel-backend mp \
           --data-parallel-size 2 --data-parallel-size-local 1 \
@@ -429,32 +452,45 @@ Prefill and HiSparse on Decode. The proxy listens on port `8000`.
         ulimit -n 65535
 
         local_ip="<P1_IP>"
-        nic_name="${NIC_NAME:-data0.3001}"
+        nic_name="<NETWORK_INTERFACE>"
 
         export MMC_LOCAL_CONFIG_PATH="${MMC_LOCAL_CONFIG_PATH:?Set the absolute path to mmc-local.conf}"
         unset PYTHONPATH
-        source /usr/local/Ascend/ascend-toolkit/set_env.sh
-        source /usr/local/Ascend/cann-9.3.0/share/info/ascendnpu-ir/bin/set_env.sh
-        source /usr/local/Ascend/nnal/atb/set_env.sh --cxx_abi=1
+        source "<ASCEND_TOOLKIT_DIR>/set_env.sh"
+        source "<CANN_INSTALL_DIR>/share/info/ascendnpu-ir/bin/set_env.sh"
+        source "<ATB_INSTALL_DIR>/set_env.sh" --cxx_abi=1
 
         custom_opp=/vllm-workspace/vllm-ascend/vllm_ascend/_cann_ops_custom/vendors/custom_transformer
         export ASCEND_CUSTOM_OPP_PATH="$custom_opp${ASCEND_CUSTOM_OPP_PATH:+:$ASCEND_CUSTOM_OPP_PATH}"
 
-        pylib=$(/usr/local/python3.12.13/bin/python3 -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
+        pylib=$(python3 -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
         export LD_LIBRARY_PATH="$custom_opp/op_api/lib:$pylib/torch/lib:$pylib/torch_npu/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
-        unset http_proxy https_proxy ftp_proxy all_proxy HTTP_PROXY HTTPS_PROXY FTP_PROXY ALL_PROXY
-        unset VLLM_CACHE_ROOT VLLM_KV_CACHE_LAYOUT HCCL_INTRA_ROCE_ENABLE VLLM_PP_LAYER_PARTITION
+        unset http_proxy
+        unset https_proxy
+        unset ftp_proxy
+        unset all_proxy
+        unset HTTP_PROXY
+        unset HTTPS_PROXY
+        unset FTP_PROXY
+        unset ALL_PROXY
+        unset VLLM_CACHE_ROOT
+        unset VLLM_KV_CACHE_LAYOUT
+        unset HCCL_INTRA_ROCE_ENABLE
+        unset VLLM_PP_LAYER_PARTITION
 
         export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
-        export VLLM_WORKER_MULTIPROC_METHOD=spawn VLLM_USE_V2_MODEL_RUNNER=1
-        export VLLM_HOST_IP="$local_ip" HCCL_IF_IP="$local_ip"
+        export VLLM_WORKER_MULTIPROC_METHOD=spawn
+        export VLLM_HOST_IP="$local_ip"
+        export HCCL_IF_IP="$local_ip"
         export GLOO_SOCKET_IFNAME="$nic_name"
         export TP_SOCKET_IFNAME="$nic_name"
         export HCCL_SOCKET_IFNAME="$nic_name"
-        export HCCL_OP_EXPANSION_MODE=AIV HCCL_BUFFSIZE=1024
-        export HCCL_CONNECT_TIMEOUT=1800 HCCL_EXEC_TIMEOUT=3600
-        export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=4200 OMP_NUM_THREADS=1
+        export HCCL_BUFFSIZE=1024
+        export HCCL_CONNECT_TIMEOUT=1800
+        export HCCL_EXEC_TIMEOUT=3600
+        export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=4200
+        export OMP_NUM_THREADS=1
         export ASCEND_LOCAL_COMM_RES='{"version": "1.3"}'
         export PYTHONUNBUFFERED=1
         export VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT=1800
@@ -468,7 +504,7 @@ Prefill and HiSparse on Decode. The proxy listens on port `8000`.
         mkdir -p "$dir"
         export ASCEND_PROCESS_LOG_PATH="$dir"
 
-        vllm serve /root/.cache/GLM-5.4-OPD-MXFP8 \
+        vllm serve "$MODEL_PATH" \
           --served-model-name glm54 --headless --data-parallel-start-rank 1 --host 0.0.0.0 --port 8000 \
           --distributed-executor-backend mp --data-parallel-backend mp \
           --data-parallel-size 2 --data-parallel-size-local 1 \
@@ -550,14 +586,14 @@ Prefill and HiSparse on Decode. The proxy listens on port `8000`.
 
         ulimit -n 65535
         unset PYTHONPATH
-        source /usr/local/Ascend/ascend-toolkit/set_env.sh
-        source /usr/local/Ascend/cann-9.3.0/share/info/ascendnpu-ir/bin/set_env.sh
-        source /usr/local/Ascend/nnal/atb/set_env.sh --cxx_abi=1
+        source "<ASCEND_TOOLKIT_DIR>/set_env.sh"
+        source "<CANN_INSTALL_DIR>/share/info/ascendnpu-ir/bin/set_env.sh"
+        source "<ATB_INSTALL_DIR>/set_env.sh" --cxx_abi=1
 
         custom_opp=/vllm-workspace/vllm-ascend/vllm_ascend/_cann_ops_custom/vendors/custom_transformer
         export ASCEND_CUSTOM_OPP_PATH="$custom_opp${ASCEND_CUSTOM_OPP_PATH:+:$ASCEND_CUSTOM_OPP_PATH}"
 
-        pylib=$(/usr/local/python3.12.13/bin/python3 -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
+        pylib=$(python3 -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
         export LD_LIBRARY_PATH="$custom_opp/op_api/lib:$pylib/torch/lib:$pylib/torch_npu/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
         # Environment for 950DT products
@@ -567,10 +603,17 @@ Prefill and HiSparse on Decode. The proxy listens on port `8000`.
         export HCCL_DFS_CONFIG="task_exception:off,inconsistent_check:off"
         export VLLM_ASCEND_DP_ALLREDUCE_ON_NPU=1
 
-        unset ftp_proxy https_proxy http_proxy all_proxy FTP_PROXY HTTPS_PROXY HTTP_PROXY ALL_PROXY
+        unset ftp_proxy
+        unset https_proxy
+        unset http_proxy
+        unset all_proxy
+        unset FTP_PROXY
+        unset HTTPS_PROXY
+        unset HTTP_PROXY
+        unset ALL_PROXY
         unset HCCL_INTRA_ROCE_ENABLE
 
-        nic_name="${NIC_NAME:-data0.3001}"
+        nic_name="<NETWORK_INTERFACE>"
         local_ip="<D0_IP>"
 
         export HCCL_IF_IP="$local_ip"
@@ -600,11 +643,11 @@ Prefill and HiSparse on Decode. The proxy listens on port `8000`.
         export ASCEND_RT_VISIBLE_DEVICES="$1"
         export VLLM_USE_FASTOKENS=1
         export VLLM_DISABLE_COMPILE_CACHE=1
-        export VLLM_USE_V2_MODEL_RUNNER=1
         export ASCEND_LOCAL_COMM_RES='{"version": "1.3"}'
 
         # GLM-5.4 Decode environment
-        unset VLLM_CACHE_ROOT VLLM_PP_LAYER_PARTITION
+        unset VLLM_CACHE_ROOT
+        unset VLLM_PP_LAYER_PARTITION
         # Use the default KV cache layout.
         unset VLLM_KV_CACHE_LAYOUT
 
@@ -623,7 +666,7 @@ Prefill and HiSparse on Decode. The proxy listens on port `8000`.
 
         cd "$run"
 
-        vllm serve /root/.cache/GLM-5.4-OPD-MXFP8 \
+        vllm serve "$MODEL_PATH" \
           --host 0.0.0.0 \
           --port "$2" \
           --data-parallel-size "$3" \
@@ -719,14 +762,14 @@ Prefill and HiSparse on Decode. The proxy listens on port `8000`.
 
         ulimit -n 65535
         unset PYTHONPATH
-        source /usr/local/Ascend/ascend-toolkit/set_env.sh
-        source /usr/local/Ascend/cann-9.3.0/share/info/ascendnpu-ir/bin/set_env.sh
-        source /usr/local/Ascend/nnal/atb/set_env.sh --cxx_abi=1
+        source "<ASCEND_TOOLKIT_DIR>/set_env.sh"
+        source "<CANN_INSTALL_DIR>/share/info/ascendnpu-ir/bin/set_env.sh"
+        source "<ATB_INSTALL_DIR>/set_env.sh" --cxx_abi=1
 
         custom_opp=/vllm-workspace/vllm-ascend/vllm_ascend/_cann_ops_custom/vendors/custom_transformer
         export ASCEND_CUSTOM_OPP_PATH="$custom_opp${ASCEND_CUSTOM_OPP_PATH:+:$ASCEND_CUSTOM_OPP_PATH}"
 
-        pylib=$(/usr/local/python3.12.13/bin/python3 -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
+        pylib=$(python3 -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
         export LD_LIBRARY_PATH="$custom_opp/op_api/lib:$pylib/torch/lib:$pylib/torch_npu/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
         # Environment for 950DT products
@@ -736,10 +779,17 @@ Prefill and HiSparse on Decode. The proxy listens on port `8000`.
         export HCCL_DFS_CONFIG="task_exception:off,inconsistent_check:off"
         export VLLM_ASCEND_DP_ALLREDUCE_ON_NPU=1
 
-        unset ftp_proxy https_proxy http_proxy all_proxy FTP_PROXY HTTPS_PROXY HTTP_PROXY ALL_PROXY
+        unset ftp_proxy
+        unset https_proxy
+        unset http_proxy
+        unset all_proxy
+        unset FTP_PROXY
+        unset HTTPS_PROXY
+        unset HTTP_PROXY
+        unset ALL_PROXY
         unset HCCL_INTRA_ROCE_ENABLE
 
-        nic_name="${NIC_NAME:-data0.3001}"
+        nic_name="<NETWORK_INTERFACE>"
         local_ip="<D1_IP>"
 
         export HCCL_IF_IP="$local_ip"
@@ -769,11 +819,11 @@ Prefill and HiSparse on Decode. The proxy listens on port `8000`.
         export ASCEND_RT_VISIBLE_DEVICES="$1"
         export VLLM_USE_FASTOKENS=1
         export VLLM_DISABLE_COMPILE_CACHE=1
-        export VLLM_USE_V2_MODEL_RUNNER=1
         export ASCEND_LOCAL_COMM_RES='{"version": "1.3"}'
 
         # GLM-5.4 Decode environment
-        unset VLLM_CACHE_ROOT VLLM_PP_LAYER_PARTITION
+        unset VLLM_CACHE_ROOT
+        unset VLLM_PP_LAYER_PARTITION
         # Use the default KV cache layout.
         unset VLLM_KV_CACHE_LAYOUT
 
@@ -792,7 +842,7 @@ Prefill and HiSparse on Decode. The proxy listens on port `8000`.
 
         cd "$run"
 
-        vllm serve /root/.cache/GLM-5.4-OPD-MXFP8 \
+        vllm serve "$MODEL_PATH" \
           --host 0.0.0.0 \
           --port "$2" \
           --data-parallel-size "$3" \
@@ -887,20 +937,23 @@ Prefill and HiSparse on Decode. The proxy listens on port `8000`.
     1. Prefill node 0 (DP rank 0)
 
         ```shell
-        export MMC_LOCAL_CONFIG_PATH="<ABSOLUTE_PATH_TO_MMC_LOCAL_CONF>"
+        export MODEL_PATH="<YOUR_MODEL_PATH>"
+        export MMC_LOCAL_CONFIG_PATH="<PATH_TO_MMC_LOCAL_CONF>"
         bash run_1m_p0.sh
         ```
 
     2. Prefill node 1 (DP rank 1, headless)
 
         ```shell
-        export MMC_LOCAL_CONFIG_PATH="<ABSOLUTE_PATH_TO_MMC_LOCAL_CONF>"
+        export MODEL_PATH="<YOUR_MODEL_PATH>"
+        export MMC_LOCAL_CONFIG_PATH="<PATH_TO_MMC_LOCAL_CONF>"
         bash run_1m_p1.sh
         ```
 
     3. Decode node 0 (DP ranks 0–7)
 
         ```shell
+        export MODEL_PATH="<YOUR_MODEL_PATH>"
         D0_IP="<D0_IP>"
         python launch_online_dp.py \
             --script ./run_1m_d0.sh \
@@ -912,6 +965,7 @@ Prefill and HiSparse on Decode. The proxy listens on port `8000`.
     4. Decode node 1 (DP ranks 8–15)
 
         ```shell
+        export MODEL_PATH="<YOUR_MODEL_PATH>"
         D0_IP="<D0_IP>"
         python launch_online_dp.py \
             --script ./run_1m_d1.sh \
@@ -968,9 +1022,8 @@ Prefill and HiSparse on Decode. The proxy listens on port `8000`.
     | D1 | 16–31 | `<D0_IP>:29557` | Headless |
 
     Both roles use a 1,048,576-token limit and allow up to seven images per
-    prompt. The examples use `/root/.cache/glm54-media` for local media.
-    Create this directory on each node and restrict it to files that the
-    service may read. For local media requests, use the same paths on all nodes.
+    prompt. Replace `<LOCAL_MEDIA_DIR>` with the absolute path to a directory
+    containing only files the service may read. Use the same path on all nodes.
 
     #### Prepare MemCache
 
@@ -1025,9 +1078,13 @@ Prefill and HiSparse on Decode. The proxy listens on port `8000`.
 
     Replace `<P0_IP>`, `<P1_IP>`, `<D0_IP>` and `<D1_IP>` with the addresses
     of the corresponding nodes. The proxy must be able to reach P0 and D0
-    at these addresses. Set `nic_name` to the interface from Section 3.2 if
-    it differs from `data0.172`. Make the Decode profiler directory
-    `/tmp/glm54-a3/d/profile` writable on D0 and D1.
+    at these addresses. On each node, replace the following placeholders.
+
+    - `<NETWORK_INTERFACE>` is the interface identified in Section 3.2.
+    - `<PYTHON_INSTALL_DIR>` is the Python installation directory containing `bin/vllm`.
+    - `<CANN_INSTALL_DIR>` is the CANN installation directory containing `set_env.sh`.
+    - `<RUN_DIRECTORY>` is a writable absolute path for this node's temporary files,
+      sockets and caches. On D0 and D1, use the same path in `--profiler-config`.
 
     1. Prefill node 0 (P0). Save as `run_a3_1m_p0.sh`.
 
@@ -1036,33 +1093,52 @@ Prefill and HiSparse on Decode. The proxy listens on port `8000`.
         set -eo pipefail
 
         local_ip="<P0_IP>"
-        nic_name=data0.172
+        nic_name="<NETWORK_INTERFACE>"
 
-        export PATH=/usr/local/python3.12.13/bin:$PATH
+        PYTHON_HOME="<PYTHON_INSTALL_DIR>"
+        export PATH="$PYTHON_HOME/bin:$PATH"
         unset PYTHONPATH
-        source /usr/local/Ascend/cann/set_env.sh
+        source "<CANN_INSTALL_DIR>/set_env.sh"
 
-        unset http_proxy https_proxy ftp_proxy all_proxy HTTP_PROXY HTTPS_PROXY FTP_PROXY ALL_PROXY
+        unset http_proxy
+        unset https_proxy
+        unset ftp_proxy
+        unset all_proxy
+        unset HTTP_PROXY
+        unset HTTPS_PROXY
+        unset FTP_PROXY
+        unset ALL_PROXY
 
         export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
-        export VLLM_USE_V2_MODEL_RUNNER=1 VLLM_BATCH_INVARIANT=0
-        export VLLM_HOST_IP="$local_ip" HCCL_IF_IP="$local_ip"
+        export VLLM_BATCH_INVARIANT=0
+        export VLLM_HOST_IP="$local_ip"
+        export HCCL_IF_IP="$local_ip"
         export GLOO_SOCKET_IFNAME="$nic_name"
         export TP_SOCKET_IFNAME="$nic_name"
         export HCCL_SOCKET_IFNAME="$nic_name"
-        export HCCL_OP_EXPANSION_MODE=AIV HCCL_BUFFSIZE=1024
-        export HCCL_CONNECT_TIMEOUT=120 HCCL_EXEC_TIMEOUT=1200
-        export VLLM_ENGINE_READY_TIMEOUT_S=1800 VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=4200
-        export ASCEND_ENABLE_USE_FABRIC_MEM=1 GLM54_PD_PAGEABLE_STAGING=1
+        export HCCL_BUFFSIZE=1024
+        export HCCL_CONNECT_TIMEOUT=120
+        export HCCL_EXEC_TIMEOUT=1200
+        export VLLM_ENGINE_READY_TIMEOUT_S=1800
+        export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=4200
+        export ASCEND_ENABLE_USE_FABRIC_MEM=1
+        export GLM54_PD_PAGEABLE_STAGING=1
         export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True,pin_memory_expandable_segments:True
-        export USE_LIBUV=0 OMP_NUM_THREADS=1 PYTHONUNBUFFERED=1
-        export PYTHONDONTWRITEBYTECODE=1 PYTHONHASHSEED=0
-        export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
+        export USE_LIBUV=0
+        export OMP_NUM_THREADS=1
+        export PYTHONUNBUFFERED=1
+        export PYTHONDONTWRITEBYTECODE=1
+        export PYTHONHASHSEED=0
+        export HF_HUB_OFFLINE=1
+        export TRANSFORMERS_OFFLINE=1
 
-        RUN_DIR=/tmp/glm54-a3/p
-        export TMPDIR="$RUN_DIR/tmp" VLLM_RPC_BASE_PATH="$RUN_DIR/rpc"
-        export XDG_CACHE_HOME="$RUN_DIR/cache" TRITON_CACHE_DIR="$RUN_DIR/cache/triton"
-        export ASCEND_CACHE_PATH="$RUN_DIR/cache" ASCEND_WORK_PATH="$RUN_DIR/cache"
+        RUN_DIR="<RUN_DIRECTORY>"
+        export TMPDIR="$RUN_DIR/tmp"
+        export VLLM_RPC_BASE_PATH="$RUN_DIR/rpc"
+        export XDG_CACHE_HOME="$RUN_DIR/cache"
+        export TRITON_CACHE_DIR="$RUN_DIR/cache/triton"
+        export ASCEND_CACHE_PATH="$RUN_DIR/cache"
+        export ASCEND_WORK_PATH="$RUN_DIR/cache"
         mkdir -p "$TMPDIR" "$VLLM_RPC_BASE_PATH" "$XDG_CACHE_HOME"
 
         export ASCEND_PROCESS_LOG_PATH="$PWD/plog"
@@ -1083,7 +1159,7 @@ Prefill and HiSparse on Decode. The proxy listens on port `8000`.
           --gpu-memory-utilization 0.95 --enable-prefix-caching \
           --limit-mm-per-prompt '{"image":7,"video":0}' \
           --mm-encoder-tp-mode data \
-          --allowed-local-media-path /root/.cache/glm54-media \
+          --allowed-local-media-path "<LOCAL_MEDIA_DIR>" \
           --speculative-config '{"num_speculative_tokens":1,"method":"mtp","enforce_eager":true,"quantization":"ascend"}' \
           --additional-config '{"enable_fused_mc2":2}' \
           --kv-transfer-config '{
@@ -1130,33 +1206,52 @@ Prefill and HiSparse on Decode. The proxy listens on port `8000`.
         set -eo pipefail
 
         local_ip="<P1_IP>"
-        nic_name=data0.172
+        nic_name="<NETWORK_INTERFACE>"
 
-        export PATH=/usr/local/python3.12.13/bin:$PATH
+        PYTHON_HOME="<PYTHON_INSTALL_DIR>"
+        export PATH="$PYTHON_HOME/bin:$PATH"
         unset PYTHONPATH
-        source /usr/local/Ascend/cann/set_env.sh
+        source "<CANN_INSTALL_DIR>/set_env.sh"
 
-        unset http_proxy https_proxy ftp_proxy all_proxy HTTP_PROXY HTTPS_PROXY FTP_PROXY ALL_PROXY
+        unset http_proxy
+        unset https_proxy
+        unset ftp_proxy
+        unset all_proxy
+        unset HTTP_PROXY
+        unset HTTPS_PROXY
+        unset FTP_PROXY
+        unset ALL_PROXY
 
         export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
-        export VLLM_USE_V2_MODEL_RUNNER=1 VLLM_BATCH_INVARIANT=0
-        export VLLM_HOST_IP="$local_ip" HCCL_IF_IP="$local_ip"
+        export VLLM_BATCH_INVARIANT=0
+        export VLLM_HOST_IP="$local_ip"
+        export HCCL_IF_IP="$local_ip"
         export GLOO_SOCKET_IFNAME="$nic_name"
         export TP_SOCKET_IFNAME="$nic_name"
         export HCCL_SOCKET_IFNAME="$nic_name"
-        export HCCL_OP_EXPANSION_MODE=AIV HCCL_BUFFSIZE=1024
-        export HCCL_CONNECT_TIMEOUT=120 HCCL_EXEC_TIMEOUT=1200
-        export VLLM_ENGINE_READY_TIMEOUT_S=1800 VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=4200
-        export ASCEND_ENABLE_USE_FABRIC_MEM=1 GLM54_PD_PAGEABLE_STAGING=1
+        export HCCL_BUFFSIZE=1024
+        export HCCL_CONNECT_TIMEOUT=120
+        export HCCL_EXEC_TIMEOUT=1200
+        export VLLM_ENGINE_READY_TIMEOUT_S=1800
+        export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=4200
+        export ASCEND_ENABLE_USE_FABRIC_MEM=1
+        export GLM54_PD_PAGEABLE_STAGING=1
         export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True,pin_memory_expandable_segments:True
-        export USE_LIBUV=0 OMP_NUM_THREADS=1 PYTHONUNBUFFERED=1
-        export PYTHONDONTWRITEBYTECODE=1 PYTHONHASHSEED=0
-        export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
+        export USE_LIBUV=0
+        export OMP_NUM_THREADS=1
+        export PYTHONUNBUFFERED=1
+        export PYTHONDONTWRITEBYTECODE=1
+        export PYTHONHASHSEED=0
+        export HF_HUB_OFFLINE=1
+        export TRANSFORMERS_OFFLINE=1
 
-        RUN_DIR=/tmp/glm54-a3/p
-        export TMPDIR="$RUN_DIR/tmp" VLLM_RPC_BASE_PATH="$RUN_DIR/rpc"
-        export XDG_CACHE_HOME="$RUN_DIR/cache" TRITON_CACHE_DIR="$RUN_DIR/cache/triton"
-        export ASCEND_CACHE_PATH="$RUN_DIR/cache" ASCEND_WORK_PATH="$RUN_DIR/cache"
+        RUN_DIR="<RUN_DIRECTORY>"
+        export TMPDIR="$RUN_DIR/tmp"
+        export VLLM_RPC_BASE_PATH="$RUN_DIR/rpc"
+        export XDG_CACHE_HOME="$RUN_DIR/cache"
+        export TRITON_CACHE_DIR="$RUN_DIR/cache/triton"
+        export ASCEND_CACHE_PATH="$RUN_DIR/cache"
+        export ASCEND_WORK_PATH="$RUN_DIR/cache"
         mkdir -p "$TMPDIR" "$VLLM_RPC_BASE_PATH" "$XDG_CACHE_HOME"
 
         export ASCEND_PROCESS_LOG_PATH="$PWD/plog"
@@ -1177,7 +1272,7 @@ Prefill and HiSparse on Decode. The proxy listens on port `8000`.
           --gpu-memory-utilization 0.95 --enable-prefix-caching \
           --limit-mm-per-prompt '{"image":7,"video":0}' \
           --mm-encoder-tp-mode data \
-          --allowed-local-media-path /root/.cache/glm54-media \
+          --allowed-local-media-path "<LOCAL_MEDIA_DIR>" \
           --speculative-config '{"num_speculative_tokens":1,"method":"mtp","enforce_eager":true,"quantization":"ascend"}' \
           --additional-config '{"enable_fused_mc2":2}' \
           --kv-transfer-config '{
@@ -1224,35 +1319,54 @@ Prefill and HiSparse on Decode. The proxy listens on port `8000`.
         set -eo pipefail
 
         local_ip="<D0_IP>"
-        nic_name=data0.172
+        nic_name="<NETWORK_INTERFACE>"
 
-        export PATH=/usr/local/python3.12.13/bin:$PATH
+        PYTHON_HOME="<PYTHON_INSTALL_DIR>"
+        export PATH="$PYTHON_HOME/bin:$PATH"
         unset PYTHONPATH
-        source /usr/local/Ascend/cann/set_env.sh
+        source "<CANN_INSTALL_DIR>/set_env.sh"
 
-        unset http_proxy https_proxy ftp_proxy all_proxy HTTP_PROXY HTTPS_PROXY FTP_PROXY ALL_PROXY
+        unset http_proxy
+        unset https_proxy
+        unset ftp_proxy
+        unset all_proxy
+        unset HTTP_PROXY
+        unset HTTPS_PROXY
+        unset FTP_PROXY
+        unset ALL_PROXY
 
         export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
-        export VLLM_USE_V2_MODEL_RUNNER=1 VLLM_BATCH_INVARIANT=0
-        export VLLM_HOST_IP="$local_ip" HCCL_IF_IP="$local_ip"
+        export VLLM_BATCH_INVARIANT=0
+        export VLLM_HOST_IP="$local_ip"
+        export HCCL_IF_IP="$local_ip"
         export GLOO_SOCKET_IFNAME="$nic_name"
         export TP_SOCKET_IFNAME="$nic_name"
         export HCCL_SOCKET_IFNAME="$nic_name"
-        export HCCL_OP_EXPANSION_MODE=AIV HCCL_BUFFSIZE=1024
-        export HCCL_CONNECT_TIMEOUT=120 HCCL_EXEC_TIMEOUT=1200
-        export VLLM_ENGINE_READY_TIMEOUT_S=1800 VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=4200
-        export ASCEND_ENABLE_USE_FABRIC_MEM=1 GLM54_PD_PAGEABLE_STAGING=1
+        export HCCL_BUFFSIZE=1024
+        export HCCL_CONNECT_TIMEOUT=120
+        export HCCL_EXEC_TIMEOUT=1200
+        export VLLM_ENGINE_READY_TIMEOUT_S=1800
+        export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=4200
+        export ASCEND_ENABLE_USE_FABRIC_MEM=1
+        export GLM54_PD_PAGEABLE_STAGING=1
         export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True,pin_memory_expandable_segments:True
         export MF_CONFIG_STORE_HEARTBEAT_TIMEOUT_S=180
         export VLLM_ASCEND_HISPARSE_QSMLA_LOGICAL_INDICES=1
-        export USE_LIBUV=0 OMP_NUM_THREADS=1 PYTHONUNBUFFERED=1
-        export PYTHONDONTWRITEBYTECODE=1 PYTHONHASHSEED=0
-        export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
+        export USE_LIBUV=0
+        export OMP_NUM_THREADS=1
+        export PYTHONUNBUFFERED=1
+        export PYTHONDONTWRITEBYTECODE=1
+        export PYTHONHASHSEED=0
+        export HF_HUB_OFFLINE=1
+        export TRANSFORMERS_OFFLINE=1
 
-        RUN_DIR=/tmp/glm54-a3/d
-        export TMPDIR="$RUN_DIR/tmp" VLLM_RPC_BASE_PATH="$RUN_DIR/rpc"
-        export XDG_CACHE_HOME="$RUN_DIR/cache" TRITON_CACHE_DIR="$RUN_DIR/cache/triton"
-        export ASCEND_CACHE_PATH="$RUN_DIR/cache" ASCEND_WORK_PATH="$RUN_DIR/cache"
+        RUN_DIR="<RUN_DIRECTORY>"
+        export TMPDIR="$RUN_DIR/tmp"
+        export VLLM_RPC_BASE_PATH="$RUN_DIR/rpc"
+        export XDG_CACHE_HOME="$RUN_DIR/cache"
+        export TRITON_CACHE_DIR="$RUN_DIR/cache/triton"
+        export ASCEND_CACHE_PATH="$RUN_DIR/cache"
+        export ASCEND_WORK_PATH="$RUN_DIR/cache"
         mkdir -p "$TMPDIR" "$VLLM_RPC_BASE_PATH" "$XDG_CACHE_HOME" "$RUN_DIR/profile"
 
         export ASCEND_PROCESS_LOG_PATH="$PWD/plog"
@@ -1273,10 +1387,10 @@ Prefill and HiSparse on Decode. The proxy listens on port `8000`.
           --gpu-memory-utilization 0.94 --enable-prefix-caching \
           --limit-mm-per-prompt '{"image":7,"video":0}' \
           --mm-encoder-tp-mode data \
-          --allowed-local-media-path /root/.cache/glm54-media \
+          --allowed-local-media-path "<LOCAL_MEDIA_DIR>" \
           --compilation-config '{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY"}' \
           --per-request-spec-decode-metrics detailed \
-          --profiler-config '{"profiler":"torch","torch_profiler_dir":"/tmp/glm54-a3/d/profile","torch_profiler_with_stack":false,"ignore_frontend":true}' \
+          --profiler-config '{"profiler":"torch","torch_profiler_dir":"<RUN_DIRECTORY>/profile","torch_profiler_with_stack":false,"ignore_frontend":true}' \
           --speculative-config '{"num_speculative_tokens":5,"method":"mtp","enforce_eager":false,"quantization":"ascend"}' \
           --attention-config '{
             "indexer_kv_dtype": "int8",
@@ -1335,35 +1449,54 @@ Prefill and HiSparse on Decode. The proxy listens on port `8000`.
         set -eo pipefail
 
         local_ip="<D1_IP>"
-        nic_name=data0.172
+        nic_name="<NETWORK_INTERFACE>"
 
-        export PATH=/usr/local/python3.12.13/bin:$PATH
+        PYTHON_HOME="<PYTHON_INSTALL_DIR>"
+        export PATH="$PYTHON_HOME/bin:$PATH"
         unset PYTHONPATH
-        source /usr/local/Ascend/cann/set_env.sh
+        source "<CANN_INSTALL_DIR>/set_env.sh"
 
-        unset http_proxy https_proxy ftp_proxy all_proxy HTTP_PROXY HTTPS_PROXY FTP_PROXY ALL_PROXY
+        unset http_proxy
+        unset https_proxy
+        unset ftp_proxy
+        unset all_proxy
+        unset HTTP_PROXY
+        unset HTTPS_PROXY
+        unset FTP_PROXY
+        unset ALL_PROXY
 
         export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
-        export VLLM_USE_V2_MODEL_RUNNER=1 VLLM_BATCH_INVARIANT=0
-        export VLLM_HOST_IP="$local_ip" HCCL_IF_IP="$local_ip"
+        export VLLM_BATCH_INVARIANT=0
+        export VLLM_HOST_IP="$local_ip"
+        export HCCL_IF_IP="$local_ip"
         export GLOO_SOCKET_IFNAME="$nic_name"
         export TP_SOCKET_IFNAME="$nic_name"
         export HCCL_SOCKET_IFNAME="$nic_name"
-        export HCCL_OP_EXPANSION_MODE=AIV HCCL_BUFFSIZE=1024
-        export HCCL_CONNECT_TIMEOUT=120 HCCL_EXEC_TIMEOUT=1200
-        export VLLM_ENGINE_READY_TIMEOUT_S=1800 VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=4200
-        export ASCEND_ENABLE_USE_FABRIC_MEM=1 GLM54_PD_PAGEABLE_STAGING=1
+        export HCCL_BUFFSIZE=1024
+        export HCCL_CONNECT_TIMEOUT=120
+        export HCCL_EXEC_TIMEOUT=1200
+        export VLLM_ENGINE_READY_TIMEOUT_S=1800
+        export VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=4200
+        export ASCEND_ENABLE_USE_FABRIC_MEM=1
+        export GLM54_PD_PAGEABLE_STAGING=1
         export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True,pin_memory_expandable_segments:True
         export MF_CONFIG_STORE_HEARTBEAT_TIMEOUT_S=180
         export VLLM_ASCEND_HISPARSE_QSMLA_LOGICAL_INDICES=1
-        export USE_LIBUV=0 OMP_NUM_THREADS=1 PYTHONUNBUFFERED=1
-        export PYTHONDONTWRITEBYTECODE=1 PYTHONHASHSEED=0
-        export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
+        export USE_LIBUV=0
+        export OMP_NUM_THREADS=1
+        export PYTHONUNBUFFERED=1
+        export PYTHONDONTWRITEBYTECODE=1
+        export PYTHONHASHSEED=0
+        export HF_HUB_OFFLINE=1
+        export TRANSFORMERS_OFFLINE=1
 
-        RUN_DIR=/tmp/glm54-a3/d
-        export TMPDIR="$RUN_DIR/tmp" VLLM_RPC_BASE_PATH="$RUN_DIR/rpc"
-        export XDG_CACHE_HOME="$RUN_DIR/cache" TRITON_CACHE_DIR="$RUN_DIR/cache/triton"
-        export ASCEND_CACHE_PATH="$RUN_DIR/cache" ASCEND_WORK_PATH="$RUN_DIR/cache"
+        RUN_DIR="<RUN_DIRECTORY>"
+        export TMPDIR="$RUN_DIR/tmp"
+        export VLLM_RPC_BASE_PATH="$RUN_DIR/rpc"
+        export XDG_CACHE_HOME="$RUN_DIR/cache"
+        export TRITON_CACHE_DIR="$RUN_DIR/cache/triton"
+        export ASCEND_CACHE_PATH="$RUN_DIR/cache"
+        export ASCEND_WORK_PATH="$RUN_DIR/cache"
         mkdir -p "$TMPDIR" "$VLLM_RPC_BASE_PATH" "$XDG_CACHE_HOME" "$RUN_DIR/profile"
 
         export ASCEND_PROCESS_LOG_PATH="$PWD/plog"
@@ -1384,10 +1517,10 @@ Prefill and HiSparse on Decode. The proxy listens on port `8000`.
           --gpu-memory-utilization 0.94 --enable-prefix-caching \
           --limit-mm-per-prompt '{"image":7,"video":0}' \
           --mm-encoder-tp-mode data \
-          --allowed-local-media-path /root/.cache/glm54-media \
+          --allowed-local-media-path "<LOCAL_MEDIA_DIR>" \
           --compilation-config '{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY"}' \
           --per-request-spec-decode-metrics detailed \
-          --profiler-config '{"profiler":"torch","torch_profiler_dir":"/tmp/glm54-a3/d/profile","torch_profiler_with_stack":false,"ignore_frontend":true}' \
+          --profiler-config '{"profiler":"torch","torch_profiler_dir":"<RUN_DIRECTORY>/profile","torch_profiler_with_stack":false,"ignore_frontend":true}' \
           --speculative-config '{"num_speculative_tokens":5,"method":"mtp","enforce_eager":false,"quantization":"ascend"}' \
           --attention-config '{
             "indexer_kv_dtype": "int8",
@@ -1448,30 +1581,30 @@ Prefill and HiSparse on Decode. The proxy listens on port `8000`.
     1. Prefill node 0 (P0)
 
         ```shell
-        export MODEL_PATH=/root/.cache/GLM-5.4-OPD-w8a8-quarot-fallback8-1215
-        export MMC_LOCAL_CONFIG_PATH="<ABSOLUTE_PATH_TO_MMC_LOCAL_CONF>"
+        export MODEL_PATH="<YOUR_MODEL_PATH>"
+        export MMC_LOCAL_CONFIG_PATH="<PATH_TO_MMC_LOCAL_CONF>"
         bash run_a3_1m_p0.sh
         ```
 
     2. Prefill node 1 (P1)
 
         ```shell
-        export MODEL_PATH=/root/.cache/GLM-5.4-OPD-w8a8-quarot-fallback8-1215
-        export MMC_LOCAL_CONFIG_PATH="<ABSOLUTE_PATH_TO_MMC_LOCAL_CONF>"
+        export MODEL_PATH="<YOUR_MODEL_PATH>"
+        export MMC_LOCAL_CONFIG_PATH="<PATH_TO_MMC_LOCAL_CONF>"
         bash run_a3_1m_p1.sh
         ```
 
     3. Decode node 0 (D0)
 
         ```shell
-        export MODEL_PATH=/root/.cache/GLM-5.4-OPD-w8a8-quarot-fallback8-1215
+        export MODEL_PATH="<YOUR_MODEL_PATH>"
         bash run_a3_1m_d0.sh
         ```
 
     4. Decode node 1 (D1)
 
         ```shell
-        export MODEL_PATH=/root/.cache/GLM-5.4-OPD-w8a8-quarot-fallback8-1215
+        export MODEL_PATH="<YOUR_MODEL_PATH>"
         bash run_a3_1m_d1.sh
         ```
 
