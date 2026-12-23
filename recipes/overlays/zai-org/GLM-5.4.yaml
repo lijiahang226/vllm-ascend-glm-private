@@ -65,7 +65,7 @@ variants:
   ascend_w8a8:
     model_id: Eco-Tech/GLM-5.4-w8a8-int8
     hub: modelscope
-    label: W8A8 QuaRot (local)
+    label: W8A8 (Ascend)
     description: Use the locally mounted W8A8 QuaRot checkpoint with INT8 KV and indexer caches. The ModelScope ID is provisional until release.
     precision: int8
     # Estimate for 754B parameters at one byte each plus 20% headroom.
