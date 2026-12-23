@@ -2,25 +2,23 @@
 
 ## 1 Introduction
 
-This guide covers GLM-5.4 Prefill-Decode (PD) disaggregation with a 1M
-context window on [Ascend 950DT products](#glm54-1m-950dt),
-[A3 series](#glm54-1m-a3) and [A2 series](#glm54-1m-a2).
-The context limit is 1,048,576 tokens on 950DT products and A3, and
-1,000,000 tokens on A2.
+!!! note
+
+    The "PD Separation Deployment" mentioned in this document is provided only as an example/reference design to demonstrate the basic process of deploying Prefill and Decode in separated mode. It is not recommended for use in the production environment.
+
+    **For the production environment on the customer side, [MindIE Motor](https://www.hiascend.com/document/detail/en/mindie/latest/quickstart/docs/en/user_guide/quick_start.md) + vLLM-Ascend is recommended.**
+
+GLM-5.4 combines sparse attention with sliding-window attention. The Prefill and Decode (PD) examples in this guide use expert parallelism, multi-token prediction (MTP) and HiSparse KV cache offloading.
+
+This guide covers environment preparation, multi-node PD deployment, functional verification, accuracy and performance evaluation, and tuning. The 1M examples use 1,048,576 tokens on [Ascend 950DT products](#glm54-1m-950dt) and [A3 series](#glm54-1m-a3), and 1,000,000 tokens on [A2 series](#glm54-1m-a2).
+
+The examples follow the `glm54-day0` branch of vLLM-Ascend. Use the container image for your hardware in [Section 4](#4-installation).
 
 ## 2 Supported Features
 
-All three platforms use expert parallelism and multi-token prediction
-(MTP). They use different KV cache and indexer data types.
+Refer to [Supported Features List](../../user_guide/support_matrix/supported_models.md) to get the model's supported feature matrix.
 
-| Platform | Role | DP | TP | PP | PCP | DCP | KV / indexer | Execution mode | Batched tokens |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | --- | --- | ---: |
-| 950DT products | Prefill | 2 | 1 | 1 | 8 | 1 | FP8 / MXFP8 | Eager | 16,384 |
-| 950DT products | Decode | 16 | 1 | 1 | 1 | 1 | FP8 / MXFP8 | `FULL_DECODE_ONLY` | 360 |
-| A3 | Prefill | 2 | 1 | 1 | 16 | 1 | INT8 / INT8 | Eager | 16,384 |
-| A3 | Decode | 32 | 1 | 1 | 1 | 1 | INT8 / INT8 | `FULL_DECODE_ONLY` | 144 |
-| A2 | Prefill | 4 | 1 | 1 | 8 | 1 | INT8 / INT8 | Eager | 4,096 |
-| A2 | Decode | 8 | 4 | 1 | 1 | 1 | INT8 / INT8 | `FULL_DECODE_ONLY` | 288 |
+Refer to [Feature Guide](../../user_guide/feature_guide/index.md) to get the feature's configuration.
 
 ## 3 Prerequisites
 
