@@ -2890,7 +2890,7 @@ The generation settings were `temperature=1`, `top_p=0.95` and
 | AIME 2026 | GLM-5.4 | A2 | PD disaggregation | 64 | 93.33 |
 | MMMU-Pro | GLM-5.4 | 950DT products | PD disaggregation | 64 | 83.41 |
 
-No MMMU-Pro scores were reported for A3 or A2. The 950DT evaluation
+The 950DT evaluation
 used 64 NPUs, while the [950DT deployment example](#glm54-1m-950dt)
 in Section 5 uses 32 NPUs across four nodes.
 
@@ -2900,8 +2900,6 @@ GLM Verify, Zhipu's official accuracy tool, showed that GLM-5.4 on
 950DT products matched the official reference. For both short and long
 questions, first-token agreement was 100% for Top-1 and above 80% for
 Top-5. The long-trajectory check passed.
-
-No GLM Verify results were reported for A3 or A2.
 
 ## 8 Performance Evaluation
 
