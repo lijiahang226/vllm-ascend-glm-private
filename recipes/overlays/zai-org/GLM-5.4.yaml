@@ -9,14 +9,20 @@ hardware_notes:
   ascend_950dt:
     title: 950DT MXFP8, 1M PD
     body: >-
-      Select the 950DT MXFP8 1M PD preset for four 8-NPU hosts and a separate proxy.
-      The generic NIXL command does not configure Ascend transfer or the Day 0 runtime.
+      Select the 950DT MXFP8 1M PD preset and keep Ascend Store · Memcache selected.
+      Baseline and Simple do not use the required Ascend PD configuration.
+    link:
+      label: Open the 950DT MXFP8 1M PD preset
+      href: '?hardware=ascend_950dt&strategy=pd_cluster&preset=ascend_950dt_mxfp8_1m_pd'
   ascend_910c:
-    title: A3 W8A8, local weights only
+    title: A3 W8A8, local weights
     body: >-
-      Select the A3 W8A8 1M PD preset and set MODEL_PATH on all four 16-NPU hosts.
-      The generic NIXL command and base model link use MXFP8. A3 needs local
-      W8A8 QuaRot weights and a separate proxy.
+      Select the A3 W8A8 1M PD preset and keep Ascend Store · Memcache selected.
+      Baseline and Simple do not use the required Ascend PD configuration.
+      Set MODEL_PATH on all four hosts. The ModelScope ID is provisional.
+    link:
+      label: Open the A3 W8A8 1M PD preset
+      href: '?hardware=ascend_910c&variant=ascend_w8a8&strategy=pd_cluster&preset=ascend_a3_w8a8_1m_pd'
 
 strategy_hardware:
   single_node_tp: {npu: unsupported}
@@ -32,6 +38,15 @@ strategy_min_gpus:
 features:
   spec_decoding:
     modes:
+      mtp:
+        hardware_overrides:
+          ascend_910c:
+            # Role overrides set the draft token count and keep metrics on Decode only.
+            args:
+              - --speculative-config
+              - '{"method":"mtp","num_speculative_tokens":3}'
+              - --per-request-spec-decode-metrics
+              - detailed
       dflash:
         hardware: {npu: unsupported}
 
@@ -48,8 +63,10 @@ variants:
             note: Base image only. Install the matching vLLM and glm54-day0 builds before serving.
 
   ascend_w8a8:
+    model_id: Eco-Tech/glm-5.4-w8a8-int8
+    hub: modelscope
     label: W8A8 QuaRot (local)
-    description: Use the local A3 checkpoint with INT8 KV and indexer caches. The MXFP8 link is for the base model.
+    description: Use the locally mounted W8A8 QuaRot checkpoint with INT8 KV and indexer caches. The ModelScope ID is provisional until release.
     precision: int8
     # Estimate for 754B parameters at one byte each plus 20% headroom.
     vram_minimum_gb: 905
@@ -345,6 +362,8 @@ presets:
       memcache_client_only: true
       model_path: ${MODEL_PATH}
       unset_env:
+        # This offline preset loads the mounted directory without a hub client.
+        - VLLM_USE_MODELSCOPE
         - http_proxy
         - https_proxy
         - ftp_proxy
@@ -418,6 +437,7 @@ presets:
         tp: 1
         dp: 2
         pcp: 16
+        remove_args: [--per-request-spec-decode-metrics]
         data_parallel_lb: internal
         rank_arg: start_rank
         processes:
@@ -514,8 +534,6 @@ presets:
           - '144'
           - --gpu-memory-utilization
           - '0.94'
-          - --per-request-spec-decode-metrics
-          - detailed
         env:
           MF_CONFIG_STORE_HEARTBEAT_TIMEOUT_S: '180'
           VLLM_ASCEND_HISPARSE_QSMLA_LOGICAL_INDICES: '1'
@@ -567,29 +585,32 @@ guide_sections:
     Select **PD**, the Python frontend and **Ascend Store · Memcache**.
     Use `ascend_950dt_mxfp8_1m_pd` or `ascend_a3_w8a8_1m_pd`. Both presets
     require two Prefill hosts (P0/P1), two Decode hosts (D0/D1) and a
-    separate proxy. Do not run the generic NIXL commands shown before
-    selecting the preset.
+    separate proxy. Selecting the hardware alone leaves Baseline active.
+    Choose the named preset before copying commands. Switching to Simple
+    or Off clears the preset and restores the generic NIXL commands.
 
     ### Prepare the containers and weights
 
     Follow the [Day 0 installation steps](https://github.com/lijiahang226/vllm-ascend-glm-private/blob/a693005c9e4c8d53cc795f2735fbdf6d414ef6eb/docs/source/tutorials/models/GLM5.4.md#L46-L129) on every engine host.
     The A5 and A3 images are starting points. Install vLLM at
     `65ada0c40e18d1100deee9c3deb351326a309e82` and vLLM Ascend from
-    `glm54-day0`. Use `memcache` and `memfabric_hybrid` 1.5.0.dev20261128 or
-    later. Use the same source tree on the proxy at `/vllm-workspace/vllm-ascend`.
+    `glm54-day0`. The tutorial lists `1.5.0.dev20261128` as the minimum for
+    MemCache and MemFabric. The Day 0 branch pins both `memcache-hybrid` and
+    `memfabric-hybrid` to `1.5.0.dev20261201`. Use the branch pins.
 
     - **950DT (4 × 8 NPUs).** Stage the `zai-org/GLM-5.4` MXFP8 checkpoint
       in the Hugging Face cache on each host. Mount the HCCL and HIXL files.
       On each Decode host, reserve at least 255,000 huge pages and allow
       unlimited memlock. Budget 60 GiB of host memory per Decode rank
       (480 GiB per host) for HiSparse.
-    - **A3 (4 × 16 NPUs).** The base model link is for MXFP8. Mount the W8A8
-      QuaRot weights at the same absolute path on each host and set
-      `MODEL_PATH` inside each container, for example
-      `/root/.cache/GLM-5.4-OPD-w8a8-quarot-fallback8-1215`.
+    - **A3 (4 × 16 NPUs).** The planned ModelScope checkpoint
+      [Eco-Tech/glm-5.4-w8a8-int8](https://modelscope.cn/models/Eco-Tech/glm-5.4-w8a8-int8)
+      is provisional. Confirm the ID and availability at release. Mount the
+      W8A8 QuaRot weights at the same absolute path on each host and set
+      `MODEL_PATH` to that directory inside each container.
       Set `LOCAL_MEDIA_DIR` to the same dedicated absolute directory
       containing only files the service may read. HiSparse requires BIOS
-      newer than 32.85 and a 52 GiB host pool per Decode rank.
+      newer than 32.85 and a 52 GiB host pool per Decode rank (832 GiB per host).
 
     ### Start the 1M preset
 
@@ -599,23 +620,39 @@ guide_sections:
     configuration on P0 and P1.
 
     - [950DT setup](https://github.com/lijiahang226/vllm-ascend-glm-private/blob/a693005c9e4c8d53cc795f2735fbdf6d414ef6eb/docs/source/tutorials/models/GLM5.4.md#L146-L213) uses `device_urma` with 64 GB
-      of DRAM per Prefill host. Follow the [toolkit, CANN IR and ATB setup](https://github.com/lijiahang226/vllm-ascend-glm-private/blob/a693005c9e4c8d53cc795f2735fbdf6d414ef6eb/docs/source/tutorials/models/GLM5.4.md#L329-L344)
+      of DRAM per LocalService. Budget 8 × 64 GB = 512 GB on each Prefill
+      host for MemCache alone. Follow the [toolkit, CANN IR and ATB setup](https://github.com/lijiahang226/vllm-ascend-glm-private/blob/a693005c9e4c8d53cc795f2735fbdf6d414ef6eb/docs/source/tutorials/models/GLM5.4.md#L329-L344)
       for the custom operators and library paths. Run `ulimit -n 65535` and
       create `/dev/shm/vllm_metrics`. On D0 and D1, also run `ulimit -l unlimited`.
       Start eight processes per Decode host in separate shells or use the
       per-host supervisor in the JSON output. Run only one of these launch methods.
     - [A3 setup](https://github.com/lijiahang226/vllm-ascend-glm-private/blob/a693005c9e4c8d53cc795f2735fbdf6d414ef6eb/docs/source/tutorials/models/GLM5.4.md#L1077-L1148) uses `device_sdma` for the pool
-      and `sdma` for transfer. Start the metadata service and the standalone
-      256 GB pool on P0. Give the embedded clients 0 GB. Activate the matching
-      Python and CANN environment in each container.
+      and `sdma` for transfer. Start the metadata service on P0, then start
+      the pool with 256 GB per standalone service and 0 GB per embedded
+      client. Wait for the pool to initialize. Activate the matching Python
+      and CANN environment in each container.
 
     Export the host addresses, the local network interface `IFACE_NAME` and
     a writable absolute `RUN_DIR` in each engine shell. Create `$RUN_DIR/plog`.
     For 950DT Decode, create `plog/dp0` through `plog/dp7` on D0 and
     `plog/dp8` through `plog/dp15` on D1 under `RUN_DIR`. On A3, create
     `tmp`, `rpc`, `cache/triton` and `profile` under `RUN_DIR`.
-    Start all four engine hosts before waiting for readiness. Use a proxy
-    IPv4 address reachable from both Decode hosts on port 8000.
+    Start all four engine hosts before waiting for readiness.
+
+    ### Start Ascend Router
+
+    On the separate proxy host, use the same `glm54-day0` checkout at
+    `/vllm-workspace/vllm-ascend`. Activate a Python environment with the
+    matching vLLM and vLLM Ascend packages, `fastapi`, `httpx`, `regex` and
+    `uvicorn`. Export `HOST_PROXY`, `HOST_P0` and `HOST_D0` in the proxy
+    shell. For 950DT also export `HOST_D1`. Set `HOST_PROXY` to a local
+    IPv4 address that both Decode hosts can reach at
+    `http://${HOST_PROXY}:8000/v1/metaserver`.
+
+    Run the Ascend Router command once the following HTTP endpoints are ready.
+
+    - **950DT** — P0 on 8000 and D0 and D1 on ports 8000–8007 each.
+    - **A3** — P0 on 18056 and D0 on 18057. P1 and D1 are headless.
 
     For [functional checks](https://github.com/lijiahang226/vllm-ascend-glm-private/blob/a693005c9e4c8d53cc795f2735fbdf6d414ef6eb/docs/source/tutorials/models/GLM5.4.md#L1745-L1781) use `glm54` on 950DT
     or `glm5.4` on A3. For A3 benchmarking, replace the quoted model
