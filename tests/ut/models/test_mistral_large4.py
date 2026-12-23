@@ -29,6 +29,11 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+
+# Spawned Gloo ranks import this module before pytest installs the CPU mocks.
+import tests.ut.conftest  # noqa: F401
+
+# isort: split
 from vllm.platforms import current_platform
 
 try:

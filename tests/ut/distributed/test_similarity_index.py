@@ -14,13 +14,14 @@ from types import ModuleType, SimpleNamespace
 import pytest
 import zmq
 
-# Standalone metadata tests bypass only the package's runtime logging setup
-# when vLLM is absent. Production package initialization stays unchanged.
-if importlib.util.find_spec("vllm") is None and "vllm_ascend" not in sys.modules:
-    _test_package = ModuleType("vllm_ascend")
-    _test_package.__path__ = [str(Path(__file__).resolve().parents[3] / "vllm_ascend")]
-    _test_package.__spec__ = importlib.util.spec_from_loader("vllm_ascend", loader=None, is_package=True)
-    sys.modules["vllm_ascend"] = _test_package
+# Spawned index processes start outside pytest. Load only the metadata modules
+# there and in standalone runs, without initializing vLLM or the EC registry.
+if importlib.util.find_spec("vllm") is None or multiprocessing.current_process().name != "MainProcess":
+    for _name in ("vllm_ascend", "vllm_ascend.distributed.ec_transfer"):
+        _test_package = ModuleType(_name)
+        _test_package.__path__ = [str(Path(__file__).resolve().parents[3].joinpath(*_name.split(".")))]
+        _test_package.__spec__ = importlib.util.spec_from_loader(_name, loader=None, is_package=True)
+        sys.modules.setdefault(_name, _test_package)
 
 from vllm_ascend.distributed.ec_transfer.similarity.cache_statistics import CacheStatistics  # noqa: E402
 from vllm_ascend.distributed.ec_transfer.similarity.similarity_cache_config import SimilarityCacheConfig  # noqa: E402
@@ -33,7 +34,7 @@ from vllm_ascend.distributed.ec_transfer.similarity.similarity_index_service imp
     create_similarity_index,
 )
 
-# "spawn" children re-import this module (and vLLM) before they can answer.
+# "spawn" children re-import this module before they can answer.
 # Cold CI runners need far longer than a warm developer machine; poll()
 # returns as soon as the child reports, so this only bounds the worst case.
 _CHILD_STARTUP_TIMEOUT_S = 60
