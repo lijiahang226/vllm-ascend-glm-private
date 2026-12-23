@@ -1780,15 +1780,32 @@ and point the client at the proxy. Use `glm5.4` on A3 and `glm54` on 950DT produ
 
 ### 7.2 GLM-5.4 PD Reference
 
-Keep the dataset split, sample count and generation settings fixed when
-comparing runs.
-No GLM-5.4 accuracy scores are reported for these configurations.
+Each platform used 64 NPUs for PD disaggregation with vLLM Ascend.
+The generation settings were `temperature=1`, `top_p=0.95` and
+`reasoning_effort="max"`.
 
-### 7.3 Validation Records for A3 and 950DT products
+| Dataset | Model | Hardware | Deployment | NPUs | Accuracy (%) |
+| --- | --- | --- | --- | ---: | ---: |
+| GPQA | GLM-5.4 | 950DT products | PD disaggregation | 64 | 90.40 |
+| GPQA | GLM-5.4 | A3 | PD disaggregation | 64 | 90.91 |
+| GPQA | GLM-5.4 | A2 | PD disaggregation | 64 | 89.39 |
+| AIME 2026 | GLM-5.4 | 950DT products | PD disaggregation | 64 | 93.33 |
+| AIME 2026 | GLM-5.4 | A3 | PD disaggregation | 64 | 93.33 |
+| AIME 2026 | GLM-5.4 | A2 | PD disaggregation | 64 | 93.33 |
+| MMMU-Pro | GLM-5.4 | 950DT products | PD disaggregation | 64 | 83.41 |
 
-Record the platform, checkpoint revision, image digest, vLLM and vLLM Ascend commits,
-context length, dataset, sample count and score for each run. Include the
-MemCache and HiSparse settings.
+No MMMU-Pro scores were reported for A3 or A2. The 950DT evaluation
+used 64 NPUs, while the [950DT deployment example](#glm54-1m-950dt)
+in Section 5 uses 32 NPUs across four nodes.
+
+### 7.3 GLM Verify Validation Records
+
+GLM Verify, Zhipu's official accuracy tool, showed that GLM-5.4 on
+950DT products matched the official reference. For both short and long
+questions, first-token agreement was 100% for Top-1 and above 80% for
+Top-5. The long-trajectory check passed.
+
+No GLM Verify results were reported for A3 or A2.
 
 ## 8 Performance Evaluation
 
