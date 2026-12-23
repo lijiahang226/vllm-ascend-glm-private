@@ -1,4 +1,4 @@
-# Ascend tutorial: https://github.com/lijiahang226/vllm-ascend-glm-private/blob/a693005c9e4c8d53cc795f2735fbdf6d414ef6eb/docs/source/tutorials/models/GLM5.4.md
+# Ascend tutorial: https://github.com/lijiahang226/vllm-ascend-glm-private/blob/9b952bf8a8c5486dd37dc8960e70f2925109d721/docs/source/tutorials/models/GLM5.4.md
 # Base: https://github.com/Inferact/gff/blob/865660df46c51a312d4126a515798fe1ff8df4d4/recipes/models/zai-org/GLM-5.4.yaml
 meta:
   hardware:
@@ -10,16 +10,18 @@ hardware_notes:
     title: 950DT MXFP8, 1M PD
     body: >-
       Select the 950DT MXFP8 1M PD preset and keep Ascend Store · Memcache selected.
+      This is a reference deployment. For production, use MindIE Motor with vLLM Ascend.
       Baseline and Simple do not use the required Ascend PD configuration.
     link:
       label: Open the 950DT MXFP8 1M PD preset
       href: '?hardware=ascend_950dt&strategy=pd_cluster&preset=ascend_950dt_mxfp8_1m_pd'
   ascend_910c:
-    title: A3 W8A8, local weights
+    title: A3 W8A8, 1M PD
     body: >-
       Select the A3 W8A8 1M PD preset and keep Ascend Store · Memcache selected.
+      This is a reference deployment. For production, use MindIE Motor with vLLM Ascend.
       Baseline and Simple do not use the required Ascend PD configuration.
-      Set MODEL_PATH on all four hosts. The ModelScope ID is provisional.
+      Export LOCAL_MEDIA_DIR on all four hosts before starting Docker.
     link:
       label: Open the A3 W8A8 1M PD preset
       href: '?hardware=ascend_910c&variant=ascend_w8a8&strategy=pd_cluster&preset=ascend_a3_w8a8_1m_pd'
@@ -55,18 +57,19 @@ variants:
     supported_hardware: [ascend_950dt]
     hardware_overrides:
       ascend_950dt:
-        docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a5
+        docker_image: quay.io/ascend/vllm-ascend:glm5.4-a5
+        docker_ub: true
         docker_serve_command: vllm serve
         install:
           pip: false
           docker:
-            note: Base image only. Install the matching vLLM and glm54-day0 builds before serving.
+            note: Planned ARM64 tag. Until it is published, use the GLM-5.4 tutorial image for this hardware.
 
   ascend_w8a8:
-    model_id: Eco-Tech/GLM-5.4-w8a8-int8
+    model_id: Eco-Tech/GLM-5.4-w8a8
     hub: modelscope
     label: W8A8 (Ascend)
-    description: Use the locally mounted W8A8 QuaRot checkpoint with INT8 KV and indexer caches. The ModelScope ID is provisional until release.
+    description: Use the ModelScope W8A8 QuaRot checkpoint with INT8 KV and indexer caches. Check the ModelScope checkpoint availability at release.
     precision: int8
     # Estimate for 754B parameters at one byte each plus 20% headroom.
     vram_minimum_gb: 905
@@ -75,12 +78,12 @@ variants:
     supported_features: [spec_decoding]
     hardware_overrides:
       ascend_910c:
-        docker_image: quay.io/ascend/vllm-ascend:v0.34.0rc1-a3
+        docker_image: quay.io/ascend/vllm-ascend:glm5.4-a3
         docker_serve_command: vllm serve
         install:
           pip: false
           docker:
-            note: Base image only. Install the matching vLLM and glm54-day0 builds before serving.
+            note: Planned ARM64 tag. Until it is published, use the GLM-5.4 tutorial image for this hardware.
 
 presets:
   ascend_950dt_mxfp8_1m_pd:
@@ -91,7 +94,8 @@ presets:
     workload: Two Prefill and two Decode hosts with 8 NPUs each, plus a separate layerwise proxy.
     runbook: >-
       Run Container on P0, P1, D0 and D1 only. Skip the proxy host.
-      Complete the Day 0 installation before starting the DRAM pool.
+      For production, the tutorial recommends MindIE Motor with vLLM Ascend.
+      Follow the Guide to load the runtime in each shell before starting the DRAM pool.
       Run one multi-port vLLM command on each Decode host for eight local ranks on ports 8000 to 8007.
     router_port: 8000
     select:
@@ -103,7 +107,7 @@ presets:
     pd_launch:
       hosts: [p0, p1, d0, d1, proxy]
       proxy: {host: proxy, bind: $HOST_PROXY, mode: layerwise}
-      setup_url: https://github.com/lijiahang226/vllm-ascend-glm-private/blob/a693005c9e4c8d53cc795f2735fbdf6d414ef6eb/docs/source/tutorials/models/GLM5.4.md#L146-L213
+      setup_url: https://github.com/lijiahang226/vllm-ascend-glm-private/blob/9b952bf8a8c5486dd37dc8960e70f2925109d721/docs/source/tutorials/models/GLM5.4.md#L246-L313
       memcache_storage: dram
       container:
         name: glm54-1m
@@ -111,15 +115,12 @@ presets:
         note: >-
           Run only on P0, P1, D0 and D1. Skip the NPU container on the separate proxy host.
           Set MEMCACHE_CONFIG_DIR to a local absolute directory on each engine host.
-          Install the Day 0 builds and source the runtime environment before starting services.
+          Until this tag is published, replace IMAGE with the 950DT image from the tutorial.
+          Check the UB devices and mounts. Follow the Guide to initialize each container shell.
         host_prep: mkdir -p "${MEMCACHE_CONFIG_DIR}"
         reuse_host_prep: test -d "${MEMCACHE_CONFIG_DIR}"
         volumes:
           - ${MEMCACHE_CONFIG_DIR}:${MEMCACHE_CONFIG_DIR}
-          - /etc/hccl_rootinfo.json:/etc/hccl_rootinfo.json:ro
-          - /etc/hixlep:/etc/hixlep:ro
-          - /usr/local/sbin:/usr/local/sbin:ro
-          - /lib/route.conf:/lib/route.conf:ro
         passthrough_env: [MEMCACHE_CONFIG_DIR]
       pool_config:
         - id: meta
@@ -399,8 +400,11 @@ presets:
     workload: Two Prefill and two Decode hosts with 16 NPUs each, plus a separate layerwise proxy.
     runbook: >-
       Run Container on P0, P1, D0 and D1 only. Skip the proxy host.
-      Complete the Day 0 installation before starting the DRAM pool.
-      Set MODEL_PATH to the mounted W8A8 QuaRot directory. Only P0 and D0 expose HTTP.
+      For production, the tutorial recommends MindIE Motor with vLLM Ascend.
+      Follow the Guide to load the runtime in each shell before starting the DRAM pool.
+      Export LOCAL_MEDIA_DIR before starting Docker.
+      Start MetaService on P0 and the two standalone providers on P0 and P1 for a new pool.
+      Only P0 and D0 expose HTTP.
     router_port: 8000
     select:
       frontend: python
@@ -411,25 +415,26 @@ presets:
     pd_launch:
       hosts: [p0, p1, d0, d1, proxy]
       proxy: {host: proxy, bind: $HOST_PROXY, mode: layerwise}
-      setup_url: https://github.com/lijiahang226/vllm-ascend-glm-private/blob/a693005c9e4c8d53cc795f2735fbdf6d414ef6eb/docs/source/tutorials/models/GLM5.4.md#L1077-L1148
+      setup_url: https://github.com/lijiahang226/vllm-ascend-glm-private/blob/9b952bf8a8c5486dd37dc8960e70f2925109d721/docs/source/tutorials/models/GLM5.4.md#L1072-L1142
       memcache_storage: dram
       memcache_client_only: true
-      model_path: ${MODEL_PATH}
       container:
         name: glm54-1m
         shm_size: 1g
         note: >-
           Run only on P0, P1, D0 and D1. Skip the NPU container on the separate proxy host.
           Set MEMCACHE_CONFIG_DIR to a local absolute directory on each engine host.
-          Install the Day 0 builds and source the runtime environment before starting services.
+          Export LOCAL_MEDIA_DIR on the host before running Docker.
+          Until this tag is published, replace IMAGE with the A3 image from the tutorial.
+          Follow the Guide to initialize each container shell.
         host_prep: mkdir -p "${MEMCACHE_CONFIG_DIR}"
         reuse_host_prep: test -d "${MEMCACHE_CONFIG_DIR}"
         volumes:
           - ${MEMCACHE_CONFIG_DIR}:${MEMCACHE_CONFIG_DIR}
-          - ${MODEL_PATH}:${MODEL_PATH}:ro
           - ${LOCAL_MEDIA_DIR}:${LOCAL_MEDIA_DIR}:ro
+          - /etc/hccn.conf:/etc/hccn.conf:ro
           - /usr/local/Ascend/driver/tools/hccn_tool:/usr/local/Ascend/driver/tools/hccn_tool:ro
-        passthrough_env: [MEMCACHE_CONFIG_DIR, MODEL_PATH, LOCAL_MEDIA_DIR]
+        passthrough_env: [MEMCACHE_CONFIG_DIR, LOCAL_MEDIA_DIR]
       pool_config:
         - id: meta
           label: mmc-meta.conf
@@ -490,7 +495,7 @@ presets:
           host: p0
           memcache_config: provider
           memcache_storage: dram
-          ready_when: Wait for both providers to report successful initialization before starting the engines.
+          ready_when: Check both provider logs for "Successfully initialized Memcache" and verify 256 GB registered per provider before starting vLLM.
           command: |-
             python3 -u - <<'PY'
             import time
@@ -509,8 +514,6 @@ presets:
           label: Standalone capacity on P1
           host: p1
       unset_env:
-        # This offline preset loads the mounted directory without a hub client.
-        - VLLM_USE_MODELSCOPE
         - http_proxy
         - https_proxy
         - ftp_proxy
@@ -729,6 +732,10 @@ guide_sections:
   ascend: |
     ## GLM-5.4 on Ascend
 
+    **Reference deployment.** The [GLM-5.4 tutorial](https://github.com/lijiahang226/vllm-ascend-glm-private/blob/9b952bf8a8c5486dd37dc8960e70f2925109d721/docs/source/tutorials/models/GLM5.4.md#L5-L16) recommends
+    [MindIE Motor](https://www.hiascend.com/document/detail/en/mindie/latest/quickstart/docs/en/user_guide/quick_start.md)
+    with vLLM Ascend for production. These examples use the Ascend layerwise proxy.
+
     Select **PD**, the Python frontend and **Ascend Store · Memcache**.
     Use `ascend_950dt_mxfp8_1m_pd` or `ascend_a3_w8a8_1m_pd`. Both presets
     require two Prefill hosts (P0/P1), two Decode hosts (D0/D1) and a
@@ -736,79 +743,130 @@ guide_sections:
     Choose the named preset before copying commands. Switching to Simple
     or Off clears the preset and restores the generic NIXL commands.
 
-    ### Prepare the containers and weights
+    ### Prepare the engine hosts
 
-    Follow the [Day 0 installation steps](https://github.com/lijiahang226/vllm-ascend-glm-private/blob/a693005c9e4c8d53cc795f2735fbdf6d414ef6eb/docs/source/tutorials/models/GLM5.4.md#L46-L129) on every engine host.
-    The A5 and A3 images are starting points. Install vLLM at
-    `65ada0c40e18d1100deee9c3deb351326a309e82` and vLLM Ascend from
-    `glm54-day0`. The tutorial lists `1.5.0.dev20261128` as the minimum for
-    MemCache and MemFabric. The Day 0 branch pins both `memcache-hybrid` and
-    `memfabric-hybrid` to `1.5.0.dev20261201`. Use the branch pins.
+    Run **Container** on P0, P1, D0 and D1 only. Skip the generated Docker
+    command for the separate proxy. Use the Router environment below.
 
-    - **950DT (4 × 8 NPUs).** Stage the `zai-org/GLM-5.4` MXFP8 checkpoint
-      in the Hugging Face cache on each host. Mount the HCCL and HIXL files.
-      On each Decode host, reserve at least 255,000 huge pages and allow
-      unlimited memlock. Budget 60 GiB of host memory per Decode rank
-      (480 GiB per host) for HiSparse.
-    - **A3 (4 × 16 NPUs).** The planned ModelScope checkpoint
-      [Eco-Tech/GLM-5.4-w8a8-int8](https://modelscope.cn/models/Eco-Tech/GLM-5.4-w8a8-int8)
-      is provisional. Confirm the ID and availability at release. Mount the
-      W8A8 QuaRot weights at the same absolute path on each host and set
-      `MODEL_PATH` to that directory inside each container.
-      Set `LOCAL_MEDIA_DIR` to the same dedicated absolute directory
-      containing only files the service may read. HiSparse requires BIOS
-      newer than 32.85 and a 52 GiB host pool per Decode rank (832 GiB per host).
+    The planned ARM64 tags are `quay.io/ascend/vllm-ascend:glm5.4-a5` for
+    950DT and `quay.io/ascend/vllm-ascend:glm5.4-a3` for A3. Until they
+    are published, replace the `export IMAGE` line in **Container** with the
+    one from the [950DT](https://github.com/lijiahang226/vllm-ascend-glm-private/blob/9b952bf8a8c5486dd37dc8960e70f2925109d721/docs/source/tutorials/models/GLM5.4.md#L58-L78) or [A3](https://github.com/lijiahang226/vllm-ascend-glm-private/blob/9b952bf8a8c5486dd37dc8960e70f2925109d721/docs/source/tutorials/models/GLM5.4.md#L80-L99) tutorial.
+    Use the matching GLM-5.4 runtime. The reference build uses vLLM
+    `65ada0c40e18d1100deee9c3deb351326a309e82` and vLLM Ascend
+    `glm54-day0`. The branch pins `memcache-hybrid` and `memfabric-hybrid`
+    to `1.5.0.dev20261201`.
 
-    ### Start the 1M preset
+    Before running Docker, export `MEMCACHE_CONFIG_DIR` on each engine host.
+    Use an absolute local directory. **Prepare new pool** (`pool_mode=new`)
+    creates this directory. Choose unused file paths. **Use existing pool**
+    expects the directory and files to exist already.
 
-    In each engine shell, run `unset PYTHONPATH` before sourcing the CANN
-    environment scripts. Prepare MemCache before starting the engines.
-    Export `MMC_LOCAL_CONFIG_PATH` with the absolute path of the local client
-    configuration on P0 and P1.
+    - **950DT (4 × 8 NPUs).** Stage `zai-org/GLM-5.4` in the Hugging Face
+      cache on each host. This preset serves the model ID. Check the UB devices
+      `/dev/ummu` and `/dev/uburma` and the read-only mounts for
+      `/etc/hccl_rootinfo.json`, `/etc/hixlep`, `/usr/local/sbin`,
+      `/usr/bin/urma_admin` and `/lib/route.conf`. On each Decode host,
+      [reserve at least 255,000 huge pages](https://github.com/lijiahang226/vllm-ascend-glm-private/blob/9b952bf8a8c5486dd37dc8960e70f2925109d721/docs/source/tutorials/models/GLM5.4.md#L39-L47) and configure
+      unlimited hard memlock before starting Docker. HiSparse needs 60 GiB
+      of host memory per Decode rank (480 GiB per host).
+    - **A3 (4 × 16 NPUs).** Prefill and Decode use the W8A8 QuaRot model ID
+      [Eco-Tech/GLM-5.4-w8a8](https://modelscope.cn/models/Eco-Tech/GLM-5.4-w8a8).
+      After publication, allow ModelScope access or pre-download the checkpoint
+      into the default ModelScope cache on each host. Docker mounts
+      `~/.cache/modelscope` at `/root/.cache/modelscope`. Export `LOCAL_MEDIA_DIR`
+      **on the host before Docker**. Use an absolute path to a read-only
+      media directory containing only files the service may read.
+      Check `/etc/hccn.conf` and
+      `/usr/local/Ascend/driver/tools/hccn_tool`. HiSparse requires a BIOS
+      newer than 32.85 and 52 GiB of host memory per Decode rank (832 GiB per host).
 
-    Run **Container** on P0, P1, D0 and D1 only. Skip the generated
-    Docker command for the separate proxy. Use the Router environment
-    described below. Complete the Day 0 installation in each engine
-    container. Use a new shell in the same container for each service.
+    ### Initialize each container shell
 
-    **Use existing pool** checks configuration and endpoint connectivity.
-    Choose **Prepare new pool** (`pool_mode=new`) to generate files and
-    start services. Before starting containers, set `MEMCACHE_CONFIG_DIR`
-    to an absolute local directory on each engine host. Use an existing
-    directory for a reused pool and unused file paths for a new pool.
+    Keep the container running. Open a separate Bash shell for each service
+    and engine with `docker exec -it glm54-1m bash`. Replace the installation
+    paths below. Run the block for your hardware in each new shell before
+    pasting a generated command. Load the environment before enabling nounset.
 
-    - This example places MetaService on P0 for both platforms.
-      It reads `mmc-meta.conf` from `MEMCACHE_CONFIG_DIR`.
-    - On P0 and P1 set `MMC_LOCAL_CONFIG_PATH` to
-      `$MEMCACHE_CONFIG_DIR/mmc-local.conf`. For A3, place
-      `mmc-standalone.conf` in that directory on both hosts as well.
-    - For a new pool, write all files in **Pool Config** and start
-      MetaService on P0. For A3, start one standalone service on each of P0
-      and P1 in separate shells. Keep the services running. Check readiness
-      before launching the engines. Decode uses HiSparse and does not join
-      this MemCache pool.
+    **950DT.** On D0 and D1, source `/root/.bashrc` first if Bash has not
+    loaded it. Use the [toolkit, CANN IR and ATB paths](https://github.com/lijiahang226/vllm-ascend-glm-private/blob/9b952bf8a8c5486dd37dc8960e70f2925109d721/docs/source/tutorials/models/GLM5.4.md#L324-L339)
+    inside the container.
 
-    - [950DT setup](https://github.com/lijiahang226/vllm-ascend-glm-private/blob/a693005c9e4c8d53cc795f2735fbdf6d414ef6eb/docs/source/tutorials/models/GLM5.4.md#L146-L213) uses `device_urma` with 64 GB
-      of DRAM per LocalService. Budget 8 × 64 GB = 512 GB on each Prefill
-      host for MemCache alone. Follow the [toolkit, CANN IR and ATB setup](https://github.com/lijiahang226/vllm-ascend-glm-private/blob/a693005c9e4c8d53cc795f2735fbdf6d414ef6eb/docs/source/tutorials/models/GLM5.4.md#L329-L344)
-      for the custom operators and library paths. Run `ulimit -n 65535` and
-      create `/dev/shm/vllm_metrics`. On D0 and D1, also run `ulimit -l unlimited`.
-      Run the Decode command once on each host. The vLLM multi-port DP
-      supervisor starts eight ranks per host. Reserve port 9256 for the
-      supervisor and ports 8000–8007 for the rank APIs. Do not run
-      `launch_online_dp.py` in addition to the supervisor.
-    - [A3 setup](https://github.com/lijiahang226/vllm-ascend-glm-private/blob/a693005c9e4c8d53cc795f2735fbdf6d414ef6eb/docs/source/tutorials/models/GLM5.4.md#L1077-L1148) uses `device_sdma` for the pool
-      and `sdma` for transfer. Start the metadata service on P0, then start
-      the pool with 256 GB per standalone service and 0 GB per embedded
-      client. Wait for the pool to initialize. Activate the matching Python
-      and CANN environment in each container.
+    ```bash
+    set +u
+    ulimit -n 65535
+    unset PYTHONPATH
+    source "<ASCEND_TOOLKIT_DIR>/set_env.sh"
+    source "<CANN_INSTALL_DIR>/share/info/ascendnpu-ir/bin/set_env.sh"
+    source "<ATB_INSTALL_DIR>/set_env.sh" --cxx_abi=1
+    custom_opp=/vllm-workspace/vllm-ascend/vllm_ascend/_cann_ops_custom/vendors/custom_transformer
+    export ASCEND_CUSTOM_OPP_PATH="$custom_opp${ASCEND_CUSTOM_OPP_PATH:+:$ASCEND_CUSTOM_OPP_PATH}"
+    pylib=$(python3 -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
+    export LD_LIBRARY_PATH="$custom_opp/op_api/lib:$pylib/torch/lib:$pylib/torch_npu/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    ```
 
-    Export the host addresses, the local network interface `IFACE_NAME` and
-    a writable absolute `RUN_DIR` in each engine shell. Create `$RUN_DIR/plog`.
-    All eight Decode ranks on each 950DT host inherit that host's log path.
-    On A3, create
-    `tmp`, `rpc`, `cache/triton` and `profile` under `RUN_DIR`.
-    Start all four engine hosts before waiting for readiness.
+    **A3.** Select the [Python and CANN installation](https://github.com/lijiahang226/vllm-ascend-glm-private/blob/9b952bf8a8c5486dd37dc8960e70f2925109d721/docs/source/tutorials/models/GLM5.4.md#L1144-L1169)
+    used by vLLM. Install `modelscope>=1.18.1` in the engine environment
+    if needed. The generated engine commands set `VLLM_USE_MODELSCOPE=True`.
+
+    ```bash
+    set +u
+    export PATH="<PYTHON_INSTALL_DIR>/bin:$PATH"
+    unset PYTHONPATH
+    source "<CANN_INSTALL_DIR>/set_env.sh"
+    ```
+
+    ### Configure and start MemCache
+
+    Both examples place MetaService on P0. Set `HOST_P0` to its reachable
+    address. In the Pool Config and Prefill shells on P0 and P1, run
+    `export MMC_LOCAL_CONFIG_PATH="$MEMCACHE_CONFIG_DIR/mmc-local.conf"`.
+    Decode uses HiSparse and does not join the MemCache pool.
+
+    - **Prepare new pool.** Replace the placeholders and save all files on
+      the indicated hosts in **Pool Config**. Start MetaService on P0 using
+      `mmc-meta.conf` in **Pool Service**. Wait for the metadata and
+      configuration store ports below. Keep each service running.
+    - **Use existing pool.** Run the file and endpoint checks. Also verify
+      provider registration and capacity with the pool operator. A successful
+      TCP connection alone does not establish available capacity.
+    - [950DT](https://github.com/lijiahang226/vllm-ascend-glm-private/blob/9b952bf8a8c5486dd37dc8960e70f2925109d721/docs/source/tutorials/models/GLM5.4.md#L281-L313) uses ports 39100 and 39101 and
+      `device_urma`. Each embedded Prefill LocalService contributes 64 GB
+      of DRAM (8 × 64 GB = 512 GB per host). No standalone provider is needed.
+    - [A3](https://github.com/lijiahang226/vllm-ascend-glm-private/blob/9b952bf8a8c5486dd37dc8960e70f2925109d721/docs/source/tutorials/models/GLM5.4.md#L1095-L1142) uses ports 24182 and 24183, `device_sdma` for
+      the pool and `sdma` for transfer. Place `mmc-standalone.conf` alongside
+      `mmc-local.conf` on both Prefill hosts. The latter configures 0 GB
+      embedded clients. For a new pool, this example starts **one standalone
+      provider per Prefill host**, each reserving 256 GB of host DRAM.
+      After MetaService is reachable, run the P0 and P1 provider commands in
+      separate shells. Check both logs for `Successfully initialized Memcache`
+      and verify 256 GB registered per provider before launching vLLM.
+
+    ### Launch Prefill and Decode
+
+    In each engine shell, export the host addresses, the local interface
+    `IFACE_NAME` and a writable absolute `RUN_DIR`. Prepare the directories
+    below before running the command for that host.
+
+    **950DT** on all four engine hosts. Also run `ulimit -l unlimited` on
+    D0 and D1 before Decode.
+
+    ```bash
+    mkdir -p "${RUN_DIR:?Set RUN_DIR}/plog" /dev/shm/vllm_metrics
+    ```
+
+    Run Decode once on each host. The vLLM multi-port DP supervisor starts
+    eight ranks sharing that host's log directory. Reserve port 9256 for
+    the supervisor and ports 8000–8007 for the rank APIs. Do not also run
+    the tutorial's `launch_online_dp.py`.
+
+    **A3** on all four engine hosts.
+
+    ```bash
+    mkdir -p "${RUN_DIR:?Set RUN_DIR}"/{tmp,rpc,cache/triton,plog,profile}
+    ```
+
+    Start all four engine hosts before waiting for the APIs to become ready.
 
     ### Start Ascend Router
 
@@ -825,8 +883,8 @@ guide_sections:
     - **950DT** — P0 on 8000 and D0 and D1 on ports 8000–8007 each.
     - **A3** — P0 on 18056 and D0 on 18057. P1 and D1 are headless.
 
-    For [functional checks](https://github.com/lijiahang226/vllm-ascend-glm-private/blob/a693005c9e4c8d53cc795f2735fbdf6d414ef6eb/docs/source/tutorials/models/GLM5.4.md#L1745-L1781) use `glm54` on 950DT
-    or `glm5.4` on A3. For A3 benchmarking, replace the quoted model
-    placeholder with the absolute local path on the benchmark host or
-    use `--model "$MODEL_PATH"`. See the tutorial for the alternative MindIE-Motor
-    Coordinator and the [950DT 135K settings](https://github.com/lijiahang226/vllm-ascend-glm-private/blob/a693005c9e4c8d53cc795f2735fbdf6d414ef6eb/docs/source/tutorials/models/GLM5.4.md#L1837-L1854).
+    For [functional checks](https://github.com/lijiahang226/vllm-ascend-glm-private/blob/9b952bf8a8c5486dd37dc8960e70f2925109d721/docs/source/tutorials/models/GLM5.4.md#L2819-L2848) use `glm54` on 950DT
+    or `glm5.4` on A3. For A3 benchmarks, install the ModelScope client
+    and run `export VLLM_USE_MODELSCOPE=True` in the benchmark shell.
+    See the tutorial for the alternative MindIE Motor Coordinator and the
+    [950DT 135K settings](https://github.com/lijiahang226/vllm-ascend-glm-private/blob/9b952bf8a8c5486dd37dc8960e70f2925109d721/docs/source/tutorials/models/GLM5.4.md#L2946-L2966).
