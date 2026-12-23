@@ -8,11 +8,12 @@
 
     **For the production environment on the customer side, [MindIE Motor](https://www.hiascend.com/document/detail/en/mindie/latest/quickstart/docs/en/user_guide/quick_start.md) + vLLM-Ascend is recommended.**
 
-GLM-5.4 combines sparse attention with sliding-window attention. The Prefill and Decode (PD) examples in this guide use expert parallelism, multi-token prediction (MTP) and HiSparse KV cache offloading.
+GLM-5.4 is Zhipu AI's first flagship model built on the Loop Transformer architecture. A Loop Transformer runs the same group of layers repeatedly, reusing their weights on each pass. This allows GLM-5.4 to reason more deeply without increasing its parameter count and achieve results comparable to those of a larger model.
 
-This guide covers environment preparation, multi-node PD deployment, functional verification, accuracy and performance evaluation, and tuning. The 1M examples use 1,048,576 tokens on [Ascend 950DT products](#glm54-1m-950dt) and [A3 series](#glm54-1m-a3), and 1,000,000 tokens on [A2 series](#glm54-1m-a2).
+This document describes how to deploy and verify GLM-5.4 on [Ascend 950DT products](#glm54-1m-950dt), [A3 series](#glm54-1m-a3) and [A2 series](#glm54-1m-a2). It covers supported features, environment preparation, multi-node Prefill-Decode (PD) disaggregation with a 1M context window, MemCache KV pooling, HiSparse offloading, and accuracy and performance evaluation.
 
-The examples follow the `glm54-day0` branch of vLLM-Ascend. Use the container image for your hardware in [Section 4](#4-installation).
+This guide follows the GLM-5.4 deployment configurations on the `glm54-day0` branch of vLLM-Ascend.
+Use the [container image](#4-installation) for your hardware to run the corresponding deployment example.
 
 ## 2 Supported Features
 
