@@ -1156,7 +1156,7 @@ on `POD_IP` if that environment variable is set.
     - `<PYTHON_INSTALL_DIR>` is the Python installation directory containing `bin/vllm`.
     - `<CANN_INSTALL_DIR>` is the CANN installation directory containing `set_env.sh`.
     - `<RUN_DIRECTORY>` is a writable absolute path for this node's temporary files,
-      sockets and caches. On D0 and D1, use the same path in `--profiler-config`.
+      sockets and caches.
 
     1. Prefill node 0 (P0). Save as `run_a3_1m_p0.sh`.
 
@@ -1505,7 +1505,6 @@ on `POD_IP` if that environment variable is set.
           --allowed-local-media-path "<LOCAL_MEDIA_DIR>" \
           --compilation-config '{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY"}' \
           --per-request-spec-decode-metrics detailed \
-          --profiler-config '{"profiler":"torch","torch_profiler_dir":"<RUN_DIRECTORY>/profile","torch_profiler_with_stack":false,"ignore_frontend":true}' \
           --speculative-config '{"num_speculative_tokens":5,"method":"mtp","enforce_eager":false,"quantization":"ascend"}' \
           --attention-config '{"indexer_kv_dtype":"int8","hisparse_config":{"device_buffer_size":14336,"eager_host_mirror":true}}' \
           --additional-config '{"scheduler_config":{"recompute_scheduler_enable":true},"finegrained_tp_config":{"lmhead_tensor_parallel_size":8},"enable_fused_mc2":0,"multistream_overlap_shared_expert":true}' \
@@ -1633,7 +1632,6 @@ on `POD_IP` if that environment variable is set.
           --allowed-local-media-path "<LOCAL_MEDIA_DIR>" \
           --compilation-config '{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY"}' \
           --per-request-spec-decode-metrics detailed \
-          --profiler-config '{"profiler":"torch","torch_profiler_dir":"<RUN_DIRECTORY>/profile","torch_profiler_with_stack":false,"ignore_frontend":true}' \
           --speculative-config '{"num_speculative_tokens":5,"method":"mtp","enforce_eager":false,"quantization":"ascend"}' \
           --attention-config '{"indexer_kv_dtype":"int8","hisparse_config":{"device_buffer_size":14336,"eager_host_mirror":true}}' \
           --additional-config '{"scheduler_config":{"recompute_scheduler_enable":true},"finegrained_tp_config":{"lmhead_tensor_parallel_size":8},"enable_fused_mc2":0,"multistream_overlap_shared_expert":true}' \
