@@ -76,27 +76,6 @@ For 950DT products PD deployment, prepare the platform-generated HCCL/HIXL confi
     -itd $IMAGE bash
     ```
 
-    **Prepare the Runtime Environment**
-
-    Enter the container with `docker exec -it vllm-ascend bash`. Install the
-    following versions in the container before starting the role scripts.
-
-    | Component | Version |
-    | --- | --- |
-    | vLLM | `65ada0c40e18d1100deee9c3deb351326a309e82` |
-    | vLLM Ascend | `glm54-day0` branch |
-    | `memcache` | `1.5.0.dev20261128` or later |
-    | `memfabric_hybrid` | `1.5.0.dev20261128` or later |
-
-    If `libmf_hybm_accoffload.so` is missing, build the kernel for 950DT products in the container.
-
-    ```shell
-    mfcli kernel install --soc-version A5
-    ```
-
-    If the platform launcher uses SSH, configure key-based access inside the
-    container on port `2288` using the credentials assigned to the deployment.
-
 === "A3 series"
 
     Start the Docker container on each node.
@@ -116,18 +95,6 @@ For 950DT products PD deployment, prepare the platform-generated HCCL/HIXL confi
     -v /usr/local/Ascend/driver/tools/hccn_tool:/usr/local/Ascend/driver/tools/hccn_tool \
     -v /root/.cache:/root/.cache \
     -it $IMAGE bash
-    ```
-
-    **Prepare the Runtime Environment**
-
-    Install the `glm54-day0` branch of vLLM Ascend and its matching
-    GLM-5.4 vLLM runtime in the container. For 1M KV offload with HiSparse,
-    use `memcache` and `memfabric_hybrid` version `1.5.0.dev20261128`
-    or later. If `libmf_hybm_accoffload.so` is missing, run the following
-    command inside the A3 container.
-
-    ```shell
-    mfcli kernel install --soc-version A3
     ```
 
 === "A2 series"
