@@ -47,7 +47,9 @@ memlock limit. The Decode scripts expect these resources at startup.
 
 {% include "getting_started/installation/ascend_docker_runtime.inc.md" %}
 
-Select an image for your hardware and start a container on each node.
+Select the ARM64 image for your hardware and start a container on each node.
+The A2 series tab covers container setup only. Section 5 covers 950DT products
+and the A3 series.
 Refer to [Using Docker](../../getting_started/installation.md#installation-prebuilt-image) for details.
 
 For 950DT products PD deployment, prepare the platform-generated HCCL/HIXL configuration at `/etc/hccl_rootinfo.json` and `/etc/hixlep/` before mounting it into the containers.
@@ -57,7 +59,7 @@ For 950DT products PD deployment, prepare the platform-generated HCCL/HIXL confi
     Start the Docker container on each node.
 
     ```shell
-    export IMAGE=quay.io/ascend/vllm-ascend:{{ vllm_ascend_version }}-a5
+    export IMAGE=quay.io/atlas-ci/vllm-atlas-temp:glm54-20261222-02-a5-openeuler-51102765882-1-arm64-temp-20261222
     export NAME=vllm-ascend
 
     docker run --rm \
@@ -101,7 +103,7 @@ For 950DT products PD deployment, prepare the platform-generated HCCL/HIXL confi
 
     ```shell
 
-    export IMAGE=quay.io/ascend/vllm-ascend:{{ vllm_ascend_version }}-a3
+    export IMAGE=quay.io/atlas-ci/vllm-atlas-temp:glm54-20261222-04-a3-openeuler-51080845433-1-arm64-temp-20261222
     export NAME=vllm-ascend
 
     # Run the container using the defined variables
@@ -126,6 +128,29 @@ For 950DT products PD deployment, prepare the platform-generated HCCL/HIXL confi
 
     ```shell
     mfcli kernel install --soc-version A3
+    ```
+
+=== "A2 series"
+
+    Start the Docker container on each node.
+
+    ```shell
+
+    export IMAGE=quay.io/atlas-ci/vllm-atlas-temp:glm54-2026122303-910b-openeuler-51295975868-1-arm64-temp-20261223
+    export NAME=vllm-ascend
+
+    docker run --rm \
+    -e ASCEND_VISIBLE_DEVICES=0-7 \
+    --name $NAME \
+    --net=host \
+    --shm-size=500g \
+    -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
+    -v /usr/local/Ascend/firmware:/usr/local/Ascend/firmware \
+    -v /usr/local/sbin/npu-smi:/usr/local/sbin/npu-smi \
+    -v /usr/local/sbin:/usr/local/sbin \
+    -v /etc/hccn.conf:/etc/hccn.conf:ro \
+    -v /root/.cache:/root/.cache \
+    -it $IMAGE bash
     ```
 
 ## 5 Online Service Deployment {: #5-online-service-deployment }
