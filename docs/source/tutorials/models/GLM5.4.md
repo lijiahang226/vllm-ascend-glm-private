@@ -199,10 +199,7 @@ Prefill and HiSparse on Decode. The proxy listens on port `8000`.
 
     1. Save `launch_online_dp.py` on each Decode node.
 
-        The launcher below is the repository's `examples/external_online_dp/launch_online_dp.py`.
-        It starts one process per local rank and passes nine arguments to the
-        Decode script in order: visible devices, HTTP port, global DP size,
-        global DP rank, DP master IP, DP RPC port, TP size, PCP size and PP size.
+        Use `examples/external_online_dp/launch_online_dp.py` to start one process per local DP rank.
 
         ```python
         #!/usr/bin/env python3
@@ -551,19 +548,6 @@ Prefill and HiSparse on Decode. The proxy listens on port `8000`.
         source /root/.bashrc
         set -eo pipefail
 
-        if (( $# != 9 )); then
-          echo "Run this script with launch_online_dp.py." >&2
-          exit 2
-        fi
-        if [[ "$3" != 16 || "$7" != 1 || "$8" != 1 || "$9" != 1 ]]; then
-          echo "Decode requires DP16, TP1, PCP1 and PP1." >&2
-          exit 2
-        fi
-        if (( $4 < 0 || $4 > 7 )); then
-          echo "D0 requires global DP ranks 0-7." >&2
-          exit 2
-        fi
-
         ulimit -n 65535
         unset PYTHONPATH
         source /usr/local/Ascend/ascend-toolkit/set_env.sh
@@ -640,9 +624,9 @@ Prefill and HiSparse on Decode. The proxy listens on port `8000`.
         cd "$run"
 
         vllm serve /root/.cache/GLM-5.4-OPD-MXFP8 \
-          --data-parallel-size 16 \
           --host 0.0.0.0 \
           --port "$2" \
+          --data-parallel-size "$3" \
           --data-parallel-rank "$4" \
           --data-parallel-address "$5" \
           --data-parallel-rpc-port "$6" \
@@ -733,19 +717,6 @@ Prefill and HiSparse on Decode. The proxy listens on port `8000`.
         source /root/.bashrc
         set -eo pipefail
 
-        if (( $# != 9 )); then
-          echo "Run this script with launch_online_dp.py." >&2
-          exit 2
-        fi
-        if [[ "$3" != 16 || "$7" != 1 || "$8" != 1 || "$9" != 1 ]]; then
-          echo "Decode requires DP16, TP1, PCP1 and PP1." >&2
-          exit 2
-        fi
-        if (( $4 < 8 || $4 > 15 )); then
-          echo "D1 requires global DP ranks 8-15." >&2
-          exit 2
-        fi
-
         ulimit -n 65535
         unset PYTHONPATH
         source /usr/local/Ascend/ascend-toolkit/set_env.sh
@@ -822,9 +793,9 @@ Prefill and HiSparse on Decode. The proxy listens on port `8000`.
         cd "$run"
 
         vllm serve /root/.cache/GLM-5.4-OPD-MXFP8 \
-          --data-parallel-size 16 \
           --host 0.0.0.0 \
           --port "$2" \
+          --data-parallel-size "$3" \
           --data-parallel-rank "$4" \
           --data-parallel-address "$5" \
           --data-parallel-rpc-port "$6" \
