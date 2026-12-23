@@ -8,7 +8,7 @@
 
     **For the production environment on the customer side, [MindIE Motor](https://www.hiascend.com/document/detail/en/mindie/latest/quickstart/docs/en/user_guide/quick_start.md) + vLLM-Ascend is recommended.**
 
-GLM-5.4 is the first flagship model in the GLM-5 series built on the Loop Transformer architecture. A Loop Transformer runs the same group of layers repeatedly, reusing their weights on each pass. This allows GLM-5.4 to reason more deeply without increasing its parameter count and achieve results comparable to those of a larger model.
+[GLM-5.4](https://huggingface.co/zai-org/GLM-5.4) is the first flagship model in the GLM-5 series built on the Loop Transformer architecture. A Loop Transformer runs the same group of layers repeatedly, reusing their weights on each pass. This allows GLM-5.4 to reason more deeply without increasing its parameter count and achieve results comparable to those of a larger model.
 
 This document describes how to deploy and verify GLM-5.4 on [Ascend 950DT products](#glm54-1m-950dt), [A3 series](#glm54-1m-a3) and [A2 series](#glm54-1m-a2). It covers supported features, environment preparation, multi-node Prefill-Decode (PD) disaggregation with a 1M context window, MemCache KV pooling, HiSparse offloading, and accuracy and performance evaluation.
 
@@ -25,16 +25,17 @@ Refer to [Feature Guide](../../user_guide/feature_guide/index.md) to get the fea
 
 ### 3.1 Model Weight
 
-Place the checkpoint for your platform under `/root/.cache` on every host.
-Section 4 mounts this directory at the same path inside the container.
-Replace `<YOUR_MODEL_PATH>` in the startup commands with the absolute path
-to your checkpoint inside the container.
+Download the GLM-5.4 checkpoint from Hugging Face. The 950DT deployment uses MXFP8 weights. The A3 and A2 deployments require INT8 weights.
 
-| Platform | Devices per node | Example checkpoint | Served model name |
-| --- | ---: | --- | --- |
-| 950DT products | 8 | `GLM-5.4-OPD-MXFP8` | `glm54` |
-| A3 | 16 | `GLM-5.4-OPD-w8a8-quarot-fallback8-1215` | `glm5.4` |
-| A2 | 8 | `GLM-5.4-OPD-INT8` | `glm5.4` |
+| Weight Version | Hardware Requirements | Download Links |
+| --- | --- | --- |
+| `GLM-5.4` (MXFP8) | 4 nodes with 8 Ascend 950DT NPUs each | [Hugging Face](https://huggingface.co/zai-org/GLM-5.4) |
+
+For INT8 deployment, use 4 A3 series nodes (16 NPUs per node) or 8 A2 series nodes (8 NPUs per node).
+
+Place the checkpoint under `/root/.cache/` on every node. Section 4 mounts this directory at the same path inside the container.
+
+> Replace `<YOUR_MODEL_PATH>` in the startup commands with the absolute path to the checkpoint directory inside the container.
 
 ### 3.2 Verify Multi-node Communication (Optional)
 
@@ -2985,7 +2986,7 @@ The A2 scripts set only `--reasoning-parser glm47`.
 ### Q: Which quantization settings match the GLM-5.4 checkpoint?
 
 On A3 and A2, use the INT8 checkpoint with INT8 KV cache and indexer. On 950DT products,
-use `--quantization mxfp8` for the GLM-5.4-OPD-MXFP8 checkpoint. The KV
+use `--quantization mxfp8` with the [GLM-5.4 checkpoint](#31-model-weight). The KV
 cache uses FP8 and the indexer uses MXFP8 on both Prefill and Decode.
 
 ### Q: Can thinking be disabled for GLM-5.4?
