@@ -2661,6 +2661,12 @@ indexer. The A3 examples use INT8 for both. None of these configurations uses Tu
 
 For common installation issues, see the [public FAQs](../../faqs.md).
 
+### Q: Which BIOS version does HiSparse require on A3?
+
+The [A3 1M HiSparse configuration](#glm54-1m-a3) requires a BIOS version
+later than 32.85. On BIOS 32.85 or earlier, use Decode Context Parallelism
+(DCP) without HiSparse to support a 1M context.
+
 ### Q: How do I enable function calling for GLM-5.4?
 
 The scripts for 950DT products and the A3 1M Decode scripts set
