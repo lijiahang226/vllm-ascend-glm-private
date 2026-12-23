@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
+from operator import attrgetter
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -156,7 +157,7 @@ def test_hisparse_fp8_loop_uses_resolved_history_and_its_own_window(
     cache.kv_cache = window if kernel_view else window.unsqueeze(1)
     assert cache.get_attn_backend().get_builder_cls() is loop_module.AscendSFAMetadataBuilder
     table = torch.tensor([[0], [1]], dtype=torch.int32)
-    local = SimpleNamespace(slot_mapping=torch.tensor([1, 130]), block_table=table)
+    local = SimpleNamespace(slot_mapping=torch.tensor([1, 130]), block_table=table, pcp_partitioned=pcp_enabled)
     local.pcp_slot_mapping = torch.tensor([1, 130, -1, 133] if actual_tokens else [-1, -1, 130, 133])
     gather = Mock(side_effect=lambda payload, dim: torch.cat((payload, payload ^ 1), dim=dim))
     monkeypatch.setattr(loop_module, "get_pcp_group", lambda: SimpleNamespace(all_gather=gather))
@@ -170,7 +171,7 @@ def test_hisparse_fp8_loop_uses_resolved_history_and_its_own_window(
         num_decodes=int(bool(actual_tokens)),
         num_prefills=int(bool(actual_tokens)),
         pcp_has_global_prefill=pcp_enabled,
-        uses_pcp_sharded_layout=pcp_enabled,
+        pcp_partitioned=pcp_enabled,
         positions=torch.tensor([5, 7]),
         query_start_loc=torch.tensor([0, 1, 2]) if actual_tokens else torch.zeros(3, dtype=torch.long),
         cum_query_lens=torch.tensor([1, 2]),
@@ -228,9 +229,15 @@ def test_hisparse_fp8_loop_uses_resolved_history_and_its_own_window(
 @pytest.mark.parametrize("legacy", [False, True])
 def test_hisparse_loop1_retains_exact_decode_view_and_indices(monkeypatch, legacy):
     monkeypatch.setattr(
-        "vllm_ascend.attention.sfa_hisparse.vllm_version_is", lambda version: legacy and version == "0.35.0"
+        "vllm_ascend.attention.sfa_hisparse.get_host_block_table",
+        attrgetter("source_block_table" if legacy else "host_block_table"),
+    )
+    monkeypatch.setattr(
+        "vllm_ascend.attention.sfa_hisparse.get_residency_resolver",
+        attrgetter("swap_in" if legacy else "resolve_residency"),
     )
     impl = AscendHiSparseImpl.__new__(AscendHiSparseImpl)
+    impl.ascend_hisparse_cache_handle = None
     impl.has_kv_reuse_cache = True
     impl.enable_sparse_sfa_c8 = False
     impl.index_group_index = 0
@@ -274,7 +281,7 @@ def test_hisparse_tilelang_decode_reuses_physical_history(monkeypatch, indices_a
     metadata = SimpleNamespace(
         num_decode_tokens=2,
         num_decodes=1,
-        uses_pcp_sharded_layout=True,
+        pcp_partitioned=True,
         positions=torch.tensor([3, 0]),
         query_start_loc=torch.tensor([0, 1]),
         seq_lens=torch.tensor([4]),
@@ -321,7 +328,7 @@ def test_hisparse_tilelang_prefill_and_mixed(monkeypatch, num_decode, resident):
         num_decode_tokens=num_decode,
         num_decodes=num_decode,
         num_actual_tokens=3,
-        uses_pcp_sharded_layout=True,
+        pcp_partitioned=True,
         positions=torch.tensor([7, 11, 15]),
         query_start_loc=torch.tensor([0, 1, 3]),
         cum_query_lens=torch.tensor([1, 3]),
@@ -365,8 +372,8 @@ def test_hisparse_tilelang_prefill_and_mixed(monkeypatch, num_decode, resident):
     torch.testing.assert_close(result[num_decode:], torch.full_like(result[num_decode:], 1 + num_decode))
 
 
-@pytest.mark.parametrize("uses_pcp_sharded_layout", [False, True])
-def test_hisparse_graph_masks_window_rows_using_live_query_end(attention_update, uses_pcp_sharded_layout):
+@pytest.mark.parametrize("pcp_partitioned", [False, True])
+def test_hisparse_graph_masks_window_rows_using_live_query_end(attention_update, pcp_partitioned):
     query = torch.zeros(2, 1, 512, dtype=torch.bfloat16)
     rope = query[..., :64]
     raw = torch.zeros(2, 128, 656, dtype=torch.uint8)
@@ -381,7 +388,7 @@ def test_hisparse_graph_masks_window_rows_using_live_query_end(attention_update,
     metadata = SimpleNamespace(
         num_decodes=2,
         num_decode_tokens=2,
-        uses_pcp_sharded_layout=uses_pcp_sharded_layout,
+        pcp_partitioned=pcp_partitioned,
         positions=torch.tensor([0, 128]),
         query_start_loc=torch.tensor([0, 1, 2]),
         seq_lens=torch.tensor([1, 129]),
@@ -397,7 +404,7 @@ def test_hisparse_graph_masks_window_rows_using_live_query_end(attention_update,
     # Zero logits give equal weight to history row 129 (5) and the only live window row (1).
     assert torch.all(run()[0] == 3)
 
-    if uses_pcp_sharded_layout:
+    if pcp_partitioned:
         metadata.seq_lens[-1] = 0
         metadata.positions[-1] = 0
     else:
@@ -547,7 +554,7 @@ def test_loop2_preprocessing_writes_only_window_slots(monkeypatch, attention_upd
         main.num_input_tokens = main.num_actual_tokens
         main.positions = torch.tensor([0, 1, -1])
         for metadata in (main, window):
-            metadata.uses_pcp_sharded_layout = True
+            metadata.pcp_partitioned = True
             metadata.num_prefills = 0
             metadata.pcp_has_global_prefill = True
         window.pcp_prolog_local_slots = window.pcp_slot_mapping = window.slot_mapping[:2]
@@ -710,7 +717,7 @@ def test_pcp_loop_preserves_absolute_positions_and_empty_rank_cache_work(monkeyp
         num_input_tokens=4,
         num_decode_tokens=0,
         num_prefills=1,
-        uses_pcp_sharded_layout=True,
+        pcp_partitioned=True,
         pcp_has_global_prefill=True,
         positions=torch.tensor([3, 7, 8, 0]),
         query_start_loc=torch.tensor([0, actual_tokens]),

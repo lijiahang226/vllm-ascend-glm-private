@@ -189,7 +189,7 @@ def _hisparse_two_bank_batches(impl, q_latent, q_rope, logical, metadata, window
     num_tokens = q_latent.shape[0]
     num_decode = min(metadata.num_decode_tokens, num_tokens)
     num_decodes = metadata.num_decodes
-    query_positions = metadata.positions[:num_tokens] if metadata.uses_pcp_sharded_layout else None
+    query_positions = metadata.positions[:num_tokens] if metadata.pcp_partitioned else None
     window_bank = (window_cache.unsqueeze(2),)
 
     def prepare(history, indices, tokens, requests, history_table=None, *, indices_are_mapped=False):

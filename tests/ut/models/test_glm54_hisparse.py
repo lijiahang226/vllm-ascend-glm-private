@@ -51,7 +51,7 @@ def test_window_alias_preserves_offset_and_neighbor_bytes(dtype, stride):
     layer = NS()
     caches = {"window": cache}
     _bind_glm54_window_views(
-        NS(kv_cache_groups=[NS(layer_names=["window"], kv_cache_spec=spec)]), caches, {"window": layer}
+        NS(kv_cache_groups=[NS(layer_names=["window"], kv_cache_specs={"window": spec})]), caches, {"window": layer}
     )
     (alias,) = caches["window"]
     assert alias.data_ptr() == cache.data_ptr()
