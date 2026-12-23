@@ -2920,13 +2920,10 @@ inter-token latency and throughput separately for each platform.
 ### 9.1 Recommended Configurations {: #91-detailed-node-configuration }
 
 [Section 5](#5-online-service-deployment) uses a 1M context window.
-For 950DT products, the table also lists the 135K settings.
 Sequence and batched-token limits apply to each engine.
 
 | Platform | Context | Role | DP | TP | PCP | Max sequences | Batched tokens | Memory utilization | MTP tokens |
 | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 950DT products | 135K | Prefill | 2 | 1 | 8 | 500 | 16,384 | 0.95 | 1 |
-| 950DT products | 135K | Decode | 16 | 1 | 1 | 60 | 360 | 0.92 | 3 |
 | 950DT products | 1M | Prefill | 2 | 1 | 8 | 32 | 16,384 | 0.90 | 1 |
 | 950DT products | 1M | Decode | 16 | 1 | 1 | 60 | 360 | 0.92 | 5 |
 | A3 | 1M | Prefill | 2 | 1 | 16 | 32 | 16,384 | 0.95 | 1 |
@@ -2967,11 +2964,6 @@ from 0.90 to 0.95. Reduce Decode `num_speculative_tokens` from 5 to 3 in
 
 Measure cold and repeated prefixes separately. For 1M, monitor both host
 and device memory on D0 and D1.
-
-### 9.3 TurboQuant KV Cache for GLM-5.4
-
-The 950DT scripts use `--kv-cache-dtype fp8` and an MXFP8 indexer.
-A3 and A2 use INT8 for both. None of these configurations use TurboQuant.
 
 ## 10 FAQ
 
