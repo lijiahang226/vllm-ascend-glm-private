@@ -4557,8 +4557,8 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
         )
 
     @staticmethod
-    def _make_hash_save_request(block_hashes, num_groups=1, req_id="hash-save", *, block_size=16):
-        block_ids: np.ndarray = np.arange(1, len(block_hashes) + 1, dtype=np.int64)
+    def _make_hash_save_request(block_hashes, num_groups=1, req_id="hash-save", *, block_size=16, first_block_id=1):
+        block_ids: np.ndarray = np.arange(first_block_id, first_block_id + len(block_hashes), dtype=np.int64)
         return ReqMeta(
             req_id=req_id,
             token_len_chunk=block_size * len(block_hashes),
@@ -4577,7 +4577,7 @@ class TestKVPoolWorkerProcessLayerData(unittest.TestCase):
                 worker = self._make_gva_worker()
                 self.assertEqual(worker.layerwise_max_transfer_blocks, 0)
                 worker.layerwise_max_transfer_blocks = limit
-                request = self._make_hash_save_request([b"h0", b"h1", b"h2", b"h3"])
+                request = self._make_hash_save_request([b"h0", b"h1", b"h2", b"h3"], first_block_id=0)
                 worker.m_store.batch_alloc.side_effect = lambda keys, *_: [
                     100 + int(key.rsplit("/", 1)[-1]) for key in keys
                 ]

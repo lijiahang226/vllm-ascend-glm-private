@@ -291,6 +291,7 @@ def test_fused_decode_capture_and_replay_delegate_to_upstream():
         build_draft_attn_metadatas=MagicMock(),
     )
     manager.is_draft_model_prefill = False
+    manager.pcp_model_only = False
     args = tuple(object() for _ in range(6))
     with (
         patch(
