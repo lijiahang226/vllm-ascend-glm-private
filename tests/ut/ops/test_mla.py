@@ -180,6 +180,7 @@ class TestAscendSFAIndexerBackend(TestBase):
         indexer.enable_sparse_li_c8 = False
         indexer.enable_sparse_li_c4 = False
         indexer.use_torch_npu_lightning_indexer = False
+        indexer.use_glm54_qli = False
         indexer._use_fused_cache_store = False
         indexer._sharded_dcp = False
         indexer._local_topk = False
@@ -224,11 +225,12 @@ class TestAscendSFAIndexerBackend(TestBase):
         indexer.write_cache = MagicMock(side_effect=lambda *args, **kwargs: calls.append("write_cache"))
         expected_topk = torch.zeros(2, 2048, dtype=torch.int32)
 
-        def _select(*args, topk, enable_sparse_li_mxfp8, fp32_ranking):
+        def _select(*args, topk, enable_sparse_li_mxfp8, fp32_ranking, use_glm54_qli):
             calls.append("select")
             self.assertEqual(topk, expected_topk.shape[-1])
             self.assertIs(enable_sparse_li_mxfp8, False)
             self.assertIs(fp32_ranking, False)
+            self.assertIs(use_glm54_qli, False)
             return expected_topk
 
         hidden_states = torch.zeros(2, 32)

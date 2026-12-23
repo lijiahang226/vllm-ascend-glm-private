@@ -1,0 +1,2 @@
+# QLI L1 double-buffer slot index in the original PR commit.
+85df84e35cef6cd7903d77833c2bb6f9fb228f34:csrc/attention/quant_lightning_indexer/op_kernel/quant_lightning_indexer_cube_base.h:generic-api-key:450

@@ -1018,6 +1018,7 @@ def test_qli_full_decode_only_builds_native_plan_on_first_fallback(monkeypatch, 
     indexer.use_pcp = indexer._sharded_dcp = indexer._sort_native_topk = False
     indexer.enable_sparse_li_c4 = indexer.enable_sparse_li_c8 = False
     indexer.enable_sparse_li_mxfp8 = indexer.use_torch_npu_lightning_indexer = True
+    indexer.use_glm54_qli = False
     indexer.topk_tokens = 2048
     indexer.k_cache = SimpleNamespace(kv_cache=(Mock(), Mock()))
     indexer.wk_weights_proj = indexer.wq_b = Mock()

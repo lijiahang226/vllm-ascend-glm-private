@@ -1,0 +1,11 @@
+pr: 173
+entries:
+  - category: config
+    text: >-
+      GLM-5.4 on Atlas A3 uses the bundled INT8 QLI operator for eligible calls by
+      default (`enable_custom_int8_qli: true`), including non-contiguous HiSparse
+      page-strided caches. Start the server with
+      `--additional-config '{"enable_custom_int8_qli": false}'` to use the native
+      CANN indexer for A/B profiling.
+    model: glm-5.4
+    hardware: [A3]
