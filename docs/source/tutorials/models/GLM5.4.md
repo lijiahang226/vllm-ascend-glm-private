@@ -1082,7 +1082,9 @@ on `POD_IP` if that environment variable is set.
 
     Use four A3 nodes with 16 devices each. Prefill uses DP2/TP1/PCP16.
     Decode uses DP32/TP1 with 16 ranks per node. The built-in vLLM launcher
-    starts the local ranks on each node. P1 and D1 run in headless mode.
+    starts the local ranks on each node. Both nodes in each group specify
+    the same `--port`. Only P0 and D0 serve HTTP requests. P1 and D1 run
+    in headless mode.
 
     | Node | DP ranks | DP master and RPC port | API endpoint |
     | --- | --- | --- | --- |
@@ -1215,16 +1217,16 @@ on `POD_IP` if that environment variable is set.
         mkdir -p "$ASCEND_PROCESS_LOG_PATH"
 
         vllm serve "$MODEL_PATH" \
-          --served-model-name glm5.4 \
-          --host "$local_ip" \
+          --served-model-name "glm5.4" \
           --port 18056 \
+          --host "$local_ip" \
           --api-server-count 1 \
           --distributed-executor-backend mp \
           --data-parallel-backend mp \
           --data-parallel-size 2 \
           --data-parallel-size-local 1 \
           --data-parallel-address "<P0_IP>" \
-          --data-parallel-rpc-port 41000 \
+          --data-parallel-rpc-port "41000" \
           --tensor-parallel-size 1 \
           --prefill-context-parallel-size 16 \
           --decode-context-parallel-size 1 \
@@ -1343,7 +1345,8 @@ on `POD_IP` if that environment variable is set.
         mkdir -p "$ASCEND_PROCESS_LOG_PATH"
 
         vllm serve "$MODEL_PATH" \
-          --served-model-name glm5.4 \
+          --served-model-name "glm5.4" \
+          --port 18056 \
           --headless \
           --data-parallel-start-rank 1 \
           --distributed-executor-backend mp \
@@ -1351,7 +1354,7 @@ on `POD_IP` if that environment variable is set.
           --data-parallel-size 2 \
           --data-parallel-size-local 1 \
           --data-parallel-address "<P0_IP>" \
-          --data-parallel-rpc-port 41000 \
+          --data-parallel-rpc-port "41000" \
           --tensor-parallel-size 1 \
           --prefill-context-parallel-size 16 \
           --decode-context-parallel-size 1 \
@@ -1472,16 +1475,16 @@ on `POD_IP` if that environment variable is set.
         mkdir -p "$ASCEND_PROCESS_LOG_PATH"
 
         vllm serve "$MODEL_PATH" \
-          --served-model-name glm5.4 \
-          --host "$local_ip" \
+          --served-model-name "glm5.4" \
           --port 18057 \
+          --host "$local_ip" \
           --api-server-count 1 \
           --distributed-executor-backend mp \
           --data-parallel-backend mp \
           --data-parallel-size 32 \
           --data-parallel-size-local 16 \
           --data-parallel-address "<D0_IP>" \
-          --data-parallel-rpc-port 29557 \
+          --data-parallel-rpc-port "29557" \
           --tensor-parallel-size 1 \
           --prefill-context-parallel-size 1 \
           --decode-context-parallel-size 1 \
@@ -1504,23 +1507,8 @@ on `POD_IP` if that environment variable is set.
           --per-request-spec-decode-metrics detailed \
           --profiler-config '{"profiler":"torch","torch_profiler_dir":"<RUN_DIRECTORY>/profile","torch_profiler_with_stack":false,"ignore_frontend":true}' \
           --speculative-config '{"num_speculative_tokens":5,"method":"mtp","enforce_eager":false,"quantization":"ascend"}' \
-          --attention-config '{
-            "indexer_kv_dtype": "int8",
-            "hisparse_config": {
-              "device_buffer_size": 14336,
-              "eager_host_mirror": true
-            }
-          }' \
-          --additional-config '{
-            "scheduler_config": {
-              "recompute_scheduler_enable": true
-            },
-            "finegrained_tp_config": {
-              "lmhead_tensor_parallel_size": 8
-            },
-            "enable_fused_mc2": 0,
-            "multistream_overlap_shared_expert": true
-          }' \
+          --attention-config '{"indexer_kv_dtype":"int8","hisparse_config":{"device_buffer_size":14336,"eager_host_mirror":true}}' \
+          --additional-config '{"scheduler_config":{"recompute_scheduler_enable":true},"finegrained_tp_config":{"lmhead_tensor_parallel_size":8},"enable_fused_mc2":0,"multistream_overlap_shared_expert":true}' \
           --kv-transfer-config '{
             "kv_connector": "MultiConnector",
             "kv_role": "kv_consumer",
@@ -1615,7 +1603,8 @@ on `POD_IP` if that environment variable is set.
         mkdir -p "$ASCEND_PROCESS_LOG_PATH"
 
         vllm serve "$MODEL_PATH" \
-          --served-model-name glm5.4 \
+          --served-model-name "glm5.4" \
+          --port 18057 \
           --headless \
           --data-parallel-start-rank 16 \
           --distributed-executor-backend mp \
@@ -1623,7 +1612,7 @@ on `POD_IP` if that environment variable is set.
           --data-parallel-size 32 \
           --data-parallel-size-local 16 \
           --data-parallel-address "<D0_IP>" \
-          --data-parallel-rpc-port 29557 \
+          --data-parallel-rpc-port "29557" \
           --tensor-parallel-size 1 \
           --prefill-context-parallel-size 1 \
           --decode-context-parallel-size 1 \
@@ -1646,23 +1635,8 @@ on `POD_IP` if that environment variable is set.
           --per-request-spec-decode-metrics detailed \
           --profiler-config '{"profiler":"torch","torch_profiler_dir":"<RUN_DIRECTORY>/profile","torch_profiler_with_stack":false,"ignore_frontend":true}' \
           --speculative-config '{"num_speculative_tokens":5,"method":"mtp","enforce_eager":false,"quantization":"ascend"}' \
-          --attention-config '{
-            "indexer_kv_dtype": "int8",
-            "hisparse_config": {
-              "device_buffer_size": 14336,
-              "eager_host_mirror": true
-            }
-          }' \
-          --additional-config '{
-            "scheduler_config": {
-              "recompute_scheduler_enable": true
-            },
-            "finegrained_tp_config": {
-              "lmhead_tensor_parallel_size": 8
-            },
-            "enable_fused_mc2": 0,
-            "multistream_overlap_shared_expert": true
-          }' \
+          --attention-config '{"indexer_kv_dtype":"int8","hisparse_config":{"device_buffer_size":14336,"eager_host_mirror":true}}' \
+          --additional-config '{"scheduler_config":{"recompute_scheduler_enable":true},"finegrained_tp_config":{"lmhead_tensor_parallel_size":8},"enable_fused_mc2":0,"multistream_overlap_shared_expert":true}' \
           --kv-transfer-config '{
             "kv_connector": "MultiConnector",
             "kv_role": "kv_consumer",
