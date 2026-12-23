@@ -1537,21 +1537,47 @@ inter-token latency and throughput separately for each platform.
 
 ### 9.1 Recommended Configurations {: #91-detailed-node-configuration }
 
-The table summarizes the [deployment scripts](#5-online-service-deployment).
+[Section 5](#5-online-service-deployment) uses a 1M context window.
+The table compares those settings with the 135K tuning profile.
 Sequence and batched-token limits apply to each engine.
 
-| Platform | Role | DP | PCP | Max sequences | Batched tokens | Memory utilization | MTP tokens |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 950DT products | Prefill | 2 | 8 | 32 | 16,384 | 0.90 | 1 |
-| 950DT products | Decode | 16 | 1 | 60 | 360 | 0.92 | 5 |
-| A3 | Prefill | 2 | 16 | 32 | 16,384 | 0.95 | 1 |
-| A3 | Decode | 32 | 1 | 24 | 144 | 0.94 | 5 |
+| Platform | Context | Role | DP | PCP | Max sequences | Batched tokens | Memory utilization | MTP tokens |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 950DT products | 135K | Prefill | 2 | 8 | 500 | 16,384 | 0.95 | 1 |
+| 950DT products | 135K | Decode | 16 | 1 | 60 | 360 | 0.92 | 3 |
+| 950DT products | 1M | Prefill | 2 | 8 | 32 | 16,384 | 0.90 | 1 |
+| 950DT products | 1M | Decode | 16 | 1 | 60 | 360 | 0.92 | 5 |
+| A3 | 135K | Prefill | 2 | 16 | 32 | 16,384 | 0.95 | 1 |
+| A3 | 135K | Decode | 32 | 1 | 24 | 144 | 0.94 | 5 |
+| A3 | 1M | Prefill | 2 | 16 | 32 | 16,384 | 0.95 | 1 |
+| A3 | 1M | Decode | 32 | 1 | 24 | 144 | 0.94 | 5 |
 
 ### 9.2 Tuning Guidelines {: #92-performance-workloads }
 
-Reserve room for generated tokens within the 1,048,576-token limit.
-Measure cold and repeated prefixes separately. Monitor both host and
-device memory on D0 and D1.
+Set `--max-model-len` to `135000` for 135K or `1048576` for 1M on both
+Prefill and Decode. Reserve room for generated tokens within this limit.
+The two profiles also differ in how they transfer and store the KV cache.
+
+| Setting | 135K | 1M |
+| --- | --- | --- |
+| Prefill connectors | `MooncakeConnectorV2` | `MooncakeConnectorV2` and `AscendStoreConnector` for MemCache |
+| Decode connectors | `MooncakeConnectorV2` | `HiSparseConnector` followed by `MooncakeConnectorV2` |
+| HiSparse host pool per Decode rank | Disabled | 60 GiB on 950DT products, 56 GiB on A3 |
+| 950DT Prefill `--additional-config` | `"weight_nz_mode": 0` | `"enable_pcp_o_proj_weight_sharding": false` |
+| A3 transfer and proxy | Pull | Layerwise |
+| A3 input settings | Up to 7 images per prompt, `--mm-encoder-tp-mode data` and Prefill `--encoder-cache-size 8192` | `--language-model-only` |
+
+- **950DT products** use layerwise transfer and the same proxy for both profiles.
+  For 135K, raise Prefill `--max-num-seqs` from 32 to 500
+  and `--gpu-memory-utilization` from 0.90 to 0.95. Reduce Decode
+  `num_speculative_tokens` from 5 to 3 in `--speculative-config`.
+- On **A3**, the scheduler limits and MTP settings stay the same. For 135K,
+  use `load_balance_proxy_server_example.py` with Mooncake pull transfer.
+  The 1M scripts use `load_balance_proxy_layerwise_server_example.py`
+  with layerwise transfer.
+
+Measure cold and repeated prefixes separately. For 1M, monitor both host
+and device memory on D0 and D1.
 
 ### 9.3 TurboQuant KV Cache for GLM-5.4
 
