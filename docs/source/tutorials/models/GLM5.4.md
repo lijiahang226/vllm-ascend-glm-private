@@ -132,7 +132,16 @@ For 950DT products PD deployment, prepare the platform-generated HCCL/HIXL confi
 
 Select your hardware tab and follow the steps on all four nodes.
 Both platforms use Mooncake for layerwise KV transfer, MemCache on
-Prefill and HiSparse on Decode. The proxy listens on port `8000`.
+Prefill and HiSparse on Decode.
+
+Run either the vLLM Ascend layerwise proxy or the MindIE-Motor Coordinator
+on port `8000`. Set `<PROXY_IP>` to an IPv4 address reachable from both
+Decode nodes. The layerwise proxy rejects `0.0.0.0`.
+
+For the Coordinator, install `mindie-motor-coord` on the proxy host and
+use `--dispatch-mode cdp` for layerwise KV transfer. Both Decode nodes
+must be able to reach the worker metaserver ports on `<PROXY_IP>`, or
+on `POD_IP` if that environment variable is set.
 
 === "950DT products"
 
@@ -158,7 +167,7 @@ Prefill and HiSparse on Decode. The proxy listens on port `8000`.
 
     Replace `<P0_IP>`, `<P1_IP>`, `<D0_IP>`, `<D1_IP>` and `<PROXY_IP>` with
     the corresponding communication addresses. Replace `<NETWORK_INTERFACE>`
-    with the interface identified in Section 3.2. The proxy and Decode
+    with the interface identified in Section 3.2. The vLLM Ascend proxy and Decode
     launcher use the source tree from `glm54-day0`.
 
     Use the installation paths inside each container.
@@ -1019,10 +1028,11 @@ Prefill and HiSparse on Decode. The proxy listens on port `8000`.
 
     #### Start the Proxy
 
-    Run the layerwise proxy on a separate host after P0 and all 16 Decode
-    APIs are healthy. Use a proxy IP that both Decode nodes can reach for
-    callbacks to `/v1/metaserver`. The proxy rejects `0.0.0.0`.
-    P1 is headless, so register only P0 for Prefill.
+    Wait for P0 and all 16 Decode APIs to become healthy. P1 is headless,
+    so register only P0 for Prefill. Run the proxy on a separate host.
+
+    For the vLLM Ascend layerwise proxy, both Decode nodes must be able
+    to reach `<PROXY_IP>:8000/v1/metaserver`.
 
     ```shell
     PROXY_IP="<PROXY_IP>"
@@ -1039,6 +1049,23 @@ Prefill and HiSparse on Decode. The proxy listens on port `8000`.
             "$D1_IP" "$D1_IP" "$D1_IP" "$D1_IP" \
         --decoder-ports 8000 8001 8002 8003 8004 8005 8006 8007 \
             8000 8001 8002 8003 8004 8005 8006 8007
+    ```
+
+    Alternatively, use the MindIE-Motor Coordinator. D0 and D1 form one
+    DP16 group, so list both nodes in a single quoted `--decode` argument.
+
+    ```shell
+    PROXY_IP="<PROXY_IP>"
+    P0_IP="<P0_IP>"
+    D0_IP="<D0_IP>"
+    D1_IP="<D1_IP>"
+
+    python3 -m coord \
+        --host "$PROXY_IP" \
+        --port 8000 \
+        --dispatch-mode cdp \
+        --prefill "${P0_IP}:8000" \
+        --decode "${D0_IP}:8000,8001,8002,8003,8004,8005,8006,8007;${D1_IP}:8000,8001,8002,8003,8004,8005,8006,8007"
     ```
 
     **Key Parameter Descriptions — 950DT products**
@@ -1707,8 +1734,9 @@ Prefill and HiSparse on Decode. The proxy listens on port `8000`.
 
     #### Start the Proxy
 
-    Run the layerwise proxy on a separate host. D0 and D1 must be able to
-    reach `<PROXY_IP>:8000/v1/metaserver`. Register the P0 and D0 APIs only.
+    Run the proxy on a separate host. Register only P0 and D0 because P1
+    and D1 are headless. For the vLLM Ascend layerwise proxy, D0 and D1
+    must be able to reach `<PROXY_IP>:8000/v1/metaserver`.
 
     ```shell
     PROXY_IP="<PROXY_IP>"
@@ -1719,6 +1747,21 @@ Prefill and HiSparse on Decode. The proxy listens on port `8000`.
         --host "$PROXY_IP" --port 8000 \
         --prefiller-hosts "$P0_IP" --prefiller-ports 18056 \
         --decoder-hosts "$D0_IP" --decoder-ports 18057
+    ```
+
+    Alternatively, use the MindIE-Motor Coordinator with the same two APIs.
+
+    ```shell
+    PROXY_IP="<PROXY_IP>"
+    P0_IP="<P0_IP>"
+    D0_IP="<D0_IP>"
+
+    python3 -m coord \
+        --host "$PROXY_IP" \
+        --port 8000 \
+        --dispatch-mode cdp \
+        --prefill "${P0_IP}:18056" \
+        --decode "${D0_IP}:18057"
     ```
 
     **Key Parameter Descriptions — A3 series**
