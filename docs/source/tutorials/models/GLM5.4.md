@@ -8,7 +8,7 @@
 
     **For the production environment on the customer side, [MindIE Motor](https://www.hiascend.com/document/detail/en/mindie/latest/quickstart/docs/en/user_guide/quick_start.md) + vLLM-Ascend is recommended.**
 
-GLM-5.4 is Zhipu AI's first flagship model built on the Loop Transformer architecture. A Loop Transformer runs the same group of layers repeatedly, reusing their weights on each pass. This allows GLM-5.4 to reason more deeply without increasing its parameter count and achieve results comparable to those of a larger model.
+GLM-5.4 is the first flagship model in the GLM-5 series built on the Loop Transformer architecture. A Loop Transformer runs the same group of layers repeatedly, reusing their weights on each pass. This allows GLM-5.4 to reason more deeply without increasing its parameter count and achieve results comparable to those of a larger model.
 
 This document describes how to deploy and verify GLM-5.4 on [Ascend 950DT products](#glm54-1m-950dt), [A3 series](#glm54-1m-a3) and [A2 series](#glm54-1m-a2). It covers supported features, environment preparation, multi-node Prefill-Decode (PD) disaggregation with a 1M context window, MemCache KV pooling, HiSparse offloading, and accuracy and performance evaluation.
 
