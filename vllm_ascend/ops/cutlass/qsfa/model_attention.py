@@ -2,12 +2,15 @@
 
 import torch
 
+from .._kv_layout import has_contiguous_pages
+
 _NUM_HEADS = 64
 _Q_DIM = 576
 _V_DIM = 512
 _PAGE_SIZE = 128
 _RECORD_BYTES = 656
 _TOPK = 2048
+_DESCRIPTOR_WIDTH = _TOPK + 8  # PR 149 adds one 32-byte trailer per row.
 _MAX_TABLE_WIDTH = 8192
 
 _lib = torch.library.Library("qsfa", "FRAGMENT")
@@ -31,12 +34,15 @@ _lib.define(
 )
 
 
-def _check(q, kv, indices, table, kv_lengths, query_starts, host_offsets):
+def _check(q, kv, indices, table, kv_lengths, query_starts, host_offsets, *, mapped=False):
     if q.ndim != 3 or q.shape[1:] != (_NUM_HEADS, _Q_DIM) or q.dtype != torch.bfloat16:
         raise ValueError("QSFA expects BF16 queries [T, 64, 576]")
     if (
         kv.ndim != 4
         or kv.shape[1:] != (_PAGE_SIZE, 1, _RECORD_BYTES)
+        or not 0 < kv.shape[0] < 1 << 25
+        or not has_contiguous_pages(kv)
+        or kv.device != q.device
         or kv.dtype
         not in (
             torch.uint8,
@@ -49,15 +55,18 @@ def _check(q, kv, indices, table, kv_lengths, query_starts, host_offsets):
     rows, batch = q.shape[0], table.shape[0]
     if rows == 0 or batch == 0 or kv_lengths.shape != (batch,) or kv_lengths.dtype != torch.int32:
         raise ValueError("QSFA expects nonempty queries and int32 KV lengths [B]")
-    if indices.dtype != torch.int32 or indices.shape not in ((rows, _TOPK), (rows, 1, _TOPK)):
+    if mapped:
+        if indices.dtype != torch.int32 or indices.shape != (rows, _DESCRIPTOR_WIDTH):
+            raise ValueError("QSFA expects physical indices and one tile-count trailer per row")
+    elif indices.dtype != torch.int32 or indices.shape not in ((rows, _TOPK), (rows, 1, _TOPK)):
         raise ValueError("QSFA expects int32 sparse indices [T, 2048] or [T, 1, 2048]")
-    tensors = (kv, indices, table, kv_lengths)
+    tensors = (indices, table, kv_lengths)
     if query_starts is None:
         if host_offsets is not None or rows % batch:
             raise ValueError("QSFA expects equal query spans when query starts are omitted")
     else:
-        if query_starts.shape != (batch + 1,) or query_starts.dtype != torch.int32 or host_offsets is None:
-            raise ValueError("QSFA expects int32 query starts [B + 1] and matching host offsets")
+        if query_starts.shape != (batch + 1,) or query_starts.dtype != torch.int32:
+            raise ValueError("QSFA expects int32 query starts [B + 1]")
         tensors += (query_starts,)
     if not q.is_contiguous() or any(x.device != q.device or not x.is_contiguous() for x in tensors):
         raise ValueError("QSFA expects contiguous inputs on the same device")
@@ -71,51 +80,24 @@ def _output(q, kv, indices, table, kv_lengths, scale, query_starts=None, host_of
 
 @torch.library.impl(_lib, "model_attention", "PrivateUse1")
 def _npu(q, kv, indices, table, kv_lengths, scale, query_starts=None, host_offsets=None, cache_prefill_kv=False):
-    from .qsfa import run
+    from .qsfa import run_glm
 
     _check(q, kv, indices, table, kv_lengths, query_starts, host_offsets)
-    uniform = query_starts is None
-    if not uniform:
-        from .qsfa import run_glm
-
-        return run_glm(q, kv, indices, table, query_starts, kv_lengths, scale, cache_prefill_kv=cache_prefill_kv)[0]
-    span = q.shape[0] // table.shape[0]
-    host_offsets = tuple(range(0, q.shape[0] + 1, span))
-    query_starts = torch.arange(0, q.shape[0] + 1, span, device=q.device, dtype=torch.int32)
-    # The standalone release uses a zero-logit sink. GLM Pass1 supplies
-    # its live starts and uses the no-sink softmax.
-    sinks = q.new_zeros((_NUM_HEADS,), dtype=torch.float32)
-    result, _ = run(
-        q,
-        2,
-        ori_kv=kv,
-        ori_sparse_indices=indices,
-        ori_block_table=table,
-        cu_seqlens_q=query_starts,
-        seqused_ori_kv=kv_lengths,
-        softmax_scale=scale,
-        ori_mask_mode=3,
-        layout_q="TND",
-        layout_kv="PA_BSND",
-        packed_causal_topk=True,
-        cache_prefill_kv=cache_prefill_kv,
-        query_offsets_cpu=host_offsets,
-        sinks=sinks,
-    )
-    return result
+    return run_glm(q, kv, indices, table, query_starts, kv_lengths, scale, cache_prefill_kv=cache_prefill_kv)[0]
 
 
 @torch.library.register_fake("qsfa::_shared_model_attention")
 def _shared_output(q, kv, indices, table, kv_lengths, scale, query_starts, host_offsets, mapped):
-    output = _output(q, kv, indices, table, kv_lengths, scale, query_starts, host_offsets)
-    return output, None if mapped else torch.empty_like(indices)
+    _check(q, kv, indices, table, kv_lengths, query_starts, host_offsets, mapped=mapped)
+    output = q.new_empty((q.shape[0], _NUM_HEADS, _V_DIM))
+    return output, None if mapped else indices.new_empty((q.shape[0], _DESCRIPTOR_WIDTH))
 
 
 @torch.library.impl(_lib, "_shared_model_attention", "PrivateUse1")
 def _shared_npu(q, kv, indices, table, kv_lengths, scale, query_starts, host_offsets, mapped):
     from .qsfa import run_glm
 
-    _check(q, kv, indices, table, kv_lengths, query_starts, host_offsets)
+    _check(q, kv, indices, table, kv_lengths, query_starts, host_offsets, mapped=mapped)
     return run_glm(q, kv, indices, table, query_starts, kv_lengths, scale, share_translation=True, mapped=mapped)
 
 
@@ -134,24 +116,10 @@ def _output_with_lse(q, kv, indices, table, kv_lengths, scale, query_starts, hos
 
 @torch.library.impl(_lib, "model_attention_with_lse", "PrivateUse1")
 def _npu_with_lse(q, kv, indices, table, kv_lengths, scale, query_starts, host_offsets, sparse_mode):
-    from .qsfa import run
+    from .qsfa import run_glm
 
     _check(q, kv, indices, table, kv_lengths, query_starts, host_offsets)
-    output, lse = run(
-        q,
-        2,
-        ori_kv=kv,
-        ori_sparse_indices=indices,
-        ori_block_table=table,
-        cu_seqlens_q=query_starts,
-        seqused_ori_kv=kv_lengths,
-        softmax_scale=scale,
-        ori_mask_mode=sparse_mode,
-        layout_q="TND",
-        layout_kv="PA_BSND",
-        query_offsets_cpu=host_offsets,
-        return_softmax_lse=True,
-    )
+    output, lse = run_glm(q, kv, indices, table, query_starts, kv_lengths, scale, mask=sparse_mode, want_lse=True)
     # The kernel checks the translated indices, including masked and unmapped pages.
     return output, lse.transpose(0, 1).transpose(1, 2)
 

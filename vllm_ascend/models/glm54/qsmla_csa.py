@@ -59,7 +59,7 @@ def _launch_prebuilt(query, window_cache, history, desc, scale, *, compile_only=
     output = query.new_empty((rows, 64, 512))
     tiles = desc.shape[1] // _WINDOW
     if compile_only:
-        packet = desc.new_empty(rows * (desc.shape[1] + _MARKER_WORDS))
+        packet = desc.new_empty((rows, desc.shape[1] + _MARKER_WORDS))
     else:
         packet = _physical_descriptors(desc)
     launch_resolved(query, window_cache, history, packet, output, None, scale, tiles, compile_only=compile_only)
@@ -67,14 +67,12 @@ def _launch_prebuilt(query, window_cache, history, desc, scale, *, compile_only=
 
 
 def _physical_descriptors(desc):
-    # Match PR 149's short-row peak scan for pre-resolved HiSparse IDs.
+    # Keep interior holes. Every row, even an empty one, runs the ORI tile.
     rows = desc.shape[0]
-    live = desc.view(rows, -1, _WINDOW).ne(-1)
-    count = live.sum((1, 2), dtype=torch.int32)
+    live = desc.view(rows, -1, _WINDOW).ne(-1).any(-1)
     ends = torch.arange(1, live.shape[1] + 1, dtype=torch.int32, device=desc.device)
-    last = torch.where(live.any(-1), ends, 0).amax(-1)
-    markers = F.pad(torch.where(count <= 64, last, 0)[:, None], (0, _MARKER_WORDS - 1))
-    return torch.cat((desc.flatten(), markers.flatten()))
+    last = torch.where(live, ends, 1).amax(-1, keepdim=True)
+    return torch.cat((desc, F.pad(last, (0, _MARKER_WORDS - 1))), dim=1)
 
 
 def try_decode(impl, q_latent, q_rope, metadata, window_cache, window_table, window, cache):

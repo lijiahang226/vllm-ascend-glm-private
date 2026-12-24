@@ -24,15 +24,6 @@ def test_unselected_paths_do_not_require_model_or_attention_configuration():
     warmup.warmup_catlass_prefill(worker)
 
 
-@pytest.mark.parametrize("max_rows", [1, 17, 32, 63, 257, 1023, 16384])
-def test_qsfa_preparation_uses_bounded_dispatch_representatives(max_rows):
-    rows = warmup._qsfa_prefill_rows(32, max_rows)
-    assert tuple(sorted(set(rows))) == rows
-    assert all(0 < row <= min(max_rows, 1025) for row in rows)
-    assert 1 in rows
-    assert {row for row in (32, 33, 42, 43, 48, 49, 64, 65, 256, 1023, 1024) if row <= max_rows} <= set(rows)
-
-
 @pytest.fixture
 def fake_torch(monkeypatch):
     torch = SimpleNamespace(
@@ -144,7 +135,6 @@ def test_attention_preparation_selects_enabled_paths_without_launch(monkeypatch,
     qsfa_prepare, csa_prepare = Mock(side_effect=lambda *a, **k: _COMPILING.get()), Mock()
     _module(monkeypatch, "vllm_ascend.attention.glm54_qsmla_csa", _has_catlass_csa=lambda: True)
     _module(monkeypatch, "vllm_ascend.ops.cutlass.qsfa.qsfa", run_glm=qsfa_prepare)
-    _module(monkeypatch, "vllm_ascend.ops.cutlass.qsfa.qsfa_phys64", _cube_cores=lambda device: 32)
     _module(monkeypatch, "vllm_ascend.ops.cutlass.mixed_quant_sparse_flash_mla.glm_attention", attention=csa_prepare)
     cache = SimpleNamespace(device="npu:0")
     warmup._warmup_attention(
@@ -157,11 +147,10 @@ def test_attention_preparation_selects_enabled_paths_without_launch(monkeypatch,
             fusion_ops_catlass_qsmla_csa=csa,
         ),
     )
-    warmed_rows = warmup._qsfa_prefill_rows(32, 16384) if qsfa else ()
-    default_rows = [call.args[0][0] for call in qsfa_prepare.call_args_list if not call.kwargs["cache_prefill_kv"]]
-    cached_rows = [call.args[0][0] for call in qsfa_prepare.call_args_list if call.kwargs["cache_prefill_kv"]]
-    assert default_rows == list(warmed_rows)
-    assert cached_rows == [rows for rows in warmed_rows if rows > 64]
+    assert qsfa_prepare.call_count == int(qsfa)
+    if qsfa:
+        assert qsfa_prepare.call_args.args[0] == (1, 64, 576)
+        assert qsfa_prepare.call_args.args[2] == (1, 2048)
     assert not _COMPILING.get()
     assert csa_prepare.call_count == int(csa)
     if csa:

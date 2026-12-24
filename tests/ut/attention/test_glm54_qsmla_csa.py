@@ -235,6 +235,7 @@ def test_catlass_csa_uses_separate_banks_and_logical_indices(monkeypatch, prefil
         "want_lse": False,
         "cmp_causal": True,
         "query_positions": None,
+        "query_starts": None,
     }
 
     window.catlass_csa_batch = csa.CatlassCsaBatch((0, 2), (129,))

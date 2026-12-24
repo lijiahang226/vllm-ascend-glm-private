@@ -250,6 +250,7 @@ def try_catlass_csa(
             ori_lengths.contiguous(),
             cmp_lengths.contiguous(),
             batch.query_offsets,
+            query_starts=getattr(main_metadata, "query_start_loc", None),
             scale=scale,
             prefill=heads == CATLASS_QSFA_HEADS
             and (main_metadata.num_prefills > 0 or main_metadata.pcp_has_global_prefill),
@@ -259,7 +260,10 @@ def try_catlass_csa(
             if dcp and not sharded_main
             else None,
         )
-    logger.info_once("FlashInfer CATLASS mixed_quant_sparse_flash_mla executed for GLM-5.4")
+    logger.info_once(
+        "FlashInfer CATLASS mixed_quant_sparse_flash_mla executed for GLM-5.4 (PCP prefill=%s)",
+        getattr(main_metadata, "pcp_has_global_prefill", False),
+    )
     output = output if heads == CATLASS_QSFA_HEADS else output[:, :heads].contiguous()
     if sharded_main:
         return output, lse.transpose(0, 1).transpose(1, 2)[:, :heads].contiguous()

@@ -527,8 +527,9 @@ def test_day0_csa_launches_with_prebuilt_physical_rows(monkeypatch, heads, slots
         assert args[0].shape == (4, 64, 576) and args[1] is window and args[2] is history
         assert args[-1] == 1 + slots // 128
     packet = args[3]
-    assert torch.equal(packet[:-32], desc.flatten())
-    assert packet[-32:].view(4, 8)[:, 0].tolist() == [0, 1, 1 + slots // 128, 0]
+    assert packet.shape == (4, slots + 128 + 8)
+    assert torch.equal(packet[:, :-8], desc)
+    assert packet[:, -8].tolist() == [1, 1, 1 + slots // 128, 1]
 
 
 @pytest.mark.parametrize("sharded", [False, True])

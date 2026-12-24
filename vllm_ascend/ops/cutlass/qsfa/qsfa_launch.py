@@ -19,7 +19,7 @@ def launch_args(cache, key, kernel, tensors, scalars, constants, arch, limit=Non
     launch = cache.get(key)
     if launch is None:
         if torch_npu.npu.is_current_stream_capturing():
-            raise RuntimeError("Warm up quant_sparse_flash_attention with these shapes and options before capture")
+            raise RuntimeError("Warm up GLM sparse attention with these shapes and options before capture")
         with _compile_lock:
             launch = cache.get(key)
             if launch is None:

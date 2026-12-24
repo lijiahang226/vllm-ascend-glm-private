@@ -146,7 +146,11 @@ def test_cutlass_qsfa_shared_topk_replay(span):
             visible = lengths.cpu()[req] - torch.arange(end - start).flip(0)[:, None, None]
             valid = (ids >= 0) & (ids < visible)
             expected[start:end][valid] = table.cpu()[req, ids[valid] // 128] * 128 + ids[valid] % 128
-        assert torch.equal(mapped.cpu(), expected)
+        assert mapped.shape == (rows, 2048 + 8)
+        assert torch.equal(mapped[:, :2048].cpu(), expected[:, 0])
+        live = expected.view(rows, 16, 128).ne(-1).any(-1)
+        last = torch.where(live, torch.arange(1, 17), 1).amax(-1)
+        assert torch.equal(mapped[:, 2048].cpu(), last)
         for actual, cache in ((a, first), (b, second)):
             ref = model_attention(q, cache, logical, table, lengths, 0.0625, starts, offsets)
             torch.testing.assert_close(actual.cpu(), ref.cpu(), rtol=0, atol=0)
@@ -207,7 +211,7 @@ def test_flashinfer_qsfa_sink_and_empty_rank():
     standalone = model_attention(*args)
     glm = model_attention(*args, starts, (0, 1, 2))
     out, lse = model_attention_with_lse(*args, starts, (0, 1, 2), 0)
-    torch.testing.assert_close(standalone[0], torch.ones_like(standalone[0]))
+    torch.testing.assert_close(standalone, glm)
     torch.testing.assert_close(glm[0], torch.full_like(glm[0], 2))
     torch.testing.assert_close(out, glm)
     assert torch.isneginf(lse[1]).all() and (glm[1] == 0).all()
@@ -349,11 +353,11 @@ def test_cutlass_qsfa_compiled_model_attention():
         compiled = torch.compile(
             model_attention, backend="npugraph_ex", fullgraph=True, dynamic=False, options={"clone_input": False}
         )
-        expected = torch.ones_like(q[..., :512])
-        expected[1].fill_(2)
+        expected = torch.full_like(q[..., :512], 2)
+        expected[1].fill_(4)
         torch.testing.assert_close(compiled(*inputs), expected, rtol=0, atol=0)
         table.copy_(table.flip(0))
         lengths[1] = 0
-        expected[0].fill_(2)
+        expected[0].fill_(4)
         expected[1].zero_()
         torch.testing.assert_close(compiled(*inputs), expected, rtol=0, atol=0)

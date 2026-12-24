@@ -135,12 +135,12 @@ def test_glm54_layer_dispatch(npu, monkeypatch):
         # Each bank contains the same complete causal prefix. Duplicating every
         # key/value in the softmax leaves the mathematical result unchanged.
         torch.testing.assert_close(first.cpu().float(), second.cpu().float(), atol=0.03, rtol=0.02)
+    assert sum("online_attention_kernel" in name for name in launches) == 2, launches
     for expected in (
         "qli_v4_",
         "qsfa_translate_paged_topk",
-        "glm_online_attention_kernel",
+        "online_attention_kernel",
         "resolve_model",
-        "glm_csa_kernel",
     ):
         assert any(expected in name for name in launches), (expected, launches)
 
@@ -178,22 +178,21 @@ def test_pr149_published_runners(npu):
         return_softmax_lse=True,
     )
     count = torch.arange(1, rows + 1).float()
-    torch.testing.assert_close(
-        out.cpu().float(), (count / (count + 1))[:, None, None].expand_as(out), atol=0.01, rtol=0.01
-    )
-    torch.testing.assert_close(lse.cpu(), (count + 1).log()[None, :, None].expand_as(lse), atol=0.01, rtol=0.01)
+    torch.testing.assert_close(out.cpu().float(), torch.ones(out.shape), atol=0.01, rtol=0.01)
+    torch.testing.assert_close(lse.cpu(), count.log()[None, :, None].expand_as(lse), atol=0.01, rtol=0.01)
 
-    planar = torch.cat((payload.flatten(), torch.full((128 * 8,), 127, dtype=torch.uint8))).view(1, 128, 1, 648).npu()
     out.zero_()
-    QSMLA(None)(
+    starts = torch.tensor([0, rows], dtype=torch.int32, device="npu")
+    QSMLA(SimpleNamespace(kernel_id="qsmla"))(
         q,
-        planar,
-        planar,
+        inline,
+        inline,
         table,
         table,
         indices,
         lengths,
         lengths,
+        starts,
         out,
         lse,
         return_softmax_lse=True,

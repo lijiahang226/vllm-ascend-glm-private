@@ -1,10 +1,18 @@
 # SPDX-License-Identifier: CANN-OFL-2.0
 """GLM integration for FlashInfer Ascend PR 149 single-pool attention."""
 
+from types import SimpleNamespace
+
 import torch
 
-from .kernels import _execute_quant_mode2
-from .qsfa_phys64 import ROPE_DIM
+from .._paged_kv import base_kv
+from .kernels import CHUNK_ROWS, attend
+from .model_attention import _check
+from .qsfa_page_group import resolve
+from .qsfa_phys64 import HEAD_DIM, ROPE_DIM
+from .runner import Runner
+
+_RUNNER = Runner(SimpleNamespace(kernel_id="catlass_dsl/glm_v5/quant_sparse_flash_attention/Ascend950"))
 
 
 def run_glm(
@@ -22,31 +30,29 @@ def run_glm(
     mapped=False,
     cache_prefill_kv=False,
 ):
-    resolved = None
-    if share_translation and not mapped:
-        from .qsfa_page_group import resolve
-
-        resolved = resolve(indices, table, starts, lengths, 0, kv.shape[0], mask == 3)
-        indices = resolved
-    out, lse = _execute_quant_mode2(
-        q,
-        kv,
-        indices,
-        table,
-        starts,
-        0,
-        lengths,
-        None,
-        None,
-        scale,
-        mask,
-        want_lse,
-        False,
-        indices_are_mapped=share_translation,
-        cache_prefill_kv=cache_prefill_kv,
-        sink_free=True,
-    )
-    return out, resolved if share_translation else lse
+    """Use validated, live device offsets without reading them back in the layer loop."""
+    rows, heads, _ = q.shape
+    output = q.new_empty((rows, heads, HEAD_DIM))
+    lse = q.new_empty((1, rows, heads) if want_lse else (0,), dtype=torch.float32)
+    pool = base_kv(kv).view(torch.uint8)
+    cu, span = (lengths, rows // len(lengths)) if starts is None else (starts, 0)
+    # The new online kernel fixes its own KV cache policy. Keep cache_prefill_kv
+    # in the local graph ABI for callers that still pass the previous hint.
+    packets = []
+    for start in range(0, rows, CHUNK_ROWS):
+        part = slice(start, start + CHUNK_ROWS)
+        if mapped:
+            desc = indices[part]
+        else:
+            desc = resolve(indices[part], table, cu, lengths, span, len(pool), mask == 3, start)
+            if share_translation:
+                packets.append(desc)
+        attend(q[part], pool, desc, output[part], lse[0, part] if want_lse else None, scale)
+    if not share_translation:
+        return output, lse
+    if mapped:
+        return output, None
+    return output, packets[0] if len(packets) == 1 else torch.cat(packets)
 
 
 def run(
@@ -93,9 +99,8 @@ def run(
     Only the 512 NoPE values contribute to the output. The logical top-k
     indices may be padded with -1. With no explicit sinks this GLM entry
     normalizes over valid keys only. Empty rows have zero output and LSE
-    of negative infinity. Set packed_causal_topk only when valid
-    entries occupy the first min(visible KV length, 2048) slots or fewer,
-    with all remaining slots set to -1. TND query offsets include the initial zero.
+    of negative infinity. TND query offsets include the initial zero.
+    The online resolver preserves holes regardless of packed_causal_topk.
     """
     if int(quant_mode) == 2:
         if layout_q != "TND" or layout_kv not in ("PA_BBND", "PA_BSND"):
@@ -132,26 +137,38 @@ def run(
             or any(a > b for a, b in zip(query_offsets_cpu, query_offsets_cpu[1:]))
         ):
             raise ValueError("QSFA query offsets must cover all rows in order")
-        result = _execute_quant_mode2(
+        _check(q, ori_kv, ori_sparse_indices, ori_block_table, seqused_ori_kv, cu_seqlens_q, query_offsets_cpu)
+        rows, heads, dim = q.shape
+        if ori_topk_length is not None and (
+            ori_topk_length.dtype != torch.int32
+            or ori_topk_length.shape not in ((rows,), (rows, 1))
+            or ori_topk_length.device != q.device
+            or not ori_topk_length.is_contiguous()
+        ):
+            raise ValueError("QSFA expects one contiguous INT32 TopK length per query")
+        if sinks is not None and (
+            sinks.dtype != torch.float32
+            or sinks.shape != (heads,)
+            or sinks.device != q.device
+            or not sinks.is_contiguous()
+        ):
+            raise ValueError("QSFA expects one contiguous FP32 sink per head")
+        output = q.new_empty((rows, heads, HEAD_DIM))
+        lse = q.new_empty((1, rows, heads) if return_softmax_lse else (0,), dtype=torch.float32)
+        _RUNNER(
             q,
             ori_kv,
             ori_sparse_indices,
             ori_block_table,
-            cu_seqlens_q,
-            0,
             seqused_ori_kv,
+            cu_seqlens_q,
             ori_topk_length,
             sinks,
-            softmax_scale,
-            int(ori_mask_mode),
-            bool(return_softmax_lse),
-            bool(packed_causal_topk),
-            cache_prefill_kv=cache_prefill_kv,
-            sink_free=sinks is None,
+            output,
+            lse,
+            softmax_scale=dim**-0.5 if softmax_scale is None else softmax_scale,
+            sparse_mode=int(ori_mask_mode),
+            return_softmax_lse=bool(return_softmax_lse),
         )
-        if return_softmax_lse and sinks is not None:
-            from .qsfa_empty_lse import mask_empty_spans
-
-            mask_empty_spans(result[1], cu_seqlens_q, seqused_q, seqused_ori_kv, ori_block_table, ori_mask_mode)
-        return result
+        return output, lse
     raise NotImplementedError("this kernel implements quant_mode=2")

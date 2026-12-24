@@ -8,7 +8,6 @@ from catlass import tla
 
 from .qsfa_phys64 import (
     _MODE2_GATHER_ROWS,
-    _MODE2_MAX_PAGES_PER_SEQ,
     _MODE2_QUERY_DIM,
     _MODE2_TOPK,
     _MODE2_UB_RECORD_BYTES,
@@ -28,7 +27,7 @@ from .qsfa_phys64 import (
     _mode2_finish_values,
     _mode2_guard_empty_rows,
     _mode2_load_prob,
-    _mode2_pack_records_for_cache,
+    _mode2_pack_records,
     _mode2_qk,
     _mode2_read_records,
     _mode2_tile_weights,
@@ -50,48 +49,35 @@ from .qsfa_phys64 import (
     static_range,
     vec_init_from_sinks,
 )
-from .store_first_stage import _decoded_nz, _read_decoded
 
 
 @tla.jit
 def _pipeline_buffers():
     dt = tla.BFloat16
-    bufs = alloc_buffers(
-        dt,
-        kv_pad=4,
-        kv_raw_pad=5,
-        stat_pad=VL,
-        one_ub_score=True,
-        keep_q=True,
-        single_p_l1=True,
-        query_columns=_MODE2_QUERY_DIM - D_CHUNK,
-        key_columns=_MODE2_QUERY_DIM,
-    )
-    sync = declare_sync(need_fused_dequant=True, direct_kv=True)
-    table = tla.allocate(_MODE2_MAX_PAGES_PER_SEQ, tla.Int32, tla.AddressSpace.ub, 256)
-    resolved = tla.allocate(_MODE2_TOPK, tla.UInt32, tla.AddressSpace.ub, 256)
+    bufs = alloc_buffers(dt)
+    sync = declare_sync()
+    resolved = tla.allocate(_MODE2_TOPK + KV_BLOCK, tla.UInt32, tla.AddressSpace.ub, 256)
     weights = tla.allocate(2 * KV_BLOCK, tla.Float32, tla.AddressSpace.ub, 256)
     q_l1 = tla.make_tensor(bufs.l1_q, tla.make_layout_with_tag((Q_ROWS, _MODE2_QUERY_DIM - D_CHUNK), dt, tla.arch.zN))
     prob_l0_free = tla.flag("mode2_prob_l0_free", tla.pipes.CUBE, tla.pipes.MTE1, id=6)
-    table_right = tla.mutex("mode2_resolve_right", id=13)
     init_sync(sync)
     with tla.cube():
         tla.set_flag(prob_l0_free)
         _set_both_aiv(sync.p_free, tla.pipes.MTE1)
         for _ in static_range(KV_SLOTS):
             _set_both_aiv(sync.kv_l1_free, tla.pipes.MTE1)
-    return sync, bufs, table, resolved, weights, q_l1, prob_l0_free, table_right
+    return sync, bufs, resolved, weights, q_l1, prob_l0_free
 
 
 @tla.jit
-def _read32(kv, desc, raw, lock, cache_mode, paired: tla.Constexpr[bool]):
+def _read32(kv, desc, raw, lock):
     lock.lock(pipe=tla.pipes.MTE2)
-    _mode2_read_records(raw, kv, desc, tla.Int32(32), cache_mode, paired)
+    _mode2_read_records(raw, kv, desc, tla.Int32(32))
     lock.unlock(pipe=tla.pipes.MTE2)
 
 
 @tla.jit
-def _pack_prefetched(sync, bufs, kv, desc, weights, slot, another, cache_mode, paired: tla.Constexpr[bool]):
+def _pack_prefetched(sync, bufs, kv, desc, weights, slot, another):
     # Two 32-record banks share UB with one 32-by-256 FP32 PV slice.
     rows = _MODE2_GATHER_ROWS
     with tla.vector():
@@ -108,46 +94,17 @@ def _pack_prefetched(sync, bufs, kv, desc, weights, slot, another, cache_mode, p
             row = start + chunk * rows
             lock.lock(pipe=tla.pipes.VECTOR)
             pack_lock.lock(pipe=tla.pipes.VECTOR)
-            _mode2_pack_records_for_cache(raw, packed, weights + row, cache_mode, False)
+            _mode2_pack_records(raw, packed, weights + row)
             pack_lock.unlock(pipe=tla.pipes.VECTOR)
             lock.unlock(pipe=tla.pipes.VECTOR)
             if tla.const_expr(chunk % 2 == 1):
                 if another:
-                    _read32(kv, desc + 128 + start + (chunk // 2) * 32, raw_bank, lock, cache_mode, paired)
+                    _read32(kv, desc + 128 + start + (chunk // 2) * 32, raw_bank, lock)
             pack_lock.lock(pipe=tla.pipes.MTE3)
             if tla.const_expr(chunk == 0):
                 _wait_both_aiv(sync.kv_l1_free, tla.pipes.MTE3)
             _single_query_insert_nz(dst + row * 16, packed, rows, 128, 17, 576)
             pack_lock.unlock(pipe=tla.pipes.MTE3)
-        _set_both_aiv(sync.kv_stage_ready, tla.pipes.MTE3)
-
-
-@tla.jit
-def _pack_short_pool(sync, bufs, kv, desc, slot, another):
-    with tla.vector():
-        start = tla.arch.sub_block_idx() * 64
-        dest = tla.recast_ptr(_k_slot_ptr(bufs, slot, 576), dtype=tla.UInt16)
-        for chunk in static_range(4):
-            even = chunk % 2 == 0
-            lock = sync.m_dq_rec0 if even else sync.m_dq_rec1
-            pack = sync.m_dq_out0 if even else sync.m_o16
-            raw = tla.recast_ptr(bufs.ub_kv0 if even else bufs.ub_otmp_full + 8192, dtype=tla.UInt8)
-            nz = tla.recast_ptr(bufs.ub_kv1 if even else bufs.ub_o16, dtype=tla.UInt16)
-            row = start + 16 * chunk
-            lock.lock(pipe=tla.pipes.VECTOR)
-            pack.lock(pipe=tla.pipes.VECTOR)
-            _decoded_nz(raw, nz, desc + row)
-            pack.unlock(pipe=tla.pipes.VECTOR)
-            lock.unlock(pipe=tla.pipes.VECTOR)
-            if tla.const_expr(chunk < 2):
-                _read_decoded(raw, kv.ptr, desc + row + 32, lock)
-            elif another:
-                _read_decoded(raw, kv.ptr, desc + (96 + row), lock)
-            pack.lock(pipe=tla.pipes.MTE3)
-            if tla.const_expr(chunk == 0):
-                _wait_both_aiv(sync.kv_l1_free, tla.pipes.MTE3)
-            _single_query_insert_nz(dest + row * 16, nz, 16, 128, 17, 576)
-            pack.unlock(pipe=tla.pipes.MTE3)
         _set_both_aiv(sync.kv_stage_ready, tla.pipes.MTE3)
 
 
@@ -210,7 +167,7 @@ def _online_tile_probabilities(scores, probs, max_read, sum_read, max_write, sum
 
 
 @tla.jit
-def _publish_prob(sync, bufs, weights, scale, slot, last):
+def _publish_prob(sync, bufs, weights, scale, slot, last, zero_lse: tla.Constexpr[bool]):
     rows = Q_ROWS // 2
     with tla.vector():
         peak = _max(bufs, rows, slot).ptr
@@ -230,7 +187,7 @@ def _publish_prob(sync, bufs, weights, scale, slot, last):
             scale,
         )
         if last:
-            _mode2_guard_empty_rows(total, peak)
+            _mode2_guard_empty_rows(total, peak, zero_lse)
         _set_both_aiv(sync.s_free, tla.pipes.VECTOR)
         sync.m_p.unlock(pipe=tla.pipes.VECTOR)
         sync.m_p.lock(pipe=tla.pipes.MTE3)
@@ -312,112 +269,6 @@ def _stream_value_tiles(
 
 
 @tla.jit
-def _online_step(
-    sync, bufs, q_l1, weights, out, lse, scale, task, step, tiles, prob_l0_free, want_lse: tla.Constexpr[bool]
-):
-    rows = Q_ROWS // 2
-    output_lock = sync.m_o16
-    if step >= 1 and step <= tiles:
-        prev = step - 1
-        # Load P for the preceding PV while the next QK is in the Cube pipeline.
-        _mode2_qk(sync, bufs, q_l1, prev % KV_SLOTS, False, prob_l0_free, step >= 2)
-        _publish_prob(sync, bufs, weights + (prev % 2) * KV_BLOCK, scale, prev % 2, step == tiles)
-    if step >= 2:
-        tile = step - 2
-        last = tile + 1 == tiles
-        # Each PV produces an independent FP32 tile. Vector applies its matching decay.
-        _stream_value_tiles(sync, bufs, tile % KV_SLOTS, True, True, prob_l0_free, last, tile == 0)
-        with tla.cube():
-            _set_both_aiv(sync.kv_l1_free, tla.pipes.MTE1)
-        with tla.vector():
-            for part in static_range(2):
-                _wait_both_aiv(sync.o_ready, tla.pipes.VECTOR)
-                if last:
-                    if tla.const_expr(part == 0):
-                        output_lock.lock(pipe=tla.pipes.VECTOR)
-                    if tile == 0:
-                        _mode2_finish_values(
-                            bufs.ub_o,
-                            bufs.ub_o,
-                            bufs.ub_o16,
-                            _dm(bufs, rows, tile % 2).ptr,
-                            _sum(bufs, rows, tile % 2).ptr,
-                            _max(bufs, rows, tile % 2).ptr,
-                            bufs.ub_pv_stats,
-                            part,
-                            256,
-                            False,
-                            True,
-                            want_lse,
-                        )
-                    else:
-                        _mode2_finish_values(
-                            bufs.ub_o,
-                            bufs.ub_otmp_full,
-                            bufs.ub_o16,
-                            _dm(bufs, rows, tile % 2).ptr,
-                            _sum(bufs, rows, tile % 2).ptr,
-                            _max(bufs, rows, tile % 2).ptr,
-                            bufs.ub_pv_stats,
-                            part,
-                            256,
-                            True,
-                            True,
-                            want_lse,
-                        )
-                    if tla.const_expr(part == 1):
-                        output_lock.unlock(pipe=tla.pipes.VECTOR)
-                elif tile != 0:
-                    _mode2_finish_values(
-                        bufs.ub_o,
-                        bufs.ub_otmp_full,
-                        bufs.ub_o16,
-                        _dm(bufs, rows, tile % 2).ptr,
-                        _sum(bufs, rows, tile % 2).ptr,
-                        _max(bufs, rows, tile % 2).ptr,
-                        bufs.ub_pv_stats,
-                        part,
-                        256,
-                        True,
-                        False,
-                        False,
-                    )
-                _set_both_aiv(sync.o_free, tla.pipes.VECTOR)
-            if last:
-                row = task * 64 + tla.arch.sub_block_idx() * rows
-                layout = tla.make_layout_with_tag((rows, HEAD_DIM), tla.BFloat16, tla.arch.RowMajor)
-                output_lock.lock(pipe=tla.pipes.MTE3)
-                tla.copy(
-                    tla.make_tensor(out.ptr + row.to(tla.Int64) * tla.Int64(HEAD_DIM), layout),
-                    tla.make_tensor(bufs.ub_o16, layout),
-                )
-                if tla.const_expr(want_lse):
-                    tla.copy(
-                        tla.make_tensor(lse.ptr + row, _vector_layout(rows, 1)), _stats(bufs.ub_pv_stats + VL, rows)
-                    )
-                output_lock.unlock(pipe=tla.pipes.MTE3)
-
-
-# An empty first tile must have a finite center so masked -inf logits
-# exponentiate to zero. The sum starts at zero, so the center has no weight.
-_FP32_MIN = -3.4028234663852886e38
-
-
-@tla.jit
-def _init_empty_softmax(bufs):
-    rows = Q_ROWS // 2
-    with tla.vector():
-        # Tile zero reads slot one and publishes its own statistics to slot zero.
-        peak = _max(bufs, rows, 1)
-        total = _sum(bufs, rows, 1)
-        with tla.vec.func(mode="simd"):
-            active, _ = tla.update_mask(rows, dtype=tla.Float32)
-            peak.store(tla.full(_FP32_MIN, dtype=tla.Float32), mask=active)
-            total.store(tla.full(0.0, dtype=tla.Float32), mask=active)
-            tla.local_mem_bar(tla.params.MemType.VEC_STORE, tla.params.MemType.VEC_LOAD)
-
-
-@tla.jit
 def _online_tiles(
     sync,
     bufs,
@@ -431,47 +282,111 @@ def _online_tiles(
     scale,
     task,
     tiles,
-    cache_mode,
     prob_l0_free,
-    paired: tla.Constexpr[bool],
     has_sinks: tla.Constexpr[bool],
     want_lse: tla.Constexpr[bool],
-    decoded: tla.Constexpr[bool],
+    first_bank,
+    csa: tla.Constexpr[bool],
 ):
     rows = Q_ROWS // 2
     with tla.vector():
         raw = tla.recast_ptr(bufs.ub_kv0, dtype=tla.UInt8)
         start = tla.arch.sub_block_idx() * (KV_BLOCK // 2)
-        if tla.const_expr(decoded):
-            _read_decoded(raw, kv.ptr, resolved + start, sync.m_dq_rec0)
-            _read_decoded(
-                tla.recast_ptr(bufs.ub_otmp_full + 8192, dtype=tla.UInt8), kv.ptr, resolved + start + 16, sync.m_dq_rec1
-            )
-        else:
-            _read32(kv, resolved + start, raw, sync.m_dq_rec0, cache_mode, paired)
-            _read32(
-                kv,
-                resolved + start + 32,
-                tla.recast_ptr(bufs.ub_otmp_full + 8192, dtype=tla.UInt8),
-                sync.m_dq_rec1,
-                cache_mode,
-                paired,
-            )
-    if tla.const_expr(sinks is None):
-        _init_empty_softmax(bufs)
-    else:
-        # The published entry always passes a tensor, even for its implicit zero logit.
-        vec_init_from_sinks(
-            sync, bufs, sinks, task, Q_ROWS, rows, tla.BFloat16, has_sinks=int(has_sinks), slot_sum=1, slot_max=1
+        # Prime only the first tile from ORI. All following prefetches read the sparse bank.
+        _read32(first_bank, resolved + start, raw, sync.m_dq_rec0)
+        _read32(
+            first_bank,
+            resolved + start + 32,
+            tla.recast_ptr(bufs.ub_otmp_full + 8192, dtype=tla.UInt8),
+            sync.m_dq_rec1,
         )
+    vec_init_from_sinks(
+        sync, bufs, sinks, task, Q_ROWS, rows, tla.BFloat16, has_sinks=int(has_sinks), slot_sum=1, slot_max=1
+    )
+    output_lock = sync.m_o16
     for step in tla.range(tiles + 2):
         if step < tiles:
             desc = resolved + step * KV_BLOCK
             mask = weights + (step % 2) * KV_BLOCK
             with tla.vector():
                 _mode2_tile_weights(desc, mask)
-            if tla.const_expr(decoded):
-                _pack_short_pool(sync, bufs, kv, desc, step % KV_SLOTS, step + 1 < tiles)
-            else:
-                _pack_prefetched(sync, bufs, kv, desc, mask, step % KV_SLOTS, step + 1 < tiles, cache_mode, paired)
-        _online_step(sync, bufs, q_l1, weights, out, lse, scale, task, step, tiles, prob_l0_free, want_lse)
+            _pack_prefetched(sync, bufs, kv, desc, mask, step % KV_SLOTS, step + 1 < tiles)
+        if step >= 1 and step <= tiles:
+            prev = step - 1
+            # Load P for the preceding PV while the next QK is in the Cube pipeline.
+            _mode2_qk(sync, bufs, q_l1, prev % KV_SLOTS, False, prob_l0_free, step >= 2)
+            _publish_prob(sync, bufs, weights + (prev % 2) * KV_BLOCK, scale, prev % 2, step == tiles, csa)
+        if step >= 2:
+            tile = step - 2
+            last = tile + 1 == tiles
+            # Each PV produces an independent FP32 tile. Vector applies its matching decay.
+            _stream_value_tiles(sync, bufs, tile % KV_SLOTS, True, True, prob_l0_free, last, tile == 0)
+            with tla.cube():
+                _set_both_aiv(sync.kv_l1_free, tla.pipes.MTE1)
+            with tla.vector():
+                for part in static_range(2):
+                    _wait_both_aiv(sync.o_ready, tla.pipes.VECTOR)
+                    if last:
+                        if tla.const_expr(part == 0):
+                            output_lock.lock(pipe=tla.pipes.VECTOR)
+                        if tile == 0:
+                            _mode2_finish_values(
+                                bufs.ub_o,
+                                bufs.ub_o,
+                                bufs.ub_o16,
+                                _dm(bufs, rows, tile % 2).ptr,
+                                _sum(bufs, rows, tile % 2).ptr,
+                                _max(bufs, rows, tile % 2).ptr,
+                                bufs.ub_pv_stats,
+                                part,
+                                256,
+                                False,
+                                True,
+                                want_lse,
+                            )
+                        else:
+                            _mode2_finish_values(
+                                bufs.ub_o,
+                                bufs.ub_otmp_full,
+                                bufs.ub_o16,
+                                _dm(bufs, rows, tile % 2).ptr,
+                                _sum(bufs, rows, tile % 2).ptr,
+                                _max(bufs, rows, tile % 2).ptr,
+                                bufs.ub_pv_stats,
+                                part,
+                                256,
+                                True,
+                                True,
+                                want_lse,
+                            )
+                        if tla.const_expr(part == 1):
+                            output_lock.unlock(pipe=tla.pipes.VECTOR)
+                    elif tile != 0:
+                        _mode2_finish_values(
+                            bufs.ub_o,
+                            bufs.ub_otmp_full,
+                            bufs.ub_o16,
+                            _dm(bufs, rows, tile % 2).ptr,
+                            _sum(bufs, rows, tile % 2).ptr,
+                            _max(bufs, rows, tile % 2).ptr,
+                            bufs.ub_pv_stats,
+                            part,
+                            256,
+                            True,
+                            False,
+                            False,
+                        )
+                    _set_both_aiv(sync.o_free, tla.pipes.VECTOR)
+                if last:
+                    row = task * 64 + tla.arch.sub_block_idx() * rows
+                    layout = tla.make_layout_with_tag((rows, HEAD_DIM), tla.BFloat16, tla.arch.RowMajor)
+                    output_lock.lock(pipe=tla.pipes.MTE3)
+                    tla.copy(
+                        tla.make_tensor(out.ptr + row.to(tla.Int64) * tla.Int64(HEAD_DIM), layout),
+                        tla.make_tensor(bufs.ub_o16, layout),
+                    )
+                    if tla.const_expr(want_lse):
+                        tla.copy(
+                            tla.make_tensor(lse.ptr + row, _vector_layout(rows, 1)), _stats(bufs.ub_pv_stats + VL, rows)
+                        )
+                    output_lock.unlock(pipe=tla.pipes.MTE3)

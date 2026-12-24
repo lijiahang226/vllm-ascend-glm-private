@@ -553,7 +553,7 @@ def test_qsfa_shared_translation_is_explicit_in_graph():
     )
     producer, reader = [n for n in graph.graph.nodes if n.target == torch.ops.qsfa._shared_model_attention.default]
     assert reader.args[2].args == (producer, 1)
-    assert reader.args[2].meta["val"].shape == (4, 1, 2048)
+    assert reader.args[2].meta["val"].shape == (4, 2056)
     assert reader.meta["val"][1] is None
 
 

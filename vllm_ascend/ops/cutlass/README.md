@@ -7,11 +7,11 @@ bindings for graph capture, cache storage and parallel execution.
 | Operator | Upstream revision | Serving integration |
 | --- | --- | --- |
 | MLA Prolog Opt | [master at 008fb594](https://gitcode.com/Ascend/flashinfer-ascend/tree/008fb594161a23ca1064e8bce72bc8dab8645c51/flashinfer/catlass_dsl/attention/mla_prolog_opt) | `mla_prolog.py` binds the NZ projections to `mla_prolog_opt.kernels.mla_prolog_kernel`. |
-| Quantized sparse flash attention | [PR 149 at d4c0c0f1](https://gitcode.com/Ascend/flashinfer-ascend/pull/149) | `qsfa/model_attention.py` and `qsfa/qsfa.py` support explicit offsets, shared page translation and DCP LSE. |
-| Mixed quantized sparse flash MLA | [PR 149 at d4c0c0f1](https://gitcode.com/Ascend/flashinfer-ascend/pull/149) | `mixed_quant_sparse_flash_mla/glm_attention.py` partitions query rows and launches the CSA resolver and joint softmax. |
+| Quantized sparse flash attention | [PR 149 at a860e518](https://gitcode.com/Ascend/flashinfer-ascend/pull/149) | `qsfa/model_attention.py` and `qsfa/qsfa.py` support explicit offsets, shared page translation and DCP LSE. |
+| Mixed quantized sparse flash MLA | [PR 149 at a860e518](https://gitcode.com/Ascend/flashinfer-ascend/pull/149) | `mixed_quant_sparse_flash_mla/glm_attention.py` binds both 656-byte KV banks to the CSA resolver and shared online attention kernel. |
 | Quantized lightning indexer | [PR 120 at 2e03a5eb](https://gitcode.com/Ascend/flashinfer-ascend/pull/120) | `quant_lightning_indexer` calls `CatlassDslQuantLightningIndexerRunner` with the current page table and sequence lengths. |
 
-The pinned PR heads are `d4c0c0f151068293ff6e1208911695a0d813fe72` and
+The pinned PR heads are `a860e518a9605dbe5b25a9f4d49a14ab57fa792f` and
 `2e03a5eb5b3d88ef5902574550b07e3d63a147dc`. The vendored sources use
 package-relative imports, the shared compile lock and the TorchNPU task
 queue. The FlashInfer registry is unnecessary. See [the license](LICENSE.flashinfer).
@@ -48,19 +48,24 @@ actual kernel launches with synthetic projections and live NPU buffers.
   rotary tail in FP32 in the MM3 allocation until the final BF16 store.
 * **QSFA** accepts BF16 queries of shape `[T,64,576]`, an inline KV cache
   of shape `[P,128,1,656]`, logical Top-2048 indices, a page table and live
-  lengths. The upstream runner defaults to a zero-logit sink. GLM uses
-  explicit INT32 offsets starting at zero and initializes the online
-  softmax denominator to zero inside the kernel. Only valid keys contribute.
-  An empty row returns zero output and negative infinite LSE. A shared
-  physical translation is valid only for the same TopK write and layout.
-* **QSMLA** accepts separate window and sparse banks. The upstream runner
-  consumes `[P,128,1,648]` page-planar data with eight E8M0 scales per token
-  and equal query spans. GLM shares the inline 656-byte cache with Pass1.
-  Its private specialization reads 512 FP8 bytes, 64 BF16 rotary values
-  and four FP32 scales per token. Both banks use the same joint softmax.
-  The two layouts cannot be interchanged by reshaping a tensor. Ragged
-  requests are split at their query boundaries. DCP can supply explicit
-  logical positions to a separate resolver.
+  lengths. Omitting `sinks` now counts only valid keys. Provide FP32
+  logits explicitly to add per-head sink mass. With no sink, an empty
+  row has zero output and negative infinite LSE. Shared translations
+  retain all 2048 physical IDs and the eight-word trailer per row. Reuse
+  them only for the same TopK write and KV layout.
+* **QSMLA** uses the same 656-byte inline FP8/BF16/FP32 layout for both
+  banks as QSFA. Each token holds 512 FP8 bytes, 64 BF16 rotary values
+  and four FP32 scales. The upstream resolver accepts live INT32
+  `cu_seqlens_q` for ragged batches. It prepends the ORI window to the
+  CMP history and the common `online_attention_kernel` normalizes both
+  banks together. Empty rows have zero output and zero LSE. Only the
+  DCP merge adapter maps an empty shard's LSE to negative infinity.
+  It expresses pre-masked history and explicit window positions as
+  single-row requests to the same resolver.
+* Both operators process up to 8192 rows per launch. The vLLM paths
+  reuse the scheduler's validated offsets on device to avoid reading them
+  back for each layer. The graph ABI still accepts `cache_prefill_kv`.
+  The new kernel selects the cache policy internally.
 * **QLI** consumes MXFP8 query and key tensors with 128-token pages. The
   selection is unordered. The GLM adapter chunks long prefill at 4096
   rows and adjusts the visible causal ends for each request.

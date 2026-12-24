@@ -519,7 +519,6 @@ def try_qsfa(
         # Resolver slots are causal already. Keep every slot and TopK column visible to all six queries.
         lengths = indices.new_full((batch,), max(table.shape[1] * PAGE_SIZE, TOPK) + QSFA_QUERY_TOKENS - 1)
     if catlass:
-        logger.info_once("FlashInfer CATLASS quant_sparse_flash_attention selected for GLM-5.4")
         if return_lse or sparse_mode != 3:
             output, lse = model_attention_with_lse(
                 pack_catlass_query(q_latent, q_rope),
@@ -532,6 +531,7 @@ def try_qsfa(
                 catlass_query_offsets,
                 sparse_mode,
             )
+            logger.info_once("FlashInfer CATLASS quant_sparse_flash_attention executed for GLM-5.4 with LSE")
             output = output[:, :heads].contiguous()
             return (output, lse[:, :heads].contiguous()) if return_lse else output
         translation = getattr(metadata, "catlass_qsfa_translation", None)
@@ -574,6 +574,10 @@ def try_qsfa(
                 translation.slots = slots
         else:
             output = model_attention(*args, cache_prefill_kv=getattr(metadata, "catlass_qsfa_cache_prefill_kv", False))
+        logger.info_once(
+            "FlashInfer CATLASS quant_sparse_flash_attention executed for GLM-5.4 (PCP prefill=%s)",
+            getattr(metadata, "pcp_has_global_prefill", False),
+        )
         return output if heads == CATLASS_QSFA_HEADS else output[:, :heads].contiguous()
     if getattr(metadata, "catlass_qsfa_requested", False):
         logger.warning_once("CATLASS QSFA is unavailable for this batch; using TileLang QSFA.")

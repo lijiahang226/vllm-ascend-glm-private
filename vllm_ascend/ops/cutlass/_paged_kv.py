@@ -45,7 +45,7 @@ def with_page_stride(kv, pitch):
 
 @tla.jit
 def _copy_bytes(dst, src, rows, width: tla.Constexpr[int], pitch, policy):
-    # Both dequantizers consume 672-byte UB slots. Byte DMAs also support
+    # The dequantizer consumes 672-byte UB slots. Byte DMAs also support
     # storage offsets and page pitches that are not a multiple of four.
     shape = tla.make_shape(rows, width)
     ub = tla.make_layout(shape, tla.make_stride(672, 1))
@@ -59,29 +59,17 @@ def _page_offset(kv, row):
 
 
 @tla.jit
-def copy_page_rows(dst, kv, first, rows, policy, planar: tla.Constexpr[bool], second=None):
-    # A contiguous run stays in one page. A sparse pair may span two pages.
+def copy_page_rows(dst, kv, first, rows, policy, second=None):
     page = _page_offset(kv, first)
     lane = first % tla.Int64(128)
-    width = 640 if planar else 656
+    pitch = 656
     if tla.const_expr(second is not None):
-        page_delta = _page_offset(kv, second) - page
-        lane_delta = second % tla.Int64(128) - lane
-        data_pitch = page_delta + lane_delta * tla.Int64(width)
-        scale_pitch = page_delta + lane_delta * tla.Int64(8)
-    else:
-        data_pitch = width
-        scale_pitch = 8
-    if tla.const_expr(planar):
-        # QSMLA stores all 128 E8M0 scale groups after the payload plane.
-        scales = kv.ptr + page + tla.Int64(128 * 640) + lane * tla.Int64(8)
-        _copy_bytes(dst + 640, scales, rows, 8, scale_pitch, tla.params.CachePolicy.NORMAL)
-    data = kv.ptr + page + lane * tla.Int64(width)
-    _copy_bytes(dst, data, rows, width, data_pitch, policy)
+        pitch = _page_offset(kv, second) - page + (second % tla.Int64(128) - lane) * tla.Int64(656)
+    _copy_bytes(dst, kv.ptr + page + lane * tla.Int64(656), rows, 656, pitch, policy)
 
 
 @tla.jit
-def gather_pages(dst, kv, resolved, rows, policy, planar: tla.Constexpr[bool]):
+def gather_pages(dst, kv, resolved, rows, policy):
     # The resolver emits unsigned physical token IDs with 0xffffffff invalid.
     layout = tla.make_layout(tla.make_shape(rows), tla.make_stride(1))
     ids = tla.make_tensor(tla.recast_ptr(resolved, dtype=tla.Int32), layout)
@@ -91,16 +79,13 @@ def gather_pages(dst, kv, resolved, rows, policy, planar: tla.Constexpr[bool]):
         b = ids[row + 1]
         first = a.to(tla.Int64) & tla.Int64(0xFFFFFFFF)
         second = b.to(tla.Int64) & tla.Int64(0xFFFFFFFF)
-        low = first if first < second else second
-        high = second if first < second else first
         output = dst + row * 672
-        # Keep paired DMA in the same order as the compact gather. Bound the
-        # signed DMA pitch for both planes, including the largest in-page gap.
-        gap = _page_offset(kv, high) - _page_offset(kv, low)
-        if a != -1 and b != -1 and high > low and gap < max_gap:
-            copy_page_rows(output, kv, low, 2, policy, planar, second=high)
+        # Only fuse forward pairs. Swapping two KV rows changes the reduction order.
+        gap = _page_offset(kv, second) - _page_offset(kv, first)
+        if a != -1 and b != -1 and second > first and gap < max_gap:
+            copy_page_rows(output, kv, first, 2, policy, second=second)
         else:
             if a != -1:
-                copy_page_rows(output, kv, first, 1, policy, planar)
+                copy_page_rows(output, kv, first, 1, policy)
             if b != -1:
-                copy_page_rows(output + 672, kv, second, 1, policy, planar)
+                copy_page_rows(output + 672, kv, second, 1, policy)
