@@ -29,7 +29,6 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dyna
 from vllm.model_executor.utils import replace_parameter
 from vllm.utils.math_utils import cdiv
 
-from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, use_cann_megamoe
 from vllm_ascend.device.hardware_profile import WeightFormat
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEWeights, build_fused_experts_input
@@ -598,18 +597,6 @@ class AscendW8A8MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
 
         vllm_config = get_current_vllm_config()
         use_mega_moe = use_cann_megamoe(vllm_config)
-        if get_ascend_config().megamoe_backend == "deepinfer":
-            from vllm_ascend.ops.fused_moe.deepinfer_megamoe import prepare_weights
-
-            if not use_mega_moe:
-                raise ValueError("DeepInfer W8A8 requires the fused MegaMoE communication path")
-            if self._dynamic_mx_quant_scale_alg != DynamicMXQuantScaleAlg.MAX_EXPONENT:
-                raise ValueError("DeepInfer W8A8 currently requires MXFP8 scale_alg=0; CEIL is not supported")
-            if self.group_size != 32:
-                raise ValueError("DeepInfer W8A8 requires MXFP8 group_size=32")
-            prepare_weights(layer)
-            layer._already_called_process_weights_after_loading = True
-            return
         if not use_mega_moe and not self.use_expert_weight_list:
             self._process_batched_weights(layer)
             _, k, n = layer.w13_weight.shape
@@ -729,8 +716,6 @@ class AscendW8A8MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
             logger.error(err_msg)
             raise RuntimeError(err_msg)
 
-        if hasattr(layer, "deepinfer_moe_shape"):
-            raise RuntimeError("Reloading transformed DeepInfer fused W8A8 weights is not supported")
         orig_shapes = layer._mxfp8_original_shapes
         self._swiglu_oai_weight_ready = False
         if hasattr(layer, "_mxfp8_moe_buffers"):
@@ -777,8 +762,6 @@ class AscendW8A8MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
 
     def _get_weights(self, layer, name):
         """Use per-expert lists only for EPLB; otherwise wrap the batched tensor."""
-        if hasattr(layer, "deepinfer_moe_shape"):
-            raise RuntimeError("DeepInfer fused W8A8 weights must execute through the fused MegaMoE backend")
         if self.use_expert_weight_list:
             return getattr(layer, f"{name}_list")
         return [getattr(layer, name)]

@@ -1,2 +1,0 @@
-# Empty context lines in a unified diff carry a literal prefix space.
-w8a8.patch whitespace=-blank-at-eol text eol=lf

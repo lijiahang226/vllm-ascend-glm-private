@@ -220,7 +220,6 @@ def test_w4a8_shared_weights_reach_megamoe(monkeypatch, use_expert_weight_list, 
     context = SimpleNamespace(use_mega_moe=use_mega_moe, is_decode_only_node=False)
     monkeypatch.setattr(w4a8, "_EXTRA_CTX", context)
     monkeypatch.setattr(moe_comm_method, "_EXTRA_CTX", context)
-    monkeypatch.setattr(moe_comm_method, "get_ascend_config", lambda: SimpleNamespace(megamoe_backend="cann"))
     monkeypatch.setattr(
         moe_comm_method, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A3)
     )
