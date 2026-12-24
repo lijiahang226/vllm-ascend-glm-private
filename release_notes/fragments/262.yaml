@@ -1,0 +1,4 @@
+pr: 262
+entries:
+  - category: feature
+    text: GLM-5.4 now supports HiSparse KV offload and optional two-bank MLA, QLI and QSFA for supported decode shapes on Ascend 950.
