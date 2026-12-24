@@ -1,0 +1,4 @@
+pr: 263
+entries:
+  - category: feature
+    text: GLM-5.4 supports prefill and decode context parallelism, MTP graph replay and dynamic expert load balancing on supported configurations.
