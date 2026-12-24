@@ -1,5 +1,0 @@
-pr: 24
-entries:
-  - category: feature
-    text: >-
-      Added the fusion_ops_catlass_qsfa option for GLM-5.4 Pass1 eager decode with FP8 KV cache on Ascend 950DT.

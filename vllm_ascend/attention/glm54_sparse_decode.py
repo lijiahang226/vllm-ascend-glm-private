@@ -24,19 +24,18 @@ TOPK = 2048
 QSFA_QUERY_TOKENS = 6
 QSFA_MAX_BATCH = 50
 QSFA_TABLE_WIDTH = 1024
-CATLASS_QSFA_TABLE_WIDTH = 1280
 QSFA_SCALE = 0.0625
 QLI_QUERY_TOKENS = 5
 QLI_MAX_BATCH = 64
 QLI_KV_LENGTHS = (16384, 921600)
 
 
-def supports_glm54_sparse_decode(vllm_config: "VllmConfig", *, allow_pcp: bool = False) -> bool:
+def supports_glm54_sparse_decode(vllm_config: "VllmConfig") -> bool:
     parallel = vllm_config.parallel_config
     return (
         getattr(vllm_config.model_config.hf_text_config, "model_type", None) == "glm_loop_text"
         and parallel.tensor_parallel_size == 1
-        and (allow_pcp or parallel.prefill_context_parallel_size == 1)
+        and parallel.prefill_context_parallel_size == 1
         and parallel.decode_context_parallel_size == 1
         and is_950()
     )
@@ -65,33 +64,10 @@ def is_uniform_decode(metadata: "AscendCommonAttentionMetadata", query_tokens: i
     return bool((starts.diff() == query_tokens).all())
 
 
-def qsfa_fits_page_table(
-    metadata: "AscendCommonAttentionMetadata", table_width: int, *, max_table_width: int = QSFA_TABLE_WIDTH
-) -> bool:
+def qsfa_fits_page_table(metadata: "AscendCommonAttentionMetadata", table_width: int) -> bool:
     lengths = metadata.seq_lens_cpu_upper_bound
-    max_length = min(table_width, max_table_width) * PAGE_SIZE
+    max_length = min(table_width, QSFA_TABLE_WIDTH) * PAGE_SIZE
     return lengths is not None and bool((lengths[: metadata.num_reqs] <= max_length).all())
-
-
-def get_catlass_qsfa_query_offsets(
-    metadata: "AscendCommonAttentionMetadata", table_width: int
-) -> tuple[int, ...] | None:
-    if not (
-        table_width > 0
-        and _is_unpadded_causal_decode(metadata)
-        and qsfa_fits_page_table(metadata, table_width, max_table_width=CATLASS_QSFA_TABLE_WIDTH)
-    ):
-        return None
-    num_offsets = metadata.num_reqs + 1
-    offsets = tuple(metadata.query_start_loc_cpu[:num_offsets].tolist())
-    if (
-        len(offsets) == num_offsets
-        and offsets[0] == 0
-        and offsets[-1] == metadata.num_actual_tokens
-        and all(start < end for start, end in zip(offsets, offsets[1:]))
-    ):
-        return offsets
-    return None
 
 
 def get_fixed_qli_length(metadata: "AscendCommonAttentionMetadata") -> int | None:
@@ -135,10 +111,7 @@ def _is_eager_npu(query: torch.Tensor) -> bool:
 
 
 def qsfa_enabled(metadata):
-    return (
-        getattr(metadata, "use_tilelang_qsfa", False) is True
-        or getattr(metadata, "catlass_qsfa_query_offsets", None) is not None
-    )
+    return getattr(metadata, "use_tilelang_qsfa", False) is True
 
 
 def _compact_qsfa_pages(slots, offsets, width):
@@ -168,8 +141,6 @@ def try_qsfa(
     metadata,
 ) -> torch.Tensor | None:
     physical = table is None
-    catlass_query_offsets = getattr(metadata, "catlass_qsfa_query_offsets", None)
-    use_tilelang = getattr(metadata, "use_tilelang_qsfa", False) is True
     query_start_loc = metadata.query_start_loc
     if physical:
         if query_start_loc is None or cache.shape[0] == 0:
@@ -193,56 +164,23 @@ def try_qsfa(
         or (table is not None and table.dtype != torch.int32)
         or lengths.shape != (batch,)
         or lengths.dtype != torch.int32
-        or not _is_npu(q_latent)
-    ):
-        return None
-    catlass = (
-        catlass_query_offsets is not None
-        and len(catlass_query_offsets) == batch + 1
-        and catlass_query_offsets[-1] == rows
-        and query_start_loc is not None
-        and query_start_loc.shape == (batch + 1,)
-        and query_start_loc.dtype == torch.int32
-        and query_start_loc.device == q_latent.device
-    )
-    if not catlass and (
-        not use_tilelang or not _is_eager_npu(q_latent) or rows != batch * QSFA_QUERY_TOKENS or scale != QSFA_SCALE
+        or not qsfa_enabled(metadata)
+        or rows != batch * QSFA_QUERY_TOKENS
+        or scale != QSFA_SCALE
+        or not _is_eager_npu(q_latent)
     ):
         return None
     if physical:
-        width = CATLASS_QSFA_TABLE_WIDTH if catlass else QSFA_TABLE_WIDTH
-        if cache.shape[0] <= width:
+        if cache.shape[0] <= QSFA_TABLE_WIDTH:
             table = torch.arange(cache.shape[0], dtype=torch.int32, device=cache.device).expand(batch, -1)
         else:
-            # The referenced page count can change on every replay.
-            if not _is_eager_npu(q_latent):
-                return None
-            offsets = catlass_query_offsets if catlass else range(0, rows + 1, QSFA_QUERY_TOKENS)
-            compact = _compact_qsfa_pages(indices, offsets, width)
+            offsets = range(0, rows + 1, QSFA_QUERY_TOKENS)
+            compact = _compact_qsfa_pages(indices, offsets, QSFA_TABLE_WIDTH)
             if compact is None:
                 return None
             indices, table = compact
-        if not catlass:
-            # Resolver slots are causal already. Keep every slot and TopK column visible to all six queries.
-            lengths = indices.new_full((batch,), max(table.shape[1] * PAGE_SIZE, TOPK) + QSFA_QUERY_TOKENS - 1)
-    if catlass:
-        from vllm_ascend.ops.cutlass.mixed_quant_sparse_flash_mla_quant_mode2 import run
-
-        output, _ = run(
-            torch.cat((q_latent, q_rope), dim=-1),
-            2,
-            ori_kv=cache,
-            ori_sparse_indices=indices.contiguous(),
-            ori_block_table=table[:, :CATLASS_QSFA_TABLE_WIDTH].contiguous(),
-            cu_seqlens_q=query_start_loc.contiguous(),
-            seqused_ori_kv=lengths.contiguous(),
-            softmax_scale=scale,
-            ori_mask_mode=0 if physical else 3,
-            layout_q="TND",
-            layout_kv="PA_BSND",
-            query_offsets_cpu=catlass_query_offsets,
-        )
-        return output
+        # Resolver slots are causal already. Keep every slot and TopK column visible to all six queries.
+        lengths = indices.new_full((batch,), max(table.shape[1] * PAGE_SIZE, TOPK) + QSFA_QUERY_TOKENS - 1)
     query = torch.cat((q_latent, q_rope), dim=-1)
     table = table[:, :QSFA_TABLE_WIDTH]
     if table.shape[1] < QSFA_TABLE_WIDTH:

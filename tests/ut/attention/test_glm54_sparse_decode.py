@@ -1,8 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
-import sys
 from dataclasses import replace
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -12,14 +11,12 @@ from vllm_ascend.ascend_config import AscendFusionConfig
 from vllm_ascend.attention import glm54_sparse_decode
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.glm54_sparse_decode import (
-    CATLASS_QSFA_TABLE_WIDTH,
-    get_catlass_qsfa_query_offsets,
     get_fixed_qli_length,
     is_uniform_decode,
     qsfa_fits_page_table,
     supports_glm54_sparse_decode,
 )
-from vllm_ascend.attention.sfa_v1 import AscendSFAImpl, AscendSFAMetadataBuilder
+from vllm_ascend.attention.sfa_v1 import AscendSFAImpl
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
 from vllm_ascend.hisparse.ascend_hisparse_cache_handle import get_residency_resolver
 
@@ -48,12 +45,9 @@ def _metadata(query_tokens: int, kv_length: int) -> AscendCommonAttentionMetadat
 
 def test_sparse_decode_switches_are_independent_and_opt_in():
     default = AscendFusionConfig()
-    catlass = AscendFusionConfig(fusion_ops_catlass_qsfa=True)
     qsfa = AscendFusionConfig(fusion_ops_tilelang_qsfa=True)
     qli = AscendFusionConfig(fusion_ops_tilelang_qli=True)
     assert not (default.fusion_ops_tilelang_qsfa or default.fusion_ops_tilelang_qli)
-    assert not default.fusion_ops_catlass_qsfa
-    assert catlass.fusion_ops_catlass_qsfa and not catlass.fusion_ops_tilelang_qsfa
     assert qsfa.fusion_ops_tilelang_qsfa and not qsfa.fusion_ops_tilelang_qli
     assert qli.fusion_ops_tilelang_qli and not qli.fusion_ops_tilelang_qsfa
     assert not (qsfa.fusion_ops_two_bank_mla or qli.fusion_ops_two_bank_mla)
@@ -69,26 +63,9 @@ def test_qsfa_rejects_ragged_queries_and_page_table_overflow():
     assert not is_uniform_decode(ragged, query_tokens=6, max_batch=50)
 
 
-def test_catlass_qsfa_uses_unpadded_host_offsets_for_decode():
-    metadata = _metadata(6, 131072)
-    ragged = replace(metadata, query_start_loc_cpu=torch.tensor([0, 5, 12]))
-    assert get_catlass_qsfa_query_offsets(ragged, 1024) == (0, 5, 12)
-    assert get_catlass_qsfa_query_offsets(_metadata(1, 128), 1) == (0, 1, 2)
-    assert get_catlass_qsfa_query_offsets(ragged, 1023) is None
-    assert get_catlass_qsfa_query_offsets(ragged, 0) is None
-    for changes in (
-        {"num_input_tokens": 16},
-        {"is_prefilling": torch.tensor([False, True])},
-        {"attn_state": AscendAttentionState.ChunkedPrefill},
-        {"seq_lens_cpu_upper_bound": None},
-        {"query_start_loc_cpu": torch.tensor([0, 12, 12])},
-    ):
-        assert get_catlass_qsfa_query_offsets(replace(ragged, **changes), 1024) is None
-
-
 @pytest.mark.parametrize("pcp", [1, 8])
 @pytest.mark.parametrize("dcp", [1, 2])
-def test_catlass_supports_pcp_without_enabling_tilelang_or_dcp(monkeypatch, pcp, dcp):
+def test_tilelang_sparse_decode_requires_pcp1_dcp1(monkeypatch, pcp, dcp):
     monkeypatch.setattr(glm54_sparse_decode, "is_950", lambda: True)
     config = SimpleNamespace(
         model_config=SimpleNamespace(hf_text_config=SimpleNamespace(model_type="glm_loop_text")),
@@ -96,82 +73,33 @@ def test_catlass_supports_pcp_without_enabling_tilelang_or_dcp(monkeypatch, pcp,
             tensor_parallel_size=1, prefill_context_parallel_size=pcp, decode_context_parallel_size=dcp
         ),
     )
-    assert supports_glm54_sparse_decode(config, allow_pcp=True) == (dcp == 1)
     assert supports_glm54_sparse_decode(config) == (pcp == 1 and dcp == 1)
 
 
-def test_catlass_accepts_135k_but_preserves_tilelang_capacity():
-    metadata = _metadata(6, 135000)
-    assert get_catlass_qsfa_query_offsets(metadata, 1055) == (0, 6, 12)
-    assert not qsfa_fits_page_table(metadata, 1055)
-    assert get_catlass_qsfa_query_offsets(_metadata(6, 163841), 1281) is None
-
-
-@pytest.mark.parametrize("width", [1055, CATLASS_QSFA_TABLE_WIDTH + 1])
-def test_catlass_graph_capture_checks_full_table_capacity(width):
-    metadata = SimpleNamespace(block_table=torch.empty(2, width), catlass_qsfa_query_offsets=(0, 6, 12))
-    builder = SimpleNamespace(build=Mock(return_value=metadata))
-    result = AscendSFAMetadataBuilder.build_for_cudagraph_capture(builder, _metadata(6, 1))
-    assert result.catlass_qsfa_query_offsets == ((0, 6, 12) if width <= CATLASS_QSFA_TABLE_WIDTH else None)
-
-
-@pytest.mark.parametrize("eager", [True, False])
-def test_pass1_routes_catlass_qsfa_in_eager_and_graph_modes(monkeypatch, eager):
-    monkeypatch.setattr(glm54_sparse_decode, "_is_npu", lambda _: True)
+@pytest.mark.parametrize("enabled,eager,rows", [(False, True, 12), (True, False, 12), (True, True, 3)])
+def test_pass1_declined_qsfa_uses_original_attention_once(monkeypatch, enabled, eager, rows):
     monkeypatch.setattr(glm54_sparse_decode, "_is_eager_npu", lambda _: eager)
-    output = torch.empty(3, 64, 512, dtype=torch.bfloat16)
-    module_name = "vllm_ascend.ops.cutlass.mixed_quant_sparse_flash_mla_quant_mode2"
-    kernel = ModuleType(module_name)
-    kernel.run = Mock(return_value=(output, None))
-    monkeypatch.setitem(sys.modules, module_name, kernel)
+    output = torch.empty(rows, 64, 512, dtype=torch.bfloat16)
     fallback = Mock(return_value=output)
     monkeypatch.setattr("vllm_ascend.attention.sfa_v1.DeviceOperator.execute_sparse_flash_attention_process", fallback)
     impl = SimpleNamespace(enable_sparse_sfa_turboquant=False, qk_rope_head_dim=64, scale=0.0625)
     q_latent = torch.randn_like(output)
-    q_rope = torch.randn(3, 64, 64, dtype=torch.bfloat16)
+    q_rope = torch.randn(rows, 64, 64, dtype=torch.bfloat16)
     cache = torch.empty(2, 128, 1, 656, dtype=torch.float8_e4m3fn)
-    indices = torch.zeros(3, 1, 2048, dtype=torch.int32)
+    indices = torch.zeros(rows, 1, 2048, dtype=torch.int32)
     lengths = torch.tensor([128, 256], dtype=torch.int32)
-    offsets = (0, 1, 3)
     metadata = SimpleNamespace(
         block_table=torch.tensor([[0, 1], [1, 0]], dtype=torch.int32),
-        query_start_loc=torch.tensor(offsets, dtype=torch.int32),
-        catlass_qsfa_query_offsets=offsets,
-        use_tilelang_qsfa=True,
+        query_start_loc=torch.tensor([0, rows // 2, rows], dtype=torch.int32),
+        use_tilelang_qsfa=enabled,
     )
-
     result = AscendSFAImpl._execute_sparse_flash_attention_process(
         impl, q_latent, q_rope, (cache,), indices, metadata, metadata.query_start_loc[1:], lengths
     )
-
     assert result is output
-    kernel.run.assert_called_once()
-    args, kwargs = kernel.run.call_args
-    torch.testing.assert_close(args[0], torch.cat((q_latent, q_rope), dim=-1))
-    assert args[1] == 2
-    assert kwargs["ori_kv"] is cache
-    assert kwargs["ori_sparse_indices"] is indices
-    assert kwargs["cu_seqlens_q"] is metadata.query_start_loc
-    assert kwargs["seqused_ori_kv"] is lengths
-    assert kwargs["query_offsets_cpu"] is offsets
-    assert kwargs["ori_mask_mode"] == 3
-    fallback.assert_not_called()
-
-    if not eager:
-        # The separate TileLang QSFA path must remain eager-only.
-        metadata.catlass_qsfa_query_offsets = None
-        AscendSFAImpl._execute_sparse_flash_attention_process(
-            impl,
-            torch.empty(12, 64, 512, dtype=torch.bfloat16),
-            torch.empty(12, 64, 64, dtype=torch.bfloat16),
-            (cache,),
-            torch.zeros(12, 1, 2048, dtype=torch.int32),
-            metadata,
-            torch.tensor([6, 12], dtype=torch.int32),
-            lengths,
-        )
-        assert kernel.run.call_count == 1
-        fallback.assert_called_once()
+    fallback.assert_called_once()
+    assert fallback.call_args.args[1] is q_latent
+    assert fallback.call_args.args[4] is indices
 
 
 @pytest.mark.parametrize("length", [16384, 921600])
@@ -184,20 +112,15 @@ def test_qli_requires_matching_exact_kv_lengths(length):
     assert get_fixed_qli_length(_metadata(6, length)) is None
 
 
-@pytest.mark.parametrize(
-    "enabled,pages,eager,hits",
-    [(True, 3, False, True), (False, 3, True, False), (True, 1281, False, False), (True, 1281, True, True)],
-)
-def test_hisparse_catlass_decode_uses_resolved_rows(monkeypatch, enabled, pages, eager, hits):
+@pytest.mark.parametrize("enabled,eager", [(True, True), (True, False), (False, True)])
+def test_hisparse_qsfa_preserves_resolved_slots(monkeypatch, enabled, eager):
     from vllm_ascend.attention.sfa_hisparse import AscendHiSparseImpl
 
-    monkeypatch.setattr(glm54_sparse_decode, "_is_npu", lambda _: True)
     monkeypatch.setattr(glm54_sparse_decode, "_is_eager_npu", lambda _: eager)
-    name = "vllm_ascend.ops.cutlass.mixed_quant_sparse_flash_mla_quant_mode2"
-    kernel = ModuleType(name)
-    query = torch.zeros(3, 64, 512, dtype=torch.bfloat16)
-    kernel.run = Mock(return_value=(query, None))
-    monkeypatch.setitem(sys.modules, name, kernel)
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(current_stream=lambda _: None), raising=False)
+    query = torch.zeros(6, 64, 512, dtype=torch.bfloat16)
+    op = Mock(batch=1, return_value=query)
+    monkeypatch.setattr(glm54_sparse_decode, "_workspace", lambda _: SimpleNamespace(qsfa=op))
     impl = Mock(
         enable_sparse_sfa_c8=True,
         has_kv_reuse_cache=True,
@@ -205,45 +128,37 @@ def test_hisparse_catlass_decode_uses_resolved_rows(monkeypatch, enabled, pages,
         ascend_hisparse_cache_handle=None,
         scale=0.0625,
     )
-    cache = torch.empty(pages, 128, 656, dtype=torch.float8_e4m3fn)
+    cache = torch.empty(3, 128, 656, dtype=torch.float8_e4m3fn)
     impl.index_group.physical_kv_cache.return_value = cache
     ops = impl.hisparse_cache.runtime.cache_ops
-    ops.attention_capacity = pages * 128
-    ops.attention_lengths = torch.arange(4, dtype=torch.int32), torch.tensor([pages * 128], dtype=torch.int32)
-    logical = torch.zeros(3, 2048, dtype=torch.int32)
+    ops.attention_capacity = 384
+    ops.attention_lengths = torch.arange(7, dtype=torch.int32), torch.tensor([384], dtype=torch.int32)
+    logical = torch.zeros(6, 2048, dtype=torch.int32)
     slots = torch.full_like(logical, -1)
-    slots[:2, 0] = (pages - 1) * 128 + 1
+    slots[:, 0] = 257
     resolver = get_residency_resolver(impl.hisparse_cache)
     resolver.return_value = slots
     impl._attention_physical.return_value = query
-    offsets = (0, 1, 3)
     metadata = SimpleNamespace(
         num_prefills=0,
-        num_decode_tokens=3,
+        num_decode_tokens=6,
         block_size=128,
-        req_id_per_token=torch.tensor([0, 1, 1]),
-        query_start_loc=torch.tensor(offsets, dtype=torch.int32),
-        catlass_qsfa_query_offsets=offsets if enabled else None,
-        use_tilelang_qsfa=True,
+        req_id_per_token=torch.zeros(6, dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 6], dtype=torch.int32),
+        use_tilelang_qsfa=enabled,
     )
     out = AscendHiSparseImpl._execute_sparse_flash_attention_process(
         impl, query, query[..., :64], (), logical, metadata, None, None
     )
     resolver.assert_called_once()
     assert out is query and impl._loop_decode_kv[1] is slots
-    assert impl._attention_physical.call_count == int(not hits)
-    assert kernel.run.call_count == int(hits)
-    if hits:
-        args = kernel.run.call_args.kwargs
-        assert args["ori_kv"].data_ptr() == cache.data_ptr()
-        if pages <= CATLASS_QSFA_TABLE_WIDTH:
-            assert args["ori_sparse_indices"].data_ptr() == slots.data_ptr()
-            torch.testing.assert_close(args["ori_block_table"], torch.arange(pages, dtype=torch.int32).repeat(2, 1))
-        else:
-            torch.testing.assert_close(args["ori_block_table"], torch.full((2, 1), pages - 1, dtype=torch.int32))
-            torch.testing.assert_close(args["ori_sparse_indices"][:, 0], torch.where(slots >= 0, slots % 128, -1))
-        torch.testing.assert_close(args["seqused_ori_kv"], ops.attention_lengths[1].expand(2))
-        assert args["ori_mask_mode"] == 0 and args["query_offsets_cpu"] == offsets
+    if enabled and eager:
+        op.assert_called_once()
+        impl._attention_physical.assert_not_called()
+        assert op.call_args.args[2].data_ptr() == slots.data_ptr()
+    else:
+        op.assert_not_called()
+        impl._attention_physical.assert_called_once()
 
 
 @pytest.mark.parametrize("physical", [False, True])
@@ -275,16 +190,16 @@ def test_tilelang_qsfa_switch_for_both_cache_layouts(monkeypatch, physical, eage
 
 
 @pytest.mark.parametrize("extra_page", [False, True])
-def test_catlass_compaction_counts_distinct_pages_per_request(extra_page):
-    width = CATLASS_QSFA_TABLE_WIDTH
+def test_qsfa_compaction_counts_distinct_pages_per_request(extra_page):
+    width = glm54_sparse_decode.QSFA_TABLE_WIDTH
     pages = torch.arange(width, dtype=torch.int32) + 7000
     slots = torch.full((4, 1, 2048), -1, dtype=torch.int32)
-    slots[0, 0, :640] = pages[:640] * 128 + 127
-    slots[1, 0, :640] = pages[640:] * 128 + 3
+    slots[0, 0, :512] = pages[:512] * 128 + 127
+    slots[1, 0, :512] = pages[512:] * 128 + 3
     slots[1, 0, -2:] = slots[0, 0, 0]
     slots[2, 0, 0] = 5
     if extra_page:
-        slots[1, 0, 640] = (pages[-1] + 1) * 128
+        slots[1, 0, 512] = (pages[-1] + 1) * 128
     result = glm54_sparse_decode._compact_qsfa_pages(slots, (0, 2, 3, 4), width)
     if extra_page:
         assert result is None
