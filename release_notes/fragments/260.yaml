@@ -1,0 +1,4 @@
+pr: 260
+entries:
+  - category: feature
+    text: Added a TileLang lightning indexer for fixed-shape FP8 decode on Ascend 950.
