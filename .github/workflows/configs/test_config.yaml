@@ -158,6 +158,9 @@ runner_mapping:
     default: a5-4
   tests/e2e/pull_request/one_card/test_expert_offload_a5\.py$:
     default: a5-4
+  # The two-bank MLA TileLang kernels require Ascend 950.
+  tests/e2e/pull_request/one_card/test_two_bank_mla_tilelang\.py$:
+    default: a5-4
   tests/e2e/pull_request/one_card/test_qwen4_resident_fp8_ple\.py$:
     default: a5-4
   # Mistral Large 4 targets Ascend 950 for both single-device and TP2 inference.

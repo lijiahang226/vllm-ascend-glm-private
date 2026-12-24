@@ -27,16 +27,20 @@ class LoopConfig:
     @classmethod
     def from_hf_config(cls, config):
         physical_layers = getattr(config, "loop_physical_num_hidden_layers", getattr(config, "num_hidden_layers", 0))
-        if not hasattr(config, "loop_prelude_layers"):
-            raise ValueError("GLM-5.4 requires loop regions in the checkpoint config")
-        start = config.loop_prelude_layers
-        end = start + config.loop_layers
-        cycles = config.loop_cycles
-        if type(cycles) is not int or cycles < 2:
-            raise ValueError("GLM-5.4 requires at least two loop cycles")
-        if end + config.loop_coda_layers != physical_layers:
-            raise ValueError("GLM-5.4 physical layers must equal prelude + loop + coda")
-        values = (start, end, config.loop_swa_window)
+        if hasattr(config, "loop_prelude_layers"):
+            start = config.loop_prelude_layers
+            end = start + config.loop_layers
+            cycles = config.loop_cycles
+            if type(cycles) is not int or cycles < 2:
+                raise ValueError("GLM-5.4 requires at least two loop cycles")
+            if end + config.loop_coda_layers != physical_layers:
+                raise ValueError("GLM-5.4 physical layers must equal prelude + loop + coda")
+            values = (start, end, config.loop_swa_window)
+        else:
+            if getattr(config, "glm54_dummy", False) is not True:
+                raise ValueError("GLM-5.4 requires loop regions in the checkpoint config")
+            cycles = 2
+            values = (config.loop_start_layer, config.loop_end_layer, config.loop_window_size)
         if any(type(value) is not int for value in values):
             raise ValueError("Loop bounds and window size must be integers")
         start, end, window = values
@@ -195,7 +199,7 @@ def validate_glm54_config(vllm_config):
     parallel = vllm_config.parallel_config
     if parallel.pipeline_parallel_size != 1:
         raise ValueError("GLM-5.4 currently requires PP=1")
-    if (
+    if not getattr(config, "glm54_dummy", False) and (
         getattr(config, "position_embedding_type", "mrope-interleave") != "mrope-interleave"
         or not getattr(config, "rope_interleave", True)
         or not getattr(config, "indexer_rope_interleave", True)
@@ -222,10 +226,17 @@ def validate_glm54_config(vllm_config):
     spec = vllm_config.speculative_config
     if spec is not None and getattr(spec, "method", None) != "mtp":
         raise ValueError("GLM-5.4 supports MTP speculative decoding")
-    if vllm_config.kv_transfer_config is not None:
+    hisparse = getattr(getattr(vllm_config, "attention_config", None), "hisparse_config", None)
+    transfer = vllm_config.kv_transfer_config
+    if hisparse is not None:
+        if transfer is not None and not transfer.has_connector("HiSparseConnector"):
+            raise ValueError("GLM-5.4 supports only local HiSparse KV transfer")
+        if cache_dtype not in ("int8", "fp8"):
+            raise ValueError("GLM-5.4 HiSparse requires packed C8 KV")
+        if parallel.prefill_context_parallel_size != 1 or parallel.decode_context_parallel_size != 1:
+            raise ValueError("GLM-5.4 HiSparse requires PCP=1 and DCP=1")
+    elif transfer is not None:
         raise ValueError("GLM-5.4 text generation requires colocated KV cache")
-    if getattr(getattr(vllm_config, "attention_config", None), "hisparse_config", None) is not None:
-        raise ValueError("GLM-5.4 text generation does not support HiSparse")
     if parallel.prefill_context_parallel_size != 1 or parallel.decode_context_parallel_size != 1:
         raise ValueError("GLM-5.4 text generation requires PCP=1 and DCP=1")
     if getattr(parallel, "enable_eplb", False):
