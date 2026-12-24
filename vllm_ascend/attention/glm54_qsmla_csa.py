@@ -115,6 +115,12 @@ def _has_catlass_csa() -> bool:
     except (ImportError, PackageNotFoundError):
         loaded_version = None
     try:
+        # catlass-dist's profiling wheel reports 0.0.0. Require the public
+        # profiling and compilation APIs for this development build.
+        if loaded_version == "0.0.0":
+            experimental = getattr(catlass.tla, "experimental", None)
+            if callable(getattr(experimental, "params", None)) and callable(getattr(catlass.tla, "compile", None)):
+                return True
         if loaded_version and Version(loaded_version) >= Version("2.3.0"):
             return True
     except InvalidVersion:

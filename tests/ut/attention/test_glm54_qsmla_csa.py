@@ -33,6 +33,20 @@ def test_catlass_csa_minimum_dsl_version(monkeypatch, loaded_version, supported)
 
 
 @pytest.mark.parametrize(
+    ("params", "compile_api", "supported"), [(None, int, False), (int, None, False), (int, int, True)]
+)
+def test_catlass_csa_profiling_wheel(monkeypatch, params, compile_api, supported):
+    catlass = ModuleType("catlass")
+    catlass.__version__ = "0.0.0"
+    catlass.tla = ModuleType("catlass.tla")
+    catlass.tla.experimental = SimpleNamespace(params=params)
+    catlass.tla.compile = compile_api
+    monkeypatch.setitem(sys.modules, "catlass", catlass)
+    monkeypatch.setitem(sys.modules, "catlass.tla", catlass.tla)
+    assert csa._has_catlass_csa.__wrapped__() is supported
+
+
+@pytest.mark.parametrize(
     ("overrides", "width", "speculative", "expected"),
     [
         ({}, 8192, False, csa.CatlassCsaBatch((0, 1, 4), (1048576, 11))),
@@ -189,6 +203,12 @@ def test_catlass_qli_pcp_prefill_routes_only_live_rows(monkeypatch, offsets, exa
     assert not result.catlass_qli_pa128_graph
 
 
+def _mock_flashinfer_qsmla(monkeypatch, run):
+    flashinfer = ModuleType("flashinfer")
+    flashinfer.glm_v5 = SimpleNamespace(mixed_quant_sparse_flash_mla=run)
+    monkeypatch.setitem(sys.modules, "flashinfer", flashinfer)
+
+
 @pytest.mark.parametrize("prefill", [False, True])
 def test_catlass_csa_uses_separate_banks_and_logical_indices(monkeypatch, prefill):
     q = torch.ones((2, 64, 512), dtype=torch.bfloat16)
@@ -215,28 +235,16 @@ def test_catlass_csa_uses_separate_banks_and_logical_indices(monkeypatch, prefil
     run = Mock(return_value=(q, None))
     monkeypatch.setattr(csa, "_is_eager_npu", lambda _: True)
     monkeypatch.setattr(csa, "_has_catlass_csa", lambda: True)
-    monkeypatch.setitem(
-        sys.modules,
-        "vllm_ascend.ops.cutlass.mixed_quant_sparse_flash_mla.glm_attention",
-        SimpleNamespace(attention=run),
-    )
+    _mock_flashinfer_qsmla(monkeypatch, run)
     assert csa.try_catlass_csa(q, rope, main_cache, window_cache, indices, main, window, 128, 0.0625, 128) is q
-    combined, ori, cmp, ori_table, cmp_table, topk, ori_lengths, cmp_lengths, offsets = run.call_args.args
+    combined, ori, cmp, ori_table, cmp_table, topk, ori_lengths, cmp_lengths = run.call_args.args
     torch.testing.assert_close(combined, torch.cat((q, rope), dim=-1))
     assert ori is window_cache[0] and ori_table is window_table
     assert cmp is main_cache[0] and cmp_table is main_table
     torch.testing.assert_close(ori_lengths, torch.tensor([138], dtype=torch.int32))
     assert cmp_lengths is ori_lengths
     torch.testing.assert_close(topk, indices.view(2, 2048))
-    assert offsets == (0, 2)
-    assert run.call_args.kwargs == {
-        "scale": 0.0625,
-        "prefill": prefill,
-        "want_lse": False,
-        "cmp_causal": True,
-        "query_positions": None,
-        "query_starts": None,
-    }
+    assert run.call_args.kwargs == {"cu_seqlens_q": None, "softmax_scale": 0.0625, "backend": "catlass_dsl"}
 
     window.catlass_csa_batch = csa.CatlassCsaBatch((0, 2), (129,))
     assert csa.try_catlass_csa(q, rope, main_cache, window_cache, indices, main, window, 128, 0.0625, 128) is None
@@ -286,17 +294,15 @@ def test_catlass_csa_pcp_prefill_reuses_validated_lengths_only_within_a_batch(mo
     window = SimpleNamespace(**vars(main))
     window.catlass_csa_batch = csa.CatlassCsaBatch((0, 2, 3), (18, 233), plan.device_kv_lengths.clone())
     run = Mock(return_value=(q, None))
-    monkeypatch.setitem(
-        sys.modules,
-        "vllm_ascend.ops.cutlass.mixed_quant_sparse_flash_mla.glm_attention",
-        SimpleNamespace(attention=run),
-    )
+    _mock_flashinfer_qsmla(monkeypatch, run)
     for _ in range(2):
         assert csa.try_catlass_csa(q, rope, cache, cache, indices, main, window, 128, 0.0625, 128) is q
-        ori_lengths, cmp_lengths, offsets = run.call_args.args[6:]
+        ori_lengths, cmp_lengths = run.call_args.args[6:]
         assert ori_lengths is cmp_lengths is plan.device_kv_lengths
-        assert offsets == (0, 2, 3)
-        assert run.call_args.kwargs["prefill"] is True
+        kwargs = run.call_args.kwargs
+        torch.testing.assert_close(kwargs["cu_seqlens_q"], torch.tensor([0, 2, 3], dtype=torch.int32))
+        assert kwargs["softmax_scale"] == 0.0625
+        assert kwargs["backend"] == "catlass_dsl"
     upload.assert_called_once()
 
     common.seq_lens_cpu[1] = 234
@@ -330,7 +336,7 @@ def test_catlass_csa_decode_passes_live_lengths_from_each_bank(monkeypatch):
     run = Mock(return_value=(output, None))
     monkeypatch.setattr(csa, "_is_npu", lambda _: True)
     monkeypatch.setattr(csa, "_has_catlass_csa", lambda: True)
-    monkeypatch.setitem(sys.modules, "vllm_ascend.ops.cutlass.qsmla_csa_model_graph", SimpleNamespace(attention=run))
+    _mock_flashinfer_qsmla(monkeypatch, run)
 
     result = csa.try_catlass_csa(q, rope, main_cache, window_cache, indices, main, window, 128, 0.0625, 128)
     torch.testing.assert_close(result, output[:, :8])
@@ -340,7 +346,7 @@ def test_catlass_csa_decode_passes_live_lengths_from_each_bank(monkeypatch):
     assert (ori_table is window.block_table) and (cmp_table is main.block_table)
     assert (ori_lengths is window.seq_lens) and (cmp_lengths is main.seq_lens)
     torch.testing.assert_close(topk, indices.view(2, 2048))
-    assert run.call_args.kwargs == {"scale": 0.0625, "lse": False, "cmp_causal": True}
+    assert run.call_args.kwargs == {"cu_seqlens_q": None, "softmax_scale": 0.0625, "backend": "catlass_dsl"}
 
     window.seq_lens = window.seq_lens[:1]
     assert csa.try_catlass_csa(q, rope, main_cache, window_cache, indices, main, window, 128, 0.0625, 128) is None
