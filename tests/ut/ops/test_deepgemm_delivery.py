@@ -29,6 +29,9 @@ def load_file(name, path):
 @pytest.fixture
 def loader(tmp_path, monkeypatch):
     monkeypatch.setitem(sys.modules, "vllm.logger", SimpleNamespace(logger=MagicMock()))
+    envs = load_file("test_envs", ROOT / "vllm_ascend/envs.py")
+    monkeypatch.setitem(sys.modules, "vllm_ascend", SimpleNamespace(envs=envs))
+    monkeypatch.delenv("VLLM_ASCEND_DEEPINFER_NUM_AICORES", raising=False)
     module = load_file("test_loader", ROOT / "vllm_ascend/third_party/deepgemm.py")
     monkeypatch.setitem(sys.modules, "vllm", SimpleNamespace(envs=SimpleNamespace(VLLM_CACHE_ROOT=str(tmp_path))))
     npu = SimpleNamespace(current_device=lambda: 0, get_device_properties=lambda _: SimpleNamespace(cube_core_num=32))
@@ -46,9 +49,9 @@ def npu_module():
     return SimpleNamespace(
         get_npu_arch=lambda: 950,
         fp8_fp4_mega_moe=mega_moe,
-        _C=SimpleNamespace(fp8_fp4_mega_moe=mega_moe),
+        _C=SimpleNamespace(fp8_fp4_mega_moe=mega_moe, get_mega_moe_core_limit=lambda: 32),
         transform_weights_for_mega_moe=lambda: None,
-        SymmBuffer=lambda base=None: None,
+        SymmBuffer=lambda base=None, num_ai_cores=None: None,
         __version__="test",
         __file__="test-npu.so",
     )
@@ -275,13 +278,72 @@ def test_stale_native_binding_is_rejected(loader):
         loader.load_deepgemm()
 
 
-def test_unsupported_cube_count_fails_before_native_registration(loader, monkeypatch):
+@pytest.mark.parametrize(
+    "available,override,expected",
+    [(n, None, n) for n in (1, 2, 7, 16, 20, 24, 27, 28, 29, 31, 32, 40, 64, 255)]
+    + [(28, "auto", 28), (32, "32", 32), (28, "28", 28), (32, " 27 ", 27), (None, "auto", 32)],
+)
+def test_megamoe_core_selection_is_per_worker(loader, monkeypatch, available, override, expected):
+    if override is not None:
+        monkeypatch.setenv("VLLM_ASCEND_DEEPINFER_NUM_AICORES", override)
+    npu = sys.modules["torch_npu"].npu
+    props = MagicMock(return_value=SimpleNamespace(cube_core_num=available))
+    monkeypatch.setattr(npu, "get_device_properties", props)
+    module = npu_module()
+    module._C.get_mega_moe_core_limit = lambda: available or 32
+    with patch.object(loader.importlib, "import_module", return_value=module):
+        assert loader.load_deepgemm() is module
+    monkeypatch.setenv("VLLM_ASCEND_DEEPINFER_NUM_AICORES", "invalid")
+    assert loader.get_megamoe_num_cores() == expected
+    props.assert_called_once_with(0)
+
+
+@pytest.mark.parametrize(
+    "available,override,error,match",
+    [
+        (28, "32", RuntimeError, "only 28"),
+        (0, "auto", RuntimeError, "Invalid Ascend"),
+        (32, "-1", ValueError, "VLLM_ASCEND_DEEPINFER_NUM_AICORES"),
+        (32, "0", ValueError, "VLLM_ASCEND_DEEPINFER_NUM_AICORES"),
+        (28, "bad", ValueError, "VLLM_ASCEND_DEEPINFER_NUM_AICORES"),
+    ],
+)
+def test_invalid_core_count_fails_before_native_registration(loader, monkeypatch, available, override, error, match):
+    monkeypatch.setenv("VLLM_ASCEND_DEEPINFER_NUM_AICORES", override)
     monkeypatch.setattr(
-        sys.modules["torch_npu"].npu, "get_device_properties", lambda _: SimpleNamespace(cube_core_num=28)
+        sys.modules["torch_npu"].npu, "get_device_properties", lambda _: SimpleNamespace(cube_core_num=available)
     )
-    with patch.object(loader.importlib, "import_module") as imported, pytest.raises(RuntimeError, match="32 Cube"):
+    with patch.object(loader.importlib, "import_module") as imported, pytest.raises(error, match=match):
         loader.load_deepgemm()
     imported.assert_not_called()
+
+
+def test_legacy_32_core_binding_requires_rebuild(loader):
+    module = npu_module()
+    del module._C.get_mega_moe_core_limit
+    with (
+        patch.object(loader.importlib, "import_module", return_value=module),
+        pytest.raises(RuntimeError, match="num_ai_cores"),
+    ):
+        loader.load_deepgemm()
+
+
+def test_lower_native_limit_selects_smaller_kernel(loader):
+    module = npu_module()
+    module._C.get_mega_moe_core_limit = lambda: 25
+    with patch.object(loader.importlib, "import_module", return_value=module):
+        assert loader.get_megamoe_num_cores() == 25
+
+
+def test_deepgemm_runtime_limit_is_respected(loader, monkeypatch):
+    module = npu_module()
+    monkeypatch.setenv("VLLM_ASCEND_DEEPINFER_NUM_AICORES", "32")
+    module._C.get_mega_moe_core_limit = lambda: 28
+    with (
+        patch.object(loader.importlib, "import_module", return_value=module),
+        pytest.raises(RuntimeError, match="DeepGEMM allows only 28"),
+    ):
+        loader.load_deepgemm()
 
 
 def test_patch_failure_preserves_original_source(tmp_path):

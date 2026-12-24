@@ -1,16 +1,81 @@
 diff --git a/csrc/apis/mega_moe.hpp b/csrc/apis/mega_moe.hpp
 --- a/csrc/apis/mega_moe.hpp
 +++ b/csrc/apis/mega_moe.hpp
-@@ -88,7 +88,7 @@
+@@ -1,5 +1,6 @@
+ #pragma once
+ 
++#include <algorithm>
+ #include <cmath>
+ #include <functional>
+ #include <limits>
+@@ -25,9 +26,18 @@
+ 
+ namespace py = pybind11;
+ 
++static int get_mega_moe_core_limit() {
++    // Each mixed block requires one Cube and two vector cores. The upper
++    // eight bits of routed_m_block_count encode metadata arrivals.
++    return std::min({runtime->get_num_sms(), jit->device.get_num_cube_cores(),
++                     jit->device.get_num_vec_cores() / 2, static_cast<int>(UINT8_MAX)});
++}
++
+ static layout::Workspace get_workspace(uint32_t num_ranks, uint32_t num_experts,
+                                        uint32_t num_max_tokens_per_rank, uint32_t num_topk,
+-                                       uint32_t hidden, uint32_t intermediate_hidden, uint32_t num_shared_experts) {
++                                       uint32_t hidden, uint32_t intermediate_hidden, uint32_t num_shared_experts,
++                                       int num_ai_cores) {
++    DJ_HOST_ASSERT(num_ai_cores > 0 and num_ai_cores <= get_mega_moe_core_limit());
+     DJ_HOST_ASSERT(num_ranks > 0 and num_ranks < 256);
+     DJ_HOST_ASSERT(num_experts > 0 and num_experts % num_ranks == 0);
+     DJ_HOST_ASSERT(num_experts <= layout::kNumMaxExperts and num_experts / num_ranks <= layout::kNumMaxLocalExperts);
+@@ -40,7 +50,7 @@
+     DJ_HOST_ASSERT(static_cast<uint64_t>(num_ranks) * num_max_tokens_per_rank * num_topk <
+                    layout::kCountArrivalBit);
+     return layout::Workspace{{num_ranks, num_experts, num_shared_experts, num_max_tokens_per_rank,
+-                              num_topk, hidden, intermediate_hidden}};
++                              num_topk, hidden, intermediate_hidden, false, static_cast<uint32_t>(num_ai_cores)}};
+ }
+ 
+ // The root Tensor owns the HCCL lease and peer offsets; data views borrow its memory
+@@ -48,6 +58,7 @@
+     torch::Tensor buffer;
+     torch::Tensor buffer_offsets;
+     std::vector<int64_t> buffer_ptrs;
++    int num_ai_cores = 0;
+ 
+     SymmBuffer(uint32_t rank_idx, uint32_t num_ranks, const std::string& hccl_group_name, int64_t num_bytes) {
+         DJ_HOST_ASSERT(num_bytes > 0 and num_ranks > 0 and rank_idx < num_ranks);
+@@ -65,11 +76,14 @@
+     }
+ 
+     layout::Workspace get_workspace(layout::Config config) {
++        DJ_HOST_ASSERT(num_ai_cores == 0 or num_ai_cores == static_cast<int>(config.num_ai_cores),
++                       "Cannot change core count for a registered MegaMoE buffer");
+         const layout::Workspace workspace{config, num_max_progress_blocks};
+         DJ_HOST_ASSERT(workspace.num_max_progress_blocks >= config.get_num_max_progress_blocks(),
+                        "The view requires more progress blocks than its base reserves");
+         DJ_HOST_ASSERT(buffer.nbytes() >= workspace.num_aligned_bytes);
+         num_max_progress_blocks = workspace.num_max_progress_blocks;
++        num_ai_cores = static_cast<int>(config.num_ai_cores);
+         return workspace;
+     }
+ 
+@@ -87,10 +101,11 @@
+ static auto get_symm_buffer_size_for_mega_moe(
      uint32_t num_ranks, uint32_t num_experts, uint32_t num_max_tokens_per_rank, uint32_t num_topk,
      uint32_t hidden, uint32_t intermediate_hidden, const std::string& mma_type,
-     const std::string& activation, uint32_t num_shared_experts = 0) {
+-    const std::string& activation, uint32_t num_shared_experts = 0) {
 -    DJ_HOST_ASSERT(mma_type == "fp8xfp4" and activation == "swiglu");
++    const std::string& activation, uint32_t num_shared_experts = 0, int num_ai_cores = kNumAICores) {
 +    DJ_HOST_ASSERT((mma_type == "fp8xfp4" or mma_type == "fp8xfp8") and activation == "swiglu");
++    DJ_HOST_ASSERT(mma_type == "fp8xfp8" or num_ai_cores == static_cast<int>(kNumAICores));
      const auto workspace = get_workspace(num_ranks, num_experts, num_max_tokens_per_rank, num_topk,
-                                          hidden, intermediate_hidden, num_shared_experts);
+-                                         hidden, intermediate_hidden, num_shared_experts);
++                                         hidden, intermediate_hidden, num_shared_experts, num_ai_cores);
      auto slice_input_buffers = [config = workspace.config](SymmBuffer& handle) {
-@@ -125,15 +125,16 @@
+         const auto workspace = handle.get_workspace(config);
+         const auto& buffer = handle.buffer;
+@@ -125,15 +140,16 @@
  }
  
  static layout::LinearWeights check_weights(const std::tuple<torch::Tensor, torch::Tensor>& weights_tuple, uint32_t num_n_blocks,
@@ -30,7 +95,7 @@ diff --git a/csrc/apis/mega_moe.hpp b/csrc/apis/mega_moe.hpp
      const int64_t sf_shape[]{num_experts_per_rank, num_n_blocks, num_k / MX_SF_DIVISOR, layout::BLOCK_N};
      DJ_HOST_ASSERT(weights.sizes() == torch::IntArrayRef(weight_shape + is_shared, 4 - is_shared));
      DJ_HOST_ASSERT(weights_sf.sizes() == torch::IntArrayRef(sf_shape + is_shared, 4 - is_shared));
-@@ -158,7 +159,8 @@
+@@ -158,7 +174,8 @@
      const bool& fast_math,
      const std::optional<torch::Tensor>& rms_weight,
      const std::optional<float>& rms_eps,
@@ -40,7 +105,22 @@ diff --git a/csrc/apis/mega_moe.hpp b/csrc/apis/mega_moe.hpp
  ) {
      // Config checks
      const auto [rm, rn, rk] = recipe;
-@@ -203,9 +205,11 @@
+@@ -169,13 +186,12 @@
+     const auto num_ranks = static_cast<uint32_t>(sym_buffer_ptrs.size());
+     // Use the registered layout dimensions, then validate tensors against them
+     const auto workspace = handle.get_workspace(get_workspace(num_ranks, num_experts, num_max_tokens_per_rank, num_topk,
+-                                                              hidden, intermediate_hidden, num_shared_experts).config);
++                                                              hidden, intermediate_hidden, num_shared_experts, handle.num_ai_cores).config);
+     const auto& sym_buffer = handle.buffer;
+     DJ_HOST_ASSERT(y.dim() == 2 and y.size(0) <= num_max_tokens_per_rank and y.size(1) == hidden);
+     DJ_HOST_ASSERT(shared_l1_weights_tuple_opt.has_value() == (num_shared_experts > 0) and
+                    shared_l2_weights_tuple_opt.has_value() == (num_shared_experts > 0));
+     const auto num_tokens = static_cast<uint32_t>(y.size(0));
+-    DJ_HOST_ASSERT(runtime->get_num_sms() == kNumAICores);
+ 
+     // Registered allocations must remain valid until completion
+     DJ_HOST_ASSERT(rank_idx >= 0 and rank_idx < num_ranks);
+@@ -203,9 +219,12 @@
          DJ_HOST_ASSERT(cumulative_local_expert_recv_stats->device() == y.device());
      }
  
@@ -50,12 +130,13 @@ diff --git a/csrc/apis/mega_moe.hpp b/csrc/apis/mega_moe.hpp
 +    // Check transformed weights and scales. CANN mode weights the BF16 Linear2 output.
 +    DJ_HOST_ASSERT(not cann_compatible or num_topk < 32);
 +    const bool routed_fp8 = std::get<0>(l1_weights_tuple).scalar_type() == torch::kFloat8_e4m3fn;
++    DJ_HOST_ASSERT(routed_fp8 or workspace.config.num_ai_cores == kNumAICores);
 +    const auto l1 = check_weights(l1_weights_tuple, intermediate_hidden / (layout::BLOCK_N / 2), hidden, num_experts_per_rank, routed_fp8);
 +    const auto l2 = check_weights(l2_weights_tuple, hidden / layout::BLOCK_N, intermediate_hidden, num_experts_per_rank, routed_fp8);
      layout::LinearWeights shared_l1{}, shared_l2{};
      if (num_shared_experts > 0) {
          shared_l1 = check_weights(shared_l1_weights_tuple_opt.value(),
-@@ -228,6 +232,8 @@
+@@ -228,11 +247,14 @@
          .rms_weight = rms_weight.has_value() ? rms_weight->data_ptr() : nullptr,
          .rms_eps = rms_eps.value_or(0.0f),
          .low_latency = low_latency,
@@ -64,7 +145,22 @@ diff --git a/csrc/apis/mega_moe.hpp b/csrc/apis/mega_moe.hpp
      });
  }
  
-@@ -250,7 +256,7 @@
+ static void register_apis(py::module_& m) {
+     m.attr("_mega_moe_block_n") = layout::BLOCK_N;
++    m.def("get_mega_moe_core_limit", &get_mega_moe_core_limit);
+     py::class_<SymmBuffer>(m, "SymmBuffer")
+         .def(py::init<uint32_t, uint32_t, const std::string&, int64_t>(),
+              py::arg("rank_idx"), py::arg("num_ranks"), py::arg("hccl_group_name"), py::arg("num_bytes"))
+@@ -241,7 +263,7 @@
+     m.def("get_symm_buffer_size_for_mega_moe", &get_symm_buffer_size_for_mega_moe,
+           py::arg("num_ranks"), py::arg("num_experts"), py::arg("num_max_tokens_per_rank"), py::arg("num_topk"),
+           py::arg("hidden"), py::arg("intermediate_hidden"), py::arg("mma_type"), py::arg("activation"),
+-          py::arg("num_shared_experts") = 0);
++          py::arg("num_shared_experts") = 0, py::arg("num_ai_cores") = kNumAICores);
+     m.def("fp8_fp4_mega_moe", &fp8_fp4_mega_moe,
+           py::arg("y"), py::arg("l1_weights_tuple"), py::arg("l2_weights_tuple"),
+           py::arg("shared_l1_weights_tuple_opt"), py::arg("shared_l2_weights_tuple_opt"),
+@@ -250,7 +272,7 @@
            py::arg("num_experts"), py::arg("num_topk"), py::arg("hidden"),
            py::arg("intermediate_hidden"), py::arg("num_shared_experts"), py::arg("recipe"),
            py::arg("activation"), py::arg("activation_clamp_opt"), py::arg("fast_math"),
@@ -85,8 +181,15 @@ diff --git a/csrc/jit_kernels/mega_moe.hpp b/csrc/jit_kernels/mega_moe.hpp
  };
  
  static void launch_mega_moe(const MegaMoEArgs& args) {
-@@ -43,7 +45,7 @@
+@@ -39,19 +41,22 @@
+         is_low_latency = num_local_experts <= mega_moe::layout::kNumCompletionMBlocks and
+                          num_expected_m_blocks <= mega_moe::layout::kNumCompletionMBlocks;
+     }
++    // Include the active topology in the JIT source and therefore in its cache key.
+     const auto code = std::format(R"(
++#define DG_MEGAMOE_NUM_AICORES {}
  #include <deep_gemm/mega_moe.hpp>
++static_assert(deep_gemm::kNumAICores == DG_MEGAMOE_NUM_AICORES);
  
  static void __instantiate() {{
 -    auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::mega_moe_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
@@ -94,7 +197,8 @@ diff --git a/csrc/jit_kernels/mega_moe.hpp b/csrc/jit_kernels/mega_moe.hpp
  }}
  
  )",
-@@ -51,7 +53,7 @@
+-        config.num_ranks, config.num_experts, config.num_shared_experts, config.num_max_tokens_per_rank,
++        config.num_ai_cores, config.num_ranks, config.num_experts, config.num_shared_experts, config.num_max_tokens_per_rank,
          config.num_topk, config.hidden, config.intermediate_hidden,
          is_low_latency, workspace.num_max_progress_blocks,
          args.y.scalar_type() == torch::kFloat32 ? "float" : "bfloat16_t",
@@ -103,6 +207,15 @@ diff --git a/csrc/jit_kernels/mega_moe.hpp b/csrc/jit_kernels/mega_moe.hpp
      if (runtime->get_dry_run()) {
          jit->compile_without_load("mega_moe", code);
          return;
+@@ -59,7 +64,7 @@
+     const auto kernel = jit->compile("mega_moe", code);
+ 
+     const auto stream = get_current_npu_stream();
+-    jit->launch(kernel, {.stream = stream, .num_blocks = kNumAICores},
++    jit->launch(kernel, {.stream = stream, .num_blocks = static_cast<int>(config.num_ai_cores)},
+                 args.y.data_ptr(), args.cumulative_local_expert_recv_stats, args.weights, args.num_tokens, args.activation_clamp,
+                 args.sym_buffer, args.rms_weight, args.rms_eps);
+ }
 diff --git a/deep_gemm/__init__.py b/deep_gemm/__init__.py
 --- a/deep_gemm/__init__.py
 +++ b/deep_gemm/__init__.py
@@ -134,18 +247,61 @@ diff --git a/deep_gemm/include/deep_gemm/common.hpp b/deep_gemm/include/deep_gem
  
  // The device compiler (bisheng) defines __CCE__ and provides __aicore__ / __gm__. On the
  // host these are not keywords, so define them away — this lets a handful of small types
+@@ -64,10 +64,18 @@
+ template <typename T1, typename T2>
+ __aicore__ constexpr auto aligned(T1 a, T2 b) -> decltype(a + b) { return (a + b - 1) / b * b; }
+ 
+-// Ascend 950DT core topology
++// Host code and other kernels keep the original topology. Only the generated
++// MegaMoE translation unit specializes the active core and vector counts.
++#ifdef DG_MEGAMOE_NUM_AICORES
++inline constexpr uint32_t kNumAICores = DG_MEGAMOE_NUM_AICORES;
++// The high byte of the packed metadata counter counts core arrivals.
++static_assert(kNumAICores > 0 and kNumAICores <= UINT8_MAX);
++#else
+ inline constexpr uint32_t kNumAICores = 32;
++#endif
+ inline constexpr uint32_t kNumAIVs = 2 * kNumAICores;
+-inline constexpr uint32_t kNumLocalityDomains = 2;
++// An odd core count cannot be partitioned into two equal scheduling domains.
++inline constexpr uint32_t kNumLocalityDomains = kNumAICores % 2 == 0 ? 2 : 1;
+ inline constexpr uint32_t kNumAICoresPerDomain = kNumAICores / kNumLocalityDomains;
+ 
+ inline constexpr uint32_t L1SizeBytes = 512 * 1024;   // L1 per core
 diff --git a/deep_gemm/include/deep_gemm/layout/mega_moe.hpp b/deep_gemm/include/deep_gemm/layout/mega_moe.hpp
 --- a/deep_gemm/include/deep_gemm/layout/mega_moe.hpp
 +++ b/deep_gemm/include/deep_gemm/layout/mega_moe.hpp
-@@ -53,6 +53,8 @@
+@@ -53,6 +53,10 @@
      uint32_t num_topk;
      uint32_t hidden;
      uint32_t intermediate_hidden;
 +    // Preserve GLM/CANN: BF16 SwiGLU intermediate and output router weighting.
 +    bool cann_compatible = false;
++    // Host receives the group's selected width. The device JIT specializes it.
++    uint32_t num_ai_cores = kNumAICores;
  
      const uint32_t shared_intermediate_hidden = num_shared_experts * intermediate_hidden;
      const uint32_t num_input_sf_pairs = hidden / MX_SF_DIVISOR;
+@@ -96,7 +100,7 @@
+ 
+     constexpr __aicore__ uint32_t get_num_ring_blocks() const {
+         // Linear2 head, block-boundary rounding and one extra Linear1 wave of lookahead
+-        const uint32_t num_compute_blocks = 1 + ceil_div(kNumAICores, hidden / BLOCK_N) + ceil_div(3 * kNumAICores, intermediate_hidden / (BLOCK_N / 2));
++        const uint32_t num_compute_blocks = 1 + ceil_div(num_ai_cores, hidden / BLOCK_N) + ceil_div(3 * num_ai_cores, intermediate_hidden / (BLOCK_N / 2));
+         // Keep a filling batch and a completion-pending batch beyond the compute window
+         const uint32_t num_ring_blocks = aligned(num_compute_blocks + 2 * kNumCompletionMBlocks, kNumCompletionMBlocks);
+         return get_num_max_m_blocks() < num_ring_blocks ? static_cast<uint32_t>(get_num_max_m_blocks()) : num_ring_blocks;
+@@ -214,8 +218,8 @@
+         Buffer<uint8_t, kL2SectorBytes> metadata_ready;
+     } progress{
+         .blocks = {next_offset, static_cast<uint64_t>(kNumProgressStages) * num_max_progress_blocks * kNumProgressShards},
+-        .num_issued_gemms = {next_offset, kNumAICores},
+-        .metadata_ready = {next_offset, kNumAICores},
++        .num_issued_gemms = {next_offset, config.num_ai_cores},
++        .metadata_ready = {next_offset, config.num_ai_cores},
+     };
+ 
+     Buffer<uint32_t> expert_src_m_end{next_offset, (config.num_experts / config.num_ranks) * config.src_m_end_gm_stride, kNumBufferAlignmentBytes};
 diff --git a/deep_gemm/include/deep_gemm/mega_moe.hpp b/deep_gemm/include/deep_gemm/mega_moe.hpp
 --- a/deep_gemm/include/deep_gemm/mega_moe.hpp
 +++ b/deep_gemm/include/deep_gemm/mega_moe.hpp
@@ -458,16 +614,48 @@ diff --git a/deep_gemm/include/deep_gemm/simd/mega_moe.hpp b/deep_gemm/include/d
 diff --git a/deep_gemm/mega/inference.py b/deep_gemm/mega/inference.py
 --- a/deep_gemm/mega/inference.py
 +++ b/deep_gemm/mega/inference.py
-@@ -29,7 +29,7 @@
+@@ -28,8 +28,8 @@
+                  num_shared_experts: int = 0,
                   mma_type: str = 'fp8xfp4',
                   activation: str = 'swiglu',
-                  base: 'SymmBuffer | None' = None):
+-                 base: 'SymmBuffer | None' = None):
 -        assert mma_type == 'fp8xfp4', 'Ascend MegaMoE currently supports only fp8xfp4'
++                 base: 'SymmBuffer | None' = None, *, num_ai_cores: int | None = None):
 +        assert mma_type in ('fp8xfp4', 'fp8xfp8'), f'Unsupported MegaMoE MMA type: {mma_type}'
          assert activation == 'swiglu', 'Ascend MegaMoE currently supports only swiglu'
          self.group = group
          self.num_experts = num_experts
-@@ -135,7 +135,7 @@
+@@ -41,9 +41,28 @@
+         self.mma_type = mma_type
+         self.activation = activation
+ 
++        # Size the symmetric layout and specialize the kernel with the same
++        # count. Negotiate once at registration, never on the forward path.
++        if base is not None:
++            if num_ai_cores is not None and num_ai_cores != base.num_ai_cores:
++                raise ValueError('MegaMoE views must use the core count of their base')
++            self.num_ai_cores = base.num_ai_cores
++        elif mma_type == 'fp8xfp8':
++            limit = _C.get_mega_moe_core_limit()
++            cores = limit if num_ai_cores is None else num_ai_cores
++            if not 0 < cores <= limit:
++                raise ValueError(f'Invalid MegaMoE core count {cores}, device limit is {limit}')
++            if group.size() > 1:
++                count = torch.tensor([cores], dtype=torch.int32, device='npu')
++                dist.all_reduce(count, op=dist.ReduceOp.MIN, group=group)
++                cores = int(count.item())
++            self.num_ai_cores = cores
++        else:
++            self.num_ai_cores = _C.get_num_sms() if num_ai_cores is None else num_ai_cores
++
+         num_bytes, slice_input_buffers = _C.get_symm_buffer_size_for_mega_moe(
+             group.size(), num_experts, num_max_tokens_per_rank, num_topk,
+-            hidden, intermediate_hidden, mma_type, activation, num_shared_experts)
++            hidden, intermediate_hidden, mma_type, activation, num_shared_experts, self.num_ai_cores)
+         if base is None:
+             rank_idx = group.rank()
+             self.handle = _C.SymmBuffer(rank_idx, group.size(),
+@@ -135,7 +154,7 @@
      l2_weights: tuple[torch.Tensor, torch.Tensor],
      activation: str = 'swiglu'
  ) -> tuple[tuple[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]]:
@@ -476,7 +664,7 @@ diff --git a/deep_gemm/mega/inference.py b/deep_gemm/mega/inference.py
      assert activation == 'swiglu', f'Only `swiglu` activation is supported, got `{activation}`'
      assert isinstance(l1_weights, tuple) and isinstance(l2_weights, tuple), 'Ascend MegaMoE requires FP4/FP8 weight-scale pairs'
      assert len(l1_weights) == len(l2_weights) == 2
-@@ -172,13 +172,16 @@
+@@ -172,13 +191,16 @@
                       fast_math: bool = True,
                       rms_weight: torch.Tensor | None = None,
                       *, rms_eps: float | None = None,
@@ -494,7 +682,7 @@ diff --git a/deep_gemm/mega/inference.py b/deep_gemm/mega/inference.py
      _C.fp8_fp4_mega_moe(
          y,
          l1_weights, l2_weights,
-@@ -192,5 +195,5 @@
+@@ -192,5 +214,5 @@
          recipe,
          activation, activation_clamp,
          fast_math,

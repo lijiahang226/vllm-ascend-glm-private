@@ -90,6 +90,9 @@ env_variables: dict[str, Callable[[], Any]] = {
     # Control the aclrtMemcpyBatchAsync compile path for KV cache offloading.
     # "1": force enable, "0": force disable, None: auto-detect from CANN headers.
     "VLLM_ASCEND_ENABLE_BATCH_MEMCPY": lambda: os.getenv("VLLM_ASCEND_ENABLE_BATCH_MEMCPY", None),
+    # DeepInfer W8A8 MegaMoE only. "auto" (default) detects available AI
+    # cores. A positive integer limits the count before EP group negotiation.
+    "VLLM_ASCEND_DEEPINFER_NUM_AICORES": lambda: os.getenv("VLLM_ASCEND_DEEPINFER_NUM_AICORES", "auto").strip().lower(),
 }
 
 # end-env-vars-definition

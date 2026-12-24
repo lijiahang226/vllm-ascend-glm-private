@@ -76,13 +76,40 @@ MegaMoE 本身不依赖 TileLang；`[deepgemm]` 可选依赖组保留给其他�
 }
 ```
 
-需要 32 Cube 核的 Ascend 950、MXFP8/W8A8 权重和受支持的 MegaMoE EP 规模。
+需要 Ascend 950、MXFP8/W8A8 权重和受支持的 MegaMoE EP 规模。
 保持 `cann_ops_transformer` 安装，因为本分支仍复用其已有配置及共享专家准备通路。
 `megamoe_backend` 可省略，上述配置默认使用 DeepInfer。
 省略该字段时，未启用共享专家融合、非 MXFP 硬件和 decode-only 节点仍选择 CANN；
 不会自动开启 `enable_fused_mc2=3`。显式设置 `megamoe_backend="deepinfer"` 时仍严格检查全部前提。
 本实验后端拒绝 ACLGraph、EPLB、LoRA、sleep mode 和 communicator replacement。
 如需回退，改回 `"megamoe_backend":"cann"` 并重启加载原始 checkpoint；不能在已转换权重的进程内热切换。
+
+## 按设备选择 AI Core 数量
+
+更新后按“构建与安装”重新构建一次原生扩展和 JIT 头文件，重启所有 worker。
+同一个安装包可以匹配不同核数。保持上面的 prefill 配置，可以显式指定
+`"megamoe_backend":"deepinfer"`。核数开关只影响 DeepInfer W8A8 MegaMoE。
+
+```bash
+# 默认自动探测。省略该变量效果相同。
+export VLLM_ASCEND_DEEPINFER_NUM_AICORES=auto
+
+# 可选，在有足够资源的机器上限制核数，便于对照测试。
+# export VLLM_ASCEND_DEEPINFER_NUM_AICORES=28
+```
+
+worker 绑定设备后读取当前卡的 `cube_core_num`。原生上限取 DeepGEMM 可用 AI Core 数、
+ACL Cube 核数、Vector 核数的一半和 255 的最小值。混合内核使用 1 个 Cube 和
+2 个 Vector，元数据到达计数占 8 位。Torch 未提供 Cube 核数时以原生查询为准。
+非正整数、非法值和超出本卡上限的手动配置会报错。空值等价于 `auto`。
+
+首次注册对称缓冲区时，EP 组用一次 MIN 归约统一核数。若各 rank 分别可用 28 和 32 核，
+整组使用 28 核。日志中的 `DeepInfer MegaMoE EP group AI cores=` 显示最终值。
+偶数核使用两个等宽调度域，奇数核使用一个调度域。核数参与缓冲区布局、JIT 缓存键和
+实际启动的 block 数，保持调度、数据搬运和同步计数一致。不会因核数切换到 CANN。
+
+动态核数属于实验支持。调度逻辑可表示的核数范围不等于已验证的硬件范围。
+在目标设备上运行下方对照测试，覆盖自动探测、指定核数、奇数核、空 rank 和大批次。
 
 ## 验证与待完成项
 
@@ -99,6 +126,11 @@ python -m pytest --noconftest tests/ut/ops/test_deepgemm_delivery.py
 torchrun --standalone --nproc-per-node=8 tests/e2e/nightly/single_node/ops/test_deepinfer_megamoe.py --shared --tokens 17
 torchrun --standalone --nproc-per-node=8 tests/e2e/nightly/single_node/ops/test_deepinfer_megamoe.py --shared --tokens 17 --empty-rank 0
 torchrun --standalone --nproc-per-node=8 tests/e2e/nightly/single_node/ops/test_deepinfer_megamoe.py --shared --tokens 17 --pattern zero
+# 在至少有 28 个可用 AI Core 的 A5 上，验证同一个安装包的不同调度域和跨块尾行。
+for cores in auto 28 27; do
+    VLLM_ASCEND_DEEPINFER_NUM_AICORES=$cores torchrun --standalone --nproc-per-node=8 \
+        tests/e2e/nightly/single_node/ops/test_deepinfer_megamoe.py --shared --tokens 257 --pattern hot
+done
 ```
 
 随后根据实际 GLM-5.4 checkpoint 的 `hidden_size`、`moe_intermediate_size`、

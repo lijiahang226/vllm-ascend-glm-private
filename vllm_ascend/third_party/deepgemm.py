@@ -21,15 +21,35 @@ def has_bundled_deepgemm() -> bool:
     return importlib.util.find_spec(_BUNDLED) is not None
 
 
-@cache
+def get_megamoe_num_cores() -> int:
+    """Local limit for the initial symmetric buffer registration."""
+    return _load_deepgemm()[1]
+
+
 def load_deepgemm():
-    """Load once per worker; the build pins the native API and JIT headers."""
-    import torch_npu  # noqa: F401 -- load NPU shared libraries before the extension
+    """Return the bundled module without changing global DeepGEMM settings."""
+    return _load_deepgemm()[0]
+
+
+@cache
+def _load_deepgemm():
+    """Resolve once after device binding and before any weight conversion."""
+    import torch_npu
     from vllm import envs as vllm_envs
 
+    from vllm_ascend import envs
+
+    requested = envs.VLLM_ASCEND_DEEPINFER_NUM_AICORES or "auto"
+    if requested != "auto" and not (requested.isascii() and requested.isdecimal() and int(requested) > 0):
+        raise ValueError(f"VLLM_ASCEND_DEEPINFER_NUM_AICORES must be auto or a positive integer, got {requested!r}")
     properties = torch_npu.npu.get_device_properties(torch_npu.npu.current_device())
-    if getattr(properties, "cube_core_num", None) != 32:
-        raise RuntimeError("Bundled DeepGEMM MegaMoE requires an Ascend 950 device with 32 Cube cores")
+    available = getattr(properties, "cube_core_num", None)
+    if available is not None and available <= 0:
+        raise RuntimeError(f"Invalid Ascend Cube core count {available}")
+    if requested != "auto" and available is not None and int(requested) > available:
+        raise RuntimeError(
+            f"DeepInfer MegaMoE requested {requested} AI cores but only {available} Cube cores are available"
+        )
     # Both forks register global pybind11 types. Do not load two extensions
     # into one process, even if the other package also targets NPU.
     if "deep_gemm" in sys.modules:
@@ -52,5 +72,21 @@ def load_deepgemm():
         module._C.fp8_fp4_mega_moe.__doc__ or ""
     ):
         raise RuntimeError("Bundled DeepGEMM lacks the W8A8 extension; rebuild vLLM Ascend for Ascend 950.")
-    logger.info("Loaded bundled NPU DeepGEMM %s from %s", module.__version__, module.__file__)
-    return module
+    if (
+        not hasattr(module._C, "get_mega_moe_core_limit")
+        or "num_ai_cores" not in inspect.signature(module.SymmBuffer).parameters
+    ):
+        raise RuntimeError("Bundled DeepGEMM lacks dynamic num_ai_cores support; rebuild vLLM Ascend for Ascend 950.")
+    # ACL also checks the two vector cores per Cube needed by the mixed kernel.
+    limit = module._C.get_mega_moe_core_limit()
+    if available is not None:
+        limit = min(limit, available)
+    if limit <= 0:
+        raise RuntimeError("No AI cores available for DeepInfer MegaMoE")
+    cores = limit if requested == "auto" else int(requested)
+    if cores > limit:
+        raise RuntimeError(f"DeepInfer MegaMoE requested {cores} AI cores but DeepGEMM allows only {limit}")
+    logger.info(
+        "Loaded bundled NPU DeepGEMM %s from %s, local MegaMoE AI cores=%d", module.__version__, module.__file__, cores
+    )
+    return module, cores

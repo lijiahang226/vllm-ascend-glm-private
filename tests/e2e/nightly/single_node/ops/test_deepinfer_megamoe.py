@@ -14,7 +14,7 @@ import torch.distributed as dist
 import torch_npu
 from cann_ops_transformer.ops import get_symm_buffer_for_mega_moe, mega_moe
 
-from vllm_ascend.third_party.deepgemm import load_deepgemm
+from vllm_ascend.third_party.deepgemm import get_megamoe_num_cores, load_deepgemm
 
 
 def main():
@@ -85,8 +85,17 @@ def main():
     cann_s1 = [s.view(torch.uint8).reshape(2 * i, h // 64, 2).view(torch.float8_e8m0fnu) for s in s1]
     cann_s2 = [s.view(torch.uint8).reshape(h, i // 64, 2).view(torch.float8_e8m0fnu) for s in s2]
     fused_buffer = deep_gemm.SymmBuffer(
-        fused_group, e, capacity, k, h, i, num_shared_experts=int(a.shared), mma_type="fp8xfp8"
+        fused_group,
+        e,
+        capacity,
+        k,
+        h,
+        i,
+        num_shared_experts=int(a.shared),
+        mma_type="fp8xfp8",
+        num_ai_cores=get_megamoe_num_cores(),
     )
+    num_ai_cores = fused_buffer.num_ai_cores
     cann_buffer = get_symm_buffer_for_mega_moe(
         cann_group, e, capacity, k, hidden=h, intermediate_hidden=i, dispatch_quant_mode=4, dispatch_quant_out_dtype=24
     )
@@ -167,7 +176,7 @@ def main():
             **shared_kwargs,
         )
 
-    print(f"RANK {rank} ready, DeepGEMM={deep_gemm.__file__}", flush=True)
+    print(f"RANK {rank} ready, DeepGEMM={deep_gemm.__file__}, MegaMoE AI cores={num_ai_cores}", flush=True)
     results = []
     for seed in range(3):
         torch.npu.manual_seed(3181 + rank + seed * 100)
@@ -241,6 +250,7 @@ def main():
             pattern=a.pattern,
         ),
         low_latency=a.low_latency,
+        num_ai_cores=num_ai_cores,
         timings_ms=timings,
         median_ms={name: statistics.median(values) for name, values in timings.items()},
         accuracy=results,
