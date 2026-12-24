@@ -178,6 +178,7 @@ jobs:
                 vllm_ascend/*.so
                 vllm_ascend/lib
                 vllm_ascend/include
+                vllm_ascend/third_party/deep_gemm
               key: ${{ inputs.csrc_cache_key }}
               # During the rollout, tolerate misses so CI can fall back to the
               # existing NPU build while CPU cache production proves stable.
