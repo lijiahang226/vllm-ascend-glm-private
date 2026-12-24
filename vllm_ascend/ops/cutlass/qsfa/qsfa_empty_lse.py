@@ -1,6 +1,4 @@
-# ruff: noqa
-# Distributed under the CANN Open Software License Agreement Version 2.0.
-# See LICENSE in this directory.
+# Adapted from aaaakai/QuantSparseFlashAttention@4de4acabfa10/operator/qsfa_empty_lse.py.
 """Set the LSE sentinel emitted by AscendC for query rows with no visible KV span."""
 
 import torch

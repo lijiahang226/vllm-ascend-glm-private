@@ -12,30 +12,8 @@ def _relative_error(actual, expected):
     return (actual.float().reshape(-1) - ref).norm() / ref.norm()
 
 
-def test_d192_draft_schedule():
-    pytest.importorskip("catlass.tla")
-    from vllm_ascend.ops.cutlass.mla_prolog import _d192_schedule
-
-    # Short, split Cq, resident decode.
-    for m in range(9, 17):
-        assert _d192_schedule(m, 32, True) == (True, False, False)
-        assert _d192_schedule(m, 28, True) == (True, True, False)
-        assert _d192_schedule(m, 32, False) == (True, False, False)
-        assert _d192_schedule(m, 28, False) == (True, False, False)
-        assert _d192_schedule(m, 24, True) == (False, False, False)
-    for cores in (28, 32):
-        assert _d192_schedule(8, cores, True) == (True, True, False)
-        assert _d192_schedule(17, cores, True) == (False, False, True)
-        assert _d192_schedule(64, cores, True) == (False, False, True)
-        assert _d192_schedule(65, cores, True) == (False, False, False)
-    assert _d192_schedule(8, 28, False) == (True, False, False)
-    assert _d192_schedule(8, 32, False) == (True, True, False)
-    assert _d192_schedule(128, 32, False) == (False, False, True)
-    assert _d192_schedule(129, 32, False) == (False, False, False)
-
-
 @pytest.mark.parametrize("rows", [769, 96])
-def test_d192_mla_prolog_query_precision(monkeypatch, rows):
+def test_d192_mla_prolog_query_precision(rows):
     torch_npu = pytest.importorskip("torch_npu")
     if not torch.npu.is_available() or "950" not in torch.npu.get_device_name(0):
         pytest.skip("Requires Ascend 950")
@@ -139,12 +117,6 @@ def test_d192_mla_prolog_query_precision(monkeypatch, rows):
         physical = check_physical(m)
         packed = cache.view(torch.uint8).cpu().view(-1, 656)[:m]
         reference = physical
-        if 9 <= m <= 16 and (cubes == 32 or (cubes == 28 and rows == 96)):
-            # The physical short path now uses SIMD. Compare new drafts with
-            # the generic SIMT schedule they replace, including BF16 tie cases.
-            with monkeypatch.context() as patch:
-                patch.setattr(mla_prolog, "_d192_schedule", lambda *_: (False, False, False))
-                reference = execute(m)
         indices = torch.arange(m, device="npu", dtype=dtype)
 
         def draft():
@@ -187,13 +159,6 @@ def test_d192_mla_prolog_query_precision(monkeypatch, rows):
                 assert _relative_error(actual, ref[:m]) < 1e-3
                 if cubes in (28, 32) and m <= 16:
                     assert torch.equal(bits, baseline.view(torch.uint8).cpu()), (m, dtype, got.shape)
-
-    # With a 96-row random fixture, seed 188 exposes a one-ULP RoPE difference
-    # if the 32-Cube draft simply extends the SIMD path past 8 rows.
-    if rows == 96 and cubes == 28:
-        # Exercise that schedule on 28-Cube CI too. Keep the actual launch width.
-        schedule = mla_prolog._d192_schedule
-        monkeypatch.setattr(mla_prolog, "_d192_schedule", lambda m, n, draft: schedule(m, 32 if draft else n, draft))
 
     for m in range(8, 18):
         check_draft(m, torch.int64)

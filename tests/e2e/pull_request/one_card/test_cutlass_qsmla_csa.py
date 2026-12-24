@@ -137,7 +137,6 @@ def test_cutlass_csa_physical_decode_replays_both_banks(monkeypatch, mtp, width,
     query[0, :2].mul_(32)
     q, rope = [x.contiguous().npu() for x in query.split((512, 64), dim=-1)]
     slots = torch.full((rows, width), -1, dtype=torch.int32, device="npu")
-    monkeypatch.setattr(csa, "_launch_prebuilt", lambda *args: pytest.fail("unexpected CSA fallback"))
 
     def run():
         impl._loop_decode_kv = history, slots

@@ -506,112 +506,29 @@ def test_hisparse_packed_refill_is_shared_by_group_followers():
 def test_day0_csa_launches_with_prebuilt_physical_rows(monkeypatch, heads, slots):
     from vllm_ascend.models.glm54.qsmla_csa import _launch_prebuilt
 
-    executor = Mock()
-    launch = Mock(return_value=(executor, ()))
-    kernels = SimpleNamespace(
-        csa_kernel=object(),
-        launch_args=launch,
-        base=SimpleNamespace(
-            _cube_cores=lambda device: 16,
-            _dummy=lambda device, dtype: torch.empty(1, dtype=dtype, device=device),
-            _EXECUTOR_CACHE={},
-            _MODE2_GLM_FP32=3,
-            NPU_ARCH="3510",
-        ),
+    launch = Mock()
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm_ascend.ops.cutlass.mixed_quant_sparse_flash_mla.glm_attention",
+        SimpleNamespace(launch_resolved=launch),
     )
-    tla = SimpleNamespace(Float32=float, Int32=int)
-    monkeypatch.setitem(sys.modules, "catlass", SimpleNamespace(tla=tla))
-    monkeypatch.setitem(sys.modules, "catlass.tla", tla)
-    monkeypatch.setitem(sys.modules, "vllm_ascend.ops.cutlass.qsmla_csa_updated.glm_attention", kernels)
-    q = torch.ones(2, heads, 576, dtype=torch.bfloat16)
-    window = torch.empty((1, 128, 656), dtype=torch.float8_e4m3fn)
-    history = torch.empty((257, 1, 656), dtype=torch.float8_e4m3fn)
-    desc = torch.full((2, 128 + slots), -1, dtype=torch.int32)
-    desc[0, 128] = 256
-    _launch_prebuilt(q, window, history, desc, 0.0625, compile_only=True)
-    executor.assert_not_called()
-    warm_key = launch.call_args.args[1]
-    output = _launch_prebuilt(q, window, history, desc, 0.0625)
-    assert launch.call_args.args[1] == warm_key
-    _, _, kernel, tensors, scalars, constants, *_ = launch.call_args.args
-
-    assert kernel is kernels.csa_kernel
-    assert constants == (False, False, kernels.base._MODE2_GLM_FP32)
-    assert scalars == (0.0625, 2, 1 + slots // 128, 0, 1, 0)
-    assert tensors[0].shape == (2, 64, 576)
-    torch.testing.assert_close(tensors[0][:, :heads], q)
-    assert tensors[0][:, heads:].count_nonzero() == 0
-    assert tensors[1].data_ptr() == window.data_ptr() and tensors[2].data_ptr() == history.data_ptr()
-    assert tensors[3] is desc
-    assert output.shape == (2, heads, 512)
-    executor.assert_called_once_with(block_num=2)
-
-
-def test_csa_pipelined_reuses_warmup_with_live_inputs(monkeypatch):
-    from vllm_ascend.models.glm54.qsmla_csa import _launch_pipelined
-
-    executor = Mock()
-    launch = Mock(return_value=(executor, ()))
-    kernel = object()
-    base = SimpleNamespace(_cube_cores=lambda device: 28, _EXECUTOR_CACHE={}, NPU_ARCH="3510")
-    tla = SimpleNamespace(Float32=float, Int32=int)
-    monkeypatch.setitem(sys.modules, "catlass", SimpleNamespace(tla=tla))
-    monkeypatch.setitem(sys.modules, "catlass.tla", tla)
-    package = "vllm_ascend.ops.cutlass.qsmla_csa_updated"
-    monkeypatch.setitem(sys.modules, package + ".glm_attention", SimpleNamespace(launch_args=launch, base=base))
-    monkeypatch.setitem(sys.modules, package + ".decode", SimpleNamespace(csa_decode_kernel=kernel))
-    window = torch.empty(2, 128, 656, dtype=torch.float8_e4m3fn)
-    history = torch.empty(513, 1, 656, dtype=torch.float8_e4m3fn)
-    q = torch.empty(29, 64, 512, dtype=torch.bfloat16)
-    rope = torch.empty(29, 64, 64, dtype=q.dtype)
-    rows = torch.empty(29, 128, dtype=torch.int32)
-    slots = torch.empty(29, 2048, dtype=torch.int32)
-    live = torch.ones(29, dtype=torch.bool)
-
-    def inputs(n):
-        return q[:n], rope[:n], window, history, rows[:n], slots[:n], live[:n]
-
-    _launch_pipelined(*inputs(1), 0.0625, compile_only=True)
-    executor.assert_not_called()
-    key = launch.call_args.args[1]
-    # Warm at one row, then bind different widths and MTP verification batches.
-    for n, width in ((1, 128), (4, 384), (6, 2048), (12, 1024), (28, 2048), (29, 2048)):
-        args = list(inputs(n))
-        args[5] = slots[:n, :width].contiguous()
-        result = _launch_pipelined(*args, 0.0625)
-        _, actual_key, actual_kernel, tensors, scalars, constants, *_ = launch.call_args.args
-        assert actual_kernel is kernel and actual_key == key
-        assert scalars == (0.0625, n, width) and constants == ()
-        assert [x.data_ptr() for x in tensors[:-2]] == [x.data_ptr() for x in args]
-        assert tensors[-2].shape == (n, 16) and tensors[-2].dtype == torch.int32
-        assert tensors[-1] is result and result.shape == (n, 64, 512)
-        executor.assert_called_with(block_num=min(n, 28))
-
-    launch.reset_mock()
-    assert _launch_pipelined(*inputs(0), 0.0625) is None
-    for index, value in (
-        (0, q[:6, :8]),
-        (0, q[:12:2]),
-        (1, rope[:12:2]),
-        (4, rows[:6].long()),
-        (5, slots[:6, :129].contiguous()),
-        (5, slots[:6, :0]),
-        (5, torch.empty(6, 2176, dtype=torch.int32)),
-        (5, slots[:5]),
-        (5, slots[:12:2]),
-        (6, live[:5]),
-    ):
-        args = list(inputs(6))
-        args[index] = value
-        assert _launch_pipelined(*args, 0.0625) is None
-    launch.assert_not_called()
-
-
-def test_day0_csa_skips_launch_without_catlass(monkeypatch):
-    from vllm_ascend.models.glm54.qsmla_csa import _launch_prebuilt
-
-    monkeypatch.setitem(sys.modules, "catlass.tla", None)
-    assert _launch_prebuilt(None, None, None, None, 1.0) is None
+    q = torch.empty(4, heads, 576, dtype=torch.bfloat16)
+    window = torch.empty(3, 128, 656, dtype=torch.uint8)
+    history = torch.empty(16, 128, 656, dtype=torch.uint8)
+    desc = torch.full((4, slots + 128), -1, dtype=torch.int32)
+    desc[1, 0] = 0
+    desc[2, -1] = 7
+    desc[3, :65] = 9
+    for compile_only in [True, False]:
+        out = _launch_prebuilt(q, window, history, desc, 0.0625, compile_only=compile_only)
+        assert out.shape == (4, heads, 512)
+        args, kwargs = launch.call_args
+        assert kwargs["compile_only"] == compile_only
+        assert args[0].shape == (4, 64, 576) and args[1] is window and args[2] is history
+        assert args[-1] == 1 + slots // 128
+    packet = args[3]
+    assert torch.equal(packet[:-32], desc.flatten())
+    assert packet[-32:].view(4, 8)[:, 0].tolist() == [0, 1, 1 + slots // 128, 0]
 
 
 @pytest.mark.parametrize("sharded", [False, True])

@@ -188,62 +188,29 @@ def test_cutlass_qsfa_short_prefill_can_cache_kv_without_changing_output(num_req
     torch.testing.assert_close(actual.cpu(), expected.cpu(), rtol=0, atol=0)
 
 
-def test_cutlass_qsfa_prefill_payload_matches_typed_launch(monkeypatch):
+def test_flashinfer_qsfa_sink_and_empty_rank():
     pytest.importorskip("torch_npu")
     if not torch.npu.is_available() or "950" not in torch.npu.get_device_name(0):
         pytest.skip("Requires Ascend 950")
     pytest.importorskip("catlass.tla")
-    from vllm_ascend.ops.cutlass.qsfa.updated import qsfa_group_wide, qsfa_launch, qsfa_page_group, qsfa_submit
+    from vllm_ascend.ops.cutlass.qsfa.model_attention import model_attention, model_attention_with_lse
 
-    if not qsfa_submit._SUPPORTS_PAYLOAD:
-        pytest.skip("Requires a supported CATLASS payload adapter")
-    monkeypatch.setattr(qsfa_submit, "_PLANS", {})
-    monkeypatch.setattr(qsfa_page_group, "_cache", {})
-    monkeypatch.setattr(qsfa_group_wide, "_EXECUTOR_CACHE", {})
-    rng = torch.Generator().manual_seed(551)
-    rows, pages = 256, 32
-    q = torch.randn(rows + 1, 64, 576, generator=rng).bfloat16().npu()[1:]
-    latent = torch.randn(pages, 128, 512, generator=rng).to(torch.float8_e4m3fn)
-    rope = torch.randn(pages, 128, 64, generator=rng).bfloat16()
-    scales = 0.5 + torch.rand(pages, 128, 4, generator=rng)
-    kv = torch.cat([x.view(torch.uint8) for x in (latent, rope, scales)], dim=-1).unsqueeze(2).npu()
-    table = torch.randperm(pages, generator=rng).int()[None, :].npu()
-    indices = torch.randint(0, pages * 128 - rows, (rows, 2048), generator=rng, dtype=torch.int32).npu()
-    starts = torch.tensor([0, rows], dtype=torch.int32).npu()
-    lengths = torch.tensor([pages * 128], dtype=torch.int32).npu()
-
-    def run(query, blocks):
-        return qsfa_group_wide._run_quant_mode2(
-            query,
-            kv,
-            indices,
-            blocks,
-            starts,
-            None,
-            lengths,
-            None,
-            None,
-            0.0625,
-            3,
-            False,
-            False,
-            query_offsets_cpu=(0, rows),
-            share_translation=True,
-        )
-
-    changed_q, changed_table = -q, table.flip(1)
-    with monkeypatch.context() as ref:
-        ref.setattr(qsfa_launch, "_SUPPORTED", False)
-        ref.setattr(qsfa_page_group, "_cache", {})
-        ref.setattr(qsfa_group_wide, "_EXECUTOR_CACHE", {})
-        expected = run(changed_q, changed_table)
-    run(q, table)  # Compile using typed bindings.
-    run(q, table)  # Populate both payload templates.
-    actual = run(changed_q, changed_table)
-    plans = list(qsfa_submit._PLANS.values())
-    assert len(plans) == 2 and all(plan is not None and len(plan.shapes) == 1 for plan in plans)
-    for result, reference in zip(actual, expected):
-        assert torch.equal(result.cpu(), reference.cpu())
+    q = torch.zeros(2, 64, 576, dtype=torch.bfloat16, device="npu")
+    kv = torch.zeros(1, 128, 1, 656, dtype=torch.uint8)
+    kv[..., :512] = torch.tensor(2.0).to(torch.float8_e4m3fn).view(torch.uint8)
+    kv[..., 640:] = torch.ones(4).view(torch.uint8)
+    ids = torch.full((2, 2048), -1, dtype=torch.int32)
+    ids[0, 0] = 0
+    table = torch.zeros(2, 1, device="npu", dtype=torch.int32)
+    starts = torch.arange(3, device="npu", dtype=torch.int32)
+    args = (q, kv.npu(), ids.npu(), table, starts[1:], 0.0625)
+    standalone = model_attention(*args)
+    glm = model_attention(*args, starts, (0, 1, 2))
+    out, lse = model_attention_with_lse(*args, starts, (0, 1, 2), 0)
+    torch.testing.assert_close(standalone[0], torch.ones_like(standalone[0]))
+    torch.testing.assert_close(glm[0], torch.full_like(glm[0], 2))
+    torch.testing.assert_close(out, glm)
+    assert torch.isneginf(lse[1]).all() and (glm[1] == 0).all()
 
 
 def _compile_in_worker(cache_dir, barrier):
@@ -319,7 +286,7 @@ def test_cutlass_qsfa_compiled_model_attention():
     table = torch.tensor([[0], [1]], dtype=torch.int32, device="npu")
     lengths = torch.ones(2, dtype=torch.int32, device="npu")
     inputs = (q, cache, indices, table, lengths, 0.0625)
-    with torch.inference_mode():
+    with torch.no_grad():
         model_attention(*inputs)
         torch.npu.synchronize()
         compiled = torch.compile(

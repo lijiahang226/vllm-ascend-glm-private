@@ -40,9 +40,9 @@ The following table lists additional configuration options available in vLLM Asc
 | `finegrained_tp_config`             | dict | `{}`    | Configuration options for fine-grained tensor parallelism. See [Fine-Grained Tensor Parallelism](../feature_guide/Fine_grained_TP.md). |
 | `ascend_compilation_config`         | dict | `{}`    | Configuration options for Ascend compilation                                                              |
 | `ascend_fusion_config.fusion_ops_two_bank_mla` | bool | `False` | Enable experimental TileLang two-bank MLA on Ascend 950 for GLM-5.4 C8 prefill, decode and mixed batches, including PCP prefill, with 512 latent and 64 RoPE dimensions. Supports native SFA FP8 E4M3FN/INT8 C8 caches. The TP1 FP8 path packs channel groups together and compacts valid keys on device; matrix operands use BF16 with FP32 scales, softmax and accumulation. Other eligible C8 shapes retain compensated operands. DCP retains its existing attention path. The standalone operator also accepts BF16/FP16 caches, latent dimensions 1–512, RoPE dimensions 0–128 and explicit absolute query positions. Requires a compatible TileLang installation. |
-| `ascend_fusion_config.fusion_ops_catlass_qsfa` | bool | `False` | Enable the released CATLASS QSFA for GLM-5.4 Pass1 decode on Ascend 950DT with TP1 and DCP1, including PCP, or with TP8, PCP1 and DCP1. Supports eager and `FULL_DECODE_ONLY`. Requires CATLASS DSL 2.2.1, BF16 queries, FP8 KV cache, 128-token pages and up to 8,192 block-table columns. TP8 pads the eight local query heads to the kernel's 64-head layout. When enabled, CATLASS takes priority. Unsupported layouts log a warning and use the existing SFA backend. |
-| `ascend_fusion_config.fusion_ops_catlass_qsmla_csa` | bool | `False` | Enable CATLASS QSMLA CSA for GLM-5.4 Pass2 on Ascend 950DT with TP1 and DCP1, including PCP, or with TP8, PCP1 and DCP1. Requires CATLASS DSL 2.3.0 or newer, BF16 queries, native FP8 KV cache, 128-token pages and up to 8,192 block-table columns. Eager execution uses exact host lengths. Supports PCP decode and eligible PCP producer prefill batches. Uniform `FULL_DECODE_ONLY` captures read each bank's live device lengths and page table, including during speculative decode. TP8 pads the eight local query heads to the kernel's 64-head layout. Combines the Pass2 sliding window and Pass1 Top-2048 under one softmax. Unsupported layouts log a warning and use the existing backend. |
-| `ascend_fusion_config.fusion_ops_catlass_qli` | bool | `False` | Use the CATLASS QLI V2 kernel for GLM-5.4 decode on Ascend 950 with TP1 and DCP1, including PCP. Requires `ascend-catlass-dsl==2.2.1`, `--attention-config.indexer-kv-dtype mxfp8` and 128-token indexer pages. Supports unpadded eager decode and full decode graph capture. The selection phases run in order on the current NPU stream with device-resident lengths and page tables. Uses CATLASS for supported prefill and mixed layouts. Unsupported layouts log a warning and use the existing backend. |
+| `ascend_fusion_config.fusion_ops_catlass_qsfa` | bool | `False` | Enable FlashInfer Ascend CATLASS QSFA for GLM-5.4 Pass1 on Ascend 950. Requires BF16 queries and 128-token pages with inline FP8 KV and FP32 scales. Supports live query offsets, lengths and page tables. |
+| `ascend_fusion_config.fusion_ops_catlass_qsmla_csa` | bool | `False` | Enable FlashInfer Ascend CATLASS QSMLA for GLM-5.4 Pass2 on Ascend 950. The GLM binding reads the 656-byte FP8 cache and combines the 128-token window with Pass1 Top-2048 in a single softmax. |
+| `ascend_fusion_config.fusion_ops_catlass_qli` | bool | `False` | Enable the FlashInfer Ascend CATLASS quantized lightning indexer for GLM-5.4 on Ascend 950. Requires MXFP8 indexer KV, 128-token pages and Top-2048. Prefill and decode read live sequence lengths. |
 | `ascend_fusion_config.fusion_ops_tilelang_qsfa` | bool | `False` | Enable TileLang QSFA for GLM-5.4 Pass1 eager decode on Ascend 950 with TP1, PCP1 and DCP1. Requires BF16 queries, FP8 KV cache (`--kv-cache-dtype fp8`), 128-token pages, and 1–50 requests each with six query tokens and up to 131,072 KV tokens. Other batches use the existing SFA backend. |
 | `ascend_fusion_config.fusion_ops_tilelang_qli` | bool | `False` | Enable TileLang QLI for GLM-5.4 eager decode on Ascend 950 with TP1, PCP1 and DCP1. Requires an FP8 indexer cache (`--attention-config.indexer-kv-dtype fp8`), 128-token pages, and 1–64 requests each with five query tokens and the same exact KV length of 16,384 or 921,600. Other batches use the existing indexer backend. |
 | `ascend_warmup_config`              | dict | `{}`    | Configuration options for startup warmup that overlaps weight loading                                     |
@@ -196,13 +196,15 @@ Early NZ warmup runs during weight loading and joins before memory profiling.
 
 **Automatic CATLASS decode preparation**
 
+The FlashInfer Ascend kernels use CATLASS DSL 2.3 (tested with
+`ascend-catlass 2.3.1.dev20261201`). Workers build the packaged TorchNPU
+launcher on first use. Source the CANN environment and provide Ninja
+and a C++ compiler. Unsupported layouts retain the existing backend.
+
 On Ascend 950, GLM-5.4 KV consumers with TP, PCP and DCP all set to 1
 and `ascend_fusion_config.fusion_ops_catlass_qli` enabled prepare the
-host-length MXFP8 PA128 speculative decode kernels before graph capture.
-This covers eager execution with contiguous and HiSparse strided caches.
-Startup may take longer and use temporary score buffers. No extra
-configuration is required. Graph capture still warms its stream-specific
-bindings. Device-length fallback kernels keep their existing behavior.
+MXFP8 PA128 selection kernels before speculative graph capture.
+Device lengths and page tables remain live during replay.
 
 For FP8 HiSparse decode on these consumers, the enabled CATLASS attention
 paths are also prepared before capture, independently of speculative QLI.
@@ -219,19 +221,12 @@ CATLASS preparation follows the fusion flags even when eager mode disables JIT
 registry warmup. No request-shape list is required. Remove the old
 `ascend_warmup_config.catlass_prefill_warmup_shapes` key from launch configurations.
 
-QLI prepares the dynamic FP32 PCP prefill kernels for the reachable <=16K and
->16K KV variants using the bound cache and page-table capacity. QSFA prepares
-representatives at its dispatch boundaries; CSA uses dynamic extents within
-its causal, no-LSE specialization. Preparation does not launch these kernels
-or publish synthetic sequence metadata. It then runs the existing idle dummy
-path on every rank, including the runner's MTP handling, with KV transfer
-disabled, and synchronizes before readiness.
-
-This does not guarantee zero compilation for every subsequent request.
-Unaligned or otherwise unsupported QLI layouts use the general fallback,
-which still specializes on tensor shape. Model operators such as MLA Prolog
-can also require variants beyond the small idle dummy path. Other models,
-consumer roles, non-PCP and non-eager deployments retain their existing startup.
+QLI prepares score and selection kernels using the bound cache and
+page-table capacity. QSFA prepares representative query sizes and CSA
+uses dynamic extents. Preparation compiles the kernels without enqueuing
+work on dummy KV pages. The existing idle dummy path then runs on each
+rank with KV transfer disabled. Additional shapes can still trigger JIT
+compilation. Other models and non-PCP producers retain their existing startup.
 
 **eplb_config**
 

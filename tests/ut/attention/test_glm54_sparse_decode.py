@@ -8,7 +8,6 @@ from unittest.mock import Mock
 
 import pytest
 import torch
-from vllm.config.compilation import CUDAGraphMode
 
 from vllm_ascend.ascend_config import AscendFusionConfig
 from vllm_ascend.attention import glm54_sparse_decode
@@ -144,9 +143,10 @@ def test_pass1_routes_catlass_qsfa_in_eager_and_graph_modes(monkeypatch, eager, 
     monkeypatch.setattr(glm54_sparse_decode, "_is_npu", lambda _: True)
     monkeypatch.setattr(glm54_sparse_decode, "_is_eager_npu", lambda _: eager)
     output = torch.empty(3, 64, 512, dtype=torch.bfloat16)
-    module_name = "vllm_ascend.ops.cutlass.qsfa.updated.qsfa_group_wide"
+    module_name = "vllm_ascend.ops.cutlass.qsfa.qsfa"
     kernel = ModuleType(module_name)
-    kernel.run = Mock(return_value=(output, None))
+    kernel.run = Mock()
+    kernel.run_glm = Mock(return_value=(output, None))
     monkeypatch.setitem(sys.modules, module_name, kernel)
     from vllm_ascend.ops.cutlass.qsfa import model_attention
 
@@ -173,20 +173,19 @@ def test_pass1_routes_catlass_qsfa_in_eager_and_graph_modes(monkeypatch, eager, 
     )
 
     torch.testing.assert_close(result, output[:, :heads])
-    kernel.run.assert_called_once()
-    args, kwargs = kernel.run.call_args
+    kernel.run_glm.assert_called_once()
+    args, kwargs = kernel.run_glm.call_args
     torch.testing.assert_close(args[0][:, :heads], torch.cat((q_latent, q_rope), dim=-1))
     assert args[0].shape == (3, 64, 576)
     assert not args[0][:, heads:].count_nonzero()
-    assert args[1] == 2
-    assert kwargs["ori_kv"] is cache
-    assert kwargs["ori_sparse_indices"] is indices
-    assert kwargs["cu_seqlens_q"] is metadata.query_start_loc
-    assert kwargs["seqused_ori_kv"] is lengths
-    assert kwargs["query_offsets_cpu"] is offsets
-    assert kwargs["ori_mask_mode"] == 3
-    assert kwargs["sinks"] is None
-    assert not kwargs["packed_causal_topk"]
+    assert args[1] is cache
+    assert args[2] is indices
+    assert args[3] is metadata.block_table
+    assert args[4] is metadata.query_start_loc
+    assert args[5] is lengths
+    assert args[6] == impl.scale
+    assert kwargs == {"cache_prefill_kv": False}
+    kernel.run.assert_not_called()
     fallback.assert_not_called()
 
     if not eager:
@@ -202,7 +201,7 @@ def test_pass1_routes_catlass_qsfa_in_eager_and_graph_modes(monkeypatch, eager, 
             torch.tensor([6, 12], dtype=torch.int32),
             lengths,
         )
-        assert kernel.run.call_count == 1
+        assert kernel.run_glm.call_count == 1
         fallback.assert_called_once()
 
 
@@ -240,18 +239,6 @@ def test_catlass_qli_1m_prefill_host_lengths(decode_query_len, queries, keys, el
     )
     result = glm54_sparse_decode.get_catlass_qli_host_lengths(metadata, decode_query_len=decode_query_len)
     assert result == ((queries, keys) if eligible else None)
-
-
-def test_pa128_eager_accepts_1m_context():
-    from vllm_ascend.ops.cutlass.quant_lightning_indexer_v2.kernels.pa128 import host_variant
-
-    assert host_variant((2048,), (1_048_576,)) == "prefill"
-    assert host_variant((6,), (1_048_576,)) == "decode"
-    assert host_variant((4, 4), (512, 1_048_576)) == "decode"
-    assert host_variant((3, 3), (3, 2048)) == "decode"
-    assert host_variant((4, 6), (8192, 1_048_576)) is None
-    assert host_variant((6, 2048), (8192, 1_048_576)) is None
-    assert host_variant((2048,), (1_048_577,)) is None
 
 
 def test_hisparse_physical_slots_do_not_dispatch_catlass(monkeypatch):
@@ -350,219 +337,66 @@ def test_tilelang_compaction_counts_distinct_pages_per_request(extra_page):
     torch.testing.assert_close(torch.where(mapped >= 0, decoded, -1), slots)
 
 
-@pytest.mark.parametrize("page_size", [64, 128])
-@pytest.mark.parametrize("fp32_qk", [False, True])
-def test_catlass_qli_device_dispatch_preserves_qk_precision(monkeypatch, page_size, fp32_qk):
+@pytest.mark.parametrize("span", [1, 4, 6])
+@pytest.mark.parametrize("graph", [False, True])
+@pytest.mark.parametrize("strided", [False, True])
+def test_flashinfer_qli_forwards_live_metadata(monkeypatch, span, graph, strided):
     monkeypatch.setattr(glm54_sparse_decode, "_is_npu", lambda _: True)
-    monkeypatch.setattr(glm54_sparse_decode, "_is_eager_npu", lambda _: False)
-    module_name = "vllm_ascend.ops.cutlass.quant_lightning_indexer_v2.quant_lightning_indexer_v2_single"
-    kernel = ModuleType(module_name)
-    indices = torch.empty((6, 1, 2048), dtype=torch.int32)
-    kernel.quant_lightning_indexer_v2_single = Mock(return_value=(indices, None))
-    monkeypatch.setitem(sys.modules, module_name, kernel)
-    query = torch.empty((6, 32, 128), dtype=torch.float8_e4m3fn)
-    query_scale = torch.empty((6, 32, 2, 2), dtype=torch.float8_e8m0fnu)
-    weights = torch.empty((32, 6), dtype=torch.bfloat16).t()
-    key = torch.empty((2, page_size, 1, 128), dtype=torch.float8_e4m3fn)
-    key_scale = torch.empty((2, page_size, 1, 2, 2), dtype=torch.float8_e8m0fnu)
-    table = torch.tensor([[0, 1]], dtype=torch.int32)
-    offsets = torch.tensor([0, 6], dtype=torch.int32)
-    lengths = torch.tensor([253], dtype=torch.int32)
-    result = glm54_sparse_decode.try_catlass_qli(
-        query, query_scale, weights, key, key_scale, table, offsets, lengths, 2048, fp32_qk=fp32_qk
-    )
-    if page_size == 64:
-        assert result is None
-        kernel.quant_lightning_indexer_v2_single.assert_not_called()
-        return
-    assert result is indices
-    kernel.quant_lightning_indexer_v2_single.assert_called_once()
-    args, kwargs = kernel.quant_lightning_indexer_v2_single.call_args
+    qli = glm54_sparse_decode.qli
+    runner = Mock()
+    monkeypatch.setattr(qli, "_runner", lambda: runner)
+    rows = 2 * span
+    query = torch.empty((rows, 32, 128), dtype=torch.float8_e4m3fn)
+    query_scale = torch.empty((rows, 32, 2, 2), dtype=torch.float8_e8m0fnu)
+    weights = torch.empty((32, rows), dtype=torch.bfloat16).t()
+    stride = 2 if strided else 1
+    key = torch.empty((8, 128, 1, 128), dtype=query.dtype)[::stride]
+    key_scale = torch.empty((8, 128, 1, 2, 2), dtype=query_scale.dtype)[::stride]
+    table = torch.arange(8, dtype=torch.int32).view(2, 4)
+    starts = torch.tensor([0, span, rows], dtype=torch.int32)
+    lengths = torch.tensor([253, 129], dtype=torch.int32)
+    inputs = (query, query_scale, weights, key, key_scale, table, starts, lengths)
+    result = glm54_sparse_decode.try_catlass_qli(*inputs, 2048, pa128_graph_decode=graph, pa128_eager_pages=2)
+    args, kwargs = runner.call_args
+    assert result is args[9] and result.shape == (rows, 1, 2048)
     assert args[1] is key and args[4] is key_scale
-    assert args[2].is_contiguous() and args[2].dtype == torch.float32
-    assert kwargs["cu_seqlens_q"] is offsets and kwargs["seqused_k"] is lengths
-    assert kwargs["quant_mode"] == 3 and kwargs["mask_mode"] == 3
-    assert kwargs["fp32_qk"] is fp32_qk
+    assert args[2].dtype == torch.float32 and args[2].is_contiguous()
+    assert args[5] is starts and args[6] is lengths
+    assert args[7].shape == (2, 4 if graph else 2)
+    assert args[8] is None and args[10].numel() == 0 and kwargs["topk"] == 2048
+    assert glm54_sparse_decode.try_catlass_qli(*inputs, 8192) is None
+    assert glm54_sparse_decode.try_catlass_qli(*inputs[:3], key[:, :64], key_scale[:, :64], *inputs[5:], 2048) is None
+    runner.assert_called_once()
 
 
-@pytest.mark.parametrize("fp32", [True, False])
-def test_catlass_qli_strided_eager_reads_live_pa128_lengths(monkeypatch, fp32):
+def test_qli_chunking_preserves_causal_ends(monkeypatch):
     monkeypatch.setattr(glm54_sparse_decode, "_is_npu", lambda _: True)
-    monkeypatch.setattr(glm54_sparse_decode, "_is_eager_npu", lambda _: True)
-    monkeypatch.setattr(glm54_sparse_decode.torch.npu, "is_current_stream_capturing", lambda: False)
-    module_name = "vllm_ascend.ops.cutlass.quant_lightning_indexer_v2.kernels.pa128.operator"
-    kernel = ModuleType(module_name)
-    indices = torch.empty((2, 1, 2048), dtype=torch.int32)
-    kernel.run_graph_decode = Mock(return_value=indices)
-    monkeypatch.setitem(sys.modules, module_name, kernel)
-
-    query = torch.empty((2, 32, 128), dtype=torch.float8_e4m3fn)
-    query_scale = torch.empty((2, 32, 2, 2), dtype=torch.float8_e8m0fnu)
-    weights = torch.empty((2, 32), dtype=torch.float32)
-    key = torch.empty((6, 128, 1, 128), dtype=torch.float8_e4m3fn)[::2]
-    key_scale = torch.empty((6, 128, 1, 2, 2), dtype=torch.float8_e8m0fnu)[::2]
-    table = torch.zeros((2, 5), dtype=torch.int32)
-    starts = torch.tensor([0, 1, 2], dtype=torch.int32)
-    lengths = torch.tensor([235, 97], dtype=torch.int32)
+    qli = glm54_sparse_decode.qli
+    monkeypatch.setattr(qli, "MAX_ROWS", 4)
+    runner = Mock()
+    monkeypatch.setattr(qli, "_runner", lambda: runner)
+    fp8, scale = torch.float8_e4m3fn, torch.float8_e8m0fnu
     result = glm54_sparse_decode.try_catlass_qli(
-        query, query_scale, weights, key, key_scale, table, starts, lengths, 2048, pa128_eager_pages=2, fp32_qk=fp32
-    )
-    assert result is indices
-    kernel.run_graph_decode.assert_called_once()
-    assert kernel.run_graph_decode.call_args.kwargs["fp32_qk"] is fp32
-    args = kernel.run_graph_decode.call_args.args
-    assert args[1] is key and args[4] is key_scale
-    torch.testing.assert_close(args[5], table[:, :2])
-    assert args[6] is lengths
-
-
-@pytest.mark.parametrize(
-    "mode,draft,capturing,expected",
-    [
-        (CUDAGraphMode.NONE, False, False, True),
-        (CUDAGraphMode.NONE, False, True, False),
-        (CUDAGraphMode.PIECEWISE, True, False, True),
-        (CUDAGraphMode.PIECEWISE, True, True, False),
-        (CUDAGraphMode.PIECEWISE, False, False, False),
-        (CUDAGraphMode.FULL, True, False, False),
-    ],
-)
-def test_dynamic_qli_uses_only_uncaptured_eager_or_piecewise_draft(monkeypatch, mode, draft, capturing, expected):
-    context = SimpleNamespace(
-        cudagraph_runtime_mode=mode,
-        additional_kwargs={"is_draft_model_prefill": draft},
-    )
-    monkeypatch.setattr(glm54_sparse_decode, "get_forward_context", lambda: context)
-    monkeypatch.setattr(glm54_sparse_decode.torch.npu, "is_current_stream_capturing", lambda: capturing)
-    query = Mock(device=SimpleNamespace(type="npu"))
-
-    assert glm54_sparse_decode._can_run_dynamic_qli_prefill(query) is expected
-    assert glm54_sparse_decode._can_run_dynamic_qli_prefill(Mock(device=SimpleNamespace(type="cpu"))) is False
-
-
-@pytest.mark.parametrize("dynamic_supported", [False, True])
-def test_catlass_qli_fp32_prefill_uses_local_pcp_layout(monkeypatch, dynamic_supported):
-    monkeypatch.setattr(glm54_sparse_decode, "_is_npu", lambda _: True)
-    monkeypatch.setattr(glm54_sparse_decode, "_is_eager_npu", lambda _: True)
-    module_name = "vllm_ascend.ops.cutlass.quant_lightning_indexer_v2.quant_lightning_indexer_v2_single"
-    kernel = ModuleType(module_name)
-    indices = torch.empty((12, 1, 2048), dtype=torch.int32)
-    launch = Mock(return_value=(indices, None))
-    kernel.prepare_qli_v2_pcp_prefill = Mock(return_value=launch if dynamic_supported else None)
-    kernel.quant_lightning_indexer_v2_single = Mock(return_value=(indices, None))
-    monkeypatch.setitem(sys.modules, module_name, kernel)
-
-    query = torch.empty((12, 32, 128), dtype=torch.float8_e4m3fn)
-    query_scale = torch.empty((12, 32, 2, 2), dtype=torch.float8_e8m0fnu)
-    weights = torch.empty((12, 32), dtype=torch.float32)
-    key = torch.empty((5, 128, 1, 128), dtype=torch.float8_e4m3fn)
-    key_scale = torch.empty((5, 128, 1, 2, 2), dtype=torch.float8_e8m0fnu)
-    table = torch.zeros((2, 5), dtype=torch.int32)
-    starts = torch.tensor([0, 8, 12], dtype=torch.int32)
-    lengths = torch.tensor([137, 459], dtype=torch.int32)
-    layout = ((0, 8, 12), 512)
-    result = glm54_sparse_decode.try_catlass_qli(
-        query,
-        query_scale,
-        weights,
-        key,
-        key_scale,
-        table,
-        starts,
-        lengths,
+        torch.empty(11, 32, 128, dtype=fp8),
+        torch.empty(11, 32, 2, 2, dtype=scale),
+        torch.empty(11, 32),
+        torch.empty(8, 128, 1, 128, dtype=fp8),
+        torch.empty(8, 128, 1, 2, 2, dtype=scale),
+        torch.arange(12, dtype=torch.int32).view(3, 4),
+        torch.tensor([0, 6, 6, 11]),
+        torch.tensor([250, 0, 312]),
         2048,
-        prefill_layout=layout,
-        fp32_qk=True,
+        prefill_layout=((0, 6, 6, 11), 312),
     )
-
-    assert result is indices
-    args, _ = kernel.prepare_qli_v2_pcp_prefill.call_args
-    assert args[5] is table and args[6] is starts and args[7] is lengths and args[8] == layout
-    if dynamic_supported:
-        launch.assert_called_once()
-        kernel.quant_lightning_indexer_v2_single.assert_not_called()
-    else:
-        _, kwargs = kernel.quant_lightning_indexer_v2_single.call_args
-        assert kwargs["fp32_qk"]
-        assert kwargs["cu_seqlens_q"] is starts and kwargs["seqused_k"] is lengths
-
-
-@pytest.mark.parametrize("query_len", [3, 4, 6])
-@pytest.mark.parametrize(
-    "pa128_graph,table_pages,context,eligible",
-    [
-        (True, 2, 253, True),
-        (False, 2, 253, True),
-        (True, 8192, 253, True),
-        (True, 8193, 253, False),
-        (False, 8192, 900000, True),
-        (False, 8196, 1048576, True),
-        (False, 8196, 1048577, False),
-    ],
-)
-def test_catlass_qli_strided_cache_dispatch(monkeypatch, pa128_graph, table_pages, context, eligible, query_len):
-    monkeypatch.setattr(glm54_sparse_decode, "_is_npu", lambda _: True)
-    monkeypatch.setattr(glm54_sparse_decode, "_is_eager_npu", lambda _: not pa128_graph)
-    prefix = "vllm_ascend.ops.cutlass.quant_lightning_indexer_v2"
-    kernel_name = f"{prefix}.quant_lightning_indexer_v2_single"
-    kernel = ModuleType(kernel_name)
-    indices = torch.empty((query_len, 1, 2048), dtype=torch.int32)
-    kernel.quant_lightning_indexer_v2_single = Mock(return_value=(indices, None))
-    monkeypatch.setitem(sys.modules, kernel_name, kernel)
-    operator_name = f"{prefix}.kernels.pa128.operator"
-    operator = ModuleType(operator_name)
-    operator.run_graph_decode = Mock(return_value=indices)
-    monkeypatch.setitem(sys.modules, operator_name, operator)
-    monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: pa128_graph)
-
-    raw = torch.empty((2, 16896), dtype=torch.uint8)
-    key = raw[:, :16384].view(torch.float8_e4m3fn).unflatten(1, (128, 1, 128))
-    scale = raw[:, 16384:].view(torch.float8_e8m0fnu).unflatten(1, (128, 1, 2, 2))
-    query = torch.empty((query_len, 32, 128), dtype=torch.float8_e4m3fn)
-    query_scale = torch.empty((query_len, 32, 2, 2), dtype=torch.float8_e8m0fnu)
-    weights = torch.empty((query_len, 32), dtype=torch.float32)
-    table = torch.zeros((1, table_pages), dtype=torch.int32)
-    lengths = torch.tensor([context], dtype=torch.int32)
-    metadata = SimpleNamespace(
-        num_reqs=1,
-        causal=True,
-        num_input_tokens=query_len,
-        num_actual_tokens=query_len,
-        seq_lens_cpu_is_exact=True,
-        seq_lens_cpu=lengths,
-        query_start_loc_cpu=torch.tensor([0, query_len], dtype=torch.int32),
-    )
-    host_lengths = glm54_sparse_decode.get_catlass_qli_host_lengths(metadata, decode_query_len=query_len)
-    result = glm54_sparse_decode.try_catlass_qli(
-        query,
-        query_scale,
-        weights,
-        key,
-        scale,
-        table,
-        None,
-        lengths,
-        2048,
-        host_lengths=host_lengths,
-        pa128_graph_decode=pa128_graph,
-    )
-    if not eligible:
-        assert result is None
-        operator.run_graph_decode.assert_not_called()
-        kernel.quant_lightning_indexer_v2_single.assert_not_called()
-    elif pa128_graph:
-        assert result is indices
-        args, _ = operator.run_graph_decode.call_args
-        assert args[1] is key and args[4] is scale and args[6] is lengths
-        assert args[5].shape[1] == table_pages
-        kernel.quant_lightning_indexer_v2_single.assert_not_called()
-    else:
-        assert result is indices
-        args, kwargs = kernel.quant_lightning_indexer_v2_single.call_args
-        assert args[1] is key and args[4] is scale
-        assert kwargs["block_table"].shape[1] == (context + 127) // 128
-        assert kwargs["query_lengths"] == (query_len,) and kwargs["key_lengths"] == (context,)
-        operator.run_graph_decode.assert_not_called()
+    assert result.shape == (11, 1, 2048)
+    assert [
+        (call.args[5].tolist(), call.args[6].tolist(), call.args[7].tolist()) for call in runner.call_args_list
+    ] == [
+        ([0, 4], [248], [[0, 1, 2]]),
+        ([0, 2], [250], [[0, 1, 2]]),
+        ([0, 4], [311], [[8, 9, 10]]),
+        ([0, 1], [312], [[8, 9, 10]]),
+    ]
 
 
 @pytest.mark.parametrize("width", [4, 6])

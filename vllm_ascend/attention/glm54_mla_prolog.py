@@ -163,5 +163,5 @@ def try_glm54_mla_prolog(config, token_x, sin, cos, cache_index, cache, common, 
         owner=owner if full_d192 and allow_prepare else None,
         draft_layout=draft_layout,
     )
-    logger.info_once("CATLASS MLA Prolog executed for GLM-5.4 (tokens=%d, heads=%d)", rows, heads)
+    logger.info_once("FlashInfer CATLASS mla_prolog_opt executed for GLM-5.4 (tokens=%d, heads=%d)", rows, heads)
     return q_nope, q_rope, q_norm, q_scale

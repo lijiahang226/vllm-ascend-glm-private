@@ -1,19 +1,18 @@
-# ruff: noqa
-# Distributed under the CANN Open Software License Agreement Version 2.0.
-# See LICENSE in this directory.
+# Adapted from aaaakai/QuantSparseFlashAttention@4de4acabfa10/operator/qsfa_page_translation.py.
 """Wide-page-table resolver. The short-attention kernel keeps its existing UB budget."""
 
-import catlass.tla as tla
-from .qsfa_launch import launch_args
 import torch
-from .mixed_quant_sparse_flash_mla_prefill import (
+from catlass import tla
+
+from .qsfa_launch import launch_args
+from .qsfa_phys64 import (
+    NPU_ARCH,
+    VL,
+    _cube_cores,
     _signal_pipe,
     _vector_layout,
     _vector_tensor,
     _vector_view,
-    _cube_cores,
-    NPU_ARCH,
-    VL,
 )
 
 _cache = {}

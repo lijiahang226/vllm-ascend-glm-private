@@ -7,36 +7,9 @@ from vllm.logger import logger
 
 
 def _prepare_decode(key, scale, query_len, max_batch, capacity):
-    import torch
+    from vllm_ascend.ops.cutlass.quant_lightning_indexer import warmup
 
-    from vllm_ascend.ops.cutlass.quant_lightning_indexer_v2.kernels.pa128.operator import (
-        DIM,
-        HEADS,
-        PAGE,
-        decode_warmup_lengths,
-    )
-    from vllm_ascend.ops.cutlass.quant_lightning_indexer_v2.quant_lightning_indexer_v2_single import (
-        _valid_pa128_inputs,
-        prepare_quant_lightning_indexer_v2_decode,
-    )
-
-    device = key.device
-    strided = not (key.is_contiguous() and scale.is_contiguous())
-    prepared = 0
-    for lengths in decode_warmup_lengths(query_len, max_batch, capacity, strided=strided):
-        rows = len(lengths) * query_len
-        pages = (max(lengths) + PAGE - 1) // PAGE
-        query = torch.empty((rows, HEADS, DIM), dtype=torch.float8_e4m3fn, device=device)
-        weights = torch.empty((rows, HEADS), dtype=torch.float32, device=device)
-        scales = torch.empty((rows, HEADS, 2, 2), dtype=torch.float8_e8m0fnu, device=device)
-        table = torch.empty((len(lengths), pages), dtype=torch.int32, device=device)
-        if not _valid_pa128_inputs(query, key, weights, scales, scale, table, allow_strided_keys=True):
-            return 0
-        # Keep only the shared dynamic artifacts. Discard the bound launch and
-        # its temporary score buffer without reading the synthetic page table.
-        prepare_quant_lightning_indexer_v2_decode(query, key, weights, scales, scale, table, lengths)
-        prepared += 1
-    return prepared
+    return warmup(key, scale, capacity, (query_len, max_batch * query_len))
 
 
 def _gather_rows(cores: int, max_rows: int) -> tuple[int, ...]:
@@ -91,23 +64,12 @@ def _prepare_gather(runtime, hot, scale, max_rows):
 def _prepare_csa(history, scale):
     import torch
 
-    from vllm_ascend.models.glm54.qsmla_csa import _launch_pipelined, _launch_prebuilt
+    from vllm_ascend.models.glm54.qsmla_csa import _launch_prebuilt
 
     # The physical-row path consumes a resolved descriptor. The cached
     # attention kernel has dynamic row, tile and bank extents, no resolver.
     device = history.device
     window = torch.empty((1, 128, 656), dtype=history.dtype, device=device)
-    _launch_pipelined(
-        torch.empty((1, 64, 512), dtype=torch.bfloat16, device=device),
-        torch.empty((1, 64, 64), dtype=torch.bfloat16, device=device),
-        window,
-        history,
-        torch.empty((1, 128), dtype=torch.int32, device=device),
-        torch.empty((1, 2048), dtype=torch.int32, device=device),
-        torch.empty((1,), dtype=torch.bool, device=device),
-        scale,
-        compile_only=True,
-    )
     return (
         _launch_prebuilt(
             torch.empty((1, 64, 576), dtype=torch.bfloat16, device=device),
@@ -236,7 +198,7 @@ def warmup_catlass_decode(worker) -> None:
         torch.npu.synchronize()
     if total:
         logger.info(
-            "CATLASS QLI host decode prepared %d cases for %d layouts (query_len=%d) in %.3fs",
+            "FlashInfer CATLASS QLI decode prepared %d cases for %d layouts (query_len=%d) in %.3fs",
             total,
             len(seen),
             query_len,

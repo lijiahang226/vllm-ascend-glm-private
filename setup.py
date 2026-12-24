@@ -518,7 +518,7 @@ setup(
     packages=find_packages(exclude=("docs", "examples", "tests*", "csrc", "vllm_ascend.third_party.deep_gemm*")),
     package_data={
         "vllm_ascend.observability.ms_metrics": ["config/*.yaml"],
-        "vllm_ascend.ops.cutlass": ["LICENSE.qsmla-csa"],
+        "vllm_ascend.ops.cutlass": ["LICENSE.flashinfer", "LICENSE.sfa-gather", "launcher.cpp"],
         "vllm_ascend.ops.cutlass.qsfa": ["LICENSE"],
     },
     python_requires=">=3.10",

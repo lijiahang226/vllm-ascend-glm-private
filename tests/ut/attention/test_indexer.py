@@ -326,7 +326,6 @@ def test_qli_graph_capture_uses_configured_width(monkeypatch, num_speculative_to
     assert captured.catlass_qli_pa128_graph is use_pa128
     if use_pa128:
         assert captured.catlass_qli_fp32_qk is True
-    assert (getattr(captured, "catlass_qli_decode_plans", None) is not None) is use_pa128
     assert captured.block_table.shape == (2, 8192 if use_pa128 else 8196)
     assert captured.block_table.data_ptr() == table.data_ptr()
 
@@ -1048,8 +1047,9 @@ def test_qli_full_decode_only_builds_native_plan_on_first_fallback(monkeypatch, 
         metadata = builder.build_for_cudagraph_capture(common)
         assert metadata.catlass_qli_pa128_graph
         assert indexer.forward(x, x, x, metadata) is catlass.return_value
-        assert catlass.call_args.kwargs["decode_plan_cache"] is metadata.catlass_qli_decode_plans
-    assert catlass.call_args_list[0].kwargs["decode_plan_cache"] is not metadata.catlass_qli_decode_plans
+        assert catlass.call_args.kwargs["pa128_graph_decode"]
+        assert catlass.call_args.args[6] is metadata.query_start_loc
+        assert catlass.call_args.args[7] is metadata.actual_seq_lengths_key
     # The Python build before replay has no Python forward to consume a plan.
     assert builder.build(0, common).qli_inputs is None
     # MRv2 records the subsequent single-token draft builds inside the graph.

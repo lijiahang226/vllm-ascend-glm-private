@@ -72,7 +72,7 @@ def _fake(q, ori, cmp, ori_table, cmp_table, idx, ori_lengths, cmp_lengths, lse=
 
 @torch.library.impl(_lib, "attention", "PrivateUse1")
 def _npu(q, ori, cmp, ori_table, cmp_table, idx, ori_lengths, cmp_lengths, lse=False, scale=None, cmp_causal=True):
-    from .qsmla_csa_updated.glm_attention import attention
+    from .mixed_quant_sparse_flash_mla.glm_attention import attention
 
     _check(q, ori, cmp, ori_table, cmp_table, idx, ori_lengths, cmp_lengths)
     return attention(

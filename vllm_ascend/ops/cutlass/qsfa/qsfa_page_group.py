@@ -1,13 +1,13 @@
-# ruff: noqa
-# Distributed under the CANN Open Software License Agreement Version 2.0.
-# See LICENSE in this directory.
+# Adapted from aaaakai/QuantSparseFlashAttention@4de4acabfa10/operator/qsfa_page_group.py.
 """Batch four adjacent rows into each paged-index translation DMA."""
 
-import catlass.tla as tla
 import torch
-from .mixed_quant_sparse_flash_mla_prefill import NPU_ARCH, _cube_cores, _signal_pipe, _vector_layout, static_range
+from catlass import tla
+
 from .qsfa_launch import launch_args
-from .qsfa_page_translation import resolve as resolve_single, _translate_tile, TOPK, SEG
+from .qsfa_page_translation import SEG, TOPK, _translate_tile
+from .qsfa_page_translation import resolve as resolve_single
+from .qsfa_phys64 import NPU_ARCH, _cube_cores, _signal_pipe, _vector_layout, static_range
 
 _GROUP = 4
 _cache = {}

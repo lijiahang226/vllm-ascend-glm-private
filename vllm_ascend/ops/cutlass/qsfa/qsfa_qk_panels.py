@@ -1,16 +1,17 @@
-# ruff: noqa
-# Distributed under the CANN Open Software License Agreement Version 2.0.
-# See LICENSE in this directory.
-"""Fixed-pass QK panels for the 950DT shared-page attention kernel."""
+# Adapted from aaaakai/QuantSparseFlashAttention@4de4acabfa10/operator/qsfa_qk_panels.py.
+# Preserve the upstream CATLASS DSL control flow and temporary bindings.
+# ruff: noqa: SIM102, SIM114
+"""Fixed-pass QK panels for the 950 shared-page attention kernel."""
 
-import catlass.tla as tla
+from catlass import tla
+
 from .qsfa_tile_ops import (
+    _MODE2_QUERY_DIM,
     D_CHUNK,
     KV_BLOCK,
     KV_SLOTS,
     NUM_D_CHUNKS,
     Q_ROWS,
-    _MODE2_QUERY_DIM,
     _k_slot_ptr,
     _matrix_layout,
     _matrix_tile,
@@ -23,7 +24,7 @@ from .qsfa_tile_ops import (
 
 
 @tla.jit
-def _qk_fixed(
+def _resident_qk(
     sync,
     bufs,
     q_l1,

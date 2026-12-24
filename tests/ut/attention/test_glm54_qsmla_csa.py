@@ -136,11 +136,6 @@ def test_catlass_csa_pcp_prefill_keeps_separate_causal_ends_and_excludes_padding
 @pytest.mark.parametrize("exact", [False, True])
 @pytest.mark.parametrize(("is_dummy", "enforce_eager"), [(False, True), (False, False), (True, False)])
 def test_catlass_qli_pcp_prefill_routes_only_live_rows(monkeypatch, offsets, exact, is_dummy, enforce_eager):
-    module_name = "vllm_ascend.ops.cutlass.quant_lightning_indexer_v2.quant_lightning_indexer_v2_single"
-    plan_module = ModuleType(module_name)
-    plan = Mock(return_value={("plan",): object()})
-    plan_module.prepare_qli_v2_paged_prefill_plan = plan
-    monkeypatch.setitem(sys.modules, module_name, plan_module)
     starts = torch.tensor(offsets, dtype=torch.int32)
     lengths = torch.tensor([480, 6392], dtype=torch.int32)
     table = torch.zeros((2, 51), dtype=torch.int32)
@@ -170,7 +165,6 @@ def test_catlass_qli_pcp_prefill_routes_only_live_rows(monkeypatch, offsets, exa
         catlass_qli_pcp_prefill=False,
         catlass_qli_pa128_graph=False,
         catlass_qli_prefill_layout=None,
-        catlass_qli_prefill_plans=None,
         query_start_loc=starts,
         actual_seq_lengths_key=lengths,
         block_table=table,
@@ -190,15 +184,8 @@ def test_catlass_qli_pcp_prefill_routes_only_live_rows(monkeypatch, offsets, exa
     assert result.use_catlass_qli == result.catlass_qli_pcp_prefill == (offsets[-1] == 792)
     assert result.catlass_qli_fp32_qk
     has_live_rows = offsets[-1] == 792
-    aligned = enforce_eager and has_live_rows and offsets[1] % 4 == 0
     bound = 6392 if exact else 6500
-    assert result.catlass_qli_prefill_layout == ((offsets, bound) if aligned else None)
-    if enforce_eager and has_live_rows and not aligned:
-        plan.assert_called_once_with(starts, lengths, table, total_q=792, page_size=128, topk=2048)
-        assert result.catlass_qli_prefill_plans[((starts, lengths), None)] is plan.return_value
-    else:
-        plan.assert_not_called()
-        assert result.catlass_qli_prefill_plans == ({} if enforce_eager and has_live_rows else None)
+    assert result.catlass_qli_prefill_layout == ((offsets, bound) if enforce_eager and has_live_rows else None)
     assert not result.catlass_qli_pa128_graph
 
 
@@ -229,7 +216,9 @@ def test_catlass_csa_uses_separate_banks_and_logical_indices(monkeypatch, prefil
     monkeypatch.setattr(csa, "_is_eager_npu", lambda _: True)
     monkeypatch.setattr(csa, "_has_catlass_csa", lambda: True)
     monkeypatch.setitem(
-        sys.modules, "vllm_ascend.ops.cutlass.qsmla_csa_updated.glm_attention", SimpleNamespace(attention=run)
+        sys.modules,
+        "vllm_ascend.ops.cutlass.mixed_quant_sparse_flash_mla.glm_attention",
+        SimpleNamespace(attention=run),
     )
     assert csa.try_catlass_csa(q, rope, main_cache, window_cache, indices, main, window, 128, 0.0625, 128) is q
     combined, ori, cmp, ori_table, cmp_table, topk, ori_lengths, cmp_lengths, offsets = run.call_args.args
@@ -297,7 +286,9 @@ def test_catlass_csa_pcp_prefill_reuses_validated_lengths_only_within_a_batch(mo
     window.catlass_csa_batch = csa.CatlassCsaBatch((0, 2, 3), (18, 233), plan.device_kv_lengths.clone())
     run = Mock(return_value=(q, None))
     monkeypatch.setitem(
-        sys.modules, "vllm_ascend.ops.cutlass.qsmla_csa_updated.glm_attention", SimpleNamespace(attention=run)
+        sys.modules,
+        "vllm_ascend.ops.cutlass.mixed_quant_sparse_flash_mla.glm_attention",
+        SimpleNamespace(attention=run),
     )
     for _ in range(2):
         assert csa.try_catlass_csa(q, rope, cache, cache, indices, main, window, 128, 0.0625, 128) is q

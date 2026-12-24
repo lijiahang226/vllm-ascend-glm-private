@@ -71,17 +71,20 @@ def _output(q, kv, indices, table, kv_lengths, scale, query_starts=None, host_of
 
 @torch.library.impl(_lib, "model_attention", "PrivateUse1")
 def _npu(q, kv, indices, table, kv_lengths, scale, query_starts=None, host_offsets=None, cache_prefill_kv=False):
-    from .updated.qsfa_group_wide import run
+    from .qsfa import run
 
     _check(q, kv, indices, table, kv_lengths, query_starts, host_offsets)
     uniform = query_starts is None
-    if uniform:
-        span = q.shape[0] // table.shape[0]
-        host_offsets = tuple(range(0, q.shape[0] + 1, span))
-        query_starts = torch.arange(0, q.shape[0] + 1, span, device=q.device, dtype=torch.int32)
+    if not uniform:
+        from .qsfa import run_glm
+
+        return run_glm(q, kv, indices, table, query_starts, kv_lengths, scale, cache_prefill_kv=cache_prefill_kv)[0]
+    span = q.shape[0] // table.shape[0]
+    host_offsets = tuple(range(0, q.shape[0] + 1, span))
+    query_starts = torch.arange(0, q.shape[0] + 1, span, device=q.device, dtype=torch.int32)
     # The standalone release uses a zero-logit sink. GLM Pass1 supplies
     # its live starts and uses the no-sink softmax.
-    sinks = q.new_zeros((_NUM_HEADS,), dtype=torch.float32) if uniform else None
+    sinks = q.new_zeros((_NUM_HEADS,), dtype=torch.float32)
     result, _ = run(
         q,
         2,
@@ -94,7 +97,7 @@ def _npu(q, kv, indices, table, kv_lengths, scale, query_starts=None, host_offse
         ori_mask_mode=3,
         layout_q="TND",
         layout_kv="PA_BSND",
-        packed_causal_topk=uniform,
+        packed_causal_topk=True,
         cache_prefill_kv=cache_prefill_kv,
         query_offsets_cpu=host_offsets,
         sinks=sinks,
@@ -110,27 +113,10 @@ def _shared_output(q, kv, indices, table, kv_lengths, scale, query_starts, host_
 
 @torch.library.impl(_lib, "_shared_model_attention", "PrivateUse1")
 def _shared_npu(q, kv, indices, table, kv_lengths, scale, query_starts, host_offsets, mapped):
-    from .updated.qsfa_group_wide import _run_quant_mode2
+    from .qsfa import run_glm
 
     _check(q, kv, indices, table, kv_lengths, query_starts, host_offsets)
-    return _run_quant_mode2(
-        q,
-        kv,
-        indices,
-        table,
-        query_starts,
-        None,
-        kv_lengths,
-        None,
-        None,
-        scale,
-        mask=3,
-        want_lse=False,
-        packed_causal_topk=False,
-        query_offsets_cpu=host_offsets,
-        share_translation=True,
-        indices_are_mapped=mapped,
-    )
+    return run_glm(q, kv, indices, table, query_starts, kv_lengths, scale, share_translation=True, mapped=mapped)
 
 
 def shared_model_attention(q, kv, indices, table, kv_lengths, scale, query_starts, host_offsets, *, mapped):
@@ -148,7 +134,7 @@ def _output_with_lse(q, kv, indices, table, kv_lengths, scale, query_starts, hos
 
 @torch.library.impl(_lib, "model_attention_with_lse", "PrivateUse1")
 def _npu_with_lse(q, kv, indices, table, kv_lengths, scale, query_starts, host_offsets, sparse_mode):
-    from .updated.qsfa_group_wide import run
+    from .qsfa import run
 
     _check(q, kv, indices, table, kv_lengths, query_starts, host_offsets)
     output, lse = run(

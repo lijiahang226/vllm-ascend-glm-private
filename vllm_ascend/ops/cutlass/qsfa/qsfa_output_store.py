@@ -1,21 +1,20 @@
-# ruff: noqa
-# Distributed under the CANN Open Software License Agreement Version 2.0.
-# See LICENSE in this directory.
-import catlass.tla as tla
+# Adapted from aaaakai/QuantSparseFlashAttention@4de4acabfa10/operator/qsfa_output_store.py.
+from catlass import tla
+
 from .qsfa_tile_ops import (
-    Q_ROWS,
     HEAD_DIM,
+    Q_ROWS,
     VL,
-    _wait_both_aiv,
-    _mode2_finish_values,
     _dm,
-    _sum,
-    _max,
-    _set_both_aiv,
     _matrix_layout,
+    _max,
+    _mode2_finish_values,
+    _set_both_aiv,
     _signal_pipe,
-    _vector_layout,
     _stats,
+    _sum,
+    _vector_layout,
+    _wait_both_aiv,
     static_range,
 )
 

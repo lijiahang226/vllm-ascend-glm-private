@@ -1,17 +1,18 @@
-# ruff: noqa
-# Distributed under the CANN Open Software License Agreement Version 2.0.
-# See LICENSE in this directory.
-"""16-row BF16 staging for the long-query QSFA fixed pass. Replay stays on FP8."""
+# Adapted from aaaakai/QuantSparseFlashAttention@4de4acabfa10/operator/store_first_stage.py.
+# Preserve the upstream CATLASS DSL control flow and temporary bindings.
+# ruff: noqa: FURB136
+"""16-row BF16 staging for the long-query QSFA resident-PV pass. Replay stays on FP8."""
 
-import catlass.tla as tla
+from catlass import tla
+
 from .qsfa_tile_ops import (
     KV_BLOCK,
+    _k_slot_ptr,
     _matrix_tensor,
     _matrix_tile,
-    _vector_tensor,
-    _k_slot_ptr,
-    _single_query_insert_nz,
     _set_both_aiv,
+    _single_query_insert_nz,
+    _vector_tensor,
     _wait_both_aiv,
     static_range,
 )

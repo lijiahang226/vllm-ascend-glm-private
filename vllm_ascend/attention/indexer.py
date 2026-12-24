@@ -52,6 +52,7 @@ from vllm_ascend.attention.context_parallel.sfa_dcp_utils import (
 from vllm_ascend.attention.context_parallel.sharded_indexer import use_local_topk_output
 from vllm_ascend.attention.glm54_sparse_decode import (
     CATLASS_QLI_MAX_CONTEXT_TOKENS,
+    CATLASS_QLI_MAX_ROWS,
     CATLASS_QLI_PA128_GRAPH_MAX_BATCH,
     PAGE_SIZE,
     TOPK,
@@ -293,16 +294,12 @@ class AscendSFAIndexerMetadata:
     catlass_qli_host_lengths: tuple[tuple[int, ...], tuple[int, ...]] | None = None
     catlass_qli_prefill_layout: tuple[tuple[int, ...], int] | None = None
     catlass_qli_pa128_graph: bool = False
-    # One capture forward per metadata group. Cache device tensors only
-    # within that forward so the graph records their producer exactly once.
-    catlass_qli_decode_plans: dict | None = None
     catlass_qli_pa128_eager_pages: int | None = None
     catlass_qli_pcp_prefill: bool = False
     catlass_qli_fp32_qk: bool = False
     tilelang_qli_kv_length: int | None = None
     # Temporary full-history read addresses; persistent cache writes stay sharded.
     kv_gather_block_ids: torch.Tensor | None = None
-    catlass_qli_prefill_plans: dict | None = None
     build_native_qli_inputs: Callable[[], QLIMetadata] | None = None
 
 
@@ -1330,10 +1327,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
                 prefill_layout=indexer_metadata.catlass_qli_prefill_layout,
                 pa128_graph_decode=indexer_metadata.catlass_qli_pa128_graph and self.topk_tokens == TOPK,
                 pa128_eager_pages=indexer_metadata.catlass_qli_pa128_eager_pages,
-                decode_plan_cache=indexer_metadata.catlass_qli_decode_plans,
                 allow_device_lengths=indexer_metadata.use_catlass_qli,
-                fp32_qk=indexer_metadata.catlass_qli_fp32_qk,
-                prefill_plan_cache=indexer_metadata.catlass_qli_prefill_plans,
             )
             if indices is not None:
                 if self._sort_native_topk and (pcp_prefill or indexer_metadata.catlass_qli_fp32_qk):
@@ -1347,7 +1341,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
                         )
                         indices = F.pad(indices, (0, 0, 0, 0, 0, pad_rows), value=-1)
                 elif q_li_shape_ori[0] == 1 and not indexer_metadata.catlass_qli_pa128_graph:
-                    logger.info_once("CATLASS QLI D target single-token selected quant_lightning_indexer_v2_single")
+                    logger.info_once("FlashInfer CATLASS QLI executed for single-token decode")
                 if self._sharded_dcp is False and get_dcp_group().world_size > 1:
                     logger.info_once("CATLASS QLI executed with the replicated DCP indexer")
                 return indices
@@ -1981,46 +1975,15 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
             ):
                 metadata.use_catlass_qli = True
                 metadata.catlass_qli_pcp_prefill = True
-                if self.vllm_config.model_config.enforce_eager and metadata.catlass_qli_fp32_qk:
-                    from vllm_ascend.ops.cutlass.quant_lightning_indexer_v2.kernels.pa128 import (
-                        supports_fp32_prefill_layout,
-                    )
-
-                    # The global end bounds both mirrored span ends. An
-                    # optimistic host length is never used in the causal mask.
+                if metadata.num_actual_tokens > CATLASS_QLI_MAX_ROWS or (
+                    self.vllm_config.model_config.enforce_eager and metadata.catlass_qli_fp32_qk
+                ):
                     global_batch = pcp_context.global_batch
                     if common_attn_metadata.seq_lens_cpu_is_exact:
                         bound = int(common_attn_metadata.seq_lens_cpu[: common_attn_metadata.num_reqs].max())
                     else:
                         bound = int(global_batch.seq_lens_cpu_upper_bound[: global_batch.num_reqs].max())
-                    host_offsets = tuple(offsets.tolist())
-                    if supports_fp32_prefill_layout(host_offsets, bound):
-                        metadata.catlass_qli_prefill_layout = (host_offsets, bound)
-        if metadata.catlass_qli_pcp_prefill and self.vllm_config.model_config.enforce_eager:
-            # The layers in this cache group share the metadata for this forward.
-            metadata.catlass_qli_prefill_plans = {}
-            if self._use_catlass_qli_pcp_prefill and metadata.catlass_qli_prefill_layout is None:
-                starts = metadata.query_start_loc
-                lengths = metadata.actual_seq_lengths_key
-                if starts is not None and lengths is not None:
-                    try:
-                        from vllm_ascend.ops.cutlass.quant_lightning_indexer_v2 import (
-                            quant_lightning_indexer_v2_single as qli_v2,
-                        )
-                    except ImportError as exc:
-                        logger.warning_once("CATLASS QLI prefill planning is unavailable (%s).", str(exc))
-                    else:
-                        # Submit while the previous chunk can still be running.
-                        metadata.catlass_qli_prefill_plans[((starts, lengths), None)] = (
-                            qli_v2.prepare_qli_v2_paged_prefill_plan(
-                                starts,
-                                lengths,
-                                metadata.block_table,
-                                total_q=metadata.num_actual_tokens,
-                                page_size=metadata.block_size,
-                                topk=self.vllm_config.model_config.hf_text_config.index_topk,
-                            )
-                        )
+                    metadata.catlass_qli_prefill_layout = (tuple(offsets.tolist()), bound)
         if getattr(self, "_use_tilelang_qli", False):
             metadata.tilelang_qli_kv_length = get_fixed_qli_length(common_attn_metadata)
         return metadata
@@ -2060,7 +2023,6 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
         ):
             metadata.catlass_qli_pa128_graph = True
             metadata.catlass_qli_fp32_qk = True
-            metadata.catlass_qli_decode_plans = {}
             # The Core manager can append columns beyond the model's logical limit.
             metadata.block_table = metadata.block_table[:, :pages]
         return metadata
@@ -2323,6 +2285,12 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
             metadata.catlass_qli_host_lengths = get_catlass_qli_host_lengths(
                 common_attn_metadata, decode_query_len=self.decode_threshold
             )
+            # Chunked QLI needs only host query boundaries. The per-chunk
+            # causal ends still come from the current device KV lengths.
+            if metadata.use_catlass_qli and metadata.num_actual_tokens > CATLASS_QLI_MAX_ROWS:
+                offsets = get_catlass_dcp_query_offsets(common_attn_metadata)
+                if offsets is not None:
+                    metadata.catlass_qli_prefill_layout = (offsets, common_attn_metadata.max_seq_len)
             # HiSparse can interleave the physical K pages. Use the live PA128
             # decoder for a strided cache even without exact host KV lengths.
             if common_attn_metadata.max_query_len > 0 and is_uniform_decode(

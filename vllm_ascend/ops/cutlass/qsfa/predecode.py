@@ -1,10 +1,9 @@
-# ruff: noqa
-# Distributed under the CANN Open Software License Agreement Version 2.0.
-# See LICENSE in this directory.
+# Adapted from aaaakai/QuantSparseFlashAttention@4de4acabfa10/operator/predecode.py.
 """Decode the physical MLA FP8 page pool on the current stream, once per call."""
 
-import catlass.tla as tla
 import torch
+from catlass import tla
+
 from .qsfa_launch import launch_args
 from .qsfa_tile_ops import NPU_ARCH, _matrix_tensor, _matrix_tile, _mode2_unpack_group, static_range
 

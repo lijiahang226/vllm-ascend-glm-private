@@ -9,7 +9,7 @@ _FUSION_PATHS = ("fusion_ops_catlass_qli", "fusion_ops_catlass_qsfa", "fusion_op
 
 
 def _qsfa_prefill_rows(cores: int, max_rows: int) -> tuple[int, ...]:
-    # qsfa_group_wide chooses constexprs at one/two/three waves, at the
+    # FlashInfer QSFA chooses constexprs at one/two/three waves, at the
     # 2/3 and 3/4 two-wave occupancy boundaries, and at a 1024-row span.
     # qsfa_page_group also selects its grouped resolver at 256 aligned rows.
     # Extents are dynamic within each resulting executable specialization.
@@ -30,48 +30,9 @@ def _qsfa_prefill_rows(cores: int, max_rows: int) -> tuple[int, ...]:
 
 
 def _warmup_qli(cache, width: int, max_model_len: int) -> bool:
-    import torch
+    from vllm_ascend.ops.cutlass.quant_lightning_indexer import warmup
 
-    from vllm_ascend.ops.cutlass.quant_lightning_indexer_v2.kernels.pa128 import (
-        CONTEXT_BUCKETS,
-        FP32_PREFILL_TILE_ROWS,
-        MIN_PREFILL_QUERY_LEN,
-        SPLIT_M_MIN_KEYS,
-    )
-    from vllm_ascend.ops.cutlass.quant_lightning_indexer_v2.quant_lightning_indexer_v2_single import (
-        prepare_qli_v2_pcp_prefill,
-    )
-
-    key, key_scale = cache
-    page_size = key.shape[1]
-    capacity = min(width * page_size, max_model_len, CONTEXT_BUCKETS[-1])
-    rows = FP32_PREFILL_TILE_ROWS
-    if capacity < rows:
-        return False
-    device = key.device
-    table = torch.empty((1, width), dtype=torch.int32, device=device)
-    starts = torch.empty((2,), dtype=torch.int32, device=device)
-    lengths = torch.empty((1,), dtype=torch.int32, device=device)
-    # Warm up both layouts. Two groups of 256 rows exceed three
-    # 4-row waves even at the existing maximum of 32 blocks.
-    wide_rows = 2 * MIN_PREFILL_QUERY_LEN
-    short_context = CONTEXT_BUCKETS[0]
-    cases = [(rows, min(capacity, short_context))]
-    if capacity >= SPLIT_M_MIN_KEYS:
-        cases.append((wide_rows, min(capacity, short_context)))
-    if capacity > short_context:
-        cases.extend(((rows, short_context + 1), (wide_rows, short_context + 1)))
-    for rows, bound in cases:
-        query = torch.empty((rows, 32, 128), dtype=torch.float8_e4m3fn, device=device)
-        weights = torch.empty((rows, 32), dtype=torch.float32, device=device)
-        query_scale = torch.empty((rows, 32, 2, 2), dtype=torch.float8_e8m0fnu, device=device)
-        prepared = prepare_qli_v2_pcp_prefill(
-            query, key, weights, query_scale, key_scale, table, starts, lengths, ((0, rows), bound)
-        )
-        if prepared is None:
-            # Runtime keeps unsupported cache layouts on its existing fallback.
-            return False
-    return True
+    return bool(warmup(*cache, min(width * cache[0].shape[1], max_model_len), (1, 256, 4096)))
 
 
 def _warmup_attention(cache, width: int, scale: float, max_rows: int, fusion) -> bool:
@@ -82,39 +43,23 @@ def _warmup_attention(cache, width: int, scale: float, max_rows: int, fusion) ->
     starts = torch.empty((2,), dtype=torch.int32, device=device)
     lengths = torch.empty((1,), dtype=torch.int32, device=device)
     if fusion.fusion_ops_catlass_qsfa:
-        from vllm_ascend.ops.cutlass.qsfa.updated.qsfa_group_wide import _run_quant_mode2
-        from vllm_ascend.ops.cutlass.qsfa.updated.qsfa_phys64 import _cube_cores
+        from vllm_ascend.ops.cutlass._launcher import compile_only
+        from vllm_ascend.ops.cutlass.qsfa.qsfa import run_glm
+        from vllm_ascend.ops.cutlass.qsfa.qsfa_phys64 import _cube_cores
 
         cores = _cube_cores(device)
-        for rows in _qsfa_prefill_rows(cores, max_rows):
-            query = torch.empty((rows, 64, 576), dtype=torch.bfloat16, device=device)
-            indices = torch.empty((rows, 2048), dtype=torch.int32, device=device)
-            cache_policies = (False, True) if rows > 2 * cores else (False,)
-            for cache_prefill_kv in cache_policies:
-                _run_quant_mode2(
-                    query,
-                    cache,
-                    indices,
-                    table,
-                    starts,
-                    None,
-                    lengths,
-                    None,
-                    None,
-                    scale,
-                    3,
-                    False,
-                    False,
-                    query_offsets_cpu=(0, rows),
-                    compile_only=True,
-                    cache_prefill_kv=cache_prefill_kv,
-                )
+        with compile_only():
+            for rows in _qsfa_prefill_rows(cores, max_rows):
+                query = torch.empty((rows, 64, 576), dtype=torch.bfloat16, device=device)
+                indices = torch.empty((rows, 2048), dtype=torch.int32, device=device)
+                for cache_prefill_kv in (False, True) if rows > 2 * cores else (False,):
+                    run_glm(query, cache, indices, table, starts, lengths, scale, cache_prefill_kv=cache_prefill_kv)
     if fusion.fusion_ops_catlass_qsmla_csa:
         from vllm_ascend.attention.glm54_qsmla_csa import _has_catlass_csa
 
         if not _has_catlass_csa():
             return fusion.fusion_ops_catlass_qsfa
-        from vllm_ascend.ops.cutlass.qsmla_csa_updated.glm_attention import attention
+        from vllm_ascend.ops.cutlass.mixed_quant_sparse_flash_mla.glm_attention import attention
 
         # TP=DCP=1 PCP uses causal, no-LSE CSA. Its resolver and attention
         # executables have dynamic extents; one row prepares their options.
@@ -136,9 +81,8 @@ def _warmup_attention(cache, width: int, scale: float, max_rows: int, fusion) ->
 
 
 def _mla_prefill_rows(max_rows: int) -> tuple[int, ...]:
-    # Rows 1 and 9 cover the two Cq reductions on 32 Cubes. Larger
-    # representatives cover decode, generic prefill and both M256 schedules.
-    return tuple(t for t in (1, 9, 17, 33, 65, 129, 512, 769) if t <= max_rows)
+    # The upstream executable dispatches on the live token count.
+    return (1,) if max_rows > 0 else ()
 
 
 def _warmup_mla_prolog(impl, cache, max_rows: int, *, prepare_owner: bool = True) -> bool:
@@ -168,13 +112,6 @@ def _warmup_mla_prolog(impl, cache, max_rows: int, *, prepare_owner: bool = True
     # Reuse the live NZ weights and actual cache capacity. No launch, no
     # cache updates and no dummy forward or host/device synchronization.
     schedules = [(rows, torch.int32) for rows in _mla_prefill_rows(max_rows)]
-    # Physical int64 slots need a separate launch for each short Cq reduction.
-    if schedules:
-        cores = torch.npu.get_device_properties(device).cube_core_num
-        if cores in (28, 32):
-            schedules.append((1, torch.int64))
-        if cores == 32 and max_rows >= 9:
-            schedules.append((9, torch.int64))
     for rows, index_dtype in schedules:
         trig = torch.empty((rows, 64), dtype=torch.bfloat16, device=device)
         run(

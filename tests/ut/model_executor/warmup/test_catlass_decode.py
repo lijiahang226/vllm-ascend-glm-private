@@ -95,11 +95,10 @@ def test_hisparse_decode_prepares_physical_layouts_without_spec(worker, monkeypa
         SimpleNamespace(_cube_cores=lambda device: 32, run_full_miss_fused=gather, try_gather_qsfa_decode=online),
     )
     csa = Mock()
-    pipelined = Mock()
     monkeypatch.setitem(
         sys.modules,
         "vllm_ascend.models.glm54.qsmla_csa",
-        SimpleNamespace(_launch_prebuilt=csa, _launch_pipelined=pipelined),
+        SimpleNamespace(_launch_prebuilt=csa),
     )
     worker.vllm_config.speculative_config = None
     worker.vllm_config.cache_config = SimpleNamespace(cache_dtype="fp8")
@@ -143,11 +142,6 @@ def test_hisparse_decode_prepares_physical_layouts_without_spec(worker, monkeypa
         assert x.kwargs["compile_only"] and x.kwargs["decode_batch"] and x.kwargs["sparse_mode"] == 0
         assert x.kwargs["miss_counts"].numel() == x.args[0].shape[0]
     csa.assert_called_once()
-    pipelined.assert_called_once()
-    assert pipelined.call_args.kwargs["compile_only"]
-    assert pipelined.call_args.args[3].data_ptr() == hot.data_ptr()
-    assert pipelined.call_args.args[5].shape == (1, 2048)
-    assert pipelined.call_args.args[6].dtype == torch.bool
     assert csa.call_args.kwargs["compile_only"]
     assert csa.call_args.args[2].data_ptr() == hot.data_ptr()
     torch.npu.synchronize.assert_called_once()
@@ -156,5 +150,4 @@ def test_hisparse_decode_prepares_physical_layouts_without_spec(worker, monkeypa
     catlass_decode.warmup_catlass_decode(worker)
     online.assert_called_once()
     assert gather.call_count == 4
-    pipelined.assert_called_once()
     csa.assert_called_once()

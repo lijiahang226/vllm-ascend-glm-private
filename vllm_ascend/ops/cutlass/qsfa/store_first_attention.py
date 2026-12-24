@@ -1,34 +1,22 @@
-# ruff: noqa
-# Distributed under the CANN Open Software License Agreement Version 2.0.
-# See LICENSE in this directory.
-# ---------------------------------------------------------------------------
+# Adapted from aaaakai/QuantSparseFlashAttention@4de4acabfa10/operator/store_first_attention.py.
+# Preserve the upstream CATLASS DSL control flow and temporary bindings.
+# ruff: noqa: SIM102
 # Copyright (c) 2026 Huawei Technologies Co., Ltd.
-# This program is free software, you can redistribute it and/or modify it under
-# the terms and conditions of CANN Open Software License Agreement Version 2.0.
-# ---------------------------------------------------------------------------
 
-"""950DT mode-2 prefill with a variable-length prefix and a streamed full-TopK tail."""
+"""950 mode-2 prefill with a variable-length prefix and a streamed full-TopK tail."""
 
-from .qsfa_qk_panels import _qk_fixed
-import catlass.tla as tla
-from .store_first_stage import _decoded_prefetch, _decoded_stage
-from .predecode import predecode
+import struct
+from functools import lru_cache
 
-LOOKAHEAD = False
-from .qsfa_output_store import _mode2_consume_output_halves
-from .qsfa_submit import launch_args
 import torch
+from catlass import tla
 
+from .predecode import predecode
+from .qsfa_launch import launch_args
+from .qsfa_native_online import native_online_softmax
+from .qsfa_output_store import _mode2_consume_output_halves
+from .qsfa_qk_panels import _resident_qk
 from .qsfa_tile_ops import (
-    D_CHUNK,
-    HEAD_DIM,
-    KV_BLOCK,
-    KV_SLOTS,
-    NPU_ARCH,
-    Q_ROWS,
-    ROPE_DIM,
-    VL,
-    V_SEGS,
     _EXECUTOR_CACHE,
     _EXECUTOR_CACHE_LIMIT,
     _MODE2_MAX_PAGES_PER_SEQ,
@@ -37,21 +25,22 @@ from .qsfa_tile_ops import (
     _MODE2_RECORD_BYTES,
     _MODE2_TOPK,
     _MODE2_UB_RECORD_BYTES,
-    _build_cu,
-    _build_cu_impl,
+    D_CHUNK,
+    HEAD_DIM,
+    KV_BLOCK,
+    KV_SLOTS,
+    NPU_ARCH,
+    Q_ROWS,
+    V_SEGS,
+    VL,
     _check_tensor,
     _clamp_row_count,
-    _csa_init_fixed_decode,
     _csa_pv_update,
     _cube_cores,
     _dummy,
     _mode2_fetch_query,
     _mode2_install_query,
     _mode2_load_table,
-    _mode2_pack_half,
-    _mode2_pack_tile,
-    _mode2_prefetch_tile,
-    _mode2_prime_high_wave,
     _mode2_qk,
     _mode2_query_bounds,
     _mode2_query_prefix,
@@ -74,10 +63,13 @@ from .qsfa_tile_ops import (
     vec_init_from_sinks,
     wait_p_ready,
 )
+from .store_first_stage import _decoded_prefetch, _decoded_stage
+
+LOOKAHEAD = False
 
 
 @tla.jit
-def _mode2_fixed_tiles(
+def _resident_pv_tiles(
     sync,
     bufs,
     q,
@@ -193,11 +185,11 @@ def _mode2_fixed_tiles(
             key_slot = (slot_base + step - 1) % KV_SLOTS
             if not column_sums or not carried or step != 1:
                 if step % 2 == 0:
-                    _qk_fixed(sync, bufs, q_l1, key_slot, True, prob_l0_free, step >= 2)
+                    _resident_qk(sync, bufs, q_l1, key_slot, True, prob_l0_free, step >= 2)
                 else:
                     if tla.const_expr(depth_ready is not None):
                         if step == 1:
-                            _qk_fixed(
+                            _resident_qk(
                                 sync,
                                 bufs,
                                 q_l1,
@@ -205,7 +197,7 @@ def _mode2_fixed_tiles(
                                 first_depth_ready=depth_ready,
                             )
                         else:
-                            _qk_fixed(
+                            _resident_qk(
                                 sync,
                                 bufs,
                                 q_l1,
@@ -215,8 +207,8 @@ def _mode2_fixed_tiles(
                                 step >= 2,
                             )
                     else:
-                        _qk_fixed(sync, bufs, q_l1, key_slot, False, prob_l0_free, step >= 2)
-            _mode2_softmax(
+                        _resident_qk(sync, bufs, q_l1, key_slot, False, prob_l0_free, step >= 2)
+            native_online_softmax(
                 sync,
                 bufs,
                 score_weights,
@@ -323,7 +315,7 @@ def _mode2_fixed_tiles(
                     if column_sums and carry_next:
                         next_score_prefix = _mode2_query_prefix(bufs, (slot_base + tiles - 1) % KV_SLOTS, True)
                         _mode2_install_query(sync, bufs, next_score_prefix)
-                        _qk_fixed(sync, bufs, q_l1, (slot_base + tiles) % KV_SLOTS)
+                        _resident_qk(sync, bufs, q_l1, (slot_base + tiles) % KV_SLOTS)
                     if tla.const_expr(split_output):
                         _mode2_consume_output_halves(
                             sync,
@@ -421,7 +413,7 @@ def _mode2_query_range(
     has_sinks: tla.Constexpr[bool],
     has_topk_length: tla.Constexpr[bool],
     want_lse: tla.Constexpr[bool],
-    fixed: tla.Constexpr[bool],
+    resident_pv: tla.Constexpr[bool],
     stream_queries: tla.Constexpr[bool],
     early_guard: tla.Constexpr[bool],
     bypass_kv_cache: tla.Constexpr[bool],
@@ -444,7 +436,7 @@ def _mode2_query_range(
         # from the others' sparse reads.
         if tla.arch.block_idx() % 4 < 3:
             cache_mode = tla.Int32(4)
-    # Both the fixed pass and its guarded online-softmax replay must assign
+    # Both the resident-PV pass and its guarded online-softmax replay must assign
     # each row to the same Cube core, even when a phase starts mid-wave.
     stop = query_rows
     start = tla.as_numeric(0)
@@ -482,7 +474,7 @@ def _mode2_query_range(
             causal,
             split_startup or (stream_queries and not mixed_kv_cache),
         )
-        stream_tiles = fixed and stream_queries
+        stream_tiles = resident_pv and stream_queries
         first_task = first
         core_count = tla.arch.block_num()
         carried = task != first_task if stream_tiles else False
@@ -506,7 +498,7 @@ def _mode2_query_range(
                     _mode2_load_table(table, block_table, seq, table_width)
             else:
                 _mode2_load_table(table, block_table, seq, table_width)
-        if fixed:
+        if resident_pv:
             # Replay uses this FP32 tile buffer only after all prefetch banks drain.
             raw = tla.recast_ptr(bufs.ub_otmp_full, dtype=tla.UInt8)
             stride = KV_BLOCK // 4 * _MODE2_UB_RECORD_BYTES
@@ -530,8 +522,8 @@ def _mode2_query_range(
                     pages,
                     pair_descriptors,
                 )
-            _csa_init_fixed_decode(sync, bufs, sinks, rows, 0, tla.as_numeric(int(has_sinks)) == 1, guard)
-            _mode2_fixed_tiles(
+
+            _resident_pv_tiles(
                 sync,
                 bufs,
                 q,
@@ -573,7 +565,7 @@ def _mode2_query_range(
                 column_sums,
                 split_startup,
                 masked_cast,
-                (stream_tiles and not mixed_kv_cache) or (fixed and packed_lengths),
+                (stream_tiles and not mixed_kv_cache) or (resident_pv and packed_lengths),
                 pair_descriptors,
                 depth_ready,
                 descriptor_mask,
@@ -955,8 +947,8 @@ def store_first_attention_kernel(
     _wait_decode_guard(guard_written, guard_visible)
     flags = _vector_tensor(tla.recast_ptr(guard_data, dtype=tla.Int32), 16, 1)
     if flags[0] | flags[8] != 0:
-        # The fixed exponent is safe for |score| <= 32. Replay this core's
-        # query range with online softmax when any live score exceeds the bound.
+        # The online range guard covers large peak shifts and sparse holes. Replay the
+        # affected core with direct per-tile BF16 weights.
         _mode2_query_range(
             sync,
             bufs,
@@ -1006,10 +998,6 @@ def store_first_attention_kernel(
         )
 
 
-from functools import lru_cache
-import struct
-
-
 @lru_cache(maxsize=32)
 def _scalars(scale_bytes, rows, batch, q_span, pages, width):
     scale = struct.unpack("<d", scale_bytes)[0]
@@ -1029,7 +1017,7 @@ def _run_quant_mode2(
     indices,
     table,
     cu_q,
-    q_lengths,
+    q_span,
     kv_lengths,
     topk,
     sinks,
@@ -1037,7 +1025,9 @@ def _run_quant_mode2(
     mask,
     want_lse,
     packed_causal_topk,
-    query_offsets_cpu=None,
+    *,
+    destination=None,
+    prepared_kv=None,
 ):
     _check_tensor("q", q, torch.bfloat16, 3)
     if tuple(q.shape[1:]) != (Q_ROWS, _MODE2_QUERY_DIM):
@@ -1070,32 +1060,17 @@ def _run_quant_mode2(
         _check_tensor("sinks", sinks, torch.float32, 1)
         if sinks.numel() != Q_ROWS:
             raise ValueError("sinks must have one value per query head")
-    if cu_q is not None:
-        _check_tensor("cu_seqlens_q", cu_q, torch.int32, 1)
-        if cu_q.numel() != batch + 1:
-            raise ValueError("cu_seqlens_q must have B+1 offsets, starting at zero")
-    else:
-        _check_tensor("seqused_q", q_lengths, torch.int32, 1)
-        if q_lengths.numel() != batch:
-            raise ValueError("seqused_q must have one length per sequence")
+    _check_tensor("cu_seqlens_q", cu_q, torch.int32, 1)
+    if cu_q.numel() != batch + 1:
+        raise ValueError("cu_seqlens_q must have B+1 offsets, starting at zero")
     device = q.device
     if device.type != "npu" or any(
-        tensor is not None and tensor.device != device
-        for tensor in (kv, indices, table, cu_q, q_lengths, kv_lengths, topk, sinks)
+        tensor is not None and tensor.device != device for tensor in (kv, indices, table, cu_q, kv_lengths, topk, sinks)
     ):
         raise ValueError("quant_mode=2 inputs must be on the same NPU device")
-    if query_offsets_cpu is not None:
-        if cu_q is None or len(query_offsets_cpu) != batch + 1:
-            raise ValueError("Host QSFA offsets require matching device offsets")
-        offsets = query_offsets_cpu
-    elif cu_q is None:
-        cu_q, offsets = _build_cu_impl(None, q_lengths, batch, None, device)
-    else:
-        cu_q, offsets = _build_cu(cu_q, None, batch, None, device)
-    if offsets[0] != 0 or offsets[-1] != rows or any(a > b for a, b in zip(offsets, offsets[1:])):
-        raise ValueError("query offsets must be nondecreasing and span all T rows")
-    q_span = offsets[1] if batch and all(offset == i * offsets[1] for i, offset in enumerate(offsets)) else 0
-    out = torch.empty((rows, Q_ROWS, HEAD_DIM), dtype=q.dtype, device=device)
+    out = (
+        destination if destination is not None else torch.empty((rows, Q_ROWS, HEAD_DIM), dtype=q.dtype, device=device)
+    )
     lse = torch.empty((1, rows, Q_ROWS), dtype=torch.float32, device=device) if want_lse else _zero_len(device)
     if rows == 0:
         return out, lse
@@ -1141,18 +1116,31 @@ def _run_quant_mode2(
         0
     ] * _MODE2_PAGE_SIZE <= 0xFF000000
     if not (
-        q_span in (1024, 4096, 8192)
+        q_span >= 7
         and stream_queries
         and descriptor_mask
         and not (packed_lengths or pair_descriptors or masked_cast or split_startup)
-        and 0 < kv.shape[0] <= min(2048, batch * width)
+        and 0 < kv.shape[0] <= 2048
     ):
         from .qsfa_tile_attention import _run_quant_mode2 as fallback
 
         return fallback(
-            q, kv, indices, table, cu_q, q_lengths, kv_lengths, topk, sinks, scale, mask, want_lse, packed_causal_topk
+            q,
+            kv,
+            indices,
+            table,
+            cu_q,
+            q_span,
+            kv_lengths,
+            topk,
+            sinks,
+            scale,
+            mask,
+            want_lse,
+            packed_causal_topk,
+            destination=destination,
         )
-    decoded = predecode(kv)
+    decoded = predecode(kv) if prepared_kv is None else prepared_kv
     guard_ws = torch.empty((blocks, 16), dtype=torch.float32, device=device)
     inputs = (
         q,
@@ -1204,90 +1192,3 @@ def _run_quant_mode2(
     if packed_lengths and batch == 1 and not want_lse and sinks is None and rows > width * _MODE2_PAGE_SIZE:
         out[: rows - width * _MODE2_PAGE_SIZE].zero_()
     return out, lse
-
-
-def run(
-    q,
-    quant_mode,
-    ori_kv=None,
-    cmp_kv=None,
-    ori_sparse_indices=None,
-    cmp_sparse_indices=None,
-    ori_block_table=None,
-    cmp_block_table=None,
-    cu_seqlens_q=None,
-    cu_seqlens_ori_kv=None,
-    cu_seqlens_cmp_kv=None,
-    seqused_q=None,
-    seqused_ori_kv=None,
-    seqused_cmp_kv=None,
-    cmp_residual_kv=None,
-    ori_topk_length=None,
-    cmp_topk_length=None,
-    sinks=None,
-    metadata=None,
-    rope_head_dim=None,
-    softmax_scale=None,
-    cmp_ratio=1,
-    ori_mask_mode=0,
-    cmp_mask_mode=0,
-    ori_win_left=-1,
-    ori_win_right=-1,
-    layout_q="BSND",
-    layout_kv="BSND",
-    topk_value_mode=1,
-    return_softmax_lse=False,
-    packed_causal_topk=False,
-    query_offsets_cpu=None,
-):
-    """Run quant_mode=2 on the current NPU stream.
-
-    Mode 2 takes TND BF16 queries of width 576 and one paged FP8 KV head.
-    Each 128-token page contains 656-byte records with 512 E4M3FN NoPE
-    bytes, 64 BF16 RoPE values and four FP32 scales for 128 NoPE values each.
-    Only the 512 NoPE values contribute to the output. The logical top-k
-    indices may be padded with -1. Set packed_causal_topk only when valid
-    entries occupy the first min(visible KV length, 2048) slots or fewer,
-    with all remaining slots set to -1. TND query offsets include the initial zero.
-    """
-    if int(quant_mode) == 2:
-        if layout_q != "TND" or layout_kv not in ("PA_BBND", "PA_BSND"):
-            raise NotImplementedError("quant_mode=2 requires TND query and paged KV")
-        if (
-            any(
-                tensor is not None
-                for tensor in (
-                    cmp_kv,
-                    cmp_sparse_indices,
-                    cmp_block_table,
-                    cu_seqlens_cmp_kv,
-                    seqused_cmp_kv,
-                    cmp_residual_kv,
-                    cmp_topk_length,
-                )
-            )
-            or int(cmp_ratio) != 1
-            or int(cmp_mask_mode) != 0
-        ):
-            raise NotImplementedError("quant_mode=2 supports one original sparse KV input")
-        if int(ori_mask_mode) not in (0, 3) or int(topk_value_mode) != 1:
-            raise NotImplementedError("quant_mode=2 requires logical top-k and mask mode 0 or 3")
-        if rope_head_dim is not None and int(rope_head_dim) != ROPE_DIM:
-            raise NotImplementedError("only rope_head_dim=64 is implemented")
-        return _run_quant_mode2(
-            q,
-            ori_kv,
-            ori_sparse_indices,
-            ori_block_table,
-            cu_seqlens_q,
-            seqused_q,
-            seqused_ori_kv,
-            ori_topk_length,
-            sinks,
-            softmax_scale,
-            int(ori_mask_mode),
-            bool(return_softmax_lse),
-            bool(packed_causal_topk),
-            query_offsets_cpu,
-        )
-    raise NotImplementedError("this kernel implements quant_mode=2")

@@ -24,13 +24,12 @@ def _packed_bank(pages, generator):
         (19, (0, 33, 66), True),
     ],
 )
-def test_cutlass_csa_prefill_matches_original(monkeypatch, pages, offsets, explicit_positions):
+def test_cutlass_csa_prefill_reuses_joint_kernel(monkeypatch, pages, offsets, explicit_positions):
     pytest.importorskip("torch_npu")
     if not torch.npu.is_available() or "950" not in torch.npu.get_device_name(0):
         pytest.skip("Requires Ascend 950")
     pytest.importorskip("catlass.tla")
-    from vllm_ascend.ops.cutlass.qsmla_csa_updated import glm_attention as csa
-    from vllm_ascend.ops.cutlass.qsmla_csa_updated.prefill import csa_prefill_kernel
+    from vllm_ascend.ops.cutlass.mixed_quant_sparse_flash_mla import glm_attention as csa
 
     gen = torch.Generator().manual_seed(173)
     rows = offsets[-1]
@@ -77,11 +76,12 @@ def test_cutlass_csa_prefill_matches_original(monkeypatch, pages, offsets, expli
     csa.attention(*inputs, prefill=True, compile_only=True, **options)
     actual, lse = csa.attention(*inputs, prefill=True, **options)
     parts = 1 if offsets[1] * 2 == rows else 2
-    assert launches == [csa.resolve_model, csa_prefill_kernel] * (2 * parts)
+    resolver = csa.resolve_glm_dcp if explicit_positions else csa.resolve_model
+    assert launches == [resolver, csa.glm_csa_kernel] * (2 * parts)
     assert lse.numel() == 0
     torch.testing.assert_close(actual.cpu(), expected.cpu(), rtol=0, atol=0)
     launches.clear()
     with_lse, lse = csa.attention(*inputs, prefill=True, want_lse=True, **options)
-    assert launches == [csa.resolve_model, csa.csa_kernel] * parts
+    assert launches == [resolver, csa.glm_csa_kernel] * parts
     assert lse.shape == (1, rows, 64)
     torch.testing.assert_close(with_lse.cpu(), expected.cpu(), rtol=0, atol=0)

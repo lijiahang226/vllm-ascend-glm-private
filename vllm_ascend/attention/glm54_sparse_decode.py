@@ -3,6 +3,7 @@
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
+from itertools import accumulate
 from typing import TYPE_CHECKING, NamedTuple
 
 import torch
@@ -17,7 +18,7 @@ from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.utils import apply_prefill_as_decode_mask, has_requests_to_run_as_prefill
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES, c8_storage_view
-from vllm_ascend.ops.cutlass.quant_lightning_indexer_v2.kernels.pa128 import host_variant, is_uniform_short_decode
+from vllm_ascend.ops.cutlass import quant_lightning_indexer as qli
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -28,10 +29,9 @@ if TYPE_CHECKING:
 
 PAGE_SIZE = 128
 TOPK = 2048
-CATLASS_QLI_MAX_TOPK = 8192
 CATLASS_QLI_HEADS = 32
 CATLASS_QLI_HEAD_DIM = 128
-_CATLASS_QLI_SCORE_WORKSPACE_BYTES = 256 * 1024 * 1024
+CATLASS_QLI_MAX_ROWS = qli.MAX_ROWS
 CATLASS_QLI_PA128_GRAPH_MAX_BATCH = 100
 CATLASS_QLI_MAX_CONTEXT_TOKENS = 1_048_576
 QSFA_QUERY_TOKENS = 6
@@ -185,10 +185,6 @@ def get_fixed_qli_length(metadata: "AscendCommonAttentionMetadata") -> int | Non
     return None
 
 
-def _is_long_catlass_qli_decode(queries: tuple[int, ...], keys: tuple[int, ...]) -> bool:
-    return max(keys, default=0) == CATLASS_QLI_MAX_CONTEXT_TOKENS and is_uniform_short_decode(queries)
-
-
 def get_catlass_qli_host_lengths(
     metadata: "AscendCommonAttentionMetadata", *, decode_query_len: int
 ) -> tuple[tuple[int, ...], tuple[int, ...]] | None:
@@ -207,20 +203,11 @@ def get_catlass_qli_host_lengths(
         return None
     queries = tuple(end - start for start, end in zip(starts, starts[1:]))
     keys = tuple(metadata.seq_lens_cpu[:batch].tolist())
-    variant = host_variant(queries, keys)
-    if variant == "prefill" or (
-        decode_query_len > 1
-        and all(query == decode_query_len for query in queries)
-        and (variant == "decode" or _is_long_catlass_qli_decode(queries, keys))
-    ):
-        return queries, keys
-    # Mixed speculative decode and chunked prefill use the device-length planner.
     if (
         len(keys) == batch
         and max(keys) <= CATLASS_QLI_MAX_CONTEXT_TOKENS
-        and queries.count(2048) == 1
-        and all(query in (decode_query_len, 2048) for query in queries)
-        and all(key >= query for key, query in zip(keys, queries))
+        and all(0 < query <= key for query, key in zip(queries, keys))
+        and all(query == decode_query_len or query >= 256 for query in queries)
     ):
         return queries, keys
     return None
@@ -248,21 +235,6 @@ def _is_eager_npu(query: torch.Tensor) -> bool:
     return (
         _is_npu(query)
         and get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.NONE
-        and not torch.npu.is_current_stream_capturing()
-    )
-
-
-def _can_run_dynamic_qli_prefill(query: torch.Tensor) -> bool:
-    if _is_eager_npu(query):
-        return True
-    if not _is_npu(query):
-        return False
-    context = get_forward_context()
-    # PCP draft attention runs outside stream capture at the PIECEWISE break.
-    # Its startup-warmed dynamic kernel reads the current lengths and pages.
-    return (
-        context.cudagraph_runtime_mode == CUDAGraphMode.PIECEWISE
-        and context.additional_kwargs.get("is_draft_model_prefill", False)
         and not torch.npu.is_current_stream_capturing()
     )
 
@@ -547,6 +519,7 @@ def try_qsfa(
         # Resolver slots are causal already. Keep every slot and TopK column visible to all six queries.
         lengths = indices.new_full((batch,), max(table.shape[1] * PAGE_SIZE, TOPK) + QSFA_QUERY_TOKENS - 1)
     if catlass:
+        logger.info_once("FlashInfer CATLASS quant_sparse_flash_attention selected for GLM-5.4")
         if return_lse or sparse_mode != 3:
             output, lse = model_attention_with_lse(
                 pack_catlass_query(q_latent, q_rope),
@@ -559,7 +532,8 @@ def try_qsfa(
                 catlass_query_offsets,
                 sparse_mode,
             )
-            return output[:, :heads].contiguous(), lse[:, :heads].contiguous()
+            output = output[:, :heads].contiguous()
+            return (output, lse[:, :heads].contiguous()) if return_lse else output
         translation = getattr(metadata, "catlass_qsfa_translation", None)
         share = (
             translation is not None
@@ -629,48 +603,14 @@ def try_catlass_qli(
     host_lengths: tuple[tuple[int, ...], tuple[int, ...]] | None = None,
     prefill_layout: tuple[tuple[int, ...], int] | None = None,
     pa128_graph_decode: bool = False,
-    decode_plan_cache: dict | None = None,
     pa128_eager_pages: int | None = None,
     allow_device_lengths: bool = True,
-    fp32_qk: bool = False,
-    prefill_plan_cache: dict | None = None,
 ) -> torch.Tensor | None:
     rows = query.shape[0]
-    contiguous_cache = key.is_contiguous() and key_scale.is_contiguous()
-    graph_pages = CATLASS_QLI_MAX_CONTEXT_TOKENS // PAGE_SIZE
-    host_variant_name = host_variant(*host_lengths) if host_lengths is not None else None
-    long_eager_decode = (
-        not pa128_graph_decode
-        and host_lengths is not None
-        and topk == TOPK
-        and _is_long_catlass_qli_decode(*host_lengths)
-        and _is_eager_npu(query)
-        and table.ndim == 2
-        and rows == table.shape[0] * host_lengths[0][0]
-        and table.shape[1] >= (max(host_lengths[1]) + PAGE_SIZE - 1) // PAGE_SIZE
-    )
-    # Uniform KV-consumer batches can reach eager execution outside a
-    # recorded graph. Keep both contiguous and HiSparse pages on the FP32 scorer.
-    live_eager_decode = (
-        (fp32_qk or not contiguous_cache) and pa128_eager_pages is not None and topk == TOPK and _is_eager_npu(query)
-    )
-    live_pa128_decode = pa128_graph_decode or long_eager_decode or live_eager_decode
-    host_pa128_decode = (
-        host_lengths is not None
-        and topk == TOPK
-        and _is_eager_npu(query)
-        and host_variant_name == "decode"
-        and table.ndim == 2
-        and rows == table.shape[0] * host_lengths[0][0]
-        and table.shape[0] == len(host_lengths[0])
-        and table.shape[1] >= (max(host_lengths[1]) + PAGE_SIZE - 1) // PAGE_SIZE
-    )
-    if host_pa128_decode and not pa128_graph_decode:
-        live_pa128_decode = fp32_qk
-        if fp32_qk:
-            pa128_eager_pages = (max(host_lengths[1]) + PAGE_SIZE - 1) // PAGE_SIZE
     if (
         not _is_npu(query)
+        or not rows
+        or topk != TOPK
         or query.shape != (rows, CATLASS_QLI_HEADS, CATLASS_QLI_HEAD_DIM)
         or query.dtype != torch.float8_e4m3fn
         or query_scale.shape != (rows, CATLASS_QLI_HEADS, 2, 2)
@@ -678,169 +618,77 @@ def try_catlass_qli(
         or weights.shape != (rows, CATLASS_QLI_HEADS)
         or key.shape[1:] != (PAGE_SIZE, 1, CATLASS_QLI_HEAD_DIM)
         or key.dtype != torch.float8_e4m3fn
+        or key.shape[0] < 1
         or key_scale.shape != (*key.shape[:3], 2, 2)
         or key_scale.dtype != torch.float8_e8m0fnu
-        or (
-            not contiguous_cache
-            and (
-                not (live_pa128_decode or host_pa128_decode)
-                or key.stride()[1:] != (128, 128, 1)
-                or key_scale.stride()[1:] != (4, 4, 2, 1)
-                or key.stride(0) < PAGE_SIZE * 128
-                or key_scale.stride(0) < PAGE_SIZE * 4
-            )
-        )
+        or key.stride(1) != 128
+        or key.stride(-1) != 1
+        or key_scale.stride(1) != 4
+        or key_scale.stride()[-2:] != (2, 1)
+        or key.stride(0) < PAGE_SIZE * 128
+        or key_scale.stride(0) < PAGE_SIZE * 4
         or table.ndim != 2
-        or table.shape[1] == 0
+        or not table.numel()
         or table.dtype != torch.int32
-        or not 1 <= topk <= CATLASS_QLI_MAX_TOPK
-    ):
-        return None
-
-    batch = table.shape[0]
-    if live_pa128_decode:
-        try:
-            from vllm_ascend.ops.cutlass.quant_lightning_indexer_v2.kernels.pa128.operator import run_graph_decode
-        except ImportError as exc:
-            logger.warning_once("CATLASS PA128 QLI import failed (%s); using the existing indexer backend.", str(exc))
-            return None
-
-        if not pa128_graph_decode:
-            table = table[:, : graph_pages if long_eager_decode else pa128_eager_pages]
-        if table.shape[1] > graph_pages:
-            return None
-        indices = run_graph_decode(
-            query.contiguous(),
-            key,
-            weights.to(torch.float32).contiguous(),
-            query_scale.contiguous(),
-            key_scale,
-            table.contiguous(),
-            lengths.to(torch.int32).contiguous(),
-            plan_cache=decode_plan_cache if pa128_graph_decode else None,
-            allow_fallback=True,
-            fp32_qk=fp32_qk,
-        )
-        if indices is not None and torch.npu.is_current_stream_capturing():
-            logger.info_once(
-                "CATLASS QLI captured PA128 with live KV lengths (batch=%d, rows=%d, fp32_qk=%s)",
-                batch,
-                rows,
-                fp32_qk,
-            )
-        return indices
-
-    try:
-        from vllm_ascend.ops.cutlass.quant_lightning_indexer_v2.quant_lightning_indexer_v2_single import (
-            quant_lightning_indexer_v2_single,
-        )
-    except ImportError as exc:
-        logger.warning_once("CATLASS QLI import failed (%s); using the existing indexer backend.", str(exc))
-        return None
-
-    if host_lengths is not None and topk == TOPK and _is_eager_npu(query):
-        query_lengths, key_lengths = host_lengths
-        pages = (max(key_lengths) + PAGE_SIZE - 1) // PAGE_SIZE
-        if (
-            batch == len(query_lengths)
-            and rows == sum(query_lengths)
-            and table.shape[1] >= pages
-            and (fp32_qk or host_variant_name is not None)
-        ):
-            indices, _ = quant_lightning_indexer_v2_single(
-                query.contiguous(),
-                key,
-                weights.to(torch.float32).contiguous(),
-                query_scale.contiguous(),
-                key_scale,
-                cu_seqlens_q=query_start_loc,
-                seqused_k=lengths,
-                block_table=table[:, :pages].contiguous(),
-                query_lengths=query_lengths,
-                key_lengths=key_lengths,
-                topk=topk,
-                quant_mode=3,
-                mask_mode=3,
-                fp32_qk=fp32_qk,
-            )
-            return indices.contiguous()
-
-    if (
-        (not allow_device_lengths and host_lengths is None)
         or query_start_loc is None
-        or query_start_loc.shape != (batch + 1,)
-        or lengths.shape != (batch,)
+        or query_start_loc.shape != (table.shape[0] + 1,)
+        or lengths.shape != (table.shape[0],)
+        or not (allow_device_lengths or host_lengths or pa128_graph_decode or pa128_eager_pages)
+        or any(
+            t.device != query.device for t in (key, key_scale, query_scale, weights, query_start_loc, lengths, table)
+        )
     ):
         return None
-    query = query.contiguous()
-    query_scale = query_scale.contiguous()
-    weights = weights.to(torch.float32).contiguous()
-    sequence_tensors = (query_start_loc, lengths)
-    query_start_loc = query_start_loc.to(torch.int32).contiguous()
+    batch, pages = table.shape
+    offsets = None
+    # A captured graph must cover the whole table, including later replays.
+    if not pa128_graph_decode:
+        if prefill_layout is not None:
+            offsets, bound = prefill_layout
+            if bound > 0:
+                pages = min(pages, (bound + PAGE_SIZE - 1) // PAGE_SIZE)
+        elif host_lengths is not None:
+            queries, keys = host_lengths
+            if len(queries) != batch or len(keys) != batch or sum(queries) != rows:
+                return None
+            offsets = (0, *accumulate(queries))
+            pages = (max(keys) + PAGE_SIZE - 1) // PAGE_SIZE
+        elif pa128_eager_pages is not None:
+            pages = pa128_eager_pages
+    if not 0 < pages <= min(table.shape[1], qli.MAX_CAPACITY // PAGE_SIZE):
+        return None
+    starts = query_start_loc.to(torch.int32).contiguous()
     lengths = lengths.to(torch.int32).contiguous()
-
-    def select(query, query_scale, weights, table, starts, key_lengths, *, partition=None):
-        prepared_plans = None
-        if prefill_plan_cache is not None:
-            # Key by the original tensors so casts and subranges created by
-            # each layer still refer to the same immutable sequence metadata.
-            prepared_plans = prefill_plan_cache.setdefault((sequence_tensors, partition), {})
-        indices, _ = quant_lightning_indexer_v2_single(
-            query,
-            key,
-            weights,
-            query_scale,
-            key_scale,
-            cu_seqlens_q=starts,
-            seqused_k=key_lengths,
-            block_table=table,
-            quant_mode=3,
-            topk=topk,
-            mask_mode=3,
-            fp32_qk=fp32_qk,
-            prepared_plans=prepared_plans,
-        )
-        return indices.contiguous()
-
-    if fp32_qk and topk == TOPK and prefill_layout is not None and _can_run_dynamic_qli_prefill(query):
-        from vllm_ascend.ops.cutlass.quant_lightning_indexer_v2.quant_lightning_indexer_v2_single import (
-            prepare_qli_v2_pcp_prefill,
-        )
-
-        prepared = prepare_qli_v2_pcp_prefill(
-            query, key, weights, query_scale, key_scale, table.contiguous(), query_start_loc, lengths, prefill_layout
-        )
-        if prepared is not None:
-            indices, _ = prepared()
-            return indices.contiguous()
-
-    if prefill_layout is not None:
-        offsets, key_length_bound = prefill_layout
-        pages = (key_length_bound + PAGE_SIZE - 1) // PAGE_SIZE
-        table = table[:, :pages].contiguous()
-        # The UInt16 score workspace rounds the KV capacity to a 256-token tile.
-        keys_per_row = (table.shape[1] + 1) // 2 * (2 * PAGE_SIZE)
-        rows_per_launch = max(1, _CATLASS_QLI_SCORE_WORKSPACE_BYTES // (2 * keys_per_row))
-        if rows > rows_per_launch:
-            chunks = []
-            for req, (start, stop) in enumerate(zip(offsets, offsets[1:])):
-                for lo in range(start, stop, rows_per_launch):
-                    hi = min(lo + rows_per_launch, stop)
-                    # Keep the same right-aligned causal boundary for each query.
-                    chunk_lengths = lengths[req : req + 1] - (stop - hi)
-                    chunks.append(
-                        select(
-                            query[lo:hi],
-                            query_scale[lo:hi],
-                            weights[lo:hi],
-                            table[req : req + 1],
-                            query_start_loc.new_tensor((0, hi - lo)),
-                            chunk_lengths,
-                            partition=(req, lo, hi, stop),
-                        )
+    weights = weights.to(torch.float32).contiguous()
+    query, query_scale = query.contiguous(), query_scale.contiguous()
+    table = table[:, :pages].contiguous()
+    if rows <= qli.MAX_ROWS and batch <= qli.MAX_BATCH:
+        indices = qli.run(query, key, weights, query_scale, key_scale, starts, lengths, table)
+    else:
+        if offsets is None or len(offsets) != batch + 1 or offsets[0] != 0 or offsets[-1] != rows:
+            return None
+        # Preserve the original right-aligned causal boundary across each 4096-row chunk.
+        chunks = []
+        for req, (start, stop) in enumerate(zip(offsets, offsets[1:])):
+            for lo in range(start, stop, qli.MAX_ROWS):
+                hi = min(stop, lo + qli.MAX_ROWS)
+                chunk_starts = starts.new_zeros(2)
+                chunk_starts[1:].fill_(hi - lo)
+                chunks.append(
+                    qli.run(
+                        query[lo:hi],
+                        key,
+                        weights[lo:hi],
+                        query_scale[lo:hi],
+                        key_scale,
+                        chunk_starts,
+                        lengths[req : req + 1] - (stop - hi),
+                        table[req : req + 1],
                     )
-            return torch.cat(chunks, dim=0)
-    return select(query, query_scale, weights, table.contiguous(), query_start_loc, lengths)
+                )
+        indices = torch.cat(chunks)
+    logger.info_once("FlashInfer CATLASS quant_lightning_indexer executed for GLM-5.4")
+    return indices
 
 
 def try_qli(

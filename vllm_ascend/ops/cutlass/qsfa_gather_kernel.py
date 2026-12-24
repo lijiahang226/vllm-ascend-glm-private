@@ -27,7 +27,7 @@ import torch_npu
 from catlass.tla.runtime import from_dlpack
 
 from vllm_ascend.ops.cutlass.compiler import compile_with_cache_lock
-from vllm_ascend.ops.cutlass.qsfa.updated.qsfa_online_pipeline import _online_step, _pipeline_buffers
+from vllm_ascend.ops.cutlass.qsfa.qsfa_online_pipeline import _online_step, _pipeline_buffers
 
 
 def _vector_layout(count, stride):

@@ -111,7 +111,7 @@ def _has_catlass_csa() -> bool:
 
         loaded_version = getattr(catlass, "__version__", None)
         if loaded_version is None:
-            loaded_version = version("ascend-catlass-dsl")
+            loaded_version = version("ascend-catlass")
     except (ImportError, PackageNotFoundError):
         loaded_version = None
     try:
@@ -233,7 +233,7 @@ def try_catlass_csa(
             cmp_causal=not sharded_main,
         )
     else:
-        from vllm_ascend.ops.cutlass.qsmla_csa_updated.glm_attention import attention
+        from vllm_ascend.ops.cutlass.mixed_quant_sparse_flash_mla.glm_attention import attention
 
         if not dcp:
             shared_lengths = batch.device_kv_lengths
@@ -259,6 +259,7 @@ def try_catlass_csa(
             if dcp and not sharded_main
             else None,
         )
+    logger.info_once("FlashInfer CATLASS mixed_quant_sparse_flash_mla executed for GLM-5.4")
     output = output if heads == CATLASS_QSFA_HEADS else output[:, :heads].contiguous()
     if sharded_main:
         return output, lse.transpose(0, 1).transpose(1, 2)[:, :heads].contiguous()
