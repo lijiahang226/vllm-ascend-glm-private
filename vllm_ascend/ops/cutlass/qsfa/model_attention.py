@@ -152,10 +152,8 @@ def _npu_with_lse(q, kv, indices, table, kv_lengths, scale, query_starts, host_o
         query_offsets_cpu=host_offsets,
         return_softmax_lse=True,
     )
-    # A rank can own a nonempty cache but no selected index for a given query.
-    empty = (indices.reshape(q.shape[0], _TOPK) < 0).all(dim=-1).view(-1, 1, 1)
-    lse = lse.transpose(0, 1).transpose(1, 2).masked_fill(empty, -torch.inf)
-    return output.masked_fill(empty, 0), lse
+    # The kernel checks the translated indices, including masked and unmapped pages.
+    return output, lse.transpose(0, 1).transpose(1, 2)
 
 
 def model_attention_with_lse(q, kv, indices, table, kv_lengths, scale, query_starts, host_offsets, sparse_mode):

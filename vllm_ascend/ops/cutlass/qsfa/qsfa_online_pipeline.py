@@ -398,6 +398,25 @@ def _online_step(
                 output_lock.unlock(pipe=tla.pipes.MTE3)
 
 
+# An empty first tile must have a finite center so masked -inf logits
+# exponentiate to zero. The sum starts at zero, so the center has no weight.
+_FP32_MIN = -3.4028234663852886e38
+
+
+@tla.jit
+def _init_empty_softmax(bufs):
+    rows = Q_ROWS // 2
+    with tla.vector():
+        # Tile zero reads slot one and publishes its own statistics to slot zero.
+        peak = _max(bufs, rows, 1)
+        total = _sum(bufs, rows, 1)
+        with tla.vec.func(mode="simd"):
+            active, _ = tla.update_mask(rows, dtype=tla.Float32)
+            peak.store(tla.full(_FP32_MIN, dtype=tla.Float32), mask=active)
+            total.store(tla.full(0.0, dtype=tla.Float32), mask=active)
+            tla.local_mem_bar(tla.params.MemType.VEC_STORE, tla.params.MemType.VEC_LOAD)
+
+
 @tla.jit
 def _online_tiles(
     sync,
@@ -438,9 +457,13 @@ def _online_tiles(
                 cache_mode,
                 paired,
             )
-    vec_init_from_sinks(
-        sync, bufs, sinks, task, Q_ROWS, rows, tla.BFloat16, has_sinks=int(has_sinks), slot_sum=1, slot_max=1
-    )
+    if tla.const_expr(sinks is None):
+        _init_empty_softmax(bufs)
+    else:
+        # The published entry always passes a tensor, even for its implicit zero logit.
+        vec_init_from_sinks(
+            sync, bufs, sinks, task, Q_ROWS, rows, tla.BFloat16, has_sinks=int(has_sinks), slot_sum=1, slot_max=1
+        )
     for step in tla.range(tiles + 2):
         if step < tiles:
             desc = resolved + step * KV_BLOCK

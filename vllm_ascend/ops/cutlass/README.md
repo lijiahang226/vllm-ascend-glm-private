@@ -48,8 +48,10 @@ actual kernel launches with synthetic projections and live NPU buffers.
   rotary tail in FP32 in the MM3 allocation until the final BF16 store.
 * **QSFA** accepts BF16 queries of shape `[T,64,576]`, an inline KV cache
   of shape `[P,128,1,656]`, logical Top-2048 indices, a page table and live
-  lengths. The upstream default includes a zero-logit sink. GLM supplies
-  a masked sink and explicit INT32 offsets starting at zero. A shared
+  lengths. The upstream runner defaults to a zero-logit sink. GLM uses
+  explicit INT32 offsets starting at zero and initializes the online
+  softmax denominator to zero inside the kernel. Only valid keys contribute.
+  An empty row returns zero output and negative infinite LSE. A shared
   physical translation is valid only for the same TopK write and layout.
 * **QSMLA** accepts separate window and sparse banks. The upstream runner
   consumes `[P,128,1,648]` page-planar data with eight E8M0 scales per token

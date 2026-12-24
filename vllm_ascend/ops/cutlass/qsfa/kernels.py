@@ -1243,6 +1243,87 @@ def online_attention_kernel(
     )
 
 
+@tla.kernel
+def glm_online_attention_kernel(
+    q: tla.Tensor,
+    kv: tla.Tensor,
+    indices: tla.Tensor,
+    block_table: tla.Tensor,
+    cu_q: tla.Tensor,
+    used_kv: tla.Tensor,
+    topk: tla.Tensor,
+    out: tla.Tensor,
+    lse: tla.Tensor,
+    softmax_scale: tla.Float32,
+    query_rows: tla.Int32,
+    batch: tla.Int32,
+    q_span: tla.Int32,
+    pages: tla.Int32,
+    table_width: tla.Int32,
+    kv_pitch: tla.Int64,
+    causal: tla.Constexpr[bool],
+    has_topk_length: tla.Constexpr[bool],
+    want_lse: tla.Constexpr[bool],
+    stream_queries: tla.Constexpr[bool],
+    bypass_kv_cache: tla.Constexpr[bool],
+    split_startup: tla.Constexpr[bool],
+    mixed_kv_cache: tla.Constexpr[bool],
+    pair_descriptors: tla.Constexpr[bool],
+    packed_lengths: tla.Constexpr[bool],
+):
+    # Passing a compile-time None selects zero initial mass in the same
+    # online pipeline. The published kernel retains its zero-logit default.
+    kv = with_page_stride(kv, kv_pitch)
+    sync, bufs, table, resolved, weights, q_l1, prob_l0_free, table_right = _pipeline_buffers()
+    _mode2_query_range(
+        sync,
+        bufs,
+        table,
+        None,
+        resolved,
+        weights,
+        q_l1,
+        None,
+        (table_right,),
+        None,
+        None,
+        prob_l0_free,
+        None,
+        None,
+        q,
+        kv,
+        indices,
+        block_table,
+        cu_q,
+        used_kv,
+        topk,
+        None,
+        out,
+        lse,
+        softmax_scale,
+        query_rows,
+        batch,
+        q_span,
+        pages,
+        table_width,
+        causal,
+        has_sinks=False,
+        has_topk_length=has_topk_length,
+        want_lse=want_lse,
+        resident_pv=False,
+        stream_queries=stream_queries,
+        early_guard=False,
+        bypass_kv_cache=bypass_kv_cache,
+        column_sums=False,
+        split_startup=split_startup,
+        masked_cast=False,
+        mixed_kv_cache=mixed_kv_cache,
+        pair_descriptors=pair_descriptors,
+        packed_lengths=packed_lengths,
+        pipelined=True,
+    )
+
+
 def _run_quant_mode2(
     q,
     kv,
@@ -1305,7 +1386,12 @@ def _execute_quant_mode2(
     aligned=None,
     indices_are_mapped=False,
     cache_prefill_kv=False,
+    sink_free=False,
 ):
+    # GLM uses live offsets and the online path. The uniform resident
+    # specializations implement the published implicit zero-logit sink.
+    if sink_free and (sinks is not None or q_span != 0 or resident_prefill):
+        raise ValueError("sink-free attention requires live query offsets and no sink tensor")
     _check_tensor("q", q, torch.bfloat16, 3)
     if tuple(q.shape[1:]) != (Q_ROWS, _MODE2_QUERY_DIM):
         raise ValueError("quant_mode=2 requires BF16 q [T, 64, 576]")
@@ -1397,7 +1483,7 @@ def _execute_quant_mode2(
     scale = HEAD_DIM**-0.5 if scale is None else float(scale)
     # The kernel receives live extents and the KV page pitch at launch.
     # Changing batch size, KV pool size or page-table width reuses the executable.
-    dummy = _dummy(device, torch.float32) if sinks is None or not want_lse else None
+    dummy = _dummy(device, torch.float32) if not want_lse or (sinks is None and not sink_free) else None
     addressable_pages = kv.shape[0] if aligned is None else aligned.shape[0]
     cores = _cube_cores(device)
     blocks = min(cores, rows)
@@ -1464,20 +1550,8 @@ def _execute_quant_mode2(
         if not indices_are_mapped:
             indices = resolve(indices, table, cu_q, kv_lengths, q_span, addressable_pages, mask == 3)
         native_kv = kv.view(torch.uint8) if aligned is None else aligned
-    guard_ws = torch.empty((blocks, 16), dtype=torch.float32, device=device)
-    inputs = (
-        q,
-        native_kv,
-        indices,
-        table,
-        cu_q,
-        kv_lengths,
-        topk if topk is not None else kv_lengths,
-        sinks if sinks is not None else dummy,
-        out,
-        lse if want_lse else dummy,
-        guard_ws,
-    )
+    inputs = (q, native_kv, indices, table, cu_q, kv_lengths, topk if topk is not None else kv_lengths)
+    outputs = (out, lse if want_lse else dummy)
     scalars = (
         tla.Float32(scale),
         tla.Int32(rows),
@@ -1487,36 +1561,53 @@ def _execute_quant_mode2(
         tla.Int32(width),
         tla.Int64(kv.stride(0)),
     )
-    resident_decode = (
-        destination is None
-        and q_span == 6
-        and (width - 1) * _MODE2_PAGE_SIZE + 1 >= _MODE2_TOPK + q_span - 1
-        and packed_causal_topk
-        and mask == 3
-        and topk is None
-        and sinks is None
-        and not want_lse
-    )
-    constants = (
-        mask == 3,
-        sinks is not None,
-        topk is not None or packed_lengths,
-        bool(want_lse),
-        stream_queries,
-        waves == 1,
-        bypass_kv_cache,
-        packed_lengths or (stream_queries and (waves <= 2 or (q_span or rows) >= 1024)),
-        split_startup,
-        masked_cast,
-        mixed_kv_cache,
-        pair_descriptors,
-        descriptor_mask,
-        packed_lengths,
-        context_policy,
-    )
-    kernel = sparse_flash_mla_quant_mode2_kernel if resident_prefill or resident_decode else online_attention_kernel
-    if decoded:
-        constants += (True,)
+    if sink_free:
+        kernel = glm_online_attention_kernel
+        inputs += outputs
+        constants = (
+            mask == 3,
+            topk is not None or packed_lengths,
+            bool(want_lse),
+            stream_queries,
+            bypass_kv_cache,
+            split_startup,
+            mixed_kv_cache,
+            pair_descriptors,
+            packed_lengths,
+        )
+    else:
+        guard_ws = torch.empty((blocks, 16), dtype=torch.float32, device=device)
+        inputs += (sinks if sinks is not None else dummy, *outputs, guard_ws)
+        resident_decode = (
+            destination is None
+            and q_span == 6
+            and (width - 1) * _MODE2_PAGE_SIZE + 1 >= _MODE2_TOPK + q_span - 1
+            and packed_causal_topk
+            and mask == 3
+            and topk is None
+            and sinks is None
+            and not want_lse
+        )
+        constants = (
+            mask == 3,
+            sinks is not None,
+            topk is not None or packed_lengths,
+            bool(want_lse),
+            stream_queries,
+            waves == 1,
+            bypass_kv_cache,
+            packed_lengths or (stream_queries and (waves <= 2 or (q_span or rows) >= 1024)),
+            split_startup,
+            masked_cast,
+            mixed_kv_cache,
+            pair_descriptors,
+            descriptor_mask,
+            packed_lengths,
+            context_policy,
+        )
+        kernel = sparse_flash_mla_quant_mode2_kernel if resident_prefill or resident_decode else online_attention_kernel
+        if decoded:
+            constants += (True,)
     key = (id(kernel), str(device), constants)
     executor, args = launch_args(
         _EXECUTOR_CACHE,

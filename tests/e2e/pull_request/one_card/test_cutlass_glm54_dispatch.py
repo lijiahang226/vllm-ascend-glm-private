@@ -138,7 +138,7 @@ def test_glm54_layer_dispatch(npu, monkeypatch):
     for expected in (
         "qli_v4_",
         "qsfa_translate_paged_topk",
-        "online_attention_kernel",
+        "glm_online_attention_kernel",
         "resolve_model",
         "glm_csa_kernel",
     ):

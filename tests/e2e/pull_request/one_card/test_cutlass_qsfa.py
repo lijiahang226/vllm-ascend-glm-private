@@ -213,6 +213,63 @@ def test_flashinfer_qsfa_sink_and_empty_rank():
     assert torch.isneginf(lse[1]).all() and (glm[1] == 0).all()
 
 
+def test_qsfa_sink_free_masked_tiles_and_explicit_sinks():
+    pytest.importorskip("torch_npu")
+    if not torch.npu.is_available() or "950" not in torch.npu.get_device_name(0):
+        pytest.skip("Requires Ascend 950")
+    pytest.importorskip("catlass.tla")
+    from vllm_ascend.ops.cutlass.qsfa.qsfa import run
+
+    rows = 8
+    q = torch.zeros(rows, 64, 576, dtype=torch.bfloat16)
+    # With K=2 and scale=1/16 the last logit is -2**101. A finite
+    # -1e30 sink would win here, even though there is exactly one key.
+    q[-1, :, 0] = -(2.0**104)
+    kv = torch.zeros(1, 128, 1, 656, dtype=torch.uint8)
+    kv[..., :512] = torch.tensor(2.0).to(torch.float8_e4m3fn).view(torch.uint8)
+    kv[..., 640:] = torch.ones(4).view(torch.uint8)
+    ids = torch.full((rows, 2048), -1, dtype=torch.int32)
+    ids[0, 0] = 0
+    ids[1, :2] = torch.arange(2)
+    ids[2, 0] = 3  # Causal mask leaves no visible key.
+    ids[3, 0] = 128  # Outside the page table.
+    # Row four is all padding. Row five starts with a fully masked tile.
+    ids[5, 128] = 0
+    ids[6, 0] = 0  # TopK length zero.
+    ids[7, 0] = 0
+    kwargs = dict(
+        q=q.npu(),
+        quant_mode=2,
+        ori_kv=kv.npu(),
+        ori_sparse_indices=ids.npu(),
+        ori_block_table=torch.zeros(1, 1, dtype=torch.int32, device="npu"),
+        cu_seqlens_q=torch.tensor([0, rows], dtype=torch.int32).npu(),
+        seqused_ori_kv=torch.tensor([rows], dtype=torch.int32).npu(),
+        ori_topk_length=torch.tensor([1, 2, 1, 1, 128, 129, 0, 1], dtype=torch.int32).npu(),
+        softmax_scale=0.0625,
+        ori_mask_mode=3,
+        layout_q="TND",
+        layout_kv="PA_BSND",
+        return_softmax_lse=True,
+    )
+    out, lse = run(**kwargs)
+    expected = torch.tensor([2, 2, 0, 0, 0, 2, 0, 2], dtype=torch.bfloat16)
+    torch.testing.assert_close(out.cpu(), expected[:, None, None].expand_as(out), atol=0, rtol=0)
+    expected_lse = torch.tensor([0, 2.0, -torch.inf, -torch.inf, -torch.inf, 0, -torch.inf, -(2.0**101)])
+    expected_lse[1] = expected_lse[1].log()
+    torch.testing.assert_close(lse.cpu(), expected_lse[None, :, None].expand_as(lse), atol=1e-6, rtol=0)
+
+    # Per-head sinks must keep their original mass and use a distinct compiled launch.
+    sinks = torch.linspace(-1, 1, 64)
+    explicit_out, explicit_lse = run(**kwargs, sinks=sinks.npu())
+    expected_out = (2.0 / (1.0 + sinks.exp())).bfloat16()
+    torch.testing.assert_close(explicit_out[0].cpu(), expected_out[:, None].expand(64, 512), rtol=0.008, atol=0)
+    torch.testing.assert_close(explicit_lse[0, 0].cpu(), torch.log1p(sinks.exp()), atol=1e-6, rtol=0)
+    again, again_lse = run(**kwargs)
+    torch.testing.assert_close(again.cpu(), out.cpu(), atol=0, rtol=0)
+    torch.testing.assert_close(again_lse.cpu(), lse.cpu(), atol=0, rtol=0)
+
+
 def _compile_in_worker(cache_dir, barrier):
     # Use CATLASS's existing cache setting to reproduce concurrent cold starts.
     os.environ["CATLASS_DSL_CACHE_DIR"] = cache_dir
