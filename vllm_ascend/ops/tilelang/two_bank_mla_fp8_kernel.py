@@ -15,6 +15,8 @@ def two_bank_mla_fp8_kernel(topk, window, scale):
     n, gp, lp = [T.dynamic(name) for name in ("n", "gp", "lp")]
     qt, qh, rt, rh = [T.dynamic(name, "int64") for name in ("qt", "qh", "rt", "rh")]
     key_tile, rows, kr = 64, 32, 32
+    head_stats_size = 64
+    gather_unroll = 4
     global_length = tilelang.math.cdiv(topk, key_tile) * key_tile
     length = global_length + tilelang.math.cdiv(window, key_tile) * key_tile
 
@@ -27,47 +29,39 @@ def two_bank_mla_fp8_kernel(topk, window, scale):
                 S.vsts(raw[row, 0], zero, valid, "NORM_B8")
                 S.vsts(raw[row, 256], zero, valid, "NORM_B8")
                 S.vsts(raw[row, 384], zero, valid, "NORM_B8")
-        for row in T.serial(kr):
-            if slots[sid * kr + row] >= 0:
-                T.copy(Cache[slots[sid * kr + row], :640], raw[row, :])
+        for block in T.serial(kr // gather_unroll):
+            for lane in T.unroll(gather_unroll):
+                row = block * gather_unroll + lane
+                if slots[sid * kr + row] >= 0:
+                    T.copy(Cache[slots[sid * kr + row], :640], raw[row, :])
+
+    @T.macro
+    def read_full(Cache, sid, slots, raw):
+        # Compacted SFA tiles before the last tile contain only valid slots.
+        for block in T.serial(kr // gather_unroll):
+            for lane in T.unroll(gather_unroll):
+                row = block * gather_unroll + lane
+                slot = T.alloc_var("int32", init=slots[sid * kr + row])
+                T.assume(slot >= 0 and slot < Cache.shape[0])
+                T.copy(Cache[slot, :640], raw[row, :])
 
     @T.macro
     def pack_payload(raw, panel, packed):
-        # FP8 payloads expand exactly to BF16; cache scales stay in FP32.
+        # FP8 values are exact in BF16; merge the high FP32 halves.
         with T.SimdVF():
-            wide_mask = S.pset(16, "PAT_ALL")
-            table_mask = S.pset(16, "PAT_ALL")
-            table_index = T.reinterpret(S.vci(T.int16(0), "int16"), "uint16x128")
-            lut = S.vadds(S.vshls(table_index, T.int32(4), table_mask), T.uint16(0x3C00), table_mask)
-            mask_0 = S.vcmps(table_index, T.uint16(0), table_mask, op="eq")
-            lut = S.vsel(S.vdup(T.uint16(0), "uint16", table_mask), lut, mask_0)
-            mask_1 = S.vcmps(table_index, T.uint16(1), table_mask, op="eq")
-            lut = S.vsel(S.vdup(T.uint16(15104), "uint16", table_mask), lut, mask_1)
-            mask_2 = S.vcmps(table_index, T.uint16(2), table_mask, op="eq")
-            lut = S.vsel(S.vdup(T.uint16(15232), "uint16", table_mask), lut, mask_2)
-            mask_3 = S.vcmps(table_index, T.uint16(3), table_mask, op="eq")
-            lut = S.vsel(S.vdup(T.uint16(15296), "uint16", table_mask), lut, mask_3)
-            mask_4 = S.vcmps(table_index, T.uint16(4), table_mask, op="eq")
-            lut = S.vsel(S.vdup(T.uint16(15360), "uint16", table_mask), lut, mask_4)
-            mask_5 = S.vcmps(table_index, T.uint16(5), table_mask, op="eq")
-            lut = S.vsel(S.vdup(T.uint16(15392), "uint16", table_mask), lut, mask_5)
-            mask_6 = S.vcmps(table_index, T.uint16(6), table_mask, op="eq")
-            lut = S.vsel(S.vdup(T.uint16(15424), "uint16", table_mask), lut, mask_6)
-            mask_7 = S.vcmps(table_index, T.uint16(7), table_mask, op="eq")
-            lut = S.vsel(S.vdup(T.uint16(15456), "uint16", table_mask), lut, mask_7)
-            mask_127 = S.vcmps(table_index, T.uint16(127), table_mask, op="eq")
-            lut = S.vsel(S.vdup(T.uint16(32704), "uint16", table_mask), lut, mask_127)
-            magnitude_mask = S.vdup(T.uint16(127), "uint16", wide_mask)
-            sign_mask = S.vdup(T.uint16(128), "uint16", wide_mask)
+            full = S.pset(32, "PAT_ALL")
+            wide = S.pset(16, "PAT_ALL")
+            high_mask = S.vdup(T.uint32(0xFFFF0000), "uint32", full)
             for half in range(2):
                 dst = S.make_ubuf_ptr(T.access_ptr(packed[0, half * 128], "w", kr + 1, 128), "bfloat16")
                 for row in range(kr):
-                    bits = T.reinterpret(S.vld(raw[row, panel * 256 + half * 128], "UNPK_B8"), "uint16x128")
-                    magnitude = S.vand(bits, magnitude_mask, wide_mask)
-                    sign = S.vshls(S.vand(bits, sign_mask, wide_mask), T.int32(8), wide_mask)
-                    selected = S.vselr(lut, magnitude)
-                    dense = T.reinterpret(S.vor(selected, sign, wide_mask), "bfloat16x128")
-                    dst = S.vsstb(dense, dst, T.int32(((kr + 1) << 16) | 1), wide_mask, update=True)
+                    raw_bits = T.reinterpret(S.vld(raw[row, panel * 256 + half * 128], "UNPK_B8"), "float8_e4m3fnx256")
+                    even = S.vcvt(raw_bits, "float32", part=0)
+                    odd = S.vcvt(raw_bits, "float32", part=2)
+                    even_bits = S.vshrs(T.reinterpret(even, "uint32x64"), T.int32(16), full)
+                    odd_bits = S.vand(T.reinterpret(odd, "uint32x64"), high_mask, full)
+                    dense = T.reinterpret(S.vor(even_bits, odd_bits, full), "bfloat16x128")
+                    dst = S.vsstb(dense, dst, T.int32(((kr + 1) << 16) | 1), wide, update=True)
 
     @T.macro
     def pack_rope(raw, packed):
@@ -98,11 +92,15 @@ def two_bank_mla_fp8_kernel(topk, window, scale):
             query_rope = T.alloc_l1((64, 64), "bfloat16")
             kv = T.alloc_l1((key_tile, 512), "bfloat16")
             rope = T.alloc_l1((key_tile, 64), "bfloat16")
-            qa = T.alloc_l0a((64, 128), "bfloat16")
-            kb = T.alloc_l0b((key_tile, 128), "bfloat16")
+            qa0 = T.alloc_l0a((64, 128), "bfloat16")
+            qa1 = T.alloc_l0a((64, 128), "bfloat16")
+            kb0 = T.alloc_l0b((key_tile, 128), "bfloat16")
+            kb1 = T.alloc_l0b((key_tile, 128), "bfloat16")
             ra = T.alloc_l0a((64, 64), "bfloat16")
             rb = T.alloc_l0b((key_tile, 64), "bfloat16")
-            result = T.alloc_l0c((64, key_tile), "float32")
+            result0 = T.alloc_l0c((64, key_tile), "float32")
+            result1 = T.alloc_l0c((64, key_tile), "float32")
+            rope_result = T.alloc_l0c((64, key_tile), "float32")
             raw = T.alloc_shared((kr, 640), "uint8")
             packed = T.alloc_shared((kr + 1, 256), "bfloat16")
             slots = T.alloc_shared((key_tile,), "int32")
@@ -122,9 +120,12 @@ def two_bank_mla_fp8_kernel(topk, window, scale):
             value_l0 = T.alloc_l0b((key_tile, 128), "bfloat16")
             value_result = T.alloc_l0c((64, 128), "float32")
             numerator = T.alloc_shared((rows, 512), "float32")
-            maximum = T.alloc_shared((rows,), "float32")
-            mass = T.alloc_shared((rows,), "float32")
-            alpha = T.alloc_shared((rows,), "float32")
+            row_statistics = T.alloc_shared((head_stats_size,), "float32")
+            maximum = T.alloc_shared((head_stats_size,), "float32")
+            mass = T.alloc_shared((head_stats_size,), "float32")
+            alpha = T.alloc_shared((head_stats_size,), "float32")
+            # Forward packing keeps stores behind the unread FP32 elements.
+            output_bf16 = T.view(numerator, (rows, numerator.shape[1] * 2), "bfloat16")
             T.annotate_layout(
                 {
                     packed: make_ascend_compact_nz_layout(packed),
@@ -138,11 +139,15 @@ def two_bank_mla_fp8_kernel(topk, window, scale):
                     query_rope: 1,
                     kv: 3,
                     rope: 2,
-                    qa: 2,
-                    kb: 1,
+                    qa0: 1,
+                    qa1: 1,
+                    kb0: 1,
+                    kb1: 1,
                     ra: 1,
                     rb: 1,
-                    result: 2,
+                    result0: 1,
+                    result1: 1,
+                    rope_result: 1,
                     raw: 2,
                     packed: 1,
                     slots: 2,
@@ -162,6 +167,7 @@ def two_bank_mla_fp8_kernel(topk, window, scale):
                     value_l0: 1,
                     value_result: 2,
                     numerator: 1,
+                    row_statistics: 1,
                     maximum: 1,
                     mass: 1,
                     alpha: 2,
@@ -197,7 +203,10 @@ def two_bank_mla_fp8_kernel(topk, window, scale):
                         T.copy(Mask[token, key : key + key_tile], mask)
                         T.copy(Scales[token, :, key : key + key_tile], scales)
                         if key < global_length:
-                            read(G, sid, slots, raw)
+                            if tile + 1 < active_global_tiles:
+                                read_full(G, sid, slots, raw)
+                            else:
+                                read(G, sid, slots, raw)
                         else:
                             read(L, sid, slots, raw)
                     with T.Stage(1):
@@ -218,26 +227,26 @@ def two_bank_mla_fp8_kernel(topk, window, scale):
                             )
                         )
                     with T.Stage(2):
-                        T.copy(query[:, 0 * 128 : (0 + 1) * 128], qa)
-                        T.copy(kv[:, 0 * 128 : (0 + 1) * 128], kb)
-                        T.gemm(qa, kb, result, transpose_B=True, clear_accum=True)
-                        T.dual_copy(result, partial0[:, :key_tile])
-                        T.copy(query[:, 1 * 128 : (1 + 1) * 128], qa)
-                        T.copy(kv[:, 1 * 128 : (1 + 1) * 128], kb)
-                        T.gemm(qa, kb, result, transpose_B=True, clear_accum=True)
-                        T.dual_copy(result, partial1[:, :key_tile])
-                        T.copy(query[:, 2 * 128 : (2 + 1) * 128], qa)
-                        T.copy(kv[:, 2 * 128 : (2 + 1) * 128], kb)
-                        T.gemm(qa, kb, result, transpose_B=True, clear_accum=True)
-                        T.dual_copy(result, partial2[:, :key_tile])
-                        T.copy(query[:, 3 * 128 : (3 + 1) * 128], qa)
-                        T.copy(kv[:, 3 * 128 : (3 + 1) * 128], kb)
-                        T.gemm(qa, kb, result, transpose_B=True, clear_accum=True)
-                        T.dual_copy(result, partial3[:, :key_tile])
+                        T.copy(query[:, 0 * 128 : (0 + 1) * 128], qa0)
+                        T.copy(kv[:, 0 * 128 : (0 + 1) * 128], kb0)
+                        T.gemm(qa0, kb0, result0, transpose_B=True, clear_accum=True)
+                        T.dual_copy(result0, partial0[:, :key_tile])
+                        T.copy(query[:, 1 * 128 : (1 + 1) * 128], qa1)
+                        T.copy(kv[:, 1 * 128 : (1 + 1) * 128], kb1)
+                        T.gemm(qa1, kb1, result1, transpose_B=True, clear_accum=True)
+                        T.dual_copy(result1, partial1[:, :key_tile])
+                        T.copy(query[:, 2 * 128 : (2 + 1) * 128], qa0)
+                        T.copy(kv[:, 2 * 128 : (2 + 1) * 128], kb0)
+                        T.gemm(qa0, kb0, result0, transpose_B=True, clear_accum=True)
+                        T.dual_copy(result0, partial2[:, :key_tile])
+                        T.copy(query[:, 3 * 128 : (3 + 1) * 128], qa1)
+                        T.copy(kv[:, 3 * 128 : (3 + 1) * 128], kb1)
+                        T.gemm(qa1, kb1, result1, transpose_B=True, clear_accum=True)
+                        T.dual_copy(result1, partial3[:, :key_tile])
                         T.copy(query_rope, ra)
                         T.copy(rope, rb)
-                        T.gemm(ra, rb, result, transpose_B=True, clear_accum=True)
-                        T.dual_copy(result, probability)
+                        T.gemm(ra, rb, rope_result, transpose_B=True, clear_accum=True)
+                        T.dual_copy(rope_result, probability)
                         with T.SimdVF():
                             full = S.pset(32, "PAT_ALL")
                             one = S.pset(32, "PAT_VL1")
@@ -261,16 +270,24 @@ def two_bank_mla_fp8_kernel(topk, window, scale):
                                 logits0123 = S.vadd(value3, logits012, full)
                                 logits_raw = S.vadd(logits0123, S.vld(probability[row, 0], "NORM"), full)
                                 logits = S.vsel(S.vmuls(logits_raw, T.float32(scale), full), negative, valid)
-                                old = S.vld(maximum[row], "BRC_B32")
-                                updated = S.vmax(old, S.vdupv(S.vcmax(logits, full), full), full)
-                                adjustment = S.vexpdif(old, updated, full)
+                                row_maximum = S.vdupv(S.vcmax(logits, full), full)
+                                S.vsts(row_statistics[row], row_maximum, one, "ONEPT_B32")
+                                S.vsts(probability[row, 0], logits, full, "NORM_B32")
+                            S.mem_bar("VST_VLD")
+                            heads_mask = S.pset(32, "PAT_VL32")
+                            old_heads = S.vld(maximum[0], "NORM")
+                            updated_heads = S.vmax(old_heads, S.vld(row_statistics[0], "NORM"), heads_mask)
+                            adjustments = S.vexpdif(old_heads, updated_heads, heads_mask)
+                            scaled_mass = S.vmul(S.vld(mass[0], "NORM"), adjustments, heads_mask)
+                            S.vsts(maximum[0], updated_heads, heads_mask, "NORM_B32")
+                            S.vsts(alpha[0], adjustments, heads_mask, "NORM_B32")
+                            S.vsts(mass[0], scaled_mass, heads_mask, "NORM_B32")
+                            S.mem_bar("VST_VLD")
+                            for row in range(rows):
+                                logits = S.vld(probability[row, 0], "NORM")
+                                updated = S.vld(maximum[row], "BRC_B32")
                                 p = S.vsel(S.vexpdif(logits, updated, full), zero, valid)
-                                total = S.vadd(
-                                    S.vmul(S.vld(mass[row], "BRC_B32"), adjustment, full), S.vcadd(p, full), full
-                                )
-                                S.vsts(maximum[row], updated, one, "ONEPT_B32")
-                                S.vsts(mass[row], total, one, "ONEPT_B32")
-                                S.vsts(alpha[row], adjustment, one, "ONEPT_B32")
+                                S.vsts(row_statistics[row], S.vcadd(p, full), one, "ONEPT_B32")
                                 S.vsts(probability[row, 0], p, full, "NORM_B32")
                                 scaled0 = S.vmul(p, factor0, full)
                                 high0 = S.vcvt(scaled0, "bfloat16", full, part=0)
@@ -288,6 +305,10 @@ def two_bank_mla_fp8_kernel(topk, window, scale):
                                 high_ptr1 = S.vsstb(
                                     packed_high1, high_ptr1, T.int32(((rows + 1) << 16) | 1), half_mask, update=True
                                 )
+                            S.mem_bar("VST_VLD")
+                            totals = S.vadd(S.vld(mass[0], "NORM"), S.vld(row_statistics[0], "NORM"), heads_mask)
+                            S.vsts(mass[0], totals, heads_mask, "NORM_B32")
+                            S.mem_bar("VST_VLD")
                         # Publish the first pair separately so PV can start before the second pair.
                         with T.Task():
                             T.dual_copy(phi0[:rows, :], p_pair0_l1[0:64, :])
@@ -357,17 +378,35 @@ def two_bank_mla_fp8_kernel(topk, window, scale):
                                         S.vsts(
                                             numerator[row, (1 * 2 + value_group) * 128 + col], updated, full, "NORM_B32"
                                         )
-                with T.SimtVF(threads=128):
-                    for row, col in T.Parallel(rows, 512):
-                        Out[token, sid * rows + row, col] = numerator[row, col] / T.if_then_else(
-                            mass[row] > 0, mass[row], 1
-                        )
+                with T.SimdVF():
+                    full = S.pset(32, "PAT_ALL")
+                    half_mask = S.pset(16, "PAT_VL64")
+                    ones = S.vdup(T.float32(1), "float32", full)
+                    heads = S.pset(32, "PAT_VL32")
+                    denominators = S.vld(mass[0], "NORM")
+                    positive = S.vcmps(denominators, T.float32(0), heads, op="gt")
+                    safe_denominators = S.vsel(denominators, ones, positive)
+                    inverse = S.vdiv(ones, safe_denominators, heads)
+                    S.vsts(row_statistics[0], inverse, heads, "NORM_B32")
+                    S.mem_bar("VST_VLD")
+                    for row in range(rows):
+                        normalizer = S.vld(row_statistics[row], "BRC_B32")
+                        for col in range(0, 512, 64):
+                            normalized = S.vmul(S.vld(numerator[row, col], "NORM"), normalizer, full)
+                            converted = S.vcvt(normalized, "bfloat16", full, part=0)
+                            dense = T.reinterpret(
+                                S.vpack(T.reinterpret(converted, "uint32x64"), part=0), "bfloat16x128"
+                            )
+                            S.vsts(output_bf16[row, col], dense, half_mask, "NORM_B16")
+                T.copy(output_bf16[:, :512], Out[token, sid * rows : (sid + 1) * rows, :])
 
     return main
 
 
 @tilelang.jit(out_idx=None, target="ascend")
-def prepare_fp8_metadata(topk, window, page_size, index_dtypes, explicit_positions, position_dtype):
+def prepare_fp8_metadata(
+    topk, window, page_size, index_dtypes, explicit_positions, position_dtype, vector_scales=False
+):
     n, req, gp, lp, gw, lw = [T.dynamic(s) for s in ("n", "req", "gp", "lp", "gw", "lw")]
     strides = [tuple(T.dynamic(f"m{i}_{j}", "int64") for j in range(rank)) for i, rank in enumerate((2, 2, 2, 1, 1, 1))]
     global_length = tilelang.math.cdiv(topk, 64) * 64
@@ -392,6 +431,7 @@ def prepare_fp8_metadata(topk, window, page_size, index_dtypes, explicit_positio
             raw_slots = T.alloc_shared((length,), "int32")
             raw_mask = T.alloc_shared((length,), "int32")
             raw_scales = T.alloc_shared((4, length), "float32")
+            packed_scales = T.alloc_shared((length if vector_scales else 1, 4), "float32")
             out_slots = T.alloc_shared((length,), "int32")
             out_mask = T.alloc_shared((length,), "int32")
             out_scales = T.alloc_shared((4, length), "float32")
@@ -427,14 +467,34 @@ def prepare_fp8_metadata(topk, window, page_size, index_dtypes, explicit_positio
                         slot = T.cast(page * page_size + T.max(logical, 0) % page_size, "int32")
                         raw_slots[k] = T.if_then_else(page >= 0, slot, -1)
                         raw_mask[k] = T.cast(page >= 0, "int32")
-                        for g in T.unroll(4):
-                            val = T.alloc_var("float32", init=0)
-                            if page >= 0:
-                                if k < global_length:
-                                    val = G[slot, 160 + g]
-                                else:
-                                    val = L[slot, 160 + g]
-                            raw_scales[g, k] = val
+                        if vector_scales:
+                            for g in T.vectorized(4):
+                                packed_scales[k, g] = T.if_then_else(
+                                    page >= 0,
+                                    T.if_then_else(k < global_length, G[slot, 160 + g], L[slot, 160 + g]),
+                                    T.float32(0),
+                                )
+                        else:
+                            for g in T.unroll(4):
+                                val = T.alloc_var("float32", init=0)
+                                if page >= 0:
+                                    if k < global_length:
+                                        val = G[slot, 160 + g]
+                                    else:
+                                        val = L[slot, 160 + g]
+                                raw_scales[g, k] = val
+                if vector_scales:
+                    with T.SimdVF():
+                        full = S.pset(32, "PAT_ALL")
+                        lanes = T.reinterpret(S.vci(T.int32(0), "int32"), "uint32x64")
+                        offsets = S.vshls(lanes, T.int32(2), full)
+                        for block in range(length // 64):
+                            for group in range(4):
+                                address = S.vadds(offsets, T.uint32(group), full)
+                                values = S.vgather2(
+                                    T.access_ptr(packed_scales[block * 64, 0], "r", 64, 4), address, full
+                                )
+                                S.vsts(raw_scales[group, block * 64], values, full, "NORM_B32")
                 with T.SimtVF(threads=128):
                     entries = T.alloc_fragment((global_length,), "int32")
                     count = T.alloc_fragment((1,), "int32")
@@ -462,6 +522,8 @@ def prepare_fp8_metadata(topk, window, page_size, index_dtypes, explicit_positio
                             S.vsts(out_mask[block * 64], zero, full, "NORM_B32")
                             for group in range(4):
                                 S.vsts(out_scales[group, block * 64], float_zero, full, "NORM_B32")
+                        if vector_scales:
+                            S.mem_bar("VST_VST")
                         for block in range(global_length // 64):
                             valid = S.vcmps(S.vld(raw_mask[block * 64], "NORM"), T.int32(0), full, op="gt")
                             prefix = S.vusqz(valid, "int32")

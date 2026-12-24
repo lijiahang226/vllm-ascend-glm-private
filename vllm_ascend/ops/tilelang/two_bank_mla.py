@@ -9,15 +9,18 @@ from .two_bank_mla_config import (
     BF16_DMA_ALIGNMENT,
     COMPENSATED_GEOMETRY,
     COMPLETE_ROWS,
+    DIRECT_FP8_MIN_TOKENS,
     DIRECT_FP8_PAGE_SIZE,
     DIRECT_FP8_QUANT_BLOCK,
     DIRECT_FP8_ROW_BYTES,
     DIRECT_FP8_TOPK,
     DIRECT_FP8_WINDOW,
+    FP8_SCALE_VECTOR_BYTES,
     LATENT_DIM_LIMIT,
     MAX_ACTIVE_BLOCKS,
     MAX_PACKED_DMA_BYTES,
     MAX_TRIM_TOPK,
+    MIN_FP8_VECTOR_SCALE_TOKENS,
     MIN_TP1_COMPENSATED_TOKENS,
     MIN_TP1_COMPENSATED_TOPK,
     MIN_TRIM_TOPK,
@@ -184,7 +187,7 @@ def two_bank_mla_tilelang(
     positions = query_positions if explicit_positions else seq_lens[:1]
     position_dtype = str(positions.dtype).removeprefix("torch.")
     if (
-        tokens >= MAX_ACTIVE_BLOCKS
+        tokens >= DIRECT_FP8_MIN_TOKENS
         and heads == REUSE_HEAD_TILE
         and (latent_dim, rope_dim) == COMPENSATED_GEOMETRY
         and topk == DIRECT_FP8_TOPK
@@ -207,7 +210,12 @@ def two_bank_mla_tilelang(
         global_cache = banks[0][0].view(-1, DIRECT_FP8_ROW_BYTES)
         local_cache_rows = banks[1][0].view(-1, DIRECT_FP8_ROW_BYTES)
         index_dtypes = tuple(str(value.dtype).removeprefix("torch.") for value in metadata)
-        prepare_fp8_metadata(topk, window, page_size, index_dtypes, explicit_positions, position_dtype)(
+        vector_scales = (
+            tokens >= MIN_FP8_VECTOR_SCALE_TOKENS
+            and global_cache.data_ptr() % FP8_SCALE_VECTOR_BYTES == 0
+            and local_cache_rows.data_ptr() % FP8_SCALE_VECTOR_BYTES == 0
+        )
+        prepare_fp8_metadata(topk, window, page_size, index_dtypes, explicit_positions, position_dtype, vector_scales)(
             global_cache.view(torch.float32),
             local_cache_rows.view(torch.float32),
             indices,
