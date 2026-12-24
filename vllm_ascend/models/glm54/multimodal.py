@@ -4,11 +4,16 @@ from collections.abc import Mapping
 
 from torch import nn
 from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
-from vllm.model_executor.models.glm4_1v import Glm4vDummyInputsBuilder, Glm4vForConditionalGeneration
+from vllm.model_executor.models.glm4_1v import (
+    _MAX_FRAMES_PER_VIDEO,
+    Glm4vDummyInputsBuilder,
+    Glm4vForConditionalGeneration,
+)
 from vllm.model_executor.models.interfaces import MixtureOfExperts
 from vllm.model_executor.models.utils import WeightsMapper, init_vllm_registered_model, maybe_prefix
 from vllm.multimodal import MULTIMODAL_REGISTRY
 
+from vllm_ascend.device import get_current_hardware_profile
 from vllm_ascend.models.glm5next.multimodal import (
     Glm5NextMultiModalProcessor,
     Glm5NextProcessingInfo,
@@ -18,6 +23,68 @@ from vllm_ascend.models.glm54.model import check_cycle_gate_weights
 
 
 class Glm54ProcessingInfo(Glm5NextProcessingInfo):
+    @staticmethod
+    def _pixels_per_token(proc) -> int:
+        return proc.temporal_patch_size * (proc.patch_size * proc.merge_size) ** 2
+
+    def _get_image_max_pixels(self) -> int:
+        mm_kwargs = self.ctx.get_merged_mm_kwargs({})
+        if (override := mm_kwargs.get("max_pixels")) is not None:
+            return int(override)
+        image_processor = self.get_hf_processor().image_processor
+        image_kwargs = mm_kwargs.get("images_kwargs")
+        if isinstance(image_kwargs, Mapping) and (max_tokens := image_kwargs.get("max_image_tokens")) is not None:
+            return int(max_tokens) * self._pixels_per_token(image_processor)
+        return self._processor_pixel_budget(image_processor)[1]
+
+    def _get_video_max_pixels(self) -> int:
+        mm_kwargs = self.ctx.get_merged_mm_kwargs({})
+        if (override := mm_kwargs.get("max_pixels")) is not None:
+            return int(override)
+        video_processor = self.get_hf_processor().video_processor
+        # Scoped call kwargs do not mutate the cached HF processor's attributes.
+        video_kwargs = mm_kwargs.get("videos_kwargs")
+        if isinstance(video_kwargs, Mapping) and (max_tokens := video_kwargs.get("max_image_tokens")) is not None:
+            return int(max_tokens) * self._pixels_per_token(video_processor)
+        return self._processor_pixel_budget(video_processor)[1]
+
+    def _get_max_video_frames(self, max_tokens: int) -> int:
+        if max_tokens <= 0:
+            return 0
+        video_processor = self.get_hf_processor().video_processor
+        temporal_factor = video_processor.temporal_patch_size
+        expand = video_processor.patch_expand_factor
+        factor = video_processor.patch_size * video_processor.merge_size * expand
+        max_pixels = self._get_video_max_pixels()
+        pixels_per_token = self._pixels_per_token(video_processor)
+        max_video_tokens = max(1, max_pixels // pixels_per_token)
+        target_tokens = min(max_tokens, max_video_tokens)
+
+        # Step by temporal_factor so smart_resize's rounded temporal count
+        # matches _get_vision_info's padded temporal group count, and cap at
+        # _MAX_FRAMES_PER_VIDEO to stay aligned with encoder graph sizing.
+        max_frames = min(
+            _MAX_FRAMES_PER_VIDEO,
+            max_pixels // (factor * factor),
+            target_tokens * temporal_factor // (expand * expand),
+        )
+        if max_frames < temporal_factor:
+            return 0
+        width, height = self.get_image_size_with_most_features()
+        best_frames, best_tokens = 0, 0
+        for num_frames in range(temporal_factor, max_frames + 1, temporal_factor):
+            _, num_tokens = self._get_vision_info(
+                image_width=width,
+                image_height=height,
+                num_frames=num_frames,
+                max_image_pixels=max_pixels,
+            )
+            if best_tokens < num_tokens <= target_tokens:
+                best_frames, best_tokens = num_frames, num_tokens
+                if best_tokens == target_tokens:
+                    break
+        return best_frames
+
     def get_num_frames_with_most_features(
         self,
         seq_len: int,
@@ -103,6 +170,8 @@ class Glm54ForConditionalGeneration(Glm4vForConditionalGeneration, MixtureOfExpe
         self.set_moe_parameters()
 
     def load_weights(self, weights):
+        if get_current_hardware_profile().skip_glm54_target_rot_weight:
+            weights = ((name, tensor) for name, tensor in weights if name != "rot.weight")
         loaded = super().load_weights(weights)
         check_cycle_gate_weights(loaded, self.language_model.model.loop_layout.cycles, prefix="language_model.")
         return loaded

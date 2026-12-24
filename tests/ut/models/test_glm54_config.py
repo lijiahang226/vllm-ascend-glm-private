@@ -9,6 +9,8 @@ import pytest
 import torch
 from torch import nn
 
+from vllm_ascend.device.hardware import AscendDeviceType
+from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.models.glm54 import multimodal
 from vllm_ascend.models.glm54.config import (
     Glm54Architecture,
@@ -214,12 +216,35 @@ def test_multimodal_wrapper_keeps_vision_dimensions_and_disables_clamping(checkp
     assert config.vision_config.depth == 24
 
 
-def test_multimodal_loader_checks_cycle_gates_after_interleaved_weight_groups(checkpoint_multimodal_model):
+@pytest.mark.parametrize("device", [AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5])
+def test_target_loader_filters_only_standalone_rotation_weight(monkeypatch, checkpoint_multimodal_model, device):
+    model, _, _ = checkpoint_multimodal_model
+    monkeypatch.setattr(multimodal, "get_current_hardware_profile", lambda: get_hardware_profile(device))
+    names = ["model.visual.weight", "rot.weight", "model.rot.weight", "rot.weight_scale", "rot.weight.bias"]
+    seen = []
+    gates = {
+        f"language_model.model.damp_gates.{cycle}.proj.{parameter}"
+        for cycle in range(2)
+        for parameter in ("weight", "bias")
+    }
+
+    def collect(self, weights):
+        seen.extend(name for name, _ in weights)
+        return gates
+
+    monkeypatch.setattr(multimodal.Glm4vForConditionalGeneration, "load_weights", collect)
+    assert model.load_weights((name, torch.ones(1)) for name in names) is gates
+    assert seen == (names[:1] + names[2:] if device == AscendDeviceType.A3 else names)
+
+
+def test_multimodal_loader_checks_cycle_gates_after_interleaved_weight_groups(checkpoint_multimodal_model, monkeypatch):
+    monkeypatch.setattr(multimodal, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A3))
     model, _, _ = checkpoint_multimodal_model
     weights = [
         ("loop_region_gate_1_0.weight", torch.full((1, 4), 2.0)),
         ("loop_region_gate_1_0.bias", torch.tensor([0.25])),
         ("model.visual.weight", torch.full((1, 4), 4.0)),
+        ("rot.weight", torch.ones(1)),
         ("loop_region_gate_1_1.weight", torch.full((1, 4), 3.0)),
         ("loop_region_gate_1_1.bias", torch.tensor([1.25])),
     ]

@@ -189,7 +189,7 @@ def _hisparse_two_bank_batches(impl, q_latent, q_rope, logical, metadata, window
     num_tokens = q_latent.shape[0]
     num_decode = min(metadata.num_decode_tokens, num_tokens)
     num_decodes = metadata.num_decodes
-    query_positions = metadata.positions[:num_tokens] if metadata.uses_pcp_sharded_layout else None
+    query_positions = metadata.positions[:num_tokens] if metadata.pcp_partitioned else None
     window_bank = (window_cache.unsqueeze(2),)
 
     def prepare(history, indices, tokens, requests, history_table=None, *, indices_are_mapped=False):
@@ -601,7 +601,7 @@ class LoopKVCache(AscendMLAAttention):
         impl = self._source_ref().impl
         hisparse = isinstance(impl, AscendHiSparseImpl)
         num_tokens = metadata.num_actual_tokens
-        gather_kv = impl.pcp_enabled and needs_pcp_kv_gather(metadata, impl.is_pcp_decode_sharded)
+        gather_kv = needs_pcp_kv_gather(metadata, impl.is_pcp_decode_sharded)
         input_tokens = metadata.num_input_tokens if gather_kv else num_tokens
         if input_tokens == 0:
             return output.zero_()

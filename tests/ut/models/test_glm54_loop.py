@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
+from operator import attrgetter
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -98,7 +99,7 @@ def test_window_spec_accepts_core_mla_spec():
 
 
 @pytest.mark.parametrize(
-    "fused_enabled,pcp_enabled,kernel_view,actual_tokens",
+    "fused_enabled,is_partitioned,kernel_view,actual_tokens",
     [
         (False, False, True, 2),
         (True, False, False, 2),
@@ -108,10 +109,9 @@ def test_window_spec_accepts_core_mla_spec():
     ],
 )
 def test_hisparse_fp8_loop_uses_resolved_history_and_its_own_window(
-    monkeypatch, attention_update, kernel_view, pcp_enabled, actual_tokens, fused_enabled
+    monkeypatch, attention_update, kernel_view, is_partitioned, actual_tokens, fused_enabled
 ):
     impl = AscendHiSparseImpl.__new__(AscendHiSparseImpl)
-    impl.pcp_enabled = pcp_enabled
     impl.is_pcp_decode_sharded = True
     impl.enable_sparse_sfa_c8 = True
     impl.c8_cache_dtype = torch.float8_e4m3fn
@@ -156,7 +156,7 @@ def test_hisparse_fp8_loop_uses_resolved_history_and_its_own_window(
     cache.kv_cache = window if kernel_view else window.unsqueeze(1)
     assert cache.get_attn_backend().get_builder_cls() is loop_module.AscendSFAMetadataBuilder
     table = torch.tensor([[0], [1]], dtype=torch.int32)
-    local = SimpleNamespace(slot_mapping=torch.tensor([1, 130]), block_table=table)
+    local = SimpleNamespace(slot_mapping=torch.tensor([1, 130]), block_table=table, pcp_partitioned=is_partitioned)
     local.pcp_slot_mapping = torch.tensor([1, 130, -1, 133] if actual_tokens else [-1, -1, 130, 133])
     gather = Mock(side_effect=lambda payload, dim: torch.cat((payload, payload ^ 1), dim=dim))
     monkeypatch.setattr(loop_module, "get_pcp_group", lambda: SimpleNamespace(all_gather=gather))
@@ -169,8 +169,8 @@ def test_hisparse_fp8_loop_uses_resolved_history_and_its_own_window(
         num_decode_tokens=int(bool(actual_tokens)),
         num_decodes=int(bool(actual_tokens)),
         num_prefills=int(bool(actual_tokens)),
-        pcp_has_global_prefill=pcp_enabled,
-        uses_pcp_sharded_layout=pcp_enabled,
+        pcp_has_global_prefill=is_partitioned,
+        pcp_partitioned=is_partitioned,
         positions=torch.tensor([5, 7]),
         query_start_loc=torch.tensor([0, 1, 2]) if actual_tokens else torch.zeros(3, dtype=torch.long),
         cum_query_lens=torch.tensor([1, 2]),
@@ -213,7 +213,7 @@ def test_hisparse_fp8_loop_uses_resolved_history_and_its_own_window(
     assert scatter.call_args.args[2].data_ptr() == window.data_ptr()
     payload, _, _, slots, valid_rows = scatter.call_args.args
     assert valid_rows is None
-    if pcp_enabled:
+    if is_partitioned:
         gather.assert_called_once()
         torch.testing.assert_close(payload[:2], gather.call_args.args[0])
         torch.testing.assert_close(payload[2:], payload[:2] ^ 1)
@@ -228,9 +228,15 @@ def test_hisparse_fp8_loop_uses_resolved_history_and_its_own_window(
 @pytest.mark.parametrize("legacy", [False, True])
 def test_hisparse_loop1_retains_exact_decode_view_and_indices(monkeypatch, legacy):
     monkeypatch.setattr(
-        "vllm_ascend.attention.sfa_hisparse.vllm_version_is", lambda version: legacy and version == "0.35.0"
+        "vllm_ascend.attention.sfa_hisparse.get_host_block_table",
+        attrgetter("source_block_table" if legacy else "host_block_table"),
+    )
+    monkeypatch.setattr(
+        "vllm_ascend.attention.sfa_hisparse.get_residency_resolver",
+        attrgetter("swap_in" if legacy else "resolve_residency"),
     )
     impl = AscendHiSparseImpl.__new__(AscendHiSparseImpl)
+    impl.ascend_hisparse_cache_handle = None
     impl.has_kv_reuse_cache = True
     impl.enable_sparse_sfa_c8 = False
     impl.index_group_index = 0
@@ -274,7 +280,7 @@ def test_hisparse_tilelang_decode_reuses_physical_history(monkeypatch, indices_a
     metadata = SimpleNamespace(
         num_decode_tokens=2,
         num_decodes=1,
-        uses_pcp_sharded_layout=True,
+        pcp_partitioned=True,
         positions=torch.tensor([3, 0]),
         query_start_loc=torch.tensor([0, 1]),
         seq_lens=torch.tensor([4]),
@@ -321,7 +327,7 @@ def test_hisparse_tilelang_prefill_and_mixed(monkeypatch, num_decode, resident):
         num_decode_tokens=num_decode,
         num_decodes=num_decode,
         num_actual_tokens=3,
-        uses_pcp_sharded_layout=True,
+        pcp_partitioned=True,
         positions=torch.tensor([7, 11, 15]),
         query_start_loc=torch.tensor([0, 1, 3]),
         cum_query_lens=torch.tensor([1, 3]),
@@ -365,8 +371,8 @@ def test_hisparse_tilelang_prefill_and_mixed(monkeypatch, num_decode, resident):
     torch.testing.assert_close(result[num_decode:], torch.full_like(result[num_decode:], 1 + num_decode))
 
 
-@pytest.mark.parametrize("uses_pcp_sharded_layout", [False, True])
-def test_hisparse_graph_masks_window_rows_using_live_query_end(attention_update, uses_pcp_sharded_layout):
+@pytest.mark.parametrize("pcp_partitioned", [False, True])
+def test_hisparse_graph_masks_window_rows_using_live_query_end(attention_update, pcp_partitioned):
     query = torch.zeros(2, 1, 512, dtype=torch.bfloat16)
     rope = query[..., :64]
     raw = torch.zeros(2, 128, 656, dtype=torch.uint8)
@@ -381,7 +387,7 @@ def test_hisparse_graph_masks_window_rows_using_live_query_end(attention_update,
     metadata = SimpleNamespace(
         num_decodes=2,
         num_decode_tokens=2,
-        uses_pcp_sharded_layout=uses_pcp_sharded_layout,
+        pcp_partitioned=pcp_partitioned,
         positions=torch.tensor([0, 128]),
         query_start_loc=torch.tensor([0, 1, 2]),
         seq_lens=torch.tensor([1, 129]),
@@ -397,7 +403,7 @@ def test_hisparse_graph_masks_window_rows_using_live_query_end(attention_update,
     # Zero logits give equal weight to history row 129 (5) and the only live window row (1).
     assert torch.all(run()[0] == 3)
 
-    if uses_pcp_sharded_layout:
+    if pcp_partitioned:
         metadata.seq_lens[-1] = 0
         metadata.positions[-1] = 0
     else:
@@ -410,7 +416,7 @@ def test_hisparse_graph_masks_window_rows_using_live_query_end(attention_update,
 def test_later_slot_dispatches_with_source_bank_and_its_own_metadata(monkeypatch):
     impl = AscendSFAImpl.__new__(AscendSFAImpl)
     impl._parallel_o_proj = None
-    impl.pcp_enabled = False
+    impl.is_pcp_decode_sharded = False
     impl.enable_sparse_sfa_c8 = False
     impl.enable_sparse_sfa_turboquant = False
     impl.topk_indices_buffer = torch.tensor([[0], [1]])
@@ -424,6 +430,7 @@ def test_later_slot_dispatches_with_source_bank_and_its_own_metadata(monkeypatch
     cache = loop_module.LoopKVCache(source, "model.layers.4.attn", 128, config)
     cache.kv_cache = (torch.empty(2),)
     main = SimpleNamespace(
+        pcp_partitioned=False,
         num_actual_tokens=2,
         num_input_tokens=2,
         cos=None,
@@ -464,7 +471,7 @@ def test_later_slot_dispatches_with_source_bank_and_its_own_metadata(monkeypatch
 def test_later_slot_dcp_uses_owner_topk_and_live_window_positions(monkeypatch):
     impl = AscendSFADCPImpl.__new__(AscendSFADCPImpl)
     impl._parallel_o_proj = None
-    impl.pcp_enabled = False
+    impl.is_pcp_decode_sharded = False
     impl.enable_sparse_sfa_c8 = False
     impl.enable_sparse_sfa_turboquant = False
     impl.topk_indices_buffer = torch.tensor([[5], [7], [-1]], dtype=torch.int32)
@@ -477,7 +484,9 @@ def test_later_slot_dcp_uses_owner_topk_and_live_window_positions(monkeypatch):
     config = SimpleNamespace(compilation_config=SimpleNamespace(static_forward_context={}))
     cache = loop_module.LoopKVCache(source, "model.layers.4.attn", 3, config)
     cache.kv_cache = (torch.empty(2),)
-    main = SimpleNamespace(num_actual_tokens=2, cum_query_lens=torch.tensor([2]), seq_lens=torch.tensor([130]))
+    main = SimpleNamespace(
+        pcp_partitioned=False, num_actual_tokens=2, cum_query_lens=torch.tensor([2]), seq_lens=torch.tensor([130])
+    )
     window = SimpleNamespace(
         num_input_tokens=2,
         cos=torch.ones(2, 1, 1, 4),
@@ -531,6 +540,7 @@ def test_loop2_preprocessing_writes_only_window_slots(monkeypatch, attention_upd
     rotary = torch.zeros(2, 1, 64, dtype=torch.bfloat16)
     weight_uk = torch.empty(1, 8, 8)
     main = SimpleNamespace(
+        pcp_partitioned=False,
         num_actual_tokens=2,
         num_decode_tokens=1 if mode == "mixed" else (0 if mode.startswith("prefill") else 2),
         attn_state=state,
@@ -542,12 +552,14 @@ def test_loop2_preprocessing_writes_only_window_slots(monkeypatch, attention_upd
         query_start_loc=torch.tensor([0, 2]),
         seq_lens=torch.tensor([2]),
     )
-    window = SimpleNamespace(slot_mapping=torch.tensor([8, 9, -1]), block_table=torch.tensor([[2]]))
+    window = SimpleNamespace(
+        pcp_partitioned=False, slot_mapping=torch.tensor([8, 9, -1]), block_table=torch.tensor([[2]])
+    )
     if mode == "pcp-prefill":
         main.num_input_tokens = main.num_actual_tokens
         main.positions = torch.tensor([0, 1, -1])
         for metadata in (main, window):
-            metadata.uses_pcp_sharded_layout = True
+            metadata.pcp_partitioned = True
             metadata.num_prefills = 0
             metadata.pcp_has_global_prefill = True
         window.pcp_prolog_local_slots = window.pcp_slot_mapping = window.slot_mapping[:2]
@@ -567,7 +579,6 @@ def test_loop2_preprocessing_writes_only_window_slots(monkeypatch, attention_upd
         lambda: SimpleNamespace(ascend_fusion_config=SimpleNamespace(fusion_ops_two_bank_mla=True)),
     )
     impl = AscendSFAImpl.__new__(AscendSFAImpl)
-    impl.pcp_enabled = mode == "pcp-prefill"
     impl.is_pcp_decode_sharded = False
     impl.kv_reuse_prolog_weight_uk = weight_uk if use_prolog else None
     impl.enable_sparse_sfa_c8 = mode != "decode-c16"
@@ -666,7 +677,7 @@ def test_loop2_preprocessing_writes_only_window_slots(monkeypatch, attention_upd
     torch.testing.assert_close(backing, before, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("pcp_enabled", [False, True])
+@pytest.mark.parametrize("is_partitioned", [False, True])
 @pytest.mark.parametrize("global_prefill", [False, True])
 @pytest.mark.parametrize(
     "state,decode_tokens",
@@ -679,17 +690,20 @@ def test_loop2_preprocessing_writes_only_window_slots(monkeypatch, attention_upd
         (AscendAttentionState.DecodeOnly, 2),
     ],
 )
-def test_two_bank_fusion_accepts_pcp_prefill_metadata(monkeypatch, pcp_enabled, global_prefill, state, decode_tokens):
+def test_two_bank_fusion_accepts_pcp_prefill_metadata(
+    monkeypatch, is_partitioned, global_prefill, state, decode_tokens
+):
     monkeypatch.setattr(
         loop_module,
         "get_ascend_config",
         lambda: SimpleNamespace(ascend_fusion_config=SimpleNamespace(fusion_ops_two_bank_mla=True)),
     )
-    cache = SimpleNamespace(impl=SimpleNamespace(enable_sparse_sfa_c8=True, pcp_enabled=pcp_enabled))
+    cache = SimpleNamespace(impl=SimpleNamespace(enable_sparse_sfa_c8=True))
     metadata = SimpleNamespace(
         attn_state=state,
         num_actual_tokens=2,
         num_decode_tokens=decode_tokens,
+        pcp_partitioned=is_partitioned,
         pcp_has_global_prefill=global_prefill,
     )
     query = torch.empty(2, 1, 512, dtype=torch.bfloat16)
@@ -710,7 +724,7 @@ def test_pcp_loop_preserves_absolute_positions_and_empty_rank_cache_work(monkeyp
         num_input_tokens=4,
         num_decode_tokens=0,
         num_prefills=1,
-        uses_pcp_sharded_layout=True,
+        pcp_partitioned=True,
         pcp_has_global_prefill=True,
         positions=torch.tensor([3, 7, 8, 0]),
         query_start_loc=torch.tensor([0, actual_tokens]),
@@ -720,7 +734,6 @@ def test_pcp_loop_preserves_absolute_positions_and_empty_rank_cache_work(monkeyp
         sin=torch.zeros(4, 1, 1, 64),
     )
     impl = SimpleNamespace(
-        pcp_enabled=True,
         is_pcp_decode_sharded=True,
         enable_sparse_sfa_c8=True,
         uses_packed_sfa_main_cache=True,

@@ -42,7 +42,7 @@ def test_pcp_dp2_config_allows_sfa_topologies_and_keeps_pp_guard(tp, pcp, dcp):
 @pytest.mark.parametrize(("num_actual", "prefill"), [(2, True), (0, True), (2, False)])
 def test_stacked_loop_uses_window_slots_and_gathers_main_history(monkeypatch, num_actual, prefill):
     impl = AscendSFADCPImpl.__new__(AscendSFADCPImpl)
-    impl.pcp_enabled, impl.is_pcp_decode_sharded = True, False
+    impl.is_pcp_decode_sharded = False
     impl.enable_sparse_sfa_c8 = impl.enable_sparse_sfa_turboquant = False
     impl.qk_rope_head_dim = 2
     impl.kv_reuse_prolog_weight_uk = None
@@ -75,7 +75,7 @@ def test_stacked_loop_uses_window_slots_and_gathers_main_history(monkeypatch, nu
     cache.kv_cache = (torch.empty(1),)
     main = AscendSFADCPMetadata.__new__(AscendSFADCPMetadata)
     main.num_actual_tokens, main.num_input_tokens = num_actual, 2
-    main.uses_pcp_sharded_layout = True
+    main.pcp_partitioned = True
     main.num_prefills = int(prefill and num_actual > 0)
     main.pcp_has_global_prefill = prefill
     main.dcp_context = SimpleNamespace(kv_gather_block_ids=torch.tensor([1]) if prefill else None)
@@ -85,7 +85,7 @@ def test_stacked_loop_uses_window_slots_and_gathers_main_history(monkeypatch, nu
     window.slot_mapping, window.pcp_slot_mapping = slots[:2], slots
     window.num_input_tokens = 2
     window.num_decode_tokens = min(num_actual, 1) if prefill else 2
-    window.uses_pcp_sharded_layout = True
+    window.pcp_partitioned = True
     window.num_prefills, window.pcp_has_global_prefill = main.num_prefills, prefill
     window.cos = window.sin = hidden
     context = SimpleNamespace(attn_metadata={"main": main, "window": window})
@@ -119,13 +119,12 @@ def test_stacked_loop_uses_window_slots_and_gathers_main_history(monkeypatch, nu
 
 def test_loop_prolog_gathers_window_kv_with_window_slot_mapping():
     impl = AscendSFAImpl.__new__(AscendSFAImpl)
-    impl.pcp_enabled = True
     impl.is_pcp_decode_sharded = True
     impl.kv_reuse_prolog_weight_uk = torch.empty(1)
     hidden = torch.randn(4, 8)
     window = (torch.empty(3, 4, 1, 8),)
     metadata = SimpleNamespace(
-        uses_pcp_sharded_layout=True,
+        pcp_partitioned=True,
         pcp_prolog_local_slots=torch.tensor([8, 9, -1, -1]),
     )
     impl._sfa_preprocess_prolog_v3 = Mock(return_value=(None, hidden, hidden, None))
@@ -139,7 +138,7 @@ def test_loop_prolog_gathers_window_kv_with_window_slot_mapping():
 
 
 def test_empty_pcp_rank_still_gathers_window_kv_and_projects_output(monkeypatch):
-    impl = SimpleNamespace(pcp_enabled=True, is_pcp_decode_sharded=True)
+    impl = SimpleNamespace(is_pcp_decode_sharded=True)
     impl._get_sfa_kv_slot_mapping = Mock(return_value=torch.arange(32))
     impl.preprocess_kv_reuse = Mock(return_value=(torch.zeros(4, 2, 8), torch.zeros(4, 2, 4)))
     impl._prefetch_o_proj_in_preprocess = Mock()
@@ -153,7 +152,7 @@ def test_empty_pcp_rank_still_gathers_window_kv_and_projects_output(monkeypatch)
     metadata = SimpleNamespace(
         num_actual_tokens=0,
         num_input_tokens=4,
-        uses_pcp_sharded_layout=True,
+        pcp_partitioned=True,
         cos=torch.ones(4, 1, 1, 4),
         sin=torch.zeros(4, 1, 1, 4),
     )

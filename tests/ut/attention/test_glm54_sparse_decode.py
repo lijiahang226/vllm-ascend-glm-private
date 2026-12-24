@@ -21,7 +21,7 @@ from vllm_ascend.attention.glm54_sparse_decode import (
 )
 from vllm_ascend.attention.sfa_v1 import AscendSFAImpl, AscendSFAMetadataBuilder
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
-from vllm_ascend.utils import vllm_version_is
+from vllm_ascend.hisparse.ascend_hisparse_cache_handle import get_residency_resolver
 
 
 def _metadata(query_tokens: int, kv_length: int) -> AscendCommonAttentionMetadata:
@@ -198,7 +198,13 @@ def test_hisparse_catlass_decode_uses_resolved_rows(monkeypatch, enabled, pages,
     query = torch.zeros(3, 64, 512, dtype=torch.bfloat16)
     kernel.run = Mock(return_value=(query, None))
     monkeypatch.setitem(sys.modules, name, kernel)
-    impl = Mock(enable_sparse_sfa_c8=True, has_kv_reuse_cache=True, on_hisparse_decode_selected=None, scale=0.0625)
+    impl = Mock(
+        enable_sparse_sfa_c8=True,
+        has_kv_reuse_cache=True,
+        on_hisparse_decode_selected=None,
+        ascend_hisparse_cache_handle=None,
+        scale=0.0625,
+    )
     cache = torch.empty(pages, 128, 656, dtype=torch.float8_e4m3fn)
     impl.index_group.physical_kv_cache.return_value = cache
     ops = impl.hisparse_cache.runtime.cache_ops
@@ -207,7 +213,7 @@ def test_hisparse_catlass_decode_uses_resolved_rows(monkeypatch, enabled, pages,
     logical = torch.zeros(3, 2048, dtype=torch.int32)
     slots = torch.full_like(logical, -1)
     slots[:2, 0] = (pages - 1) * 128 + 1
-    resolver = impl.hisparse_cache.swap_in if vllm_version_is("0.35.0") else impl.hisparse_cache.resolve_residency
+    resolver = get_residency_resolver(impl.hisparse_cache)
     resolver.return_value = slots
     impl._attention_physical.return_value = query
     offsets = (0, 1, 3)
@@ -223,6 +229,7 @@ def test_hisparse_catlass_decode_uses_resolved_rows(monkeypatch, enabled, pages,
     out = AscendHiSparseImpl._execute_sparse_flash_attention_process(
         impl, query, query[..., :64], (), logical, metadata, None, None
     )
+    resolver.assert_called_once()
     assert out is query and impl._loop_decode_kv[1] is slots
     assert impl._attention_physical.call_count == int(not hits)
     assert kernel.run.call_count == int(hits)
