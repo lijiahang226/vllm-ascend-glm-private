@@ -1,0 +1,9 @@
+pr: 227
+entries:
+  - category: performance
+    text: >-
+      GLM-5.4 decode with five draft tokens, shared TopK indices and TP8/DCP8/PCP1
+      now skips redundant indexer key projections and cache writes on draft steps
+      2 through 5. The first draft step still refreshes the shared indices.
+    model: glm-5.4
+    hardware: [A5]
