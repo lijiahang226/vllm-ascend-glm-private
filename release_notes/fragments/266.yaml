@@ -1,0 +1,4 @@
+pr: 266
+entries:
+  - category: feature
+    text: GLM-5.4 shared-expert prefill on Ascend 950 can use DeepInfer with the bundled DeepGEMM extension. Set megamoe_backend to cann to select the CANN path.
