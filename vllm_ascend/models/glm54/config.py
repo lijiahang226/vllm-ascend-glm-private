@@ -5,11 +5,12 @@ from dataclasses import dataclass
 
 import torch
 from transformers import PretrainedConfig
-from vllm.config import CUDAGraphMode
+from vllm.config import CUDAGraphMode, KVTransferConfig
 from vllm.model_executor.models.config import VerifyAndUpdateConfig
 from vllm.transformers_utils.model_arch_config_convertor import ModelArchConfigConvertorBase
 
 from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, get_current_hardware_profile
+from vllm_ascend.distributed.kv_transfer.utils.utils import ASCEND_STORE_CONNECTORS
 from vllm_ascend.models.glm54.layout import Glm54Layout, expand_glm54_config, map_quantization_layers
 
 GLM54_TARGET_TYPES = ("glm_loop", "glm_loop_text")
@@ -192,6 +193,26 @@ class Glm54ModelConfig(VerifyAndUpdateConfig):
         validate_glm54_config(vllm_config)
 
 
+def _validate_glm54_transfer(vllm_config, transfer):
+    connector = getattr(transfer, "kv_connector", None)
+    extra = getattr(transfer, "kv_connector_extra_config", None) or {}
+    if connector == "MultiConnector":
+        # Match upstream MultiConnector: each child has its own role and defaults.
+        for child in extra.get("connectors", []):
+            if child.get("kv_connector") in (*ASCEND_STORE_CONNECTORS, "MooncakePullConnector", "MooncakeConnectorV2"):
+                _validate_glm54_transfer(vllm_config, KVTransferConfig(**child))
+        return
+    if connector in ASCEND_STORE_CONNECTORS:
+        return
+    if connector not in ("MooncakePullConnector", "MooncakeConnectorV2"):
+        raise ValueError("GLM-5.4 PD requires MooncakePullConnector or MooncakeConnectorV2")
+    cache_dtype = vllm_config.cache_config.cache_dtype
+    if cache_dtype not in ("auto", "bfloat16", "fp8", "int8"):
+        raise ValueError("GLM-5.4 PD supports BF16, FP8 and INT8 KV cache")
+    if bool(getattr(transfer, "is_kv_producer", False)) == bool(getattr(transfer, "is_kv_consumer", False)):
+        raise ValueError("GLM-5.4 PD requires exactly one KV transfer role")
+
+
 def validate_glm54_config(vllm_config):
     model = vllm_config.model_config
     config = getattr(model, "hf_text_config", model.hf_config)
@@ -236,7 +257,7 @@ def validate_glm54_config(vllm_config):
         if parallel.prefill_context_parallel_size != 1 or parallel.decode_context_parallel_size != 1:
             raise ValueError("GLM-5.4 HiSparse requires PCP=1 and DCP=1")
     elif transfer is not None:
-        raise ValueError("GLM-5.4 text generation requires colocated KV cache")
+        _validate_glm54_transfer(vllm_config, transfer)
     if getattr(parallel, "enable_dbo", False):
         raise ValueError("GLM-5.4 does not support DBO")
     if getattr(config, "llama_4_scaling", None) is not None:

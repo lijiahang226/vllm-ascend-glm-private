@@ -19,8 +19,14 @@ from vllm.utils.math_utils import cdiv
 from vllm.v1.hisparse.binding import _largest_exact_kernel_block_size
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheSpec, MambaSpec, MLAAttentionSpec
 
-from vllm_ascend.core.kv_cache_compat import CircularBufferSpec, FullAttentionSpec, get_group_layer_layouts
-from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
+from vllm_ascend.core.kv_cache_compat import (
+    CircularBufferSpec,
+    FullAttentionSpec,
+    UniformTypeKVCacheSpecs,
+    get_group_layer_layouts,
+    get_group_layout,
+)
+from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec, AscendSlidingWindowMLASpec
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.base_worker import MooncakeBaseConnectorWorker
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.connector import MooncakePullConnector, MooncakePushConnector
 from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.metadata import (
@@ -43,6 +49,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
     as_kv_cache_tensors,
 )
 from vllm_ascend.distributed.kv_transfer.utils.utils import as_uint64_transfer_array
+from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
 from vllm_ascend.models.qwen4_exp.cache_config import is_qsa_hisparse_enabled
 from vllm_ascend.utils import get_kv_cache_tensor_layers
 
@@ -307,6 +314,17 @@ def _contiguous_page_ranges(
     stops = np.concatenate((starts[1:], [local.size]))
     low = np.where(local[starts] <= local[stops - 1], starts, stops - 1)
     return local[low], remote[low], (stops - starts).astype(np.uint64)
+
+
+def _is_packed_c8_window(spec) -> bool:
+    if isinstance(spec, UniformTypeKVCacheSpecs):
+        return all(_is_packed_c8_window(layer) for layer in spec.kv_cache_specs.values())
+    return (
+        isinstance(spec, AscendSlidingWindowMLASpec)
+        and getattr(spec, "uses_packed_sfa_main_cache", False)
+        and spec.head_size == C8_ROW_BYTES
+        and spec.dtype in (torch.int8, torch.float8_e4m3fn)
+    )
 
 
 class _HiSparsePullThread(MooncakePullRecvingThread):
@@ -740,6 +758,7 @@ class _HiSparseDestinationCaches(MooncakeBaseConnectorWorker):
         config = self.kv_cache_config
         context = self.vllm_config.compilation_config.static_forward_context
         host_group_ids = transfer_group_ids.intersection(config.host_group_ids)
+        self._indexer_pages_per_block = {}
         source_parts = [
             cache
             for group_id in host_group_ids
@@ -757,15 +776,18 @@ class _HiSparseDestinationCaches(MooncakeBaseConnectorWorker):
             cache.untyped_storage().data_ptr(): cache.untyped_storage().nbytes() for cache in source_parts
         }
 
-    @staticmethod
-    def _bind_indexer_caches(caches, device_groups, context) -> None:
+    def _bind_indexer_caches(self, caches, device_groups, context) -> None:
         for group in device_groups:
-            if group.role != "hisparse_indexer":
+            if group.role != "hisparse_indexer" and not _is_packed_c8_window(get_group_layout(group)):
                 continue
             for name in group.layer_names:
                 stride = getattr(context[name], "hisparse_block_stride", 1)
                 if stride > 1:
-                    caches[name] = [cache[::stride] for cache in as_kv_cache_tensors(caches[name])]
+                    parts = as_kv_cache_tensors(caches[name])
+                    if group.role == "hisparse_indexer":
+                        manager_size = getattr(context[name], "hisparse_manager_block_size", parts[0].shape[1])
+                        self._indexer_pages_per_block[name] = manager_size // parts[0].shape[1]
+                    caches[name] = [cache[::stride] for cache in parts]
 
     @staticmethod
     def _bind_qsa_destination_caches(caches, source_parts, device_groups, context) -> None:
@@ -812,6 +834,8 @@ class _HiSparseDestinationCaches(MooncakeBaseConnectorWorker):
             elif group_id in host_groups:
                 parts = as_kv_cache_tensors(self.kv_caches[name])
                 scales[index] = [cache.shape[0] // host_blocks for cache in parts[: len(scales[index])]]
+            elif name in getattr(self, "_indexer_pages_per_block", {}):
+                scales[index] = [self._indexer_pages_per_block[name]] * len(scales[index])
         host_layers = tuple(sorted(name for i in host_groups for name in config.kv_cache_groups[i].layer_names))
         self.xfer_handshake_metadata = replace(
             metadata,
@@ -1010,6 +1034,28 @@ class _MemFabricPushWorker(_MemFabricTransport, MooncakePushConnectorWorker):
 
         source_regions = component_regions(self.transfer_metadata, local_index, local_bases)
         destination_regions = component_regions(pp, remote_index, remote_bases)
+        remote_scale = pp.block_size_scales[remote_index][0]
+        if remote_scale > 1:
+            manager_stride = destination_regions[0].block_stride_bytes
+            physical_pages, remainder = divmod(manager_stride, packed_block_bytes)
+            if (
+                remainder
+                or physical_pages < remote_scale
+                or any(region.block_stride_bytes != manager_stride for region in destination_regions)
+            ):
+                raise ValueError("HiSparse Push Indexer manager page does not contain whole K/scale pages")
+            # Map logical kernel pages across the gaps between manager pages.
+            requests = tuple(
+                replace(
+                    req,
+                    remote_block_ids=req.remote_block_ids // remote_scale * physical_pages
+                    + req.remote_block_ids % remote_scale,
+                )
+                for req in requests
+            )
+            destination_regions = tuple(
+                _BlockRegion(region.base_addr, packed_block_bytes) for region in destination_regions
+            )
         transfers = list(zip(source_regions, destination_regions, bytes_per_token_by_region, strict=True))
 
         addresses = _WriteAddresses()
@@ -1039,15 +1085,14 @@ def validate_hisparse_pd_config(transfer, kv_cache_config: KVCacheConfig, *, qsa
     if kv_cache_config.hisparse_host_num_blocks is None:
         raise ValueError("Mooncake memfabric consumer requires HiSparse Host Source")
     transferable = [group for group in kv_cache_config.kv_cache_groups if group.enable_kv_transfer]
-    if (
-        len(transferable) < 2
-        or not transferable[0].host_resident
-        or transferable[1].role != "hisparse_indexer"
-        or (not qsa and len(transferable) != 2)
-    ):
+    if len(transferable) < 2 or not transferable[0].host_resident or transferable[1].role != "hisparse_indexer":
         raise ValueError("Mooncake memfabric requires Host Source and NPU Indexer transfer groups")
     if qsa:
         _validate_qsa_state_transfer(kv_cache_config)
+    else:
+        for group in transferable[2:]:
+            if group.host_resident or not _is_packed_c8_window(get_group_layout(group)):
+                raise ValueError("Mooncake memfabric supports only packed C8 window transfer groups after Indexer")
 
 
 def _validate_qsa_state_transfer(kv_cache_config: KVCacheConfig) -> None:

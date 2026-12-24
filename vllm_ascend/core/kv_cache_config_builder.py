@@ -268,7 +268,11 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         if _is_hisparse_enabled(vllm_config):
             hisparse_groups = get_hybrid_sfa_hisparse_groups(vllm_config, configs)
             if hisparse_groups is None:
-                hisparse_groups = restore_c8_indexer_pages(super().get_kv_cache_groups(vllm_config, configs), configs)
+                from vllm_ascend.hisparse.binding import use_expanded_hisparse_indexer
+
+                hisparse_groups = super().get_kv_cache_groups(vllm_config, configs)
+                if not use_expanded_hisparse_indexer(vllm_config):
+                    hisparse_groups = restore_c8_indexer_pages(hisparse_groups, configs)
                 specs = {name: config.spec for name, config in configs.items()}
                 if _has_glm54_windows(specs):
                     hisparse_groups = _adapt_hisparse_groups(vllm_config, hisparse_groups, specs)
@@ -436,9 +440,11 @@ def _has_glm54_windows(specs):
 
 
 def _adapt_hisparse_groups(vllm_config, groups, specs):
-    # Loop windows also require native pages for non-C8 indexers.
+    from vllm_ascend.hisparse.binding import adapt_hisparse_window_retention, use_expanded_hisparse_indexer
+
+    expand_indexer = use_expanded_hisparse_indexer(vllm_config)
     for i, group in enumerate(groups):
-        if group.role is not KVCacheGroupRole.HISPARSE_INDEXER:
+        if expand_indexer or group.role is not KVCacheGroupRole.HISPARSE_INDEXER:
             continue
         layers = {name: specs[name] for name in group.layer_names}
         block_size = next(iter(layers.values())).block_size
@@ -465,7 +471,7 @@ def _adapt_hisparse_groups(vllm_config, groups, specs):
         for start in range(0, len(group.layer_names), size):
             names = group.layer_names[start : start + size]
             result.append(replace(group, kv_cache_specs={name: group.kv_cache_specs[name] for name in names}))
-    return result
+    return adapt_hisparse_window_retention(vllm_config, result)
 
 
 def _apply_hisparse_ascendstore_admission(vllm_config, groups):

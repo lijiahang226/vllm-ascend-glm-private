@@ -77,8 +77,10 @@ def align_swa_blocks(
     return local[resident], remote[resident]
 
 
-def truncate_request_for_prefill(request, *, hash_block_size: int | None = None, lookahead: int = 0) -> None:
-    """Leave the last prompt token to D, before P performs prefix lookup.
+def truncate_request_for_prefill(
+    request, *, hash_block_size: int | None = None, lookahead: int = 0, retained_tokens: int | None = None
+) -> None:
+    """Leave the prompt suffix (one token by default) to D, before P performs prefix lookup.
 
     Shared by direct-transfer and pool-backed PD. Callers decide whether the
     cache contract requires truncation and retain any original prompt identity.
@@ -86,14 +88,15 @@ def truncate_request_for_prefill(request, *, hash_block_size: int | None = None,
     params = request.kv_transfer_params
     if params is None or params.get("_p_side_truncated") or request.num_prompt_tokens <= 1:
         return
+    retained = request.num_prompt_tokens - 1 if retained_tokens is None else retained_tokens
     if request.prompt_token_ids is not None:
-        request.prompt_token_ids.pop()
+        del request.prompt_token_ids[retained:]
     elif request.prompt_embeds is not None:
-        request.prompt_embeds = request.prompt_embeds[:-1]
+        request.prompt_embeds = request.prompt_embeds[:retained]
     else:
         return
-    request._all_token_ids.pop()
-    request.num_prompt_tokens -= 1
+    del request._all_token_ids[retained:]
+    request.num_prompt_tokens = retained
     request.max_tokens = 1
     if hash_block_size is None:
         request.block_hashes.clear()
@@ -199,6 +202,10 @@ class MooncakeMetaserverClient:
         if not task.cancelled() and (error := task.exception()) is not None:
             not_dispatched = isinstance(error, (httpx.ConnectError, httpx.ConnectTimeout))
             self._results.put((request_id, error, not_dispatched))
+
+    def record_dispatch_failure(self, request_id: str, error: BaseException, *, not_dispatched: bool) -> None:
+        """Only mark a request undispatched if P cannot have received its block addresses."""
+        self._results.put((request_id, error, not_dispatched))
 
     def get_failed_requests(self) -> dict[str, bool]:
         """Return failed D requests and whether P dispatch can be ruled out."""

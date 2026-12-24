@@ -1,0 +1,4 @@
+pr: 267
+entries:
+  - category: bugfix
+    text: Fixed incorrect HiSparse Indexer page transfers and missed prefix cache hits when GLM-5.4 uses MemFabric layerwise Mooncake Push with expanded Indexer pages.
