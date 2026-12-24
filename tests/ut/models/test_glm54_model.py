@@ -7,7 +7,7 @@ import pytest
 import torch
 from torch import nn
 from vllm.compilation.wrapper import TorchCompileWithNoGuardsWrapper
-from vllm.config import CUDAGraphMode
+from vllm.config import CUDAGraphMode, KVTransferConfig
 from vllm.config.compilation import CompilationMode
 from vllm.distributed import parallel_state
 from vllm.model_executor import offloader
@@ -91,11 +91,85 @@ def test_unsupported_execution_is_rejected(field):
         validate_glm54_config(value)
 
 
-def test_glm54_rejects_disaggregated_transfer():
+@pytest.mark.parametrize(
+    ("connector", "use_layerwise", "cache_dtype", "pcp_size"),
+    [
+        ("MooncakePullConnector", False, "auto", 1),
+        ("MooncakeConnectorV2", False, "auto", 1),
+        ("MooncakeConnectorV2", True, "auto", 1),
+        ("MooncakePullConnector", False, "int8", 1),
+        ("MooncakeConnectorV2", False, "int8", 1),
+        ("MooncakeConnectorV2", False, "int8", 8),
+        ("MooncakeConnectorV2", True, "int8", 1),
+        ("MooncakeConnectorV2", True, "int8", 16),
+    ],
+)
+def test_mooncake_pd_connectors_are_accepted(connector, use_layerwise, cache_dtype, pcp_size):
     value = config()
-    value.kv_transfer_config = SimpleNamespace(kv_connector="MooncakeConnectorV2")
-    with pytest.raises(ValueError, match="colocated KV cache"):
-        validate_glm54_config(value)
+    value.kv_transfer_config = SimpleNamespace(
+        kv_connector=connector,
+        kv_connector_extra_config={"use_layerwise": use_layerwise},
+        is_kv_producer=True,
+        is_kv_consumer=False,
+    )
+    value.parallel_config.prefill_context_parallel_size = pcp_size
+    value.cache_config.cache_dtype = cache_dtype
+    assert validate_glm54_config(value) == LoopConfig(2, 4, 128)
+
+
+@pytest.mark.parametrize("producer", [True, False])
+def test_glm54_int8_layerwise_pd_with_store(producer):
+    value = config()
+    role = "kv_producer" if producer else "kv_consumer"
+    value.kv_transfer_config = KVTransferConfig(
+        kv_connector="MultiConnector",
+        kv_role=role,
+        kv_connector_extra_config={
+            "connectors": [
+                {
+                    "kv_connector": "MooncakeConnectorV2",
+                    "kv_role": role,
+                    "kv_connector_extra_config": {"use_layerwise": True},
+                },
+                {
+                    "kv_connector": "AscendStoreConnector",
+                    "kv_role": role,
+                    "kv_connector_extra_config": {"backend": "memcache", "use_layerwise": producer},
+                },
+            ]
+        },
+    )
+    value.parallel_config.tensor_parallel_size = 1 if producer else 8
+    value.parallel_config.prefill_context_parallel_size = 16 if producer else 1
+    value.parallel_config.decode_context_parallel_size = 1 if producer else 8
+    value.cache_config.cache_dtype = "int8"
+    assert validate_glm54_config(value) == LoopConfig(2, 4, 128)
+
+
+@pytest.mark.parametrize("cache_dtype", ["fp8", "int8"])
+@pytest.mark.parametrize("mode", ["prefill", "decode", "decode_layerwise", "colocated"])
+def test_glm54_config_accepts_hisparse_c8_transfer(mode, cache_dtype):
+    value = config()
+    value.attention_config = SimpleNamespace(hisparse_config=object() if mode != "prefill" else None)
+    value.cache_config.cache_dtype = cache_dtype
+    mooncake = {
+        "kv_connector": "MooncakeConnectorV2",
+        "kv_role": "kv_producer" if mode == "prefill" else "kv_consumer",
+        "kv_connector_extra_config": {"transfer_backend": "memfabric"},
+    }
+    host = {"kv_connector": "HiSparseConnector", "kv_role": "kv_both"}
+    if mode == "prefill":
+        value.kv_transfer_config = KVTransferConfig(**mooncake)
+    elif mode in ("decode", "decode_layerwise"):
+        mooncake["kv_connector_extra_config"]["use_layerwise"] = mode == "decode_layerwise"
+        value.kv_transfer_config = KVTransferConfig(
+            kv_connector="MultiConnector",
+            kv_role="kv_consumer",
+            kv_connector_extra_config={"connectors": [host, mooncake]},
+        )
+    else:
+        value.kv_transfer_config = KVTransferConfig(**host)
+    assert validate_glm54_config(value) == LoopConfig(2, 4, 128)
 
 
 @pytest.mark.parametrize(("tp_size", "dp_size"), [(1, 1), (8, 1), (4, 2), (8, 2)])
@@ -109,6 +183,46 @@ def test_supported_config(tp_size, dp_size, enable_eplb):
     value.cache_config.enable_prefix_caching = True
     value.quant_config = SimpleNamespace(get_name=lambda: "fp8")
     assert validate_glm54_config(value) == LoopConfig(2, 4, 128)
+
+
+def test_glm54_store_accepts_context_parallelism():
+    value = config()
+    value.parallel_config.prefill_context_parallel_size = 8
+    value.parallel_config.decode_context_parallel_size = 8
+    value.kv_transfer_config = SimpleNamespace(
+        kv_connector="AscendStoreConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={"backend": "memcache", "use_layerwise": True},
+    )
+    assert validate_glm54_config(value) == LoopConfig(2, 4, 128)
+
+
+@pytest.mark.parametrize(
+    ("pd_name", "pd_role"),
+    [
+        ("MooncakePullConnector", "kv_producer"),
+        ("MooncakeConnectorV2", "kv_consumer"),
+        ("MooncakeConnectorV2", "kv_both"),
+    ],
+)
+def test_glm54_multi_preserves_child_roles_and_pd_validation(pd_name, pd_role):
+    value = config()
+    children = [
+        {
+            "kv_connector": "AscendStoreConnector",
+            "kv_role": "kv_both",
+            "kv_connector_extra_config": {"backend": "memcache", "use_layerwise": True},
+        },
+        {"kv_connector": pd_name, "kv_role": pd_role},
+    ]
+    value.kv_transfer_config = SimpleNamespace(
+        kv_connector="MultiConnector", kv_role="kv_both", kv_connector_extra_config={"connectors": children}
+    )
+    if pd_role == "kv_both":
+        with pytest.raises(ValueError, match="exactly one KV transfer role"):
+            validate_glm54_config(value)
+    else:
+        assert validate_glm54_config(value) == LoopConfig(2, 4, 128)
 
 
 @pytest.mark.parametrize("dp_size", [1, 2])
@@ -125,6 +239,50 @@ def test_decode_graph_with_mtp_and_c8_cache_is_accepted(dp_size, cache_dtype, en
     value.cache_config.cache_dtype = cache_dtype
     value.speculative_config = SimpleNamespace(method="mtp")
     assert validate_glm54_config(value) == LoopConfig(2, 4, 128)
+
+
+@pytest.mark.parametrize("connector", ["MooncakePullConnector", "MooncakeConnectorV2"])
+@pytest.mark.parametrize("cache_dtype", ["auto", "bfloat16", "fp8", "int8"])
+@pytest.mark.parametrize(("producer", "consumer"), [(True, False), (False, True)])
+def test_pd_accepts_mooncake_and_c8_cache_dtypes(connector, cache_dtype, producer, consumer):
+    value = config()
+    value.cache_config.cache_dtype = cache_dtype
+    value.kv_transfer_config = SimpleNamespace(
+        kv_connector=connector,
+        kv_connector_extra_config={"use_layerwise": False},
+        is_kv_producer=producer,
+        is_kv_consumer=consumer,
+    )
+
+    assert validate_glm54_config(value) == LoopConfig(2, 4, 128)
+
+
+def test_pd_accepts_a5_fp8_layerwise_v2():
+    value = config()
+    value.cache_config.cache_dtype = "fp8"
+    value.kv_transfer_config = SimpleNamespace(
+        kv_connector="MooncakeConnectorV2",
+        kv_connector_extra_config={"use_layerwise": True},
+        is_kv_producer=True,
+        is_kv_consumer=False,
+    )
+
+    assert validate_glm54_config(value) == LoopConfig(2, 4, 128)
+
+
+@pytest.mark.parametrize(("producer", "consumer"), [(True, True), (False, False)])
+def test_pd_rejects_ambiguous_transfer_role(producer, consumer):
+    value = config()
+    value.cache_config.cache_dtype = "int8"
+    value.kv_transfer_config = SimpleNamespace(
+        kv_connector="MooncakeConnectorV2",
+        kv_connector_extra_config={"use_layerwise": False},
+        is_kv_producer=producer,
+        is_kv_consumer=consumer,
+    )
+
+    with pytest.raises(ValueError, match="exactly one KV transfer role"):
+        validate_glm54_config(value)
 
 
 def test_moe_dispatcher_tracks_invocations_without_duplicating_physical_layers():

@@ -186,9 +186,11 @@ class TestCacheLayoutHelpers(unittest.TestCase):
         self.assertFalse(uses_hybrid_kv_cache(scheduler_config, groups))
 
     def test_infer_group_block_sizes(self):
-        groups = [self._attn_group("layer.0", 16), self._attn_group("layer.1", 32)]
+        groups = [self._attn_group("layer.0", 16), self._attn_group("layer.1", 32, dcp_sharded=False)]
         self.assertEqual(infer_group_block_sizes(8, groups), [16, 32])
+        self.assertEqual(infer_group_block_sizes(8, groups, dcp_size=8), [128, 32])
         self.assertEqual(infer_group_block_sizes(8, None), [8])
+        self.assertEqual(infer_group_block_sizes(8, None, dcp_size=8), [64])
 
     def test_get_group_cache_family(self):
         self.assertEqual(get_group_cache_family(["c1", "c2"], 1), "c2")

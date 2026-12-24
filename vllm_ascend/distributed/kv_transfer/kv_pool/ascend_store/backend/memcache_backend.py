@@ -25,6 +25,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.base impor
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.layerwise_keys import (
     LayerwiseKeyBuilder,
     layerwise_cp_layout_digest,
+    with_mtp_layer_order_namespace,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.buffer import (
     BufferDescriptor,
@@ -328,7 +329,8 @@ class MemcacheBackend(Backend):
         separate_dcp_shards = parallel.tensor_parallel_size == 1 and pcp_size == dcp_size and dcp_size > 1
         groups = kv_cache_config.kv_cache_groups if kv_cache_config is not None else None
         raw_block_sizes = infer_group_block_sizes(1, groups)
-        corrected_state_spans = groups is not None and infer_group_block_sizes(1, groups, dcp_size=dcp_size) != [
+        logical_block_sizes = infer_group_block_sizes(1, groups, dcp_size=dcp_size)
+        corrected_state_spans = groups is not None and logical_block_sizes != [
             size * dcp_size for size in raw_block_sizes
         ]
         namespace = (
@@ -336,6 +338,7 @@ class MemcacheBackend(Backend):
             if separate_dcp_shards or corrected_state_spans
             else ""
         )
+        namespace = with_mtp_layer_order_namespace(vllm_config, namespace)
 
         def make_key(group: int, block_hash: str, head: int, stage: int) -> str:
             return make_full_key(model_name, group, block_hash, head, num_groups, stage, pp_size)
@@ -346,7 +349,12 @@ class MemcacheBackend(Backend):
             pcp_size,
             pcp_sharded_group_ids,
             dcp_size=dcp_size if separate_dcp_shards else 1,
-            dcp_sharded_group_ids=set(range(num_groups)) - pcp_sharded_group_ids if separate_dcp_shards else None,
+            dcp_sharded_group_ids=(
+                {i for i, (raw, logical) in enumerate(zip(raw_block_sizes, logical_block_sizes)) if logical > raw}
+                - pcp_sharded_group_ids
+                if separate_dcp_shards and groups
+                else None
+            ),
             # Old objects may contain overwritten shards; never reuse them.
             namespace=namespace,
         )
