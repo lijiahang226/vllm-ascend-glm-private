@@ -1068,3 +1068,167 @@ def test_sharded_pcp_prefill_uses_global_history_and_local_query_rows(
 def test_hisparse_indexer_remap_capacity(capture_size, expected_rows):
     builder = _make_builder(pcp_size=2, hisparse_stride=3, capture_size=capture_size)
     assert builder._table_capacity[0] == expected_rows
+
+
+def _make_rope_backend(
+    is_rope_neox_style: bool,
+    *,
+    n_head: int = 3,
+    head_dim: int = 12,
+    qk_rope_head_dim: int = 8,
+) -> AscendSFAIndexerBackend:
+    backend = AscendSFAIndexerBackend.__new__(AscendSFAIndexerBackend)
+    torch.nn.Module.__init__(backend)
+    backend.n_head = n_head
+    backend.head_dim = head_dim
+    backend.qk_rope_head_dim = qk_rope_head_dim
+    backend.is_rope_neox_style = is_rope_neox_style
+    backend.k_norm = torch.nn.Identity()
+    backend.wk_weights_proj = Mock()
+    backend.wq_b = Mock()
+    return backend
+
+
+def _mock_npu_rotary_mul(
+    values: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    rotary_mode: str = "half",
+) -> torch.Tensor:
+    if rotary_mode == "half":
+        first, second = values.chunk(2, dim=-1)
+        rotated = torch.cat((-second, first), dim=-1)
+    else:
+        assert rotary_mode == "interleave"
+        rotated = torch.stack((-values[..., 1::2], values[..., ::2]), dim=-1).flatten(-2)
+    return values * cos + rotated * sin
+
+
+def _complex_rope_reference(
+    x: torch.Tensor,
+    cos_half: torch.Tensor,
+    sin_half: torch.Tensor,
+    *,
+    is_neox_style: bool,
+) -> torch.Tensor:
+    rope_dim = cos_half.shape[-1] * 2
+    pe = x[..., :rope_dim].float()
+    if is_neox_style:
+        first, second = pe.chunk(2, dim=-1)
+        pairs = torch.stack((first, second), dim=-1)
+    else:
+        pairs = pe.contiguous().reshape(*x.shape[:-1], rope_dim // 2, 2)
+    freqs = torch.complex(cos_half.float(), sin_half.float()).unsqueeze(1)
+    out = torch.view_as_real(torch.view_as_complex(pairs) * freqs)
+    if is_neox_style:
+        rotated = torch.cat((out[..., 0], out[..., 1]), dim=-1).to(x.dtype)
+    else:
+        rotated = out.flatten(-2).to(x.dtype)
+    return torch.cat((rotated, x[..., rope_dim:]), dim=-1)
+
+
+@pytest.mark.parametrize("is_rope_neox_style", [False, True], ids=["interleave", "neox"])
+@pytest.mark.parametrize("path", ["k", "q"])
+@pytest.mark.parametrize("cos_2d", [False, True], ids=["4d-table", "2d-table"])
+def test_sfa_indexer_fallback_rope_matches_layout(monkeypatch, is_rope_neox_style, path, cos_2d):
+    generator = torch.Generator().manual_seed(42)
+    num_tokens, n_head, head_dim, rope_dim = 4, 3, 12, 8
+    backend = _make_rope_backend(
+        is_rope_neox_style,
+        n_head=n_head,
+        head_dim=head_dim,
+        qk_rope_head_dim=rope_dim,
+    )
+    angles = torch.randn(num_tokens, rope_dim // 2, generator=generator)
+    cos_half, sin_half = angles.cos(), angles.sin()
+    # MLA and GLM-5.4 MRoPE tables duplicate the half-width frequency vector.
+    cos = torch.cat((cos_half, cos_half), dim=-1)
+    sin = torch.cat((sin_half, sin_half), dim=-1)
+    if not cos_2d:
+        cos = cos.view(num_tokens, 1, 1, rope_dim)
+        sin = sin.view(num_tokens, 1, 1, rope_dim)
+
+    monkeypatch.setattr(indexer_module, "HAS_TRITON", False)
+    with patch(
+        "vllm_ascend.attention.indexer.torch_npu.npu_rotary_mul",
+        side_effect=_mock_npu_rotary_mul,
+        create=True,
+    ) as kernel:
+        if path == "k":
+            k_in = torch.randn(num_tokens, head_dim, generator=generator)
+            weights_in = torch.randn(num_tokens, n_head, generator=generator)
+            projected_kw = torch.cat((k_in, weights_in), dim=-1)
+            actual, weights_out = backend._project_k(torch.empty(0), cos, sin, projected_kw=projected_kw)
+            expected = _complex_rope_reference(
+                k_in.unsqueeze(1), cos_half, sin_half, is_neox_style=is_rope_neox_style
+            )
+            torch.testing.assert_close(weights_out, weights_in, rtol=0, atol=0)
+        else:
+            q_in = torch.randn(num_tokens, n_head, head_dim, generator=generator)
+            backend.wq_b = Mock(return_value=(q_in.reshape(num_tokens, n_head * head_dim), None))
+            actual = backend._project_q(torch.empty(num_tokens, 1), torch.empty(num_tokens, 1), cos, sin)
+            expected = _complex_rope_reference(q_in, cos_half, sin_half, is_neox_style=is_rope_neox_style)
+
+        kernel.assert_called_once()
+        expected_mode = "half" if is_rope_neox_style else "interleave"
+        assert kernel.call_args.kwargs == {"rotary_mode": expected_mode}
+        _, kernel_cos, kernel_sin = kernel.call_args.args
+        expected_cos = (
+            torch.cat((cos_half, cos_half), dim=-1)
+            if is_rope_neox_style
+            else cos_half.repeat_interleave(2, dim=-1)
+        ).view(num_tokens, 1, 1, rope_dim)
+        expected_sin = (
+            torch.cat((sin_half, sin_half), dim=-1)
+            if is_rope_neox_style
+            else sin_half.repeat_interleave(2, dim=-1)
+        ).view(num_tokens, 1, 1, rope_dim)
+        torch.testing.assert_close(kernel_cos, expected_cos, rtol=0, atol=0)
+        torch.testing.assert_close(kernel_sin, expected_sin, rtol=0, atol=0)
+
+    torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-5)
+    if path == "k":
+        torch.testing.assert_close(actual[..., rope_dim:], k_in.unsqueeze(1)[..., rope_dim:], rtol=0, atol=0)
+    else:
+        torch.testing.assert_close(actual[..., rope_dim:], q_in[..., rope_dim:], rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("is_rope_neox_style", [False, True], ids=["interleave", "neox"])
+def test_sfa_indexer_triton_rope_passes_2d_tables_and_style(monkeypatch, is_rope_neox_style):
+    num_tokens, n_head, head_dim, rope_dim = 4, 3, 12, 8
+    backend = _make_rope_backend(
+        is_rope_neox_style,
+        n_head=n_head,
+        head_dim=head_dim,
+        qk_rope_head_dim=rope_dim,
+    )
+    cos = torch.ones(num_tokens, 1, 1, rope_dim)
+    sin = torch.zeros(num_tokens, 1, 1, rope_dim)
+    k_in = torch.randn(num_tokens, head_dim + n_head)
+    q_in = torch.randn(num_tokens, n_head * head_dim)
+    backend.wq_b = Mock(return_value=(q_in, None))
+
+    monkeypatch.setattr(indexer_module, "HAS_TRITON", True)
+    with patch(
+        "vllm_ascend.attention.indexer.rope_forward_triton_siso",
+        side_effect=lambda x, *args, **kwargs: x,
+    ) as triton_rope:
+        backend._project_k(torch.empty(0), cos, sin, projected_kw=k_in)
+        backend._project_q(torch.empty(num_tokens, 1), torch.empty(num_tokens, 1), cos, sin)
+
+    assert triton_rope.call_count == 2
+    for call in triton_rope.call_args_list:
+        _, arg_cos, arg_sin = call.args
+        assert arg_cos.shape == (num_tokens, rope_dim)
+        assert arg_sin.shape == (num_tokens, rope_dim)
+        assert call.kwargs == {"rope_dim": rope_dim, "is_neox_style": is_rope_neox_style}
+
+
+def test_sfa_indexer_apply_rope_noop_when_rope_dim_zero(monkeypatch):
+    backend = _make_rope_backend(False, head_dim=12, qk_rope_head_dim=0)
+    x = torch.randn(4, 2, 12)
+    monkeypatch.setattr(indexer_module, "HAS_TRITON", False)
+    with patch("vllm_ascend.attention.indexer.torch_npu.npu_rotary_mul", create=True) as kernel:
+        out = backend._apply_rope(x, torch.empty(4, 0), torch.empty(4, 0))
+    kernel.assert_not_called()
+    assert out is x
