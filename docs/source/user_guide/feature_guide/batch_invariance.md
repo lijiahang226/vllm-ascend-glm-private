@@ -231,3 +231,5 @@ The batch invariance feature is under active development. Planned improvements i
 - Additional testing and validation
 
 For the latest status and to contribute ideas, see the [tracking issue #5487](https://github.com/vllm-project/vllm-ascend/issues/5487).
+
+<!-- CODEOWNERS reminder smoke test for glm54. -->
