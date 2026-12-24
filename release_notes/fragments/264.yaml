@@ -1,0 +1,4 @@
+pr: 264
+entries:
+  - category: feature
+    text: GLM-5.4 can run prefill and decode on separate nodes using Mooncake connectors and reuse layerwise KV cache across Loop and MTP layers.
