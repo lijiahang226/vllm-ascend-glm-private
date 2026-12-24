@@ -54,8 +54,10 @@ def test_d192_mla_prolog_query_precision(rows):
     def inputs(m):
         return x[:m], dq, uq, uk, dkv, gamma_q, gamma_k, sin[:m], cos[:m], cache
 
-    def execute(m):
-        return mla_prolog.run(*inputs(m), slots[:m], sx[:m], sq, su, sk, eps, eps, owner=owner)
+    def execute(m, query_layout=0):
+        return mla_prolog.run(
+            *inputs(m), slots[:m], sx[:m], sq, su, sk, eps, eps, owner=owner, query_layout=query_layout
+        )
 
     # Keep identical inputs through both tile widths, the chained heads and
     # the long prefill schedule. Compare against an independent fused kernel.
@@ -91,6 +93,18 @@ def test_d192_mla_prolog_query_precision(rows):
         for name, got, ref in zip(("query", "rope", "norm", "scales"), actual, expected):
             error = _relative_error(got, ref[:m])
             assert error < 1e-3, (m, name, error)
+
+        # Both layouts must coexist in the compile cache. The merged stores
+        # only change the output addresses, including for partial row tiles.
+        before = cache.view(torch.uint8).cpu().view(-1, 656)[:m]
+        cache.view(torch.uint8).fill_(103)
+        merged, empty, q_norm, q_scale = execute(m, query_layout=1)
+        assert merged.shape == (m, 64, 576) and merged.is_contiguous()
+        assert merged.dtype == torch.bfloat16 and empty.numel() == 0
+        parts = (*merged.cpu().split((512, 64), dim=-1), q_norm, q_scale)
+        for got, ref in zip(parts, actual):
+            assert torch.equal(got.view(torch.uint8).cpu().reshape(m, -1), ref.view(torch.uint8)), m
+        assert torch.equal(cache.view(torch.uint8).cpu().view(-1, 656)[:m], before), m
 
     # The MTP draft layer shares HMA pages. Compare draft outputs with V3
     # and verify every byte of the slab after changing the live slot tensor.
@@ -194,14 +208,15 @@ def test_d192_mla_prolog_query_precision(rows):
                 assert torch.equal(got.view(torch.uint8).cpu(), ref[:m].view(torch.uint8).cpu()), m
 
     # Replay both 32-Cube Cq schedules with live RoPE inputs and physical slots.
-    for m in (6, 12):
+    for m, layout in ((6, 0), (12, 0), (6, 1), (12, 1)):
         slots[:m].copy_(torch.arange(m))
+        execute(m, query_layout=layout)
         torch.npu.synchronize()
         graph = torch.npu.NPUGraph()
         with torch.npu.graph(graph):
-            captured = execute(m)
-        sin[:m].copy_(sin[m : 2 * m])
-        eager = execute(m)
+            captured = execute(m, query_layout=layout)
+        sin[:m].copy_(sin[m : 2 * m] if layout == 0 else cos[m : 2 * m])
+        eager = execute(m, query_layout=layout)
         raw = cache.view(torch.uint8).view(-1, 656)
         packed = raw[:m].cpu()
         dest = torch.arange(m)

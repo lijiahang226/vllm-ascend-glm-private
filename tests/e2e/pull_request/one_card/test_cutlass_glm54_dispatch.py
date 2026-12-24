@@ -22,6 +22,7 @@ def test_glm54_layer_dispatch(npu, monkeypatch):
 
     from vllm_ascend.attention.glm54_mla_prolog import try_glm54_mla_prolog
     from vllm_ascend.attention.glm54_qsmla_csa import CatlassCsaBatch, try_catlass_csa
+    from vllm_ascend.attention.glm54_sparse_decode import pack_catlass_query
     from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
     from vllm_ascend.attention.sfa_v1 import AscendSFAImpl
     from vllm_ascend.ops.cutlass import _launcher, mla_prolog
@@ -100,6 +101,10 @@ def test_glm54_layer_dispatch(npu, monkeypatch):
         result = try_glm54_mla_prolog(config, x, meta.sin, meta.cos, slots, cache, common, scales, owner=owner)
         assert result is not None and mla_prolog._COMPILED and owner._catlass_mla_prolog_prepared is not None
         nope, rope, norm, norm_scales = result
+        packed = pack_catlass_query(nope, rope)
+        assert packed.is_contiguous() and packed.shape == (rows, 64, 576)
+        assert packed.data_ptr() == nope.data_ptr()
+        assert rope.data_ptr() == packed[..., 512:].data_ptr()
         # Supply deterministic projected indexer features. Exercise the actual
         # forward selection, then feed its live logical TopK to both passes.
         qi = random(rows * 32, 128)

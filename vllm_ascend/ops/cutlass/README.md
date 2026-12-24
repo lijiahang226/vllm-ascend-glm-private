@@ -43,9 +43,15 @@ actual kernel launches with synthetic projections and live NPU buffers.
 
 * **MLA Prolog** exposes the upstream `mla_prolog_opt.runner.run` with seven
   outputs. GLM binds per-call workspaces for asynchronous execution, packs
-  physical draft slots on device and retains the four query outputs. For
-  D192 it rounds normalized queries before MX quantization and keeps the
-  rotary tail in FP32 in the MM3 allocation until the final BF16 store.
+  physical draft slots on device and retains the four query outputs. The
+  64-head GLM route uses `query_layout=1` during warmup and execution.
+  It writes BF16 `[T,64,576]` in NoPE (512) then RoPE (64) order and
+  returns an empty separate RoPE output. The SFA adapter exposes two
+  views of this buffer. QSFA and QSMLA read the original buffer directly
+  when the views are adjacent and densely packed. HiSparse gather and
+  other head counts retain split outputs. For D192, normalized queries
+  are rounded before MX quantization and the MM3 rotary tail stays in
+  FP32 until the final BF16 store.
 * **QSFA** accepts BF16 queries of shape `[T,64,576]`, an inline KV cache
   of shape `[P,128,1,656]`, logical Top-2048 indices, a page table and live
   lengths. Omitting `sinks` now counts only valid keys. Provide FP32

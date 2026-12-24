@@ -395,7 +395,21 @@ def _compact_qsfa_pages(slots, offsets, width):
 
 
 def pack_catlass_query(q_latent: torch.Tensor, q_rope: torch.Tensor) -> torch.Tensor:
-    query = torch.cat((q_latent, q_rope), dim=-1)
+    """Reuse adjacent views of the merged MLA Prolog output for QSFA and QSMLA."""
+    rows, heads, latent_dim = q_latent.shape
+    width = latent_dim + q_rope.shape[-1]
+    stride = (heads * width, width, 1)
+    if (
+        q_latent.stride() == stride
+        and q_rope.stride() == stride
+        and q_latent.dtype == q_rope.dtype
+        and q_latent.shape[:2] == q_rope.shape[:2]
+        and q_rope.storage_offset() == q_latent.storage_offset() + latent_dim
+        and q_latent.untyped_storage() is q_rope.untyped_storage()
+    ):
+        query = q_latent.as_strided((rows, heads, width), stride)
+    else:
+        query = torch.cat((q_latent, q_rope), dim=-1)
     # The release kernels perform independent attention for each of 64 heads.
     # TP8 owns 8 of those heads and only consumes the corresponding output.
     head_padding = CATLASS_QSFA_HEADS - query.shape[1]

@@ -160,7 +160,8 @@ def test_attention_preparation_selects_enabled_paths_without_launch(monkeypatch,
 @pytest.mark.parametrize("limit", [1, 9, 1024, 8192])
 def test_mla_warmup_prepares_dynamic_rows(monkeypatch, fake_torch, limit):
     run = Mock()
-    _module(monkeypatch, "vllm_ascend.attention.glm54_mla_prolog", _load_kernel=lambda: run)
+    layout = Mock(return_value=1)
+    _module(monkeypatch, "vllm_ascend.attention.glm54_mla_prolog", _load_kernel=lambda: run, glm54_query_layout=layout)
     fake_torch.empty.side_effect = lambda shape, *, dtype, device: (shape, dtype)
     impl = Mock(use_rope=True, sfa_qsfa_tile_size=128, sfa_qsfa_k_nope_clip_alpha=None)
     impl.W_UK_T.shape = (64, 192, 512)
@@ -174,3 +175,5 @@ def test_mla_warmup_prepares_dynamic_rows(monkeypatch, fake_torch, limit):
     run.assert_called_once()
     assert run.call_args.args[10] == (1, fake_torch.int32)
     assert run.call_args.kwargs["compile_only"] and run.call_args.kwargs["owner"] is None
+    layout.assert_called_once_with(impl, 64)
+    assert run.call_args.kwargs["query_layout"] == 1

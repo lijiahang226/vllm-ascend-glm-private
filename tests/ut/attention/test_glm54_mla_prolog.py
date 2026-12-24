@@ -7,13 +7,16 @@ import pytest
 import torch
 
 from vllm_ascend.attention import glm54_mla_prolog as prolog
+from vllm_ascend.attention.glm54_sparse_decode import pack_catlass_query
 
 
 @pytest.fixture
 def route(monkeypatch):
     eager = Mock(return_value=True)
     outputs = tuple(object() for _ in range(4))
-    kernel = Mock(return_value=outputs)
+    merged = Mock()
+    merged.split.return_value = outputs[:2]
+    kernel = Mock(side_effect=lambda *a, query_layout, **kw: (merged, None, *outputs[2:]) if query_layout else outputs)
     loader = Mock(return_value=kernel)
     monkeypatch.setattr(prolog, "_is_eager_npu", eager)
     monkeypatch.setattr(prolog, "_load_kernel", loader)
@@ -70,6 +73,47 @@ def test_mxfp8_route_for_supported_batch_limits(route, rows, heads):
     args = route.kernel.call_args.args
     assert args[9] is inputs["cache"]
     assert args[10] is inputs["cache_index"]
+    assert route.kernel.call_args.kwargs["query_layout"] == int(heads == 64)
+
+
+def test_hisparse_gather_keeps_contiguous_query_parts(route):
+    owner = SimpleNamespace(hisparse_cache=object())
+    assert prolog.try_glm54_mla_prolog(**_inputs(6, 64), owner=owner) == route.outputs
+    assert route.kernel.call_args.kwargs["query_layout"] == 0
+
+
+@torch.inference_mode()
+def test_merged_query_reuses_storage_after_sfa_views_and_row_slices(route, monkeypatch):
+    packed = torch.randn(6, 64, 576, dtype=torch.bfloat16)
+    route.kernel.side_effect = None
+    route.kernel.return_value = (packed, packed.new_empty((0,)), *route.outputs[2:])
+    q, r, *norm = prolog.try_glm54_mla_prolog(**_inputs(6, 64, device="cpu"))
+    assert tuple(norm) == route.outputs[2:]
+    assert q.shape == (6, 64, 512) and r.shape == (6, 64, 64)
+    monkeypatch.setattr(torch, "cat", Mock(side_effect=AssertionError("unexpected Query copy")))
+    q, r = q.view(-1, 64, 512), r.view(6, 64, 64)
+    for rows in (slice(None), slice(0, 4), slice(2, 5), slice(3, 4)):
+        result = pack_catlass_query(q[rows], r[rows])
+        assert result.data_ptr() == packed[rows].data_ptr()
+        assert result.is_contiguous()
+        assert torch.equal(result, packed[rows])
+
+
+@pytest.mark.parametrize("case", ["other_storage", "wrong_offset", "row_gap", "split"])
+def test_query_packing_rejects_unrelated_or_strided_views(case):
+    packed = torch.randn(6, 64, 576, dtype=torch.bfloat16)
+    q, r = packed.split((512, 64), dim=-1)
+    if case == "other_storage":
+        r = packed.clone()[..., 512:]
+    elif case == "wrong_offset":
+        r = packed[..., 511:575]
+    elif case == "row_gap":
+        q, r = q[::2], r[::2]
+    else:
+        q, r = q.contiguous(), r.contiguous()
+    result = pack_catlass_query(q, r)
+    assert result.is_contiguous() and result.data_ptr() != q.data_ptr()
+    assert torch.equal(result, torch.cat((q, r), dim=-1))
 
 
 @pytest.mark.parametrize(("rows", "heads"), [(0, 8), (513, 8), (6, 16)])
@@ -116,6 +160,7 @@ def test_pcp_mtp_uses_own_weights_and_cache(route, rows):
     assert call.args[9] is inputs["cache"]
     assert call.args[10] is inputs["cache_index"]
     assert call.kwargs["draft_layout"] is None
+    assert call.kwargs["query_layout"] == 1
 
 
 @pytest.mark.parametrize("rows", [60, 10])

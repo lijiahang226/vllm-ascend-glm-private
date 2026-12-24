@@ -18,6 +18,11 @@ _PACKED_BYTES = 656
 _MX_GROUP = 32
 
 
+def glm54_query_layout(owner, heads: int) -> int:
+    """HiSparse gather requires two contiguous tensors. TP8 also needs head padding."""
+    return 1 if heads == 64 and getattr(owner, "hisparse_cache", None) is None else 0
+
+
 @lru_cache(maxsize=1)
 def _load_kernel():
     try:
@@ -72,7 +77,7 @@ def try_glm54_mla_prolog(config, token_x, sin, cos, cache_index, cache, common, 
         and heads in (12, 96)
         or ((hidden, rank, head_dim) == (6144, 2048, 192) and heads in (8, 64))
     )
-    # The split D192 kernel consumes the local PCP rows, including full prefill chunks.
+    # The full D192 geometry also covers local PCP rows in large prefill chunks.
     full_d192 = (hidden, rank, head_dim, heads) == (6144, 2048, 192, 64)
     if not full_d192 and (is_mtp or rows > 512 or not eager):
         return None
@@ -142,7 +147,8 @@ def try_glm54_mla_prolog(config, token_x, sin, cos, cache_index, cache, common, 
             except ValueError:
                 return None
             draft_layout = (block, stride, capacity)
-    q_nope, q_rope, q_norm, q_scale = run(
+    query_layout = glm54_query_layout(owner, heads)
+    query, q_rope, q_norm, q_scale = run(
         token_x,
         weights[0],
         weights[2],
@@ -162,6 +168,16 @@ def try_glm54_mla_prolog(config, token_x, sin, cos, cache_index, cache, common, 
         common["rmsnorm_epsilon_ckv"],
         owner=owner if full_d192 and allow_prepare else None,
         draft_layout=draft_layout,
+        query_layout=query_layout,
     )
-    logger.info_once("FlashInfer CATLASS mla_prolog_opt executed for GLM-5.4 (tokens=%d, heads=%d)", rows, heads)
-    return q_nope, q_rope, q_norm, q_scale
+    # SFA and its fallback paths keep their split input contract. Both views
+    # stay on the packed allocation, including when live rows are sliced.
+    if query_layout == 1:
+        query, q_rope = query.split((_KV_DIM, _ROPE_DIM), dim=-1)
+    logger.info_once(
+        "FlashInfer CATLASS mla_prolog_opt executed for GLM-5.4 (tokens=%d, heads=%d, query_layout=%d)",
+        rows,
+        heads,
+        query_layout,
+    )
+    return query, q_rope, q_norm, q_scale

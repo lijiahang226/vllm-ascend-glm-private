@@ -1204,7 +1204,7 @@ def _bf16_absorb_d192(mm3, weight, query, weight_slots, l1a, l0a, l0b, l0c, flag
             ),
         )
         gm_query = tla.make_tensor(
-            query.ptr + head * 512,
+            query.ptr + head * (query_stride // 64),
             tla.make_layout(tla.make_shape(rows, 512), tla.make_stride(query_stride, 1), layoutTag=tla.arch.RowMajor),
         )
         if prefetch_wuk:
@@ -1856,6 +1856,7 @@ def _store_glm_rope(rotary, sin, cos, query_rope, ub_fp, ub_trig):
     aiv = tla.arch.block_idx() * 2 + tla.arch.sub_block_idx()
     nav = tla.arch.block_num() * 2
     rows, width = rotary.origin_shape
+    head_stride = query_rope.origin_shape[1] // (width // _KR)
     packed = tla.make_tensor(
         ub_fp.ptr,
         tla.make_layout(tla.make_shape(width // _KR, _KR), tla.make_stride(_KR, 1), layoutTag=tla.arch.RowMajor),
@@ -1880,7 +1881,7 @@ def _store_glm_rope(rotary, sin, cos, query_rope, ub_fp, ub_trig):
             lane = tid % _HALF
             for first_head in tla.range(0, width // _KR, 4):
                 head = first_head + tid // _HALF
-                dst = head * _KR + lane
+                dst = head * head_stride + (head_stride - _KR) + lane
                 even = packed[head, lane * 2]
                 odd = packed[head, lane * 2 + 1]
                 lower = even * ub_trig[0, _KR + lane].to(tla.Float32) - odd * ub_trig[0, lane].to(tla.Float32)
@@ -3002,14 +3003,17 @@ def _mla_prolog_kernel(
     # to SIMT. Recover fixed inner strides without copying GM storage.
     # D192 keeps only the rotary tail in FP32 until the final rotation.
     if tla.const_expr(mm3.origin_shape[1] > projection_width):
+        # MM3 reserves two BF16 elements per FP32 rotary value. Its tail
+        # stays compact even when the final BF16 output interleaves heads.
+        rotary_width = (mm3.origin_shape[1] - projection_width) // 2
         tail = tla.recast_ptr(mm3.ptr + rows.to(tla.Int64) * tla.Int64(projection_width), dtype=tla.Float32)
         rotary = (
             tla.make_tensor(
                 tail,
                 tla.make_layout(
-                    tla.make_shape(rows, rope_width),
-                    tla.make_stride(rope_width, 1),
-                    origin_shape=tla.make_shape(rows, rope_width),
+                    tla.make_shape(rows, rotary_width),
+                    tla.make_stride(rotary_width, 1),
+                    origin_shape=tla.make_shape(rows, rotary_width),
                     layoutTag=tla.arch.RowMajor,
                 ),
             ),

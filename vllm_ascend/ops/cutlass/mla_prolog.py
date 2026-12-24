@@ -128,8 +128,11 @@ def run(
     owner=None,
     compile_only=False,
     draft_layout: tuple[int, int, int] | None = None,
+    query_layout: int = 0,
 ):
-    """Write packed KV in place and return split Query and MXFP8 QueryNorm."""
+    """Write KV in place. Layout 1 returns [NoPE | RoPE] and an empty RoPE tensor."""
+    if query_layout not in (0, 1):
+        raise ValueError("query_layout must be 0 (split) or 1 (merged)")
     device = token_x.device
     tokens, hidden = token_x.shape
     low_rank = gamma_cq.numel()
@@ -155,8 +158,12 @@ def run(
     mm3 = torch.empty((tokens, projection_width + tail), dtype=torch.bfloat16, device=device)
     query_norm = torch.empty((tokens, low_rank), dtype=torch.float8_e4m3fn, device=device)
     norm_scale = torch.empty((tokens, low_rank // 32), dtype=torch.float8_e8m0fnu, device=device)
-    query = torch.empty((tokens, heads, kv_dim), dtype=torch.bfloat16, device=device)
-    query_rope = torch.empty((tokens, heads, _KR), dtype=torch.bfloat16, device=device)
+    # Cube and Vector write disjoint columns of the same row in layout 1.
+    query_width = kv_dim + _KR if query_layout == 1 else kv_dim
+    query = torch.empty((tokens, heads, query_width), dtype=torch.bfloat16, device=device)
+    query_rope = query.new_empty((0,)) if query_layout == 1 else query.new_empty((tokens, heads, _KR))
+    query_out = _static(query.view(tokens, -1)[:1])
+    rope_out = query_out if query_layout == 1 else _static(query_rope.view(tokens, -1)[:1])
     weight_flat = weight_uk.reshape(heads * head_dim, kv_dim)
     prepared = getattr(owner, "_catlass_mla_prolog_prepared", None)
     if prepared is None:
@@ -199,13 +206,14 @@ def run(
         _static(mm1.flatten()[:1]),
         _static(mm2.flatten()[:1]),
         _static(mm3[:1]),
-        _static(query.view(tokens, -1)[:1]),
-        _static(query_rope.view(tokens, -1)[:1]),
+        query_out,
+        rope_out,
         _static_fp8(query_norm[:1]),
         _bind_scale_inplace(norm_scale[:1]),
         _static(cache_bytes[:1]),
     )
-    tiling = (family, low_rank, projection_width, heads * _KR, True)
+    rope_width = heads * (query_width if query_layout == 1 else _KR)
+    tiling = (family, low_rank, projection_width, rope_width, True)
     launch_key = (device, block_num, hidden, heads, head_dim, kv_dim, tiling)
     with _COMPILE_LOCK:
         artifact = _COMPILED.get(launch_key)

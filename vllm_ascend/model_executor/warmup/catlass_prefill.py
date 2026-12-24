@@ -69,7 +69,7 @@ def _warmup_mla_prolog(impl, cache, max_rows: int, *, prepare_owner: bool = True
 
     import torch
 
-    from vllm_ascend.attention.glm54_mla_prolog import _load_kernel
+    from vllm_ascend.attention.glm54_mla_prolog import _load_kernel, glm54_query_layout
 
     if (
         getattr(impl.vllm_config.model_config.hf_text_config, "model_type", None) != "glm_loop_text"
@@ -111,6 +111,7 @@ def _warmup_mla_prolog(impl, cache, max_rows: int, *, prepare_owner: bool = True
             impl.kv_a_layernorm.variance_epsilon,
             owner=impl if prepare_owner and not impl.rl_weight_update_enabled else None,
             compile_only=True,
+            query_layout=glm54_query_layout(impl, weight_uk.shape[0]),
         )
     logger.info(
         "CATLASS MLA Prolog prepared for local rows %s, cache=%s", _mla_prefill_rows(max_rows), tuple(cache.shape)
