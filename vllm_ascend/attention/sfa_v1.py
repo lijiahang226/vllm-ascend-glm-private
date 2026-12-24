@@ -35,10 +35,8 @@ from vllm_ascend.attention.context_parallel.common_cp import (
     get_pcp_num_replicated_tokens,
 )
 from vllm_ascend.attention.glm54_sparse_decode import (
-    CATLASS_QSFA_TABLE_WIDTH,
     QSFA_MAX_BATCH,
     QSFA_QUERY_TOKENS,
-    get_catlass_qsfa_query_offsets,
     is_uniform_decode,
     qsfa_enabled,
     qsfa_fits_page_table,
@@ -645,7 +643,6 @@ class AscendSFAMetadata:
     smla_valid_mask: torch.Tensor | None = None
     smla_sinks: torch.Tensor | None = None
     use_tilelang_qsfa: bool = False
-    catlass_qsfa_query_offsets: tuple[int, ...] | None = None
 
 
 M = TypeVar("M", bound=AscendSFAMetadata)
@@ -717,20 +714,12 @@ class AscendSFAMetadataBuilder(MLACommonMetadataBuilder[AscendSFAMetadata]):
         self.nope = layer.qk_rope_head_dim == 0
         text_config = vllm_config.model_config.hf_text_config
         self.use_rope = not (getattr(text_config, "mla_use_nope", False) or sfa_uses_model_rope(text_config))
-        fusion = get_ascend_config().ascend_fusion_config
-        enable_catlass_qsfa = fusion.fusion_ops_catlass_qsfa is True
-        enable_tilelang_qsfa = fusion.fusion_ops_tilelang_qsfa is True
-        supports_qsfa = (
-            (enable_catlass_qsfa or enable_tilelang_qsfa)
+        self._use_tilelang_qsfa = (
+            get_ascend_config().ascend_fusion_config.fusion_ops_tilelang_qsfa is True
             and getattr(kv_cache_spec, "uses_packed_sfa_main_cache", False)
             and kv_cache_spec.dtype == torch.float8_e4m3fn
+            and supports_glm54_sparse_decode(vllm_config)
         )
-        # PCP exchanges KV before attention, leaving each rank a complete
-        # paged cache and request-local decode queries. DCP stays excluded.
-        self._use_catlass_qsfa = (
-            enable_catlass_qsfa and supports_qsfa and supports_glm54_sparse_decode(vllm_config, allow_pcp=True)
-        )
-        self._use_tilelang_qsfa = enable_tilelang_qsfa and supports_qsfa and supports_glm54_sparse_decode(vllm_config)
         self.nope_states: dict[int | None, SparseMLAMetadataState] = {}
 
         self.is_pcp_decode_sharded = vllm_config.parallel_config.pcp_shard_decode_requests
@@ -889,11 +878,6 @@ class AscendSFAMetadataBuilder(MLACommonMetadataBuilder[AscendSFAMetadata]):
                 and is_uniform_decode(common_attn_metadata, QSFA_QUERY_TOKENS, QSFA_MAX_BATCH)
                 and qsfa_fits_page_table(common_attn_metadata, block_table.shape[1])
             ),
-            catlass_qsfa_query_offsets=(
-                get_catlass_qsfa_query_offsets(common_attn_metadata, block_table.shape[1])
-                if getattr(self, "_use_catlass_qsfa", False)
-                else None
-            ),
         )
         (
             metadata.num_decodes,
@@ -921,16 +905,11 @@ class AscendSFAMetadataBuilder(MLACommonMetadataBuilder[AscendSFAMetadata]):
         common_attn_metadata: AscendCommonAttentionMetadata,
         **kwargs: Any,
     ) -> AscendSFAMetadata:
-        metadata = self.build(
+        return self.build(
             common_prefix_len=0,
             common_attn_metadata=common_attn_metadata,
             **kwargs,
         )
-        # A captured kernel cannot fall back when a later request grows.
-        # Require the full configured page table to fit, not just dummy lengths.
-        if metadata.block_table.shape[1] > CATLASS_QSFA_TABLE_WIDTH:
-            metadata.catlass_qsfa_query_offsets = None
-        return metadata
 
     def build_for_graph_capture(
         self,
@@ -938,7 +917,8 @@ class AscendSFAMetadataBuilder(MLACommonMetadataBuilder[AscendSFAMetadata]):
         attn_state: AscendAttentionState = AscendAttentionState.DecodeOnly,
     ):
         if attn_state in {AscendAttentionState.DecodeOnly, AscendAttentionState.SpecDecoding}:
-            attn_metadata = self.build_for_cudagraph_capture(
+            attn_metadata = self.build(
+                common_prefix_len=0,
                 common_attn_metadata=common_attn_metadata,
             )
         else:
