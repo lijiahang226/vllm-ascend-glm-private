@@ -6,11 +6,13 @@ from dataclasses import replace
 
 import torch
 from torch import nn
+from vllm.config import CUDAGraphMode
 from vllm.distributed import get_pcp_group
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.model_executor.models.utils import extract_layer_index
 
 from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.context_parallel.sfa_cp import AscendSFADCPImpl, sfa_softmax_lse
 from vllm_ascend.attention.mla_v1 import AscendMLAAttention
 from vllm_ascend.attention.sfa_hisparse import AscendHiSparseImpl
@@ -95,6 +97,8 @@ _REFERENCE_QUERY_TILE = 64
 _FUSED_LATENT_DIM = 512
 _FUSED_ROPE_DIM = 64
 _CANN_SWA_WINDOW = 128
+_A3_DECODE_HEADS = 4
+_GLM_DECODE_TOPK = 2048
 
 
 def _merge_bank_lse(
@@ -144,6 +148,47 @@ def _torch_bank_state(q_latent, q_rope, latent, rope, mask, scale):
     scores = scores.masked_fill(empty, 0)
     output = torch.einsum("thk,tkd->thd", scores.softmax(dim=-1), latent)
     return output.to(q_latent.dtype), scores.logsumexp(dim=-1).masked_fill(empty.squeeze(-1), -torch.inf)
+
+
+def _main_sfa_indices(indices: torch.Tensor, positions: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    # The arch22 paged kernel expects a valid prefix; the reference accepts
+    # holes anywhere. Stable partition on device without changing graph shapes
+    # or overwriting the physical layer's shared index cache.
+    rows = indices.reshape(positions.numel(), -1)
+    valid = (rows >= 0) & (rows <= positions[:, None])
+    prefix = valid.cumsum(dim=-1, dtype=torch.int32)
+    columns = torch.arange(rows.shape[-1], device=rows.device, dtype=torch.int32)
+    destinations = torch.where(valid, prefix - 1, prefix[:, -1:] + columns - prefix)
+    packed = torch.empty(rows.shape, dtype=torch.int32, device=rows.device)
+    packed.scatter_(1, destinations.long(), rows.masked_fill(~valid, -1).int())
+    return packed.unsqueeze(1), prefix[:, -1]
+
+
+def _a3_main_state(impl, q_latent, q_rope, cache, indices, table, query_starts, seq_lens, positions):
+    packed, counts = _main_sfa_indices(indices, positions)
+    # Mode 0 bounds both the address and the number of entries scanned. A
+    # short row may contain more valid occurrences than distinct positions.
+    # Only widen the scan in that case, never the set of allowed addresses.
+    # Segment by live TND offsets (including empty/padded requests on replay).
+    prefix = torch.nn.functional.pad(counts.cumsum(0, dtype=torch.int32), (1, 0))
+    ends = prefix.index_select(0, query_starts)
+    scan_lens = torch.maximum(seq_lens, (ends[1:] - ends[:-1]).clamp_max(packed.shape[-1]))
+    output, maximum, mass = DeviceOperator.execute_sparse_flash_attention_process(
+        impl,
+        q_latent.contiguous(),
+        q_rope.contiguous(),
+        cache,
+        packed,
+        None,
+        query_starts[1:],
+        scan_lens,
+        block_table=table.contiguous(),
+        sparse_mode=0,
+        return_lse=True,
+    )
+    empty = packed[:, 0, :1] < 0
+    lse = sfa_softmax_lse(maximum, mass).squeeze(-1)
+    return output.masked_fill(empty.unsqueeze(-1), 0), lse.masked_fill(empty, -torch.inf)
 
 
 def _cann_window_state(q_latent, q_rope, cache, block_table, query_ends, seq_lens, positions, sinks, scale):
@@ -250,14 +295,16 @@ def _hisparse_two_bank_batches(impl, q_latent, q_rope, logical, metadata, window
         )
 
 
-def _run_two_bank_attention(batches, window, scale, quant_block_size, *, fused=True, window_sinks=None):
+def _run_two_bank_attention(
+    batches, window, scale, quant_block_size, *, fused=True, window_sinks=None, a3_main_impl=None
+):
     if fused:
         from vllm_ascend.ops.tilelang.two_bank_mla import two_bank_mla_tilelang as attention
 
         options = {}
     else:
         attention = two_bank_mla
-        options = dict(separate_banks=True, window_sinks=window_sinks)
+        options = dict(separate_banks=True, window_sinks=window_sinks, a3_main_impl=a3_main_impl)
 
     outputs = [
         attention(
@@ -291,8 +338,9 @@ def two_bank_mla(
     separate_banks: bool = False,
     window_sinks: torch.Tensor | None = None,
     query_positions: torch.Tensor | None = None,
+    a3_main_impl: AscendSFAImpl | None = None,
 ) -> torch.Tensor:
-    """Torch MLA over indexed first-pass KV and causal second-pass KV.
+    """MLA over indexed first-pass KV and causal second-pass KV.
 
     Both banks use engine-managed pages and separate logical block tables.
     The local table must retain the windows for every query in this chunk,
@@ -312,8 +360,22 @@ def two_bank_mla(
             + torch.arange(num_tokens, device=q_latent.device)
             - query_start_loc[request_ids]
         )
-    sparse_positions = first_indices.reshape(num_tokens, -1).long()
-    sparse_mask = (sparse_positions >= 0) & (sparse_positions <= query_positions[:, None])
+    main_state = None
+    if separate_banks and a3_main_impl is not None:
+        main_state = _a3_main_state(
+            a3_main_impl,
+            q_latent,
+            q_rope,
+            first_cache,
+            first_indices,
+            block_table,
+            query_start_loc,
+            seq_lens,
+            query_positions,
+        )
+    else:
+        sparse_positions = first_indices.reshape(num_tokens, -1).long()
+        sparse_mask = (sparse_positions >= 0) & (sparse_positions <= query_positions[:, None])
 
     def gather(cache, positions, table, valid, requests):
         page_size = cache[0].shape[1]
@@ -363,17 +425,21 @@ def two_bank_mla(
     for start in range(0, num_tokens, _REFERENCE_QUERY_TILE):
         tile = slice(start, start + _REFERENCE_QUERY_TILE)
         requests = request_ids[tile]
-        sparse_latent, sparse_rope, sparse_valid = gather(
-            first_cache, sparse_positions[tile], block_table, sparse_mask[tile], requests
-        )
+        if main_state is None:
+            sparse_latent, sparse_rope, sparse_valid = gather(
+                first_cache, sparse_positions[tile], block_table, sparse_mask[tile], requests
+            )
         if window_state is None:
             local_latent, local_rope, local_valid = gather(
                 local_cache, local_positions[tile], local_block_table, local_mask[tile], requests
             )
         if separate_banks:
-            main, main_lse = _torch_bank_state(
-                q_latent[tile], q_rope[tile], sparse_latent, sparse_rope, sparse_valid, scale
-            )
+            if main_state is None:
+                main, main_lse = _torch_bank_state(
+                    q_latent[tile], q_rope[tile], sparse_latent, sparse_rope, sparse_valid, scale
+                )
+            else:
+                main, main_lse = main_state[0][tile], main_state[1][tile]
             if window_state is None:
                 local, local_lse = _torch_bank_state(
                     q_latent[tile], q_rope[tile], local_latent, local_rope, local_valid, scale
@@ -565,12 +631,62 @@ class LoopKVCache(AscendMLAAttention):
         )
         return merge_bank_attention(first_output, first_lse, window_output, sfa_softmax_lse(softmax_max, softmax_sum))
 
-    def _use_fused_attention(self, metadata: AscendSFAMetadata, q_latent: torch.Tensor, q_rope: torch.Tensor) -> bool:
+    def _use_fused_attention(
+        self, metadata: AscendSFAMetadata, q_latent: torch.Tensor, q_rope: torch.Tensor, main_cache, indices
+    ) -> bool:
+        if (
+            not get_ascend_config().ascend_fusion_config.fusion_ops_two_bank_mla
+            or q_latent.shape[-1] != _FUSED_LATENT_DIM
+            or q_rope.shape[-1] != _FUSED_ROPE_DIM
+        ):
+            return False
+        if self.impl.enable_sparse_sfa_c8:
+            return True  # Preserve the existing packed-KV path, including PCP prefill.
+        # The Ascend 950 TileLang operator can also stream two unpacked BF16 banks.
+        # Opt in only for ordinary decode; select by static metadata, not device values.
         return (
-            get_ascend_config().ascend_fusion_config.fusion_ops_two_bank_mla
-            and self.impl.enable_sparse_sfa_c8
-            and q_latent.shape[-1] == _FUSED_LATENT_DIM
-            and q_rope.shape[-1] == _FUSED_ROPE_DIM
+            q_latent.device.type == "npu"
+            and get_ascend_device_type() == AscendDeviceType.A5
+            and not self.impl.pcp_enabled
+            and not self.impl.uses_packed_sfa_main_cache
+            and metadata.attn_state == AscendAttentionState.DecodeOnly
+            and metadata.max_query_len == 1
+            and self.window == _CANN_SWA_WINDOW
+            and q_latent.dtype == q_rope.dtype == torch.bfloat16
+            and indices.shape in ((q_latent.shape[0], _GLM_DECODE_TOPK), (q_latent.shape[0], 1, _GLM_DECODE_TOPK))
+            and all(
+                len(bank) == 2
+                and all(
+                    kv.dtype == torch.bfloat16 and kv.shape[1:] == (_CANN_SWA_WINDOW, 1, dim)
+                    for kv, dim in zip(bank, (_FUSED_LATENT_DIM, _FUSED_ROPE_DIM))
+                )
+                for bank in (main_cache, self.kv_cache)
+            )
+        )
+
+    def _use_a3_main_sfa(self, metadata, q_latent, q_rope, main_cache, indices):
+        # Narrowly target the profiled BF16, one-token decode graph. Dispatch
+        # on static metadata only: replay can change the contents of every row.
+        return (
+            q_latent.device.type == "npu"
+            and get_ascend_device_type() == AscendDeviceType.A3
+            and get_forward_context().cudagraph_runtime_mode == CUDAGraphMode.FULL
+            and metadata.attn_state == AscendAttentionState.DecodeOnly
+            and metadata.max_query_len == 1
+            and not self.impl.pcp_enabled
+            and not self.impl.uses_packed_sfa_main_cache
+            and self.window == _CANN_SWA_WINDOW
+            and q_latent.shape[1:] == (_A3_DECODE_HEADS, _FUSED_LATENT_DIM)
+            and q_rope.shape == (*q_latent.shape[:2], _FUSED_ROPE_DIM)
+            and q_latent.dtype == q_rope.dtype == torch.bfloat16
+            and indices.shape in ((q_latent.shape[0], _GLM_DECODE_TOPK), (q_latent.shape[0], 1, _GLM_DECODE_TOPK))
+            and indices.dtype == metadata.block_table.dtype == metadata.seq_lens.dtype == torch.int32
+            and metadata.query_start_loc.dtype == torch.int32
+            and len(main_cache) == 2
+            and main_cache[0].shape[1:] == (_CANN_SWA_WINDOW, 1, _FUSED_LATENT_DIM)
+            and main_cache[1].shape == (*main_cache[0].shape[:3], _FUSED_ROPE_DIM)
+            and all(kv.dtype == torch.bfloat16 and kv.is_contiguous() for kv in main_cache)
+            and metadata.block_table.shape[1] * main_cache[0].shape[1] >= indices.shape[-1]
         )
 
     def _get_window_sinks(self, q_latent, q_rope, quant_block_size):
@@ -707,7 +823,7 @@ class LoopKVCache(AscendMLAAttention):
             and not hisparse
             and main_cache[0].dtype == torch.int8
             and not gather_kv
-            and not self._use_fused_attention(metadata, q_latent, q_rope)
+            and not self._use_fused_attention(metadata, q_latent, q_rope, main_cache, first_indices)
             and (q_latent.shape[-1], q_rope.shape[-1]) == (_FUSED_LATENT_DIM, _FUSED_ROPE_DIM)
         ):
             from vllm_ascend.models.glm54.attention import two_bank_mla_quant
@@ -728,7 +844,7 @@ class LoopKVCache(AscendMLAAttention):
                 sfa_impl=impl,
             )
         else:
-            fused = self._use_fused_attention(metadata, q_latent, q_rope)
+            fused = self._use_fused_attention(metadata, q_latent, q_rope, main_cache, first_indices)
             if hisparse:
                 batches = _hisparse_two_bank_batches(
                     impl,
@@ -757,8 +873,19 @@ class LoopKVCache(AscendMLAAttention):
             sinks = (
                 None if fused or hisparse or gather_kv else self._get_window_sinks(q_latent, q_rope, quant_block_size)
             )
+            use_a3_main = (
+                not fused
+                and not hisparse
+                and self._use_a3_main_sfa(metadata, q_latent, q_rope, main_cache, first_indices)
+            )
             latent_output = _run_two_bank_attention(
-                batches, self.window, impl.scale, quant_block_size, fused=fused, window_sinks=sinks
+                batches,
+                self.window,
+                impl.scale,
+                quant_block_size,
+                fused=fused,
+                window_sinks=sinks,
+                a3_main_impl=impl if use_a3_main else None,
             )
         if input_tokens > num_tokens:
             latent_output = torch.nn.functional.pad(latent_output, (0, 0, 0, 0, 0, input_tokens - num_tokens))
