@@ -207,64 +207,53 @@ def try_catlass_csa(
     )
     indices = first_indices.contiguous().view(rows, TOPK)
     ori_lengths, cmp_lengths = window_metadata.seq_lens, main_metadata.seq_lens
-    if graph_decode:
-        from vllm_ascend.ops.cutlass.qsmla_csa_model_graph import attention
+    # The public two-bank API represents causal ends for both banks.
+    # Explicit DCP positions and pre-masked shards require the native path.
+    if dcp or sharded_main:
+        return None
+    from flashinfer import glm_v5
 
-        num_requests = len(batch.query_offsets) - 1
+    requests = len(batch.query_offsets) - 1
+    if not 1 <= requests <= 50 or any(
+        end - start > 8192 for start, end in zip(batch.query_offsets, batch.query_offsets[1:])
+    ):
+        return None
+    if graph_decode:
         if any(
-            lengths.shape != (num_requests,) or lengths.device != device or lengths.dtype != torch.int32
+            lengths.shape != (requests,) or lengths.device != device or lengths.dtype != torch.int32
             for lengths in (ori_lengths, cmp_lengths)
         ) or any(
-            table.ndim != 2 or table.shape[0] != num_requests or not 1 <= table.shape[1] <= CSA_MAX_TABLE_WIDTH
+            table.ndim != 2 or table.shape[0] != requests or not 1 <= table.shape[1] <= CSA_MAX_TABLE_WIDTH
             for table in (banks[1], banks[3])
         ):
             return None
-        output, lse = attention(
-            pack_catlass_query(q_latent, q_rope),
-            banks[0],
-            banks[2],
-            banks[1],
-            banks[3],
-            indices,
-            ori_lengths.contiguous(),
-            cmp_lengths.contiguous(),
-            scale=scale,
-            lse=sharded_main,
-            cmp_causal=not sharded_main,
-        )
     else:
-        from vllm_ascend.ops.cutlass.mixed_quant_sparse_flash_mla.glm_attention import attention
-
-        if not dcp:
-            shared_lengths = batch.device_kv_lengths
-            if shared_lengths is None or shared_lengths.device != device:
-                shared_lengths = torch.tensor(batch.kv_lengths, dtype=torch.int32, device=device)
-            ori_lengths = cmp_lengths = shared_lengths
-        output, lse = attention(
-            pack_catlass_query(q_latent, q_rope),
-            banks[0],
-            banks[2],
-            banks[1],
-            banks[3],
-            indices,
-            ori_lengths.contiguous(),
-            cmp_lengths.contiguous(),
-            batch.query_offsets,
-            query_starts=getattr(main_metadata, "query_start_loc", None),
-            scale=scale,
-            prefill=heads == CATLASS_QSFA_HEADS
-            and (main_metadata.num_prefills > 0 or main_metadata.pcp_has_global_prefill),
-            want_lse=sharded_main,
-            cmp_causal=not dcp,
-            query_positions=window_metadata.positions[:rows].to(torch.int32).contiguous()
-            if dcp and not sharded_main
-            else None,
-        )
+        shared_lengths = batch.device_kv_lengths
+        if shared_lengths is None or shared_lengths.device != device:
+            shared_lengths = torch.tensor(batch.kv_lengths, dtype=torch.int32, device=device)
+        ori_lengths = cmp_lengths = shared_lengths
+    starts = None
+    if any(offset != i * batch.query_offsets[1] for i, offset in enumerate(batch.query_offsets)):
+        starts = getattr(main_metadata, "query_start_loc", None)
+        if starts is None:
+            starts = torch.tensor(batch.query_offsets, dtype=torch.int32, device=device)
+        starts = starts.contiguous()
+    output, _ = glm_v5.mixed_quant_sparse_flash_mla(
+        pack_catlass_query(q_latent, q_rope),
+        banks[0],
+        banks[2],
+        banks[1],
+        banks[3],
+        indices,
+        ori_lengths.contiguous(),
+        cmp_lengths.contiguous(),
+        cu_seqlens_q=starts,
+        softmax_scale=scale,
+        backend="catlass_dsl",
+    )
     logger.info_once(
-        "FlashInfer CATLASS mixed_quant_sparse_flash_mla executed for GLM-5.4 (PCP prefill=%s)",
+        "FlashInfer CATLASS public mixed_quant_sparse_flash_mla executed for GLM-5.4 (PCP prefill=%s)",
         getattr(main_metadata, "pcp_has_global_prefill", False),
     )
     output = output if heads == CATLASS_QSFA_HEADS else output[:, :heads].contiguous()
-    if sharded_main:
-        return output, lse.transpose(0, 1).transpose(1, 2)[:, :heads].contiguous()
     return output

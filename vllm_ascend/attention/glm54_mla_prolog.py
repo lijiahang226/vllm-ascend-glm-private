@@ -7,7 +7,7 @@ import torch
 import torch_npu
 from vllm.logger import logger
 
-from vllm_ascend.attention.glm54_sparse_decode import _is_eager_npu, _is_npu
+from vllm_ascend.attention.glm54_sparse_decode import _is_eager_npu
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.hisparse.c8 import c8_storage_view
 from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ
@@ -26,14 +26,14 @@ def glm54_query_layout(owner, heads: int) -> int:
 @lru_cache(maxsize=1)
 def _load_kernel():
     try:
-        from vllm_ascend.ops.cutlass.mla_prolog import run
+        from flashinfer.attention.mla_prolog_opt import mla_prolog_opt
     except (ImportError, AttributeError):
         return None
-    return run
+    return mla_prolog_opt
 
 
 def try_glm54_mla_prolog(config, token_x, sin, cos, cache_index, cache, common, scales, *, owner=None):
-    """Use graph capture only after immutable layer inputs have been prepared."""
+    """The public Prolog synchronizes the device. Use the native path during graph capture."""
     model_type = getattr(config.model_config.hf_text_config, "model_type", None)
     is_mtp = model_type == "glm_loop_mtp"
     decode_mtp = False
@@ -49,12 +49,8 @@ def try_glm54_mla_prolog(config, token_x, sin, cos, cache_index, cache, common, 
     elif model_type != "glm_loop_text":
         return None
 
-    prepared = getattr(owner, "_catlass_mla_prolog_prepared", None)
-    eager = _is_eager_npu(token_x)
-    allow_prepare = owner is not None and not getattr(owner, "rl_weight_update_enabled", False)
     if (
-        not eager
-        and not (allow_prepare and prepared is not None and _is_npu(token_x))
+        not _is_eager_npu(token_x)
         or not is_950()
         or token_x.ndim != 2
         or token_x.dtype != torch.float8_e4m3fn
@@ -79,7 +75,7 @@ def try_glm54_mla_prolog(config, token_x, sin, cos, cache_index, cache, common, 
     )
     # The full D192 geometry also covers local PCP rows in large prefill chunks.
     full_d192 = (hidden, rank, head_dim, heads) == (6144, 2048, 192, 64)
-    if not full_d192 and (is_mtp or rows > 512 or not eager):
+    if not full_d192 and (is_mtp or rows > 512):
         return None
     if kv_dim != _KV_DIM or rows < 1 or not valid_geometry:
         return None
@@ -135,20 +131,19 @@ def try_glm54_mla_prolog(config, token_x, sin, cos, cache_index, cache, common, 
     run = _load_kernel()
     if run is None:
         return None
-    draft_layout = None
-    if decode_mtp:
-        # HMA pages can be interleaved. Keep the layer offset in the alias and
-        # pass the live logical indices to the kernel, including on graph replay.
-        if cache.is_contiguous():
-            draft_layout = (cache.shape[1], cache.shape[1], cache.shape[0] * cache.shape[1])
-        else:
-            try:
-                cache, block, stride, capacity = c8_storage_view(cache.squeeze(2))
-            except ValueError:
-                return None
-            draft_layout = (block, stride, capacity)
+    if decode_mtp and not cache.is_contiguous():
+        try:
+            cache, block, stride, capacity = c8_storage_view(cache.squeeze(2))
+        except ValueError:
+            return None
+        # Translate the interleaved slab into an ordinary PA view before
+        # invoking the public API. Invalid slots must never wrap to a live row.
+        valid = (cache_index >= 0) & (cache_index < capacity)
+        physical = cache_index.div(block, rounding_mode="floor") * stride + cache_index.remainder(block)
+        cache_index = torch.where(valid, physical, -1)
+        cache = cache.view(-1, 1, 1, _PACKED_BYTES)
     query_layout = glm54_query_layout(owner, heads)
-    query, q_rope, q_norm, q_scale = run(
+    query, q_rope, _, _, _, q_norm, q_scale = run(
         token_x,
         weights[0],
         weights[2],
@@ -159,6 +154,7 @@ def try_glm54_mla_prolog(config, token_x, sin, cos, cache_index, cache, common, 
         sin,
         cos,
         cache,
+        sin.new_empty((0,)),
         cache_index,
         scale_x,
         weight_scales[0],
@@ -166,8 +162,8 @@ def try_glm54_mla_prolog(config, token_x, sin, cos, cache_index, cache, common, 
         weight_scales[1],
         common["rmsnorm_epsilon_cq"],
         common["rmsnorm_epsilon_ckv"],
-        owner=owner if full_d192 and allow_prepare else None,
-        draft_layout=draft_layout,
+        backend="catlass_dsl",
+        weight_layout=1,
         query_layout=query_layout,
     )
     # SFA and its fallback paths keep their split input contract. Both views
@@ -175,7 +171,7 @@ def try_glm54_mla_prolog(config, token_x, sin, cos, cache_index, cache, common, 
     if query_layout == 1:
         query, q_rope = query.split((_KV_DIM, _ROPE_DIM), dim=-1)
     logger.info_once(
-        "FlashInfer CATLASS mla_prolog_opt executed for GLM-5.4 (tokens=%d, heads=%d, query_layout=%d)",
+        "FlashInfer CATLASS public mla_prolog_opt executed for GLM-5.4 (tokens=%d, heads=%d, query_layout=%d)",
         rows,
         heads,
         query_layout,

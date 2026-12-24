@@ -14,11 +14,11 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.forward_context import get_forward_context
 from vllm.logger import logger
 
+from vllm_ascend.attention import glm54_public_qli as qli
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.utils import apply_prefill_as_decode_mask, has_requests_to_run_as_prefill
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.hisparse.c8 import C8_ROW_BYTES, c8_storage_view
-from vllm_ascend.ops.cutlass import quant_lightning_indexer as qli
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -503,7 +503,7 @@ def try_qsfa(
     )
     if catlass:
         try:
-            from vllm_ascend.ops.cutlass.qsfa.model_attention import model_attention, model_attention_with_lse
+            from flashinfer import glm_v5
         except ImportError as exc:
             logger.warning_once("CATLASS QSFA import failed (%s); using the existing SFA backend.", str(exc))
             catlass = False
@@ -533,66 +533,27 @@ def try_qsfa(
         # Resolver slots are causal already. Keep every slot and TopK column visible to all six queries.
         lengths = indices.new_full((batch,), max(table.shape[1] * PAGE_SIZE, TOPK) + QSFA_QUERY_TOKENS - 1)
     if catlass:
-        if return_lse or sparse_mode != 3:
-            output, lse = model_attention_with_lse(
-                pack_catlass_query(q_latent, q_rope),
-                cache,
-                indices.contiguous(),
-                table.contiguous(),
-                lengths.contiguous(),
-                scale,
-                query_start_loc.contiguous(),
-                catlass_query_offsets,
-                sparse_mode,
-            )
-            logger.info_once("FlashInfer CATLASS quant_sparse_flash_attention executed for GLM-5.4 with LSE")
-            output = output[:, :heads].contiguous()
-            return (output, lse[:, :heads].contiguous()) if return_lse else output
-        translation = getattr(metadata, "catlass_qsfa_translation", None)
-        share = (
-            translation is not None
-            and topk_buffer is not None
-            and topk_buffer.dtype == indices.dtype
-            and topk_buffer.shape[-1] == TOPK
-            and not getattr(metadata, "catlass_qsfa_cache_prefill_kv", False)
-        )
-        if share and skip_topk:
-            share = (
-                translation.matches(topk_buffer, table, query_start_loc, lengths, catlass_query_offsets, cache.shape[0])
-                and indices.is_contiguous()
-                and indices.data_ptr() == topk_buffer.data_ptr()
-            )
-            if share:
-                indices = translation.slots
-        args = (
+        # Only the logical TopK indices cross the public API. Do not pass
+        # physical resolver buffers between layers.
+        uniform = all(offset == i * catlass_query_offsets[1] for i, offset in enumerate(catlass_query_offsets))
+        output, lse = glm_v5.quant_sparse_flash_attention(
             pack_catlass_query(q_latent, q_rope),
             cache,
             indices.contiguous(),
             table.contiguous(),
             lengths.contiguous(),
-            scale,
-            query_start_loc.contiguous(),
-            catlass_query_offsets,
+            cu_seqlens_q=None if uniform and _is_eager_npu(q_latent) else query_start_loc.contiguous(),
+            softmax_scale=scale,
+            sparse_mode=sparse_mode,
+            return_softmax_lse=return_lse,
+            backend="catlass_dsl",
         )
-        if share:
-            from vllm_ascend.ops.cutlass.qsfa.model_attention import shared_model_attention
-
-            output, slots = shared_model_attention(*args, mapped=skip_topk)
-            if not skip_topk:
-                translation.buffer = topk_buffer
-                translation.table = table
-                translation.starts = query_start_loc
-                translation.lengths = lengths
-                translation.offsets = catlass_query_offsets
-                translation.pages = cache.shape[0]
-                translation.slots = slots
-        else:
-            output = model_attention(*args, cache_prefill_kv=getattr(metadata, "catlass_qsfa_cache_prefill_kv", False))
         logger.info_once(
-            "FlashInfer CATLASS quant_sparse_flash_attention executed for GLM-5.4 (PCP prefill=%s)",
+            "FlashInfer CATLASS public quant_sparse_flash_attention executed for GLM-5.4 (PCP prefill=%s)",
             getattr(metadata, "pcp_has_global_prefill", False),
         )
-        return output if heads == CATLASS_QSFA_HEADS else output[:, :heads].contiguous()
+        output = output if heads == CATLASS_QSFA_HEADS else output[:, :heads].contiguous()
+        return (output, lse[0, :, :heads].contiguous()) if return_lse else output
     if getattr(metadata, "catlass_qsfa_requested", False):
         logger.warning_once("CATLASS QSFA is unavailable for this batch; using TileLang QSFA.")
     query = torch.cat((q_latent, q_rope), dim=-1)
@@ -705,7 +666,7 @@ def try_catlass_qli(
                     )
                 )
         indices = torch.cat(chunks)
-    logger.info_once("FlashInfer CATLASS quant_lightning_indexer executed for GLM-5.4")
+    logger.info_once("FlashInfer CATLASS public quant_lightning_indexer executed for GLM-5.4")
     return indices
 
 

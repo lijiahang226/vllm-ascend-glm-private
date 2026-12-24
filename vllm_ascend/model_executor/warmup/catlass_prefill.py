@@ -9,50 +9,29 @@ _FUSION_PATHS = ("fusion_ops_catlass_qli", "fusion_ops_catlass_qsfa", "fusion_op
 
 
 def _warmup_qli(cache, width: int, max_model_len: int) -> bool:
-    from vllm_ascend.ops.cutlass.quant_lightning_indexer import warmup
+    from vllm_ascend.attention.glm54_public_qli import warmup
 
     return bool(warmup(*cache, min(width * cache[0].shape[1], max_model_len), (1, 256, 4096)))
 
 
 def _warmup_attention(cache, width: int, scale: float, max_rows: int, fusion) -> bool:
     import torch
+    from flashinfer import glm_v5
 
+    # Only MLA exposes compile_only. Use valid empty spans for these two
+    # read-only warmups, with no references to live model slots.
     device = cache.device
-    table = torch.empty((1, width), dtype=torch.int32, device=device)
-    starts = torch.empty((2,), dtype=torch.int32, device=device)
-    lengths = torch.empty((1,), dtype=torch.int32, device=device)
+    table = torch.zeros((1, width), dtype=torch.int32, device=device)
+    lengths = torch.zeros((1,), dtype=torch.int32, device=device)
+    query = torch.zeros((1, 64, 576), dtype=torch.bfloat16, device=device)
+    indices = torch.full((1, 2048), -1, dtype=torch.int32, device=device)
     if fusion.fusion_ops_catlass_qsfa:
-        from vllm_ascend.ops.cutlass._launcher import compile_only
-        from vllm_ascend.ops.cutlass.qsfa.qsfa import run_glm
-
-        # GLM always passes live query starts. Both the resolver and the
-        # attention kernel use dynamic extents for this specialization.
-        with compile_only():
-            query = torch.empty((1, 64, 576), dtype=torch.bfloat16, device=device)
-            indices = torch.empty((1, 2048), dtype=torch.int32, device=device)
-            run_glm(query, cache, indices, table, starts, lengths, scale)
+        glm_v5.quant_sparse_flash_attention(
+            query, cache, indices, table, lengths, softmax_scale=scale, backend="catlass_dsl"
+        )
     if fusion.fusion_ops_catlass_qsmla_csa:
-        from vllm_ascend.attention.glm54_qsmla_csa import _has_catlass_csa
-
-        if not _has_catlass_csa():
-            return fusion.fusion_ops_catlass_qsfa
-        from vllm_ascend.ops.cutlass.mixed_quant_sparse_flash_mla.glm_attention import attention
-
-        # TP=DCP=1 PCP uses causal, no-LSE CSA. Its resolver and attention
-        # executables have dynamic extents; one row prepares their options.
-        attention(
-            torch.empty((1, 64, 576), dtype=torch.bfloat16, device=device),
-            cache,
-            cache,
-            table,
-            table,
-            torch.empty((1, 2048), dtype=torch.int32, device=device),
-            lengths,
-            lengths,
-            (0, 1),
-            scale=scale,
-            prefill=True,
-            compile_only=True,
+        glm_v5.mixed_quant_sparse_flash_mla(
+            query, cache, cache, table, table, indices, lengths, lengths, softmax_scale=scale, backend="catlass_dsl"
         )
     return fusion.fusion_ops_catlass_qsfa or fusion.fusion_ops_catlass_qsmla_csa
 
@@ -102,6 +81,7 @@ def _warmup_mla_prolog(impl, cache, max_rows: int, *, prepare_owner: bool = True
             trig,
             trig,
             cache,
+            torch.empty((0,), dtype=torch.bfloat16, device=device),
             torch.empty(rows, dtype=index_dtype, device=device),
             torch.empty((rows, 192), dtype=torch.float8_e8m0fnu, device=device),
             impl.weight_dq_scale.view(torch.float8_e8m0fnu),
@@ -109,7 +89,8 @@ def _warmup_mla_prolog(impl, cache, max_rows: int, *, prepare_owner: bool = True
             impl.weight_dkv_kr_scale.view(torch.float8_e8m0fnu),
             impl.q_a_layernorm.variance_epsilon,
             impl.kv_a_layernorm.variance_epsilon,
-            owner=impl if prepare_owner and not impl.rl_weight_update_enabled else None,
+            weight_layout=1,
+            backend="catlass_dsl",
             compile_only=True,
             query_layout=glm54_query_layout(impl, weight_uk.shape[0]),
         )
