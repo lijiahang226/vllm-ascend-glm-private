@@ -1338,7 +1338,7 @@ class TestAscendSFAImpl(TestBase):
     def test_loop2_reuses_loop1_prolog_weights(self, mock_format_cast, mock_dispose):
         self._setup_kv_b_proj()
         self.impl.has_kv_reuse_cache = True
-        self.impl.pcp_enabled = False
+        self.impl.is_pcp_decode_sharded = False
         with (
             patch.object(self.impl, "_resolve_preprocess_type", return_value=PreprocessType.PROLOG_V3),
             patch.object(self.impl, "_prepare_kv_reuse_prolog") as prepare,
@@ -1350,7 +1350,7 @@ class TestAscendSFAImpl(TestBase):
         hidden = torch.zeros(2, 4)
         cache = (torch.empty(1),)
         slots = torch.arange(2)
-        metadata = SimpleNamespace()
+        metadata = SimpleNamespace(pcp_partitioned=False)
         with (
             patch.object(self.impl, "_sfa_preprocess_prolog_v3", return_value=(hidden, hidden, hidden, None)) as prolog,
             patch.object(self.impl, "_project_native_qkv") as native,

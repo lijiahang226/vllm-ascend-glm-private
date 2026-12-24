@@ -1716,7 +1716,7 @@ class AscendSFAImpl(MLAAttentionImpl):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Prepare the query and write KV for a pass that reuses saved Top-K."""
         if self.kv_reuse_prolog_weight_uk is not None:
-            gather_kv = self.pcp_enabled and needs_pcp_kv_gather(attn_metadata, self.is_pcp_decode_sharded)
+            gather_kv = needs_pcp_kv_gather(attn_metadata, self.is_pcp_decode_sharded)
             fused_slots = attn_metadata.pcp_prolog_local_slots if gather_kv else slot_mapping
             assert fused_slots is not None
             _, q_latent, q_rope, _ = self._sfa_preprocess_prolog_v3(

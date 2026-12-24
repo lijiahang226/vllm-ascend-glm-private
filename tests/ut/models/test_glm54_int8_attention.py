@@ -87,6 +87,7 @@ def test_loop_routes_int8_to_quantized_two_bank_with_independent_window(monkeypa
     local = (torch.empty(2, 128, 1, 656, dtype=torch.int8),)
     local_metadata = SimpleNamespace(slot_mapping=torch.tensor([0, 1]), block_table=torch.tensor([[1]]))
     metadata = SimpleNamespace(
+        pcp_partitioned=False,
         num_actual_tokens=2,
         cos=torch.ones(2, 64),
         sin=torch.zeros(2, 64),
@@ -99,7 +100,7 @@ def test_loop_routes_int8_to_quantized_two_bank_with_independent_window(monkeypa
         uses_packed_sfa_main_cache=True,
         enable_sparse_sfa_c8=True,
         sfa_qsfa_tile_size=128,
-        pcp_enabled=False,
+        is_pcp_decode_sharded=False,
         topk_indices_buffer=torch.zeros(2, 128, dtype=torch.int32),
         scale=576**-0.5,
         _prefetch_o_proj_in_preprocess=Mock(),
