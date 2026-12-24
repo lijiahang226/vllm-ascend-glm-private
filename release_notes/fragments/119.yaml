@@ -1,0 +1,22 @@
+pr: 119
+entries:
+  - category: feature
+    text: >-
+      GLM-5.4 users can enable TileLang sparse indexing for variable-length
+      ACLGraph decoding on Ascend 950 with TP1/PCP1/DCP1 through
+      ascend_fusion_config.fusion_ops_tilelang_qli.
+      Top-2048 selection supports changing KV lengths, query counts, page mappings
+      and padded batches without a fixed request-count cap.
+      The active temporary workspace target is 512 MiB; allocations retained by
+      captured graphs can make total workspace usage larger.
+    model: glm-5.4
+    hardware: [Ascend 950]
+  - category: performance
+    text: >-
+      GLM-5.4 TileLang QLI ACLGraph operator latency is about 20% lower than CANN
+      9.3.0.P257 on Ascend 950 for batch 1, 921601 KV tokens and 5 queries per
+      request, with ascend_fusion_config.fusion_ops_tilelang_qli enabled.
+      Performance depends on workload and several measured cases remain slower
+      than CANN; model latency and serving throughput have not been measured.
+    model: glm-5.4
+    hardware: [Ascend 950]

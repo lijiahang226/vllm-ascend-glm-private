@@ -50,7 +50,7 @@ from vllm_ascend.attention.context_parallel.sfa_dcp_utils import (
 )
 from vllm_ascend.attention.context_parallel.sharded_indexer import use_local_topk_output
 from vllm_ascend.attention.glm54_sparse_decode import (
-    get_fixed_qli_length,
+    get_qli_capacity,
     supports_glm54_sparse_decode,
     try_qli,
 )
@@ -251,7 +251,8 @@ class AscendSFAIndexerMetadata:
     qli_metadata: torch.Tensor | None = None
     qli_metadata_group_id: int | None = None
     qli_inputs: QLIMetadata | None = None
-    tilelang_qli_kv_length: int | None = None
+    # Host upper bound only; actual lengths and query offsets remain live on device.
+    tilelang_qli_capacity: int | None = None
     # Temporary full-history read addresses; persistent cache writes stay sharded.
     kv_gather_block_ids: torch.Tensor | None = None
 
@@ -1276,8 +1277,8 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         topk_selector = getattr(indexer_metadata, "topk_selector", None)
         if topk_selector is not None:
             return topk_selector(q_li, weights, self, indexer_metadata, q_li_scale)
-        tilelang_kv_length = getattr(indexer_metadata, "tilelang_qli_kv_length", None)
-        if tilelang_kv_length is not None and self.enable_sparse_li_c8:
+        tilelang_capacity = getattr(indexer_metadata, "tilelang_qli_capacity", None)
+        if tilelang_capacity is not None and self.enable_sparse_li_c8:
             topk_indices = try_qli(
                 q_li,
                 q_li_scale,
@@ -1286,8 +1287,10 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
                 kv_cache[INDEXER_K_CACHE_SLOT],
                 kv_cache[INDEXER_SCALE_CACHE_SLOT],
                 indexer_metadata.block_table,
-                tilelang_kv_length,
+                tilelang_capacity,
                 self.topk_tokens,
+                query_start_loc=indexer_metadata.query_start_loc,
+                seq_lens=indexer_metadata.actual_seq_lengths_key,
             )
             if topk_indices is not None:
                 return topk_indices
@@ -1812,7 +1815,7 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
             **kwargs,
         )
         if getattr(self, "_use_tilelang_qli", False):
-            metadata.tilelang_qli_kv_length = get_fixed_qli_length(common_attn_metadata)
+            metadata.tilelang_qli_capacity = get_qli_capacity(common_attn_metadata)
         return metadata
 
     def build_for_drafting(
@@ -1836,7 +1839,7 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
         attn_state: Any = None,
         **kwargs,
     ) -> AscendSFAIndexerMetadata:
-        return self._build(
+        metadata = self._build(
             common_attn_metadata,
             buffer_key=self._metadata_buffer_key(common_attn_metadata),
             # Draft graph capture starts from the cached values, then copies
@@ -1845,6 +1848,19 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
             copy_rope=True,
             **kwargs,
         )
+        if getattr(self, "_use_tilelang_qli", False):
+            metadata.tilelang_qli_capacity = get_qli_capacity(
+                common_attn_metadata, graph_capture=True, page_size=self.kernel_block_size
+            )
+        return metadata
+
+    def build_for_cudagraph_capture(self, common_attn_metadata: CommonAttentionMetadata, **kwargs):
+        metadata = self.build(0, common_attn_metadata, **kwargs)
+        if getattr(self, "_use_tilelang_qli", False):
+            metadata.tilelang_qli_capacity = get_qli_capacity(
+                common_attn_metadata, graph_capture=True, page_size=self.kernel_block_size
+            )
+        return metadata
 
     @staticmethod
     def _metadata_buffer_key(common_attn_metadata: CommonAttentionMetadata) -> tuple[str, int]:

@@ -14,7 +14,7 @@ from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.glm54_sparse_decode import (
     CATLASS_QSFA_TABLE_WIDTH,
     get_catlass_qsfa_query_offsets,
-    get_fixed_qli_length,
+    get_qli_capacity,
     is_uniform_decode,
     qsfa_fits_page_table,
     supports_glm54_sparse_decode,
@@ -174,14 +174,126 @@ def test_pass1_routes_catlass_qsfa_in_eager_and_graph_modes(monkeypatch, eager):
         fallback.assert_called_once()
 
 
-@pytest.mark.parametrize("length", [16384, 921600])
-def test_qli_requires_matching_exact_kv_lengths(length):
-    metadata = _metadata(5, length)
-    assert get_fixed_qli_length(metadata) == length
-    assert get_fixed_qli_length(replace(metadata, seq_lens_cpu_is_exact=False)) is None
-    assert get_fixed_qli_length(replace(metadata, seq_lens_cpu=torch.tensor([length, length - 1]))) is None
-    assert get_fixed_qli_length(replace(metadata, num_input_tokens=15)) is None
-    assert get_fixed_qli_length(_metadata(6, length)) is None
+@pytest.mark.parametrize("length", [0, 1, 127, 2047, 2048, 16383, 16384, 16385, 921600, 921601])
+@pytest.mark.parametrize("query_tokens", [1, 5, 6, 8])
+def test_qli_accepts_variable_history_and_query_counts(length, query_tokens):
+    metadata = _metadata(query_tokens, length)
+    assert get_qli_capacity(metadata) == length
+    # An async scheduler's CPU upper bound need not be the exact device length.
+    assert get_qli_capacity(replace(metadata, seq_lens_cpu_is_exact=False)) == length
+    assert get_qli_capacity(replace(metadata, seq_lens_cpu_upper_bound=torch.tensor([0, length]))) == length
+    ragged = replace(metadata, query_start_loc_cpu=torch.tensor([0, 1, query_tokens * 2]))
+    assert get_qli_capacity(ragged) == length
+
+
+@pytest.mark.parametrize("batch", [1, 64, 65, 100, 101, 128, 256, 512])
+def test_qli_batch_capacity(batch):
+    metadata = replace(
+        _metadata(1, 257),
+        num_reqs=batch,
+        num_actual_tokens=batch,
+        num_input_tokens=batch,
+        query_start_loc_cpu=torch.arange(batch + 1),
+        seq_lens_cpu_upper_bound=torch.full((batch,), 257),
+    )
+    assert get_qli_capacity(metadata) == 257
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"num_input_tokens": 9},
+        {"attn_state": AscendAttentionState.ChunkedPrefill},
+        {"causal": False},
+        {"is_prefilling": torch.tensor([True, False])},
+        {"seq_lens_cpu_upper_bound": None, "seq_lens_cpu_is_exact": False},
+        {"seq_lens_cpu_upper_bound": torch.tensor([1, -1])},
+        {"query_start_loc_cpu": torch.tensor([0, 11, 10])},
+        {"query_start_loc_cpu": torch.tensor([1, 5, 10])},
+        {"query_start_loc_cpu": torch.tensor([0, 5, 9])},
+    ],
+)
+def test_qli_rejects_incompatible_metadata(changes):
+    assert get_qli_capacity(replace(_metadata(5, 2049), **changes)) is None
+
+
+@pytest.mark.parametrize("batch", [2, 101, 256])
+@pytest.mark.parametrize("graph_mode", [False, True])
+def test_qli_routes_live_metadata_and_shrinks_active_capacity(monkeypatch, batch, graph_mode):
+    monkeypatch.setattr(glm54_sparse_decode, "_is_npu", lambda _: True)
+    monkeypatch.setattr(glm54_sparse_decode, "_is_eager_npu", lambda _: not graph_mode)
+    monkeypatch.setattr(torch.npu, "current_stream", lambda _: None)
+    workspace = SimpleNamespace(qli=None)
+    monkeypatch.setattr(glm54_sparse_decode, "_workspace", lambda _: workspace)
+    monkeypatch.setattr(glm54_sparse_decode, "_graph_workspace", lambda _: workspace)
+    module_name = "vllm_ascend.ops.tilelang.qli"
+    module = ModuleType(module_name)
+    output = torch.empty(batch * 2, 1, 2048, dtype=torch.int32)
+    module.Indexer = Mock(side_effect=lambda length: Mock(length=length, return_value=output))
+    monkeypatch.setitem(sys.modules, module_name, module)
+    q = torch.empty(batch * 2, 32, 128, dtype=torch.float8_e4m3fn)
+    scales, weights = torch.ones(batch * 2, 32), torch.ones(batch * 2, 32)
+    key = torch.empty(8, 128, 1, 128, dtype=torch.float8_e4m3fn)
+    key_scale = torch.ones(8, 128, 1, 1)
+    table = torch.zeros(batch, 129, dtype=torch.int32)
+    starts = torch.arange(batch + 1, dtype=torch.int64) * 2
+    for length in [16385, 129, 4097]:
+        lengths = torch.full((batch,), length, dtype=torch.int64)
+        result = glm54_sparse_decode.try_qli(
+            q,
+            scales,
+            q.shape,
+            weights,
+            key,
+            key_scale,
+            table,
+            length,
+            2048,
+            query_start_loc=starts,
+            seq_lens=lengths,
+        )
+        assert result is output and workspace.qli.length == length
+        _, kwargs = workspace.qli.call_args
+        torch.testing.assert_close(kwargs["query_start_loc"], starts.int())
+        torch.testing.assert_close(kwargs["seq_lens"], lengths.int())
+    module.Indexer.assert_called_once_with(16385)
+
+
+def test_qli_uses_exact_cpu_lengths_when_no_upper_bound_is_available():
+    assert get_qli_capacity(replace(_metadata(1, 257), seq_lens_cpu_upper_bound=None)) == 257
+
+
+@pytest.mark.parametrize("page_size", [64, 128, 256])
+@pytest.mark.parametrize("padded_requests", [False, True])
+def test_qli_capture_uses_full_capacity_and_accepts_padding(page_size, padded_requests):
+    common = replace(
+        _metadata(1, 1),
+        num_input_tokens=4,
+        block_table_tensor=torch.empty((2, 129), dtype=torch.int32),
+        query_start_loc_cpu=torch.tensor([0, 1, 4 if padded_requests else 2]),
+        seq_lens_cpu_upper_bound=None,
+        seq_lens_cpu_is_exact=False,
+    )
+    assert get_qli_capacity(common, graph_capture=True, page_size=page_size) == 129 * page_size
+    assert get_qli_capacity(common) is None
+
+
+def test_qli_indexer_capture_builder_sets_replay_capacity():
+    from vllm_ascend.attention.indexer import AscendSFAIndexerMetadataBuilder
+
+    common = replace(_metadata(1, 1), block_table_tensor=torch.empty((2, 1024), dtype=torch.int32))
+    built = SimpleNamespace(tilelang_qli_capacity=None)
+    builder = SimpleNamespace(
+        _use_tilelang_qli=True,
+        kernel_block_size=128,
+        _build=Mock(return_value=built),
+        _metadata_buffer_key=Mock(return_value="capture"),
+    )
+    result = AscendSFAIndexerMetadataBuilder.build_for_graph_capture(builder, common)
+    assert result.tilelang_qli_capacity == 131072
+    builder.build = Mock(return_value=result)
+    assert AscendSFAIndexerMetadataBuilder.build_for_cudagraph_capture(builder, common) is result
+    builder.build.assert_called_once_with(0, common)
 
 
 @pytest.mark.parametrize(

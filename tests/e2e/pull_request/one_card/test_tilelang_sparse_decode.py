@@ -50,8 +50,12 @@ def test_qli_causal_topk(batch, length):
     w = torch.rand(batch * 5, 32, generator=rng)
     ks = torch.rand(64, 128, 1, generator=rng)
     table = torch.randint(64, (batch, length // 128), generator=rng, dtype=torch.int32)
-    indexer = Indexer(batch, length)
-    result = indexer(*(x.npu() for x in (q, k, qs, w, ks, table))).cpu()
+    indexer = Indexer(length)
+    result = indexer(
+        *(x.npu() for x in (q, k, qs, w, ks, table)),
+        query_start_loc=torch.arange(batch + 1, dtype=torch.int32, device="npu") * 5,
+        seq_lens=torch.full((batch,), length, dtype=torch.int32, device="npu"),
+    ).cpu()
     assert result.shape == (batch * 5, 1, 2048) and result.dtype == torch.int32
     for row, indices in enumerate(result[:, 0].long()):
         assert indices.unique().numel() == 2048
@@ -68,6 +72,6 @@ def test_unsupported_shapes():
     from vllm_ascend.ops.tilelang.qsfa import QSFA
 
     with pytest.raises(ValueError, match="KV length"):
-        Indexer(1, 16385)
+        Indexer(-1)
     with pytest.raises(ValueError, match="six queries"):
         QSFA(torch.empty(5, 64, 576), torch.empty(5, 1, 2048))
