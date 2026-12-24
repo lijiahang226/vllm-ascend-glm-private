@@ -10,7 +10,11 @@ from vllm.model_executor.models.config import VerifyAndUpdateConfig
 from vllm.transformers_utils.model_arch_config_convertor import ModelArchConfigConvertorBase
 
 from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, get_current_hardware_profile
-from vllm_ascend.models.glm54.layout import expand_glm54_config, map_quantization_layers
+from vllm_ascend.models.glm54.layout import Glm54Layout, expand_glm54_config, map_quantization_layers
+
+GLM54_TARGET_TYPES = ("glm_loop", "glm_loop_text")
+GLM54_MTP_TYPE = "glm_loop_mtp"
+GLM54_MTP_ARCHITECTURE = "GlmLoopMTPModel"
 
 
 @dataclass(frozen=True)
@@ -120,6 +124,31 @@ class Glm54Architecture(ModelArchConfigConvertorBase):
         return True
 
 
+class Glm54MTPArchitecture(Glm54Architecture):
+    def get_num_hidden_layers(self):
+        return self.hf_text_config.num_nextn_predict_layers
+
+
+def draft_hf_config(config):
+    text = deepcopy(config.get_text_config())
+    n_predict = getattr(text, "num_nextn_predict_layers", 0)
+    if type(n_predict) is not int or n_predict < 1:
+        raise ValueError("GLM-5.4 MTP requires num_nextn_predict_layers > 0")
+    layout = Glm54Layout.from_config(text)
+    text.num_hidden_layers = layout.physical_layers
+    text.index_topk_pattern = "".join("F" if kind == "full" else "S" for kind in text.indexer_types)
+    text.model_type = GLM54_MTP_TYPE
+    text.architectures = [GLM54_MTP_ARCHITECTURE]
+    text.n_predict = n_predict
+    if quant := getattr(config, "quantization_config", None) or getattr(text, "quantization_config", None):
+        if hasattr(text, "loop_physical_num_hidden_layers"):
+            quant = map_quantization_layers(quant, layout, expand=False)
+        text.quantization_config = _map_quantization_config(quant, "model.")
+    if hasattr(text, "loop_physical_num_hidden_layers"):
+        del text.loop_physical_num_hidden_layers
+    return text
+
+
 def _map_quantization_config(quant, language_prefix):
     quant = deepcopy(quant)
     block = quant.get("weight_block_size")
@@ -190,8 +219,9 @@ def validate_glm54_config(vllm_config):
             raise ValueError("GLM-5.4 INT8 KV requires latent512/RoPE64")
     if model.dtype != torch.bfloat16 or not config.q_lora_rank or not config.qk_rope_head_dim:
         raise ValueError("GLM-5.4 requires BF16 with Q-LoRA and RoPE")
-    if vllm_config.speculative_config is not None:
-        raise ValueError("GLM-5.4 text generation does not support speculative decoding")
+    spec = vllm_config.speculative_config
+    if spec is not None and getattr(spec, "method", None) != "mtp":
+        raise ValueError("GLM-5.4 supports MTP speculative decoding")
     if vllm_config.kv_transfer_config is not None:
         raise ValueError("GLM-5.4 text generation requires colocated KV cache")
     if getattr(getattr(vllm_config, "attention_config", None), "hisparse_config", None) is not None:

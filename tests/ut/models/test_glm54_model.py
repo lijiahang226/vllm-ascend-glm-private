@@ -93,7 +93,7 @@ def test_unsupported_execution_is_rejected(field):
         validate_glm54_config(value)
 
 
-@pytest.mark.parametrize("mode", ["hisparse", "pcp", "dcp", "eplb", "mtp", "pd"])
+@pytest.mark.parametrize("mode", ["hisparse", "pcp", "dcp", "eplb", "pd"])
 def test_text_model_rejects_unsupported_runtime_modes(mode):
     value = config()
     if mode == "hisparse":
@@ -104,8 +104,6 @@ def test_text_model_rejects_unsupported_runtime_modes(mode):
         value.parallel_config.decode_context_parallel_size = 2
     elif mode == "eplb":
         value.parallel_config.enable_eplb = True
-    elif mode == "mtp":
-        value.speculative_config = SimpleNamespace(method="mtp")
     else:
         value.kv_transfer_config = SimpleNamespace(kv_connector="MooncakeConnectorV2")
     with pytest.raises(ValueError, match="GLM-5.4"):
