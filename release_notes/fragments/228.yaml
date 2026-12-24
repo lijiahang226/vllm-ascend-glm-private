@@ -1,0 +1,9 @@
+pr: 228
+entries:
+  - category: performance
+    text: >-
+      GLM-5.4 CATLASS decode on Ascend 950 now distributes indexer queries across
+      eight DCP ranks for uniform batches of eight requests with five draft tokens.
+      Each rank scores one request and shares the selected indices with the group.
+    model: glm-5.4
+    hardware: [A5]

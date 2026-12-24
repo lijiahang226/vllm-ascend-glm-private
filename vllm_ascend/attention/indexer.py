@@ -139,6 +139,10 @@ def _indexer_qk_stream() -> torch.npu.Stream:
 INDEXER_K_CACHE_SLOT = 0
 INDEXER_SCALE_CACHE_SLOT = 1
 
+# One complete verification request (target and five drafts) per DCP rank.
+_SPLIT_Q_DCP_SIZE = 8
+_SPLIT_Q_QUERY_LEN = 6
+
 
 @dataclass(frozen=True)
 class QLIMetadataConfig:
@@ -298,6 +302,7 @@ class AscendSFAIndexerMetadata:
     catlass_qli_decode_plans: dict | None = None
     catlass_qli_pa128_eager_pages: int | None = None
     catlass_qli_pcp_prefill: bool = False
+    catlass_qli_split_q: bool = False
     catlass_qli_fp32_qk: bool = False
     tilelang_qli_kv_length: int | None = None
     # Temporary full-history read addresses; persistent cache writes stay sharded.
@@ -1162,6 +1167,52 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
             k_scale = k_scale.unsqueeze(-1)
         return (q_li, q_scale, q_shape), k_li, k_scale, indexer_weights
 
+    def _split_q_topk(
+        self,
+        hidden_states: torch.Tensor,
+        q_c: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+        weights: torch.Tensor,
+        metadata: AscendSFAIndexerMetadata,
+    ) -> torch.Tensor:
+        """Score one request against the replicated K cache and gather TopK in batch order."""
+        group = get_dcp_group()
+        rank = group.rank_in_group
+        starts = metadata.query_start_loc
+        lengths = metadata.actual_seq_lengths_key
+        assert starts is not None and lengths is not None
+        assert lengths.shape == (group.world_size,) and starts.shape == (group.world_size + 1,)
+        assert metadata.block_table.shape[0] == group.world_size
+        span = metadata.num_actual_tokens // group.world_size
+        rows = slice(rank * span, (rank + 1) * span)
+        local_q_c = (q_c[0][rows], q_c[1][rows]) if isinstance(q_c, tuple) else q_c[rows]
+        q, scale, shape = self._forward_q(hidden_states[rows], local_q_c, metadata.cos[rows], metadata.sin[rows])
+        assert shape is not None and scale is not None
+        # The graph can replay with padded trailing requests. Rebase the
+        # request's live boundaries so a padded shard keeps its zero length.
+        local_starts = starts[rank : rank + 2] - starts[rank : rank + 1]
+        kv_cache = self.k_cache.kv_cache
+        local = try_catlass_qli(
+            q.view(shape),
+            scale,
+            weights[rows],
+            kv_cache[INDEXER_K_CACHE_SLOT],
+            kv_cache[INDEXER_SCALE_CACHE_SLOT],
+            metadata.block_table[rank : rank + 1],
+            local_starts,
+            lengths[rank : rank + 1],
+            self.topk_tokens,
+            allow_device_lengths=True,
+            fp32_qk=metadata.catlass_qli_fp32_qk,
+        )
+        # Once ranks enter this path, a rank-local fallback would leave
+        # peers waiting in the collective with no matching participant.
+        if local is None or local.shape != (span, 1, self.topk_tokens) or local.dtype != torch.int32:
+            raise RuntimeError("GLM-5.4 split-Q CATLASS QLI did not return the expected TopK shard")
+        gathered, handle = all_gather_async(local.contiguous(), group)
+        if handle is not None:
+            handle.wait()
+        return gathered
+
     def _select_execution_paths(
         self,
         k_hidden_states: torch.Tensor,
@@ -1275,6 +1326,16 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
                 weights = kw[:, self.head_dim :]
 
             if q_result is None:
+                if (
+                    getattr(indexer_metadata, "catlass_qli_split_q", False)
+                    and self.enable_sparse_li_mxfp8
+                    and self.topk_tokens == TOPK
+                    and indexer_metadata.topk_selector is None
+                    and not handles
+                    and kv_cache[INDEXER_K_CACHE_SLOT].is_contiguous()
+                    and kv_cache[INDEXER_SCALE_CACHE_SLOT].is_contiguous()
+                ):
+                    return self._split_q_topk(hidden_states, q_c, weights, indexer_metadata)
                 q_result = self._forward_q(hidden_states, q_c, cos, sin)
             q_li, q_li_scale, q_li_shape_ori = q_result
 
@@ -2153,6 +2214,20 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
             slots, self.kernel_block_size, buffer, launchers=getattr(self, "_scatter_launchers", None)
         )
 
+    def _can_split_q(self, common: CommonAttentionMetadata, num_decode_tokens: int) -> bool:
+        # Use the host graph descriptor. Live KV lengths can change on replay.
+        return (
+            self._use_catlass_dcp
+            and self.use_dcp
+            and not self.use_pcp
+            and not getattr(self.speculative_config, "enable_adaptive_verification", False)
+            and common.num_reqs == self.dcp_size == _SPLIT_Q_DCP_SIZE
+            and common.max_query_len == self.decode_threshold == _SPLIT_Q_QUERY_LEN
+            and common.num_input_tokens == common.num_actual_tokens == num_decode_tokens
+            and num_decode_tokens == common.num_reqs * self.decode_threshold
+            and get_catlass_dcp_query_offsets(common) == tuple(range(0, num_decode_tokens + 1, self.decode_threshold))
+        )
+
     def _build(
         self,
         common_attn_metadata: CommonAttentionMetadata,
@@ -2338,6 +2413,7 @@ class AscendSFAIndexerMetadataBuilder(AttentionMetadataBuilder[AscendSFAIndexerM
         )
         if self._use_catlass_dcp:
             metadata.use_catlass_qli = catlass_dcp_batch and metadata.num_actual_tokens > 0
+            metadata.catlass_qli_split_q = self._can_split_q(common_attn_metadata, num_decode_tokens)
         qli_buffers = self._qli_metadata_buffers
         if qli_buffers is not None and num_reqs:
 
