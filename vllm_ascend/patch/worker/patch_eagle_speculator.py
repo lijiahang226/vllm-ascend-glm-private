@@ -24,7 +24,12 @@ from vllm.v1.worker.gpu.spec_decode.target_dependent_ar import speculator as tar
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 
 if get_current_hardware_profile().supports(HardwareCapability.STANDARD_WORKER_PATCHES):
-    from vllm_ascend.worker.v2.spec_decode.target_dependent_ar.aclgraph import AutoRegressiveAclGraphManager
+    from vllm_ascend.worker.v2.spec_decode.target_dependent_ar.aclgraph import (
+        AutoRegressiveAclGraphManager,
+        dispatch_draft_prefill_cg_and_sync_dp,
+    )
+
+    target_speculator.dispatch_cg_and_sync_dp = dispatch_draft_prefill_cg_and_sync_dp
 else:
     from vllm_ascend._310p.worker.v2.spec_decode.aclgraph import (
         AutoRegressiveAclGraphManager310 as AutoRegressiveAclGraphManager,

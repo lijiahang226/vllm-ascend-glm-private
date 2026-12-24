@@ -481,22 +481,6 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
             )
         self.on_multi_step_decode_end(self.max_num_reqs)
 
-    def _run_model(
-        self,
-        num_tokens: int,
-        attn_metadata: dict[str, Any] | None,
-        slot_mappings: dict[str, torch.Tensor] | None,
-        num_tokens_across_dp: torch.Tensor | None,
-        cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE,
-        mm_inputs: tuple[list[torch.Tensor], torch.Tensor] | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        # Upstream uses the target config to build its forward context, including
-        # during graph capture. Supply the draft config to the routing hook only.
-        with mrv2_draft_routing_context(self.draft_vllm_config):
-            return super()._run_model(
-                num_tokens, attn_metadata, slot_mappings, num_tokens_across_dp, cudagraph_runtime_mode, mm_inputs
-            )
-
     def _decode(
         self,
         num_reqs: int,
@@ -556,6 +540,29 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
             seq_lens_cpu_upper_bound,
             num_speculative_steps,
         )
+
+    def _run_model(
+        self,
+        num_tokens: int,
+        attn_metadata: dict[str, Any] | None,
+        slot_mappings: dict[str, torch.Tensor] | None,
+        num_tokens_across_dp: torch.Tensor | None,
+        cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE,
+        mm_inputs: tuple[list[torch.Tensor], torch.Tensor] | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        # Upstream builds its forward context with the target config. Route draft MoE
+        # with the draft config in both the eager and PCP graph paths.
+        with mrv2_draft_routing_context(self.draft_vllm_config):
+            manager = self.prefill_cudagraph_manager
+            if manager is not None and manager.model_replay_desc is not None:
+                # Stage PCP inputs and record their restoration state on every
+                # call. The graph only consumes the resulting persistent buffers.
+                assert self.pcp_manager is not None
+                self.pcp_manager.get_draft_input_buffers(self.input_buffers, num_tokens)
+                return manager.run_model_fullgraph(manager.model_replay_desc)
+            return super()._run_model(
+                num_tokens, attn_metadata, slot_mappings, num_tokens_across_dp, cudagraph_runtime_mode, mm_inputs
+            )
 
     def _prefill(
         self,
