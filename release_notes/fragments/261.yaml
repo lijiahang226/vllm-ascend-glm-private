@@ -1,0 +1,4 @@
+pr: 261
+entries:
+  - category: feature
+    text: Added a TileLang quantized sparse flash attention operator for fixed-shape FP8 decode on Ascend 950.
