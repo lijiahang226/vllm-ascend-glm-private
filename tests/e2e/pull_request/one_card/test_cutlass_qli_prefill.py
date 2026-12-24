@@ -11,7 +11,8 @@ def test_qli_prefill_live_metadata(offsets):
     if not torch.npu.is_available() or "950" not in torch.npu.get_device_name(0):
         pytest.skip("Requires Ascend 950")
     pytest.importorskip("catlass.tla")
-    from vllm_ascend.ops.cutlass import quant_lightning_indexer as qli
+    pytest.importorskip("flashinfer.attention")
+    from vllm_ascend.attention import glm54_public_qli as qli
 
     rows = offsets[-1]
     pages = 18

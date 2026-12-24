@@ -42,14 +42,14 @@ def fake_torch(monkeypatch):
 
 @pytest.mark.parametrize("width,max_len", [(128, 1048576), (8192, 131072), (8192, 1048576)])
 def test_qli_prepares_upstream_runner(monkeypatch, width, max_len):
-    from vllm_ascend.ops.cutlass import quant_lightning_indexer as qli
+    from vllm_ascend.attention import glm54_public_qli as qli
 
     planner = Mock(return_value=1)
     monkeypatch.setattr(qli, "warmup", planner)
     key = SimpleNamespace(shape=(16, 128, 1, 128))
     scale = object()
     assert warmup._warmup_qli((key, scale), width, max_len)
-    planner.assert_called_once_with(key, scale, min(width * 128, max_len), (1, 256, 4096))
+    planner.assert_called_once_with(key, scale, min(width * 128, max_len), ((1, 1), (1, 256), (1, 4096)))
     planner.side_effect = RuntimeError("compile failed")
     with pytest.raises(RuntimeError, match="compile failed"):
         warmup._warmup_qli((key, scale), width, max_len)

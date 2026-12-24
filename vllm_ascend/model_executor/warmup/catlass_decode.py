@@ -7,9 +7,12 @@ from vllm.logger import logger
 
 
 def _prepare_decode(key, scale, query_len, max_batch, capacity):
-    from vllm_ascend.ops.cutlass.quant_lightning_indexer import warmup
+    from vllm_ascend.attention.glm54_public_qli import MAX_BATCH, MAX_ROWS, warmup
 
-    return warmup(key, scale, capacity, (query_len, max_batch * query_len))
+    # The verifier consumes a full speculative span, the draft also consumes single rows.
+    batch = min(max_batch, MAX_BATCH, MAX_ROWS // query_len)
+    shapes = ((1, 1), (1, query_len), (batch, 1), (batch, query_len))
+    return warmup(key, scale, capacity, shapes)
 
 
 def _gather_rows(cores: int, max_rows: int) -> tuple[int, ...]:

@@ -7,20 +7,21 @@ import torch
 
 @pytest.mark.parametrize("span", [4, 6], ids=["mtp3", "mtp5"])
 @pytest.mark.parametrize("batch", [1, 8])
-@pytest.mark.parametrize("keys", [4096, 65536, 524288])
+@pytest.mark.parametrize("keys", [4096, 65536, 131072, 524288])
 def test_qli_decode_selection_and_replay(batch, span, keys):
     pytest.importorskip("torch_npu")
     if not torch.npu.is_available() or "950" not in torch.npu.get_device_name(0):
         pytest.skip("Requires Ascend 950")
     pytest.importorskip("catlass.tla")
-    from vllm_ascend.ops.cutlass import quant_lightning_indexer as qli
+    pytest.importorskip("flashinfer.attention")
+    from vllm_ascend.attention import glm54_public_qli as qli
 
     page = 128
     pages, rows = keys // page, batch * span
     q = torch.zeros(rows, 32, 128)
     q[:, 0, 0] = 1
     k = torch.zeros(keys, 128)
-    # Unique winning set. PR 120 returns the selected IDs in unspecified order.
+    # Unique winning set. The public API returns the selected IDs in unspecified order.
     winners = torch.arange(qli.TOPK) * (keys // qli.TOPK - 1)
     k[winners, 0] = 4
 

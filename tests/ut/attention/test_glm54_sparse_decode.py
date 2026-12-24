@@ -342,10 +342,10 @@ def test_tilelang_compaction_counts_distinct_pages_per_request(extra_page):
 @pytest.mark.parametrize("strided", [False, True])
 def test_flashinfer_qli_forwards_live_metadata(monkeypatch, span, graph, strided):
     monkeypatch.setattr(glm54_sparse_decode, "_is_npu", lambda _: True)
-    qli = glm54_sparse_decode.qli
-    runner = Mock()
-    monkeypatch.setattr(qli, "_runner", lambda: runner)
     rows = 2 * span
+    indices = torch.empty((rows, 1, 2048), dtype=torch.int32)
+    runner = Mock(return_value=(indices, torch.empty(0, dtype=torch.bfloat16)))
+    monkeypatch.setitem(sys.modules, "flashinfer.attention", SimpleNamespace(quant_lightning_indexer=runner))
     query = torch.empty((rows, 32, 128), dtype=torch.float8_e4m3fn)
     query_scale = torch.empty((rows, 32, 2, 2), dtype=torch.float8_e8m0fnu)
     weights = torch.empty((32, rows), dtype=torch.bfloat16).t()
@@ -358,12 +358,12 @@ def test_flashinfer_qli_forwards_live_metadata(monkeypatch, span, graph, strided
     inputs = (query, query_scale, weights, key, key_scale, table, starts, lengths)
     result = glm54_sparse_decode.try_catlass_qli(*inputs, 2048, pa128_graph_decode=graph, pa128_eager_pages=2)
     args, kwargs = runner.call_args
-    assert result is args[9] and result.shape == (rows, 1, 2048)
+    assert result is indices and len(args) == 8
     assert args[1] is key and args[4] is key_scale
     assert args[2].dtype == torch.float32 and args[2].is_contiguous()
     assert args[5] is starts and args[6] is lengths
     assert args[7].shape == (2, 4 if graph else 2)
-    assert args[8] is None and args[10].numel() == 0 and kwargs["topk"] == 2048
+    assert kwargs == {"topk": 2048, "backend": "catlass_dsl"}
     assert glm54_sparse_decode.try_catlass_qli(*inputs, 8192) is None
     assert glm54_sparse_decode.try_catlass_qli(*inputs[:3], key[:, :64], key_scale[:, :64], *inputs[5:], 2048) is None
     runner.assert_called_once()
@@ -373,8 +373,8 @@ def test_qli_chunking_preserves_causal_ends(monkeypatch):
     monkeypatch.setattr(glm54_sparse_decode, "_is_npu", lambda _: True)
     qli = glm54_sparse_decode.qli
     monkeypatch.setattr(qli, "MAX_ROWS", 4)
-    runner = Mock()
-    monkeypatch.setattr(qli, "_runner", lambda: runner)
+    runner = Mock(side_effect=lambda q, *args, **kwargs: (q.new_empty((len(q), 1, 2048), dtype=torch.int32), None))
+    monkeypatch.setitem(sys.modules, "flashinfer.attention", SimpleNamespace(quant_lightning_indexer=runner))
     fp8, scale = torch.float8_e4m3fn, torch.float8_e8m0fnu
     result = glm54_sparse_decode.try_catlass_qli(
         torch.empty(11, 32, 128, dtype=fp8),

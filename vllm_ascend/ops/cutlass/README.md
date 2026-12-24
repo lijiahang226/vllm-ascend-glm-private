@@ -1,5 +1,38 @@
 # FlashInfer Ascend CATLASS operators for GLM-5.4
 
+## GLM-5.4 public API deployment
+
+The GLM indexer and its prefill and decode warmups use
+`flashinfer.attention.quant_lightning_indexer` with `backend="catlass_dsl"`.
+Use [PR 206](https://gitcode.com/Ascend/flashinfer-ascend/pull/206)
+at `c1a996d8` with master `c2f80e40` for the GLM QSFA and QSMLA APIs.
+[PR 198](https://gitcode.com/Ascend/flashinfer-ascend/pull/198) at
+`1c4b5a4d` adds the profiling launcher. Use the matching CPython 3.12 AArch64
+wheel from [catlass-dist](https://gitcode.com/init__zhb__/catlass-dist/tree/b2270b60)
+(Git blob `dd8b0e9327ab2d7b41bfbe4e6fbeeaebb81abd16`). PR 206 alone lacks
+the GLM attention updates. Prepare the dependency on each host using a Git
+version with the merge-tree --merge-base option.
+
+```bash
+bash tools/prepare_glm54_flashinfer.sh /path/to/flashinfer-ascend flashinfer-glm.tar.gz
+mkdir -p ./flashinfer-glm
+tar -xzf flashinfer-glm.tar.gz -C ./flashinfer-glm
+export PYTHONPATH="$PWD/flashinfer-glm${PYTHONPATH:+:$PYTHONPATH}"
+```
+
+Extract into a fresh directory and keep the package metadata with the Python files.
+The script verifies the merged tree and preserves the upstream QLI implementation
+byte for byte. Use separate CATLASS compiler cache directories for concurrent cold
+workers. The GLM path keeps the live page table and sequence lengths for graph
+replay. The decode warmup preserves batch size and query span for MTP tiling.
+The legacy QLI copy below is unused by the public serving path.
+
+The profiling launcher reports tensors marked by the DSL when its launch
+arguments are supported. Verify the input and output fields in the exported
+trace. Public API tensor layouts and internal kernel arguments can differ.
+
+## Historical vendored sources
+
 The vendored sources target Ascend 950 (3510). The upstream runners and
 kernel entry points retain their original argument lists. GLM uses local
 bindings for graph capture, cache storage and parallel execution.

@@ -11,7 +11,7 @@ _FUSION_PATHS = ("fusion_ops_catlass_qli", "fusion_ops_catlass_qsfa", "fusion_op
 def _warmup_qli(cache, width: int, max_model_len: int) -> bool:
     from vllm_ascend.attention.glm54_public_qli import warmup
 
-    return bool(warmup(*cache, min(width * cache[0].shape[1], max_model_len), (1, 256, 4096)))
+    return bool(warmup(*cache, min(width * cache[0].shape[1], max_model_len), ((1, 1), (1, 256), (1, 4096))))
 
 
 def _warmup_attention(cache, width: int, scale: float, max_rows: int, fusion) -> bool:
