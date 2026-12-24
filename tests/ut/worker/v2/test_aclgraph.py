@@ -180,13 +180,16 @@ def test_init_draft_prefill_graph(query_len):
 @pytest.mark.parametrize(
     ("decode_query_len", "is_prefill", "mode", "expected"),
     [
-        (2, True, CUDAGraphMode.FULL_AND_PIECEWISE, CUDAGraphMode.PIECEWISE),
-        (2, True, CUDAGraphMode.FULL_DECODE_ONLY, CUDAGraphMode.NONE),
-        (1, True, CUDAGraphMode.FULL_DECODE_ONLY, CUDAGraphMode.NONE),
+        (2, True, CUDAGraphMode.FULL_AND_PIECEWISE, CUDAGraphMode.FULL_AND_PIECEWISE),
+        (2, True, CUDAGraphMode.FULL_DECODE_ONLY, CUDAGraphMode.FULL_DECODE_ONLY),
+        (2, True, CUDAGraphMode.FULL, CUDAGraphMode.FULL_DECODE_ONLY),
+        (2, True, CUDAGraphMode.PIECEWISE, CUDAGraphMode.PIECEWISE),
+        (2, True, CUDAGraphMode.NONE, CUDAGraphMode.NONE),
         (1, False, CUDAGraphMode.FULL_DECODE_ONLY, CUDAGraphMode.FULL_DECODE_ONLY),
+        (1, True, CUDAGraphMode.FULL_DECODE_ONLY, CUDAGraphMode.FULL_DECODE_ONLY),
     ],
 )
-def test_sharded_pcp_draft_prefill_avoids_full_graphs(decode_query_len, is_prefill, mode, expected):
+def test_sharded_pcp_draft_prefill_captures_uniform_model_forward(decode_query_len, is_prefill, mode, expected):
     """Sharded draft prefill stages inputs and all-gathers outside the forward."""
     with (
         patch.object(SpeculatorCudaGraphManager, "__init__", _parent_init),
@@ -288,6 +291,7 @@ def test_fused_decode_capture_and_replay_delegate_to_upstream():
         build_draft_attn_metadatas=MagicMock(),
     )
     manager.is_draft_model_prefill = False
+    manager.pcp_model_only = False
     args = tuple(object() for _ in range(6))
     with (
         patch(
@@ -386,6 +390,8 @@ def test_capture_draft_prefill_prepares_pcp_inputs_and_runs_forward(warmup, veri
 def test_capture_draft_decode_prepares_inputs_and_runs_forward():
     """Verify draft decode capture prepares inputs and invokes the forward path."""
     manager = AutoRegressiveAclGraphManager.__new__(AutoRegressiveAclGraphManager)
+    manager.pcp_model_only = False
+    manager.model_replay_desc = None
     manager.speculator = SimpleNamespace(num_speculative_steps=3, supports_decode_metadata_update=False)
     manager.is_draft_model_prefill = False
     manager.max_num_reqs = 3
@@ -460,6 +466,8 @@ def test_capture_draft_decode_prepares_inputs_and_runs_forward():
 def test_updatable_graph_replay_uses_param_source(use_dcp, architecture, is_prefill):
     """Resolve the parameter source built for the current draft graph."""
     manager = AutoRegressiveAclGraphManager.__new__(AutoRegressiveAclGraphManager)
+    manager.pcp_model_only = False
+    manager.model_replay_desc = None
     manager.update_stream = MagicMock()
     manager.is_draft_model_prefill = is_prefill
     desc = MagicMock(num_reqs=2)
