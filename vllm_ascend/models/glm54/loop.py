@@ -10,14 +10,12 @@ from vllm.distributed import get_pcp_group
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.model_executor.models.utils import extract_layer_index
 
-from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.context_parallel.sfa_cp import AscendSFADCPImpl, sfa_softmax_lse
 from vllm_ascend.attention.mla_v1 import AscendMLAAttention
 from vllm_ascend.attention.sfa_hisparse import AscendHiSparseImpl
 from vllm_ascend.attention.sfa_v1 import (
     AscendSFABackend,
     AscendSFAImpl,
-    AscendSFAMetadata,
     AscendSFAMetadataBuilder,
     needs_pcp_kv_gather,
 )
@@ -250,24 +248,17 @@ def _hisparse_two_bank_batches(impl, q_latent, q_rope, logical, metadata, window
         )
 
 
-def _run_two_bank_attention(batches, window, scale, quant_block_size, *, fused=True, window_sinks=None):
-    if fused:
-        from vllm_ascend.ops.tilelang.two_bank_mla import two_bank_mla_tilelang as attention
-
-        options = {}
-    else:
-        attention = two_bank_mla
-        options = dict(separate_banks=True, window_sinks=window_sinks)
-
+def _run_two_bank_attention(batches, window, scale, quant_block_size, *, window_sinks=None):
     outputs = [
-        attention(
+        two_bank_mla(
             *args,
             window,
             scale,
             local_block_table=table,
             query_positions=positions,
             quant_block_size=quant_block_size,
-            **options,
+            separate_banks=True,
+            window_sinks=window_sinks,
         )
         for args, (table, positions) in batches
     ]
@@ -565,14 +556,6 @@ class LoopKVCache(AscendMLAAttention):
         )
         return merge_bank_attention(first_output, first_lse, window_output, sfa_softmax_lse(softmax_max, softmax_sum))
 
-    def _use_fused_attention(self, metadata: AscendSFAMetadata, q_latent: torch.Tensor, q_rope: torch.Tensor) -> bool:
-        return (
-            get_ascend_config().ascend_fusion_config.fusion_ops_two_bank_mla
-            and self.impl.enable_sparse_sfa_c8
-            and q_latent.shape[-1] == _FUSED_LATENT_DIM
-            and q_rope.shape[-1] == _FUSED_ROPE_DIM
-        )
-
     def _get_window_sinks(self, q_latent, q_rope, quant_block_size):
         packed = len(self.kv_cache) == 1
         if (
@@ -707,7 +690,6 @@ class LoopKVCache(AscendMLAAttention):
             and not hisparse
             and main_cache[0].dtype == torch.int8
             and not gather_kv
-            and not self._use_fused_attention(metadata, q_latent, q_rope)
             and (q_latent.shape[-1], q_rope.shape[-1]) == (_FUSED_LATENT_DIM, _FUSED_ROPE_DIM)
         ):
             from vllm_ascend.models.glm54.attention import two_bank_mla_quant
@@ -728,7 +710,6 @@ class LoopKVCache(AscendMLAAttention):
                 sfa_impl=impl,
             )
         else:
-            fused = self._use_fused_attention(metadata, q_latent, q_rope)
             if hisparse:
                 batches = _hisparse_two_bank_batches(
                     impl,
@@ -754,11 +735,9 @@ class LoopKVCache(AscendMLAAttention):
                 )
                 positions = metadata.positions[:num_tokens] if gather_kv else None
                 batches = [(args, (local_metadata.block_table, positions))]
-            sinks = (
-                None if fused or hisparse or gather_kv else self._get_window_sinks(q_latent, q_rope, quant_block_size)
-            )
+            sinks = None if hisparse or gather_kv else self._get_window_sinks(q_latent, q_rope, quant_block_size)
             latent_output = _run_two_bank_attention(
-                batches, self.window, impl.scale, quant_block_size, fused=fused, window_sinks=sinks
+                batches, self.window, impl.scale, quant_block_size, window_sinks=sinks
             )
         if input_tokens > num_tokens:
             latent_output = torch.nn.functional.pad(latent_output, (0, 0, 0, 0, 0, input_tokens - num_tokens))

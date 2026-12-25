@@ -25,7 +25,6 @@ from vllm.v1.hisparse.runtime import build_hisparse_prefill_staging_plan as buil
 from vllm.v1.worker.workspace import current_workspace_manager
 
 from vllm_ascend.attention.context_parallel.common_cp import get_cp_max_num_reqs
-from vllm_ascend.attention.glm54_sparse_decode import qsfa_enabled, try_qsfa
 from vllm_ascend.attention.sfa_v1 import (
     AscendSFAImpl,
     AscendSFAMetadata,
@@ -889,35 +888,15 @@ class AscendHiSparseImpl(AscendSFAImpl):
             elif self.has_kv_reuse_cache:
                 self._loop_decode_kv = (physical_cache, physical)
 
-            output = None
-            if (
-                overlap_inputs is None
-                and lengths is not None
-                and mapped
-                and not metadata.num_prefills
-                and physical_cache.dtype == torch.float8_e4m3fn
-                and qsfa_enabled(metadata)
-            ):
-                output = try_qsfa(
-                    decode_query,
-                    decode_rope,
-                    physical_cache.unsqueeze(2),
-                    physical.unsqueeze(1),
-                    None,
-                    key_length,
-                    self.scale,
-                    metadata,
-                )
-            if output is None:
-                output = self._attention_physical(
-                    decode_query,
-                    decode_rope,
-                    physical_cache,
-                    physical,
-                    indices_are_mapped=mapped,
-                    lengths=lengths,
-                    overlap_inputs=overlap_inputs,
-                )
+            output = self._attention_physical(
+                decode_query,
+                decode_rope,
+                physical_cache,
+                physical,
+                indices_are_mapped=mapped,
+                lengths=lengths,
+                overlap_inputs=overlap_inputs,
+            )
             outputs.append(output)
         if metadata.num_prefills:
             query = ql_nope[num_decode:]
