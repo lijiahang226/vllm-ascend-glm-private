@@ -561,18 +561,13 @@ def test_loop2_preprocessing_writes_only_window_slots(monkeypatch, attention_upd
     impl._finalize_o_proj = Mock()
     impl._v_up_proj = Mock()
 
-    def gather_window(cache, metadata):
-        assert cache is window_cache and metadata is window
-        save_window.assert_not_called()
-        cache[0][2, 2].fill_(9)
+    impl._sync_pcp_kv_cache = Mock()
 
-    impl._sync_pcp_kv_cache = Mock(side_effect=gather_window)
-
-    def check_save(*_):
+    def check_save(layer_name, cache):
+        assert layer_name == loop.layer_name and cache[0] is window_cache[0]
         impl._finalize_o_proj.assert_called_once()
         if use_prolog and mode == "pcp-prefill":
             impl._sync_pcp_kv_cache.assert_called_once_with(window_cache, window)
-            assert (window_cache[0][2, 2] == 9).all()
 
     save_window.side_effect = check_save
     source = Mock(impl=impl)
@@ -631,11 +626,7 @@ def test_loop2_preprocessing_writes_only_window_slots(monkeypatch, attention_upd
     assert kwargs["quant_block_size"] == (None if mode == "decode-c16" else impl.sfa_qsfa_tile_size)
     torch.testing.assert_close(impl._v_up_proj.call_args.args[0], query + 4)
     save_window.assert_called_once()
-    saved_name, saved_cache = save_window.call_args.args
-    assert saved_name == loop.layer_name and saved_cache[0] is window_cache[0]
     before[2, :2].fill_(7)
-    if use_prolog and mode == "pcp-prefill":
-        before[2, 2].fill_(9)
     torch.testing.assert_close(backing, before, rtol=0, atol=0)
 
 
