@@ -44,8 +44,6 @@ def _mla_prefill_rows(max_rows: int) -> tuple[int, ...]:
 def _warmup_mla_prolog(impl, cache, max_rows: int, *, prepare_owner: bool = True) -> bool:
     if max_rows <= 0:
         return False
-    if vars(impl).get("_flashinfer_mla_graph") is not None:
-        return True
     weight_uk = getattr(impl, "W_UK_T", None)
     if weight_uk is None or tuple(weight_uk.shape) != (64, 192, 512):
         return False

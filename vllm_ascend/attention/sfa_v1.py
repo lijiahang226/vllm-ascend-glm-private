@@ -32,7 +32,7 @@ from vllm_ascend.attention.context_parallel.common_cp import (
     get_pcp_num_replicated_tokens,
 )
 from vllm_ascend.attention.dsa_attn_kv_plan import write_dsa_cache
-from vllm_ascend.attention.glm54_mla_graph import invalidate_mla_graph, quantize_mla, record_native, try_prefill_graph
+from vllm_ascend.attention.glm54_mla_graph import invalidate_mla_graph, record_native
 from vllm_ascend.attention.glm54_mla_prolog import try_glm54_mla_prolog
 from vllm_ascend.attention.glm54_qsmla_csa import (
     CatlassCsaBatch,
@@ -2024,29 +2024,17 @@ class AscendSFAImpl(MLAAttentionImpl):
         # Keep physical INT32 slots for FlashInfer. The native fallback alone
         # needs INT64. HiSparse and Window retain their separate mappings.
         cache_index = slot_mapping
-        catlass_output = None
-        eligible = (
-            qt is AscendW8A8MXFP8DynamicLinearMethod
-            and use_c8
-            and self.use_rope
-            and self.sfa_qsfa_tile_size == 128
-            and self.sfa_qsfa_k_nope_clip_alpha is None
-        )
 
         if qt is not None:
             if qt is AscendW8A8MXFP8DynamicLinearMethod:
+                token_x, ds = torch_npu.npu_dynamic_mx_quant(hidden_states, dst_type=torch.float8_e4m3fn)
                 branch = dict(
+                    dequant_scale_x=ds.reshape(token_x.shape[0], -1).view(torch.float8_e8m0fnu),
                     dequant_scale_w_dq=self.weight_dq_scale.view(torch.float8_e8m0fnu),
                     dequant_scale_w_uq_qr=self.weight_uq_qr_scale.view(torch.float8_e8m0fnu),
                     dequant_scale_w_dkv_kr=self.weight_dkv_kr_scale.view(torch.float8_e8m0fnu),
                     weight_quant_mode=3,
                 )
-                if eligible and use_indexer and catlass_target is None and self.pcp_enabled:
-                    catlass_output = try_prefill_graph(
-                        self, hidden_states, sin, cos, cache_index, kv_cache_nope, common, branch, attn_metadata
-                    )
-                if catlass_output is None:
-                    token_x, branch["dequant_scale_x"] = quantize_mla(hidden_states)
             else:
                 assert qt is AscendW8A8DynamicLinearMethod, (
                     f"PROLOG_V3 only supports W8A8Dynamic or W8A8MXFP8 quant, "
@@ -2070,7 +2058,14 @@ class AscendSFAImpl(MLAAttentionImpl):
                 weight_quant_mode=0,
             )
 
-        if eligible and catlass_output is None:
+        catlass_output = None
+        if (
+            qt is AscendW8A8MXFP8DynamicLinearMethod
+            and use_c8
+            and self.use_rope
+            and self.sfa_qsfa_tile_size == 128
+            and self.sfa_qsfa_k_nope_clip_alpha is None
+        ):
             catlass_cache, catlass_index = catlass_target or (kv_cache_nope, cache_index.view(-1))
             catlass_output = try_glm54_mla_prolog(
                 self.vllm_config,

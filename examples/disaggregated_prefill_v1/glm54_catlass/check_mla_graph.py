@@ -27,8 +27,7 @@ def worker_for(args, prefill, layout):
             static_forward_context={}, cudagraph_mode=Mode.FULL_DECODE_ONLY, cudagraph_capture_sizes=[1, 4, 6, 8, 16]
         ),
     )
-    fusion = NS(fusion_ops_catlass_mla_graph=True)
-    runner = NS(ascend_config=NS(ascend_fusion_config=fusion), max_num_tokens=16384)
+    runner = NS(max_num_tokens=16384)
     worker = NS(vllm_config=config, model_runner=runner, rank=0)
     for i in range(2):
         impl = AscendSFAImpl.__new__(AscendSFAImpl)
@@ -78,7 +77,10 @@ def snapshot(values):
 
 def check(worker, ctx, args, layout, prefill):
     session = warmup_mla_graph(worker)
-    assert len(worker._flashinfer_mla_session.layers) == 2
+    if prefill:
+        assert session is None and not hasattr(worker, "_flashinfer_mla_session")
+    else:
+        assert len(session.layers) == 2
     layers = worker.vllm_config.compilation_config.static_forward_context.values()
     for rows in [2048] if prefill else [1, 4, 6, 8, 16]:
         for dtype in (torch.int32, torch.int64):
@@ -114,7 +116,7 @@ def check(worker, ctx, args, layout, prefill):
                     cache.view(torch.uint8).fill_(0x35)
                     if prefill:
                         outputs = forward(layer, hidden, sin, cos, slots, cache)
-                        assert outputs[0].data_ptr() == layer.impl._flashinfer_mla_graph.segment.outputs[0].data_ptr()
+                        assert getattr(layer.impl, "_flashinfer_mla_graph", None) is None
                     else:
                         g.replay()
                     torch.npu.synchronize()
@@ -127,10 +129,8 @@ def check(worker, ctx, args, layout, prefill):
                     live[indices[indices >= 0].long()] = True
                     assert (actual[-1].view(-1, 656)[~live] == 0x35).all()
                     assert (actual[-1].view(-1, 656)[live] != 0x35).any(dim=1).all()
-            print("PASS", "P" if prefill else "D", layout, rows, dtype, "2 layers x 3 replays", flush=True)
-    if prefill:
-        assert all(layer.impl._flashinfer_mla_graph.segment.replays == 6 for layer in layers)
-    else:
+            print("PASS", "P eager" if prefill else "D replay", layout, rows, dtype, "2 layers x 3 steps", flush=True)
+    if not prefill:
         assert (
             sum(
                 count

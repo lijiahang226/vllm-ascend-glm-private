@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Prepare MLA independently of the indexer and sparse attention feature flags."""
+"""Prepare MLA only for the existing GLM decode model graph."""
 
 from collections import Counter
 
@@ -8,11 +8,8 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.logger import logger
 
 from vllm_ascend.attention.glm54_mla_graph import (
-    PREFILL_ROWS,
     MlaBinding,
     MlaSession,
-    PrefillSegment,
-    PrefillWorkspace,
     binding_key,
     retire_mla_session,
 )
@@ -46,47 +43,41 @@ def _probe(rank):
 
 
 def _buckets(config, runner):
+    if getattr(config.kv_transfer_config, "kv_role", None) != "kv_consumer":
+        return frozenset()
     parallel = config.parallel_config
-    role = getattr(config.kv_transfer_config, "kv_role", None)
     model = config.model_config
     if (
-        model.hf_text_config.model_type != "glm_loop_text"
+        model.enforce_eager
+        or getattr(model.hf_text_config, "model_type", None) != "glm_loop_text"
         or parallel.tensor_parallel_size != 1
+        or parallel.prefill_context_parallel_size != 1
         or parallel.decode_context_parallel_size != 1
-        or runner.max_num_tokens <= 0
         or getattr(model, "enable_sleep_mode", False)
+        or config.compilation_config.cudagraph_mode not in (CUDAGraphMode.FULL_DECODE_ONLY, CUDAGraphMode.FULL)
+        or runner.max_num_tokens <= 0
         or not is_950()
     ):
         return frozenset()
-    if role == "kv_producer" and parallel.prefill_context_parallel_size == 8 and model.enforce_eager:
-        if runner.max_num_tokens >= PREFILL_ROWS:
-            return frozenset((PREFILL_ROWS,))
-    if (
-        role == "kv_consumer"
-        and parallel.prefill_context_parallel_size == 1
-        and not model.enforce_eager
-        and config.compilation_config.cudagraph_mode in (CUDAGraphMode.FULL_DECODE_ONLY, CUDAGraphMode.FULL)
-    ):
-        # V2 rounds buckets to match the speculative span.
-        manager = getattr(runner, "cudagraph_manager", None)
-        sizes = getattr(manager, "capture_sizes", None) or config.compilation_config.cudagraph_capture_sizes
-        return frozenset(n for n in sizes or () if 0 < n <= runner.max_num_tokens)
-    return frozenset()
+    # V2 rounds buckets to match the speculative span.
+    manager = getattr(runner, "cudagraph_manager", None)
+    sizes = getattr(manager, "capture_sizes", None) or config.compilation_config.cudagraph_capture_sizes
+    return frozenset(n for n in sizes or () if 0 < n <= runner.max_num_tokens)
 
 
-def _main_cache(layer, impl, prefill):
+def _main_cache(layer, impl):
     if getattr(impl, "hisparse_cache", None) is not None:
         from vllm_ascend.hisparse.c8 import prolog_cache_view
 
         handle = impl.hisparse_cache
-        if prefill or handle.view is None or getattr(handle, "prolog_slots", None) is None:
+        if handle.view is None or getattr(handle, "prolog_slots", None) is None:
             return None
         return prolog_cache_view(handle).unsqueeze(2)
     caches = layer.kv_cache
     return caches[0] if isinstance(caches, (tuple, list)) and caches else None
 
 
-def _prepare_layer(impl, cache, run, session, compiled, workspace):
+def _prepare_layer(impl, cache, run, session, compiled):
     """Compile a nonempty example once per executable, bind each real layer separately."""
     if (
         cache is None
@@ -128,25 +119,18 @@ def _prepare_layer(impl, cache, run, session, compiled, workspace):
     if jit_key not in compiled:
         run(*args, weight_layout=1, query_layout=layout, backend="catlass_dsl", compile_only=True)
         compiled.add(jit_key)
-    binding = MlaBinding(session, binding_key(cache, common, scales, layout), layout, run)
-    if workspace is not None:
-        binding.segment = PrefillSegment(workspace, run, args, layout)
-    return binding
+    return MlaBinding(session, binding_key(cache, common, scales, layout), layout, run)
 
 
 @torch.inference_mode()
 def warmup_mla_graph(worker):
     retire_mla_session(worker)
     runner = worker.model_runner
-    fusion = getattr(getattr(runner, "ascend_config", None), "ascend_fusion_config", None)
-    if getattr(fusion, "fusion_ops_catlass_mla_graph", False) is not True:
-        return None
     config = worker.vllm_config
     buckets = _buckets(config, runner)
-    rank = worker.rank
     if not buckets or torch.npu.is_current_stream_capturing():
-        logger.info("FlashInfer MLA rank=%s skipped unsupported graph configuration", rank)
         return None
+    rank = worker.rank
     run = _probe(rank)
     if run is None:
         logger.warning("FlashInfer MLA rank=%s needs CAPTURE_SAFE with no updates, keeping native graphs", rank)
@@ -154,12 +138,10 @@ def warmup_mla_graph(worker):
 
     from vllm_ascend.attention.sfa_v1 import AscendSFAImpl, AscendW8A8MXFP8DynamicLinearMethod, PreprocessType
 
-    prefill = config.kv_transfer_config.kv_role == "kv_producer"
     session = MlaSession(rank, buckets)
     compiled = set()
     skipped = Counter()
     layouts = Counter()
-    workspace = None
     before = torch.npu.memory_allocated()
     for name, layer in config.compilation_config.static_forward_context.items():
         impl = getattr(layer, "impl", None)
@@ -181,13 +163,11 @@ def warmup_mla_graph(worker):
         ):
             skipped["unsupported preprocessing or offload"] += 1
             continue
-        cache = _main_cache(layer, impl, prefill)
+        cache = _main_cache(layer, impl)
         if cache is None:
             skipped["no matching KV storage"] += 1
             continue
-        if prefill and workspace is None and _is_npu(cache):
-            workspace = PrefillWorkspace(cache.device)
-        binding = _prepare_layer(impl, cache, run, session, compiled, workspace)
+        binding = _prepare_layer(impl, cache, run, session, compiled)
         if binding is None:
             skipped["unsupported tensor layout"] += 1
             continue
@@ -205,6 +185,7 @@ def warmup_mla_graph(worker):
         sorted(buckets),
         torch.npu.memory_allocated() - before,
     )
-    if session.layers:
-        worker._flashinfer_mla_session = session
-    return None if prefill else session
+    if not session.layers:
+        return None
+    worker._flashinfer_mla_session = session
+    return session

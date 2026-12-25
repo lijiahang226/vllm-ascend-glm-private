@@ -398,9 +398,7 @@ def test_worker_graph_compiles_once_for_two_layers_without_other_fusions(route, 
         impl.q_a_layernorm = SimpleNamespace(weight=inputs["common"]["rmsnorm_gamma_cq"], variance_epsilon=1e-6)
         impl.kv_a_layernorm = SimpleNamespace(weight=inputs["common"]["rmsnorm_gamma_ckv"], variance_epsilon=1e-6)
         layers[name] = SimpleNamespace(impl=impl, kv_cache=(inputs["cache"],))
-    fusion = SimpleNamespace(fusion_ops_catlass_mla_graph=True)
     runner = SimpleNamespace(
-        ascend_config=SimpleNamespace(ascend_fusion_config=fusion),
         max_num_tokens=16,
         cudagraph_manager=SimpleNamespace(capture_sizes=[6, 12]),
     )
@@ -418,41 +416,37 @@ def test_worker_graph_compiles_once_for_two_layers_without_other_fusions(route, 
     assert compile_kernel.call_args.kwargs["compile_only"] is True
     assert compile_kernel.call_args.args[0].shape == (1, 6144)
     assert all(layer.impl._flashinfer_mla_graph.session is session for layer in layers.values())
-    fusion.fusion_ops_catlass_mla_graph = False
+    cfg.model_config.enforce_eager = True
     assert warm.warmup_mla_graph(worker) is None
     assert not session.valid and not session.layers
     assert all(layer.impl._flashinfer_mla_graph is None for layer in layers.values())
 
 
-@pytest.mark.parametrize("case", ["ok", "tail", "mixed", "global", "capture", "replaced", "disabled"])
-def test_local_prefill_only_accepts_exact_eager_pcp_bucket(graph_case, monkeypatch, case):
-    inputs, _, session = graph_case
-    owner = inputs["owner"]
-    binding = owner._flashinfer_mla_graph
-    binding.segment = Mock()
-    rows = graph.PREFILL_ROWS
-    slots = torch.empty(rows, dtype=torch.int32, device="meta")
-    metadata = SimpleNamespace(
-        num_prefills=1, num_decode_tokens=0, num_input_tokens=rows, num_actual_tokens=rows, pcp_prolog_local_slots=slots
+@pytest.mark.parametrize(
+    "role,pcp,eager,mode",
+    [
+        ("kv_producer", 8, True, Mode.NONE),
+        ("kv_producer", 8, False, Mode.FULL),
+        ("kv_producer", 1, False, Mode.FULL_DECODE_ONLY),
+        ("kv_consumer", 1, True, Mode.FULL_DECODE_ONLY),
+        ("kv_consumer", 1, False, Mode.PIECEWISE),
+        ("kv_consumer", 8, False, Mode.FULL),
+        (None, 1, False, Mode.FULL),
+    ],
+)
+def test_mla_does_not_prepare_outside_decode_model_graph(monkeypatch, role, pcp, eager, mode):
+    config = SimpleNamespace(
+        kv_transfer_config=SimpleNamespace(kv_role=role) if role else None,
+        model_config=SimpleNamespace(enforce_eager=eager, hf_text_config=SimpleNamespace(model_type="glm_loop_text")),
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=1, decode_context_parallel_size=1, prefill_context_parallel_size=pcp
+        ),
+        compilation_config=SimpleNamespace(cudagraph_mode=mode, cudagraph_capture_sizes=[2048]),
     )
-    hidden = torch.empty((rows, 6144), dtype=torch.bfloat16, device="meta")
-    trig = hidden[:, :64]
-    monkeypatch.setattr(graph, "_is_eager_npu", lambda _: case != "capture")
-    if case == "tail":
-        metadata.num_actual_tokens -= 1
-    elif case == "mixed":
-        metadata.num_decode_tokens = 1
-    elif case == "global":
-        slots = slots.clone()
-    elif case == "replaced":
-        inputs["cache"] = inputs["cache"][:-1]
-    elif case == "disabled":
-        session.valid = False
-    result = graph.try_prefill_graph(
-        owner, hidden, trig, trig, slots, inputs["cache"], inputs["common"], inputs["scales"], metadata
-    )
-    if case == "ok":
-        assert result is binding.segment.replay.return_value
-    else:
-        assert result is None
-        binding.segment.replay.assert_not_called()
+    worker = SimpleNamespace(vllm_config=config, model_runner=SimpleNamespace(max_num_tokens=16384), rank=0)
+    monkeypatch.setattr(warm, "is_950", lambda: True)
+    probe = Mock()
+    monkeypatch.setattr(warm, "_probe", probe)
+    assert warm.warmup_mla_graph(worker) is None
+    probe.assert_not_called()
+    assert not hasattr(worker, "_flashinfer_mla_session")

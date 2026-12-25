@@ -33,7 +33,7 @@ export TASK_QUEUE_ENABLE=1
 Extract into a fresh directory and keep the package metadata with the Python files.
 The script checks the final tree `0d7af10d5ed96eeeb8e1f3672186f38d9bf65e5c`.
 See the [GLM-5.4 example](../../../examples/disaggregated_prefill_v1/glm54_catlass/README.md)
-for opt-in graph routing and a one-card check. Use separate CATLASS compiler cache directories for concurrent cold
+for decode graph routing and a one-card check. Use separate CATLASS compiler cache directories for concurrent cold
 workers. The GLM path keeps the live page table and sequence lengths for graph
 replay. The decode warmup preserves batch size and query span for MTP tiling.
 The legacy QLI copy below is unused by the public serving path.

@@ -55,8 +55,7 @@ configuration logs a warning and uses the existing backend.
   "ascend_fusion_config": {
     "fusion_ops_catlass_qsfa": true,
     "fusion_ops_catlass_qsmla_csa": true,
-    "fusion_ops_catlass_qli": true,
-    "fusion_ops_catlass_mla_graph": true
+    "fusion_ops_catlass_qli": true
   }
 }
 ```
@@ -65,9 +64,8 @@ configuration logs a warning and uses the existing backend.
 
 Build the [pinned FlashInfer package](../../../vllm_ascend/ops/cutlass/README.md)
 and export `TASK_QUEUE_ENABLE=1` before starting workers. Restart every rank
-after replacing the package or changing the flag. An existing graph keeps its
-recorded backend. The graph flag defaults to false and is independent of QLI,
-QSFA and QSMLA. Asynchronous Eager MLA only requires the updated package.
+after replacing the package. MLA follows the existing model execution mode.
+QLI, QSFA and QSMLA keep their own switches.
 
 - **Decode** uses the target worker's actual FULL buckets, including speculative
   verification. Preparation compiles each layout once per device with one example
@@ -76,13 +74,11 @@ QSFA and QSMLA. Asynchronous Eager MLA only requires the updated package.
   The MTP draft, unverified Window reuse, dynamic weight updates and PIECEWISE
   stay on the native graph path. Rebuild graphs after changing KV storage or
   repacking weights. Replay rejects a retired binding.
-- **Prefill** keeps the model eager. Each eligible layer records local MX
-  quantization and Prolog before serving. The single-request PCP8 bucket has
-  2048 rows per rank. Replay copies hidden states, sine, cosine and local slots
-  into fixed device buffers. Sequential layers share a graph pool on one worker
-  stream and consume each result before reuse. Other streams, short or mixed
-  batches and unsupported bindings follow Eager dispatch. KV pack, AllGather,
-  Scatter, the indexer and attention remain outside this graph.
+- **Prefill** runs the target model with `--enforce-eager`. MX quantization
+  and FlashInfer MLA Prolog run eagerly, including full 16,384-token PCP8
+  chunks. Kernel compilation during warmup does not record a graph. Use
+  `"enforce_eager": false` in the MTP speculative config to capture the
+  one-token draft separately.
 
 For a single-device check, run the following from this checkout in the worker
 environment. Set `FLASHINFER_TEST_NPU_DEVICE` to the chosen local device index.
@@ -95,6 +91,6 @@ The check supplies synthetic NZ weights and a minimal forward context. It
 compares both Q slices, indexer norm and scale, and KV bytes against FlashInfer
 Eager across three changes of inputs and slots, including padding. It uses the
 base SFA preprocessing entry with a physical target for the HiSparse layout.
-For service validation check each rank's package, capability, layer counts,
+For decode validation check each rank's package, capability, layer counts,
 layout and capture routes. Confirm `_mla_prolog_kernel` in the replay trace.
 Measure the PCP interval through attention separately from Prolog latency.
