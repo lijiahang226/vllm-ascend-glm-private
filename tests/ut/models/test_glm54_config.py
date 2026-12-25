@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from contextlib import nullcontext
+from copy import deepcopy
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -10,11 +11,135 @@ from torch import nn
 
 from vllm_ascend.models.glm54 import multimodal
 from vllm_ascend.models.glm54.config import (
+    Glm54Architecture,
     Glm54Config,
     Glm54ModelConfig,
+    Glm54MTPArchitecture,
+    LoopConfig,
+    draft_hf_config,
 )
 from vllm_ascend.models.glm54.layout import Glm54Layout
 from vllm_ascend.models.glm54.model import Glm54ForCausalLM
+from vllm_ascend.quantization.configs import modelslim_config
+
+
+def test_config_expands_execution_slots_and_preserves_checkpoint_hyperparameters():
+    values = {
+        "num_hidden_layers": 78,
+        "num_nextn_predict_layers": 1,
+        "hidden_size": 6144,
+        "q_lora_rank": 2048,
+        "kv_lora_rank": 512,
+        "qk_nope_head_dim": 192,
+        "qk_rope_head_dim": 64,
+        "v_head_dim": 256,
+        "num_attention_heads": 64,
+        "index_topk": 2048,
+        "indexer_types": ["full" if i < 3 or i % 4 == 2 else "shared" for i in range(78)],
+        "loop_prelude_layers": 26,
+        "loop_layers": 28,
+        "loop_coda_layers": 24,
+        "loop_cycles": 2,
+        "loop_swa_window": 128,
+        "rope_parameters": {"rope_type": "default", "rope_theta": 8000000, "mrope_section": [8, 12, 12]},
+    }
+    quant = {
+        "quant_method": "fp8",
+        "weight_block_size": [128, 128],
+        "modules_to_not_convert": [
+            "model.language_model.layers.54.self_attn.q_b_proj",
+            "model.visual.blocks.0.attn.qkv",
+        ],
+    }
+    original_quant = deepcopy(quant)
+    config = Glm54Config(
+        text_config=deepcopy(values), vision_config={"depth": 24, "hidden_size": 1024}, quantization_config=quant
+    )
+    model_config = SimpleNamespace(hf_config=config, hf_text_config=config.text_config, get_model_arch_config=Mock())
+    Glm54ModelConfig.verify_and_update_model_config(model_config)
+    assert config.get_text_config() is config.text_config
+    assert all(getattr(config.text_config, key) == value for key, value in values.items() if key != "num_hidden_layers")
+    assert config.text_config.num_hidden_layers == 106
+    assert config.text_config.loop_physical_num_hidden_layers == 78
+    assert config.text_config.index_topk_pattern.count("F") == 21
+    assert config.vision_config.depth == 24
+    assert config.quantization_config["modules_to_not_convert"] == [
+        "language_model.model.layers.82.self_attn.q_b_proj",
+        "model.visual.blocks.0.attn.qkv",
+    ]
+    assert quant == original_quant
+    Glm54ModelConfig.verify_and_update_model_config(model_config)
+    assert config.quantization_config["weight_block_size"] == [128, 128]
+    assert Glm54Architecture(config, config.text_config).is_deepseek_mla()
+    draft = draft_hf_config(config)
+    assert draft.architectures == ["GlmLoopMTPModel"]
+    assert draft.num_hidden_layers == 78
+    assert Glm54MTPArchitecture(draft, draft).get_num_hidden_layers() == 1
+    assert draft.quantization_config["modules_to_not_convert"][0] == "model.layers.54.self_attn.q_b_proj"
+    assert config.text_config.model_type == "glm_loop_text"
+
+
+def test_checkpoint_defaults_and_physical_mtp_exclusions():
+    config = Glm54Config(
+        text_config={
+            "num_hidden_layers": 3,
+            "loop_prelude_layers": 1,
+            "loop_layers": 1,
+            "loop_coda_layers": 1,
+            "loop_cycles": 3,
+            "loop_swa_window": 128,
+            "mlp_layer_types": ["dense", "sparse", "sparse"],
+            "swiglu_limit": 7.0,
+            "num_nextn_predict_layers": 1,
+            "quantization_config": {"quant_method": "mxfp8", "modules_to_not_convert": ["model.layers.3.eh_proj"]},
+        }
+    )
+    text = config.text_config
+    assert text.index_topk_pattern == "FFF"
+    assert text.position_embedding_type == "mrope-interleave"
+    assert text.rope_interleave and text.indexer_rope_interleave
+    assert text.rope_parameters["mrope_section"] == [8, 12, 12]
+    assert text.first_k_dense_replace == 1
+    assert not hasattr(text, "swiglu_limit")
+    assert LoopConfig.from_hf_config(text).cycles == 3
+    model_config = SimpleNamespace(hf_config=config, hf_text_config=text, get_model_arch_config=Mock())
+    Glm54ModelConfig.verify_and_update_model_config(model_config)
+    assert text.num_hidden_layers == 5
+    assert text.index_topk_pattern == "FFSSF"
+    assert text.quantization_config["modules_to_not_convert"] == ["model.layers.5.eh_proj"]
+    draft = draft_hf_config(config)
+    assert draft.num_hidden_layers == 3
+    assert draft.quantization_config["modules_to_not_convert"] == ["model.layers.3.eh_proj"]
+
+
+def test_mtp_requires_a_trained_predictor():
+    config = Glm54Config(text_config={"num_nextn_predict_layers": 0})
+    with pytest.raises(ValueError, match="num_nextn_predict_layers > 0"):
+        draft_hf_config(config)
+
+
+def test_modelslim_looks_up_physical_checkpoint_layers_for_expanded_slots(monkeypatch):
+    quant = modelslim_config.AscendModelSlimConfig(
+        {
+            "model.language_model.layers.26.self_attn.q_b_proj.weight": "W8A8_DYNAMIC",
+            "model.language_model.layers.54.self_attn.q_b_proj.weight": "W8A8_DYNAMIC",
+        }
+    )
+    text = SimpleNamespace(
+        num_hidden_layers=106,
+        loop_physical_num_hidden_layers=78,
+        loop_prelude_layers=26,
+        loop_layers=28,
+        loop_cycles=2,
+    )
+    current = SimpleNamespace(model_config=SimpleNamespace(hf_text_config=text))
+    monkeypatch.setattr(modelslim_config, "get_current_vllm_config_or_none", lambda: current)
+    assert quant.quant_prefix_mapper("glm_loop", "language_model.model.layers.54.self_attn.q_b_proj") == (
+        "model.language_model.layers.26.self_attn.q_b_proj"
+    )
+    assert quant.quant_prefix_mapper("glm_loop", "language_model.model.layers.82.self_attn.q_b_proj") == (
+        "model.language_model.layers.54.self_attn.q_b_proj"
+    )
 
 
 @pytest.fixture

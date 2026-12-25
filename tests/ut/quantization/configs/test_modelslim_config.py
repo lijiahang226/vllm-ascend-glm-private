@@ -1251,6 +1251,45 @@ class TestQuantPrefixMapper(TestBase):
                     expected,
                 )
 
+    def test_glm54_mtp_quant_prefix_matches_modelslim_checkpoint(self):
+        raw_description = {
+            "model.language_model.layers.78.self_attn.q_a_proj.weight": "W8A8_MXFP8",
+            "model.language_model.layers.78.self_attn.kv_a_proj_with_mqa.weight": "W8A8_MXFP8",
+            "model.language_model.layers.78.self_attn.kv_b_proj.weight": "FLOAT",
+            "model.language_model.layers.78.self_attn.indexer.wq_b.weight": "W8A8_MXFP8",
+            "model.language_model.layers.78.mlp.shared_experts.gate_proj.weight": "W8A8_MXFP8",
+            "model.language_model.layers.78.mlp.shared_experts.up_proj.weight": "W8A8_MXFP8",
+            "model.language_model.layers.78.mlp.experts.0.gate_proj.weight": "W8A8_MXFP8",
+            "model.language_model.layers.78.mlp.experts.0.up_proj.weight": "W8A8_MXFP8",
+            "model.language_model.layers.78.mlp.experts.0.down_proj.weight": "W8A8_MXFP8",
+        }
+        for apply_mapper in (False, True):
+            config = AscendModelSlimConfig(dict(raw_description))
+            if apply_mapper:
+                config.apply_vllm_mapper(
+                    WeightsMapper(orig_to_new_prefix={"model.language_model.": "language_model.model."})
+                )
+            config._update_packed_modules_mapping("glm_loop_mtp")
+
+            for runtime_prefix, expected in (
+                ("model.layers.78.self_attn.fused_qkv_a_proj", "W8A8_MXFP8"),
+                ("model.layers.78.mtp_block.self_attn.fused_qkv_a_proj", "W8A8_MXFP8"),
+                ("model.layers.78.self_attn.kv_b_proj", None),
+                ("model.layers.78.self_attn.indexer.wq_b", "W8A8_MXFP8"),
+                ("model.layers.78.mlp.shared_experts.gate_up_proj", "W8A8_MXFP8"),
+                ("model.layers.78.mlp.experts", "W8A8_MXFP8"),
+            ):
+                with self.subTest(apply_mapper=apply_mapper, runtime_prefix=runtime_prefix):
+                    self.assertEqual(
+                        get_quant_type_for_layer(
+                            config.quant_description,
+                            runtime_prefix,
+                            config.packed_modules_mapping,
+                            prefix_mapper=lambda name, cfg=config: cfg.quant_prefix_mapper("glm_loop_mtp", name),
+                        ),
+                        expected,
+                    )
+
     def test_non_gemma4_moe_experts_prefix_is_not_rewritten(self):
         config = AscendModelSlimConfig()
 

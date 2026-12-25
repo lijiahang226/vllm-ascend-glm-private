@@ -1,0 +1,4 @@
+pr: 259
+entries:
+  - category: feature
+    text: Added GLM-5.4 multi-token prediction for text and multimodal generation on Ascend.
