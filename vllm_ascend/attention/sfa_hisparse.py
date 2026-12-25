@@ -295,6 +295,10 @@ class AscendHiSparseImpl(AscendSFAImpl):
         )
         self._kv_staging_capacity = (max_rows + 127) // 128 * 128
 
+    def _process_weights_for_fused_prolog_v3(self, *, keep_native: bool = False) -> None:
+        # A later GLM loop pass can still project Q and KV through the native layers.
+        super()._process_weights_for_fused_prolog_v3(keep_native=keep_native or self.has_kv_reuse_cache)
+
     def _fused_preprocess_type(self):
         # Reuse SFA's supported quantization/weight preparation. The HiSparse
         # handle supplies the final Resident cache and current write mapping.
