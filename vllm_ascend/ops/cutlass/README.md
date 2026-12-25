@@ -14,9 +14,10 @@ the GLM attention updates.
 [PR 214](https://gitcode.com/Ascend/flashinfer-ascend/pull/214) at
 `d2218639` selects the D192 schedule for both split and packed queries
 across available Cube counts. The public `mla_prolog_opt` API is unchanged.
-For full-model validation of this kernel, run eager inference on both sides.
-The public implementation synchronizes the device and the graph path retains
-the native Prolog. Check the worker log and the device trace for actual launches.
+[PR 220](https://gitcode.com/Ascend/flashinfer-ascend/pull/220) at
+`433a0d29` adds asynchronous launch and caller-owned NPUGraph capture.
+The packaging script passes the two PR 198 profiling arguments to the fixed
+Eager plan. The public API and the common launcher remain unchanged.
 
 Prepare the dependency on each host using a Git
 version with the merge-tree --merge-base option.
@@ -26,11 +27,13 @@ bash tools/prepare_glm54_flashinfer.sh /path/to/flashinfer-ascend flashinfer-glm
 mkdir -p ./flashinfer-glm
 tar -xzf flashinfer-glm.tar.gz -C ./flashinfer-glm
 export PYTHONPATH="$PWD/flashinfer-glm${PYTHONPATH:+:$PYTHONPATH}"
+export TASK_QUEUE_ENABLE=1
 ```
 
 Extract into a fresh directory and keep the package metadata with the Python files.
-The script verifies the merged tree and preserves the upstream QLI and MLA Prolog implementations
-byte for byte. Use separate CATLASS compiler cache directories for concurrent cold
+The script checks the final tree `0d7af10d5ed96eeeb8e1f3672186f38d9bf65e5c`.
+See the [GLM-5.4 example](../../../examples/disaggregated_prefill_v1/glm54_catlass/README.md)
+for opt-in graph routing and a one-card check. Use separate CATLASS compiler cache directories for concurrent cold
 workers. The GLM path keeps the live page table and sequence lengths for graph
 replay. The decode warmup preserves batch size and query span for MTP tiling.
 The legacy QLI copy below is unused by the public serving path.

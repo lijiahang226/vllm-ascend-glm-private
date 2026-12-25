@@ -1125,9 +1125,12 @@ class NPUWorker(GPUWorker):
 
         kernel_warmup(self)
 
+        from vllm_ascend.attention.glm54_mla_graph import mla_capture
         from vllm_ascend.model_executor.warmup.catlass_decode import warmup_catlass_decode
         from vllm_ascend.model_executor.warmup.catlass_prefill import warmup_catlass_prefill
+        from vllm_ascend.model_executor.warmup.mla_graph import warmup_mla_graph
 
+        mla_session = warmup_mla_graph(self)
         warmup_catlass_prefill(self)
         warmup_catlass_decode(self)
 
@@ -1161,7 +1164,8 @@ class NPUWorker(GPUWorker):
                 npugraph_memory_bytes = self._capture_prefill_draft_graph()
 
         if not self.model_config.enforce_eager:
-            npugraph_memory_bytes = self.model_runner.capture_model()
+            with mla_capture(mla_session):
+                npugraph_memory_bytes = self.model_runner.capture_model()
 
         # Suggest an optimal --kv-cache-memory value for future runs.
         # Only emitted when we ran full profiling (kv_cache_memory_bytes was not
@@ -1421,6 +1425,10 @@ class NPUWorker(GPUWorker):
 
     def initialize_from_config(self, kv_cache_config: KVCacheConfig) -> None:
         """Allocate NPU KV cache with the specified kv_cache_config."""
+        if getattr(self, "_flashinfer_mla_session", None) is not None:
+            from vllm_ascend.attention.glm54_mla_graph import retire_mla_session
+
+            retire_mla_session(self)
         # EngineCore resolves these after planning the cache groups. Adopt the
         # final values before building worker attention metadata.
         self.cache_config.hash_block_size = kv_cache_config.hash_block_size
@@ -1604,6 +1612,10 @@ class NPUWorker(GPUWorker):
         refresh_recurrent_gate_biases(self.model_runner.get_model())
 
     def reload_weights(self, *args, **kwargs) -> None:
+        if getattr(self, "_flashinfer_mla_session", None) is not None:
+            from vllm_ascend.attention.glm54_mla_graph import retire_mla_session
+
+            retire_mla_session(self)
         self.model_runner.reload_weights(*args, **kwargs)
         self._refresh_recurrent_gate_biases()
 

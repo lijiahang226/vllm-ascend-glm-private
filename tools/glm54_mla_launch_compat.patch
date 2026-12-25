@@ -1,0 +1,10 @@
+diff --git a/flashinfer/catlass_dsl/attention/mla_prolog_opt/runner.py b/flashinfer/catlass_dsl/attention/mla_prolog_opt/runner.py
+--- a/flashinfer/catlass_dsl/attention/mla_prolog_opt/runner.py
++++ b/flashinfer/catlass_dsl/attention/mla_prolog_opt/runner.py
+@@ -259 +259,3 @@ def _bind_launch(launcher, arguments, owners, *, block_num):
+     payload = launcher._pack(arguments)
++    profiling = getattr(launcher, "_profiling", None)
++    extra = () if profiling is None else profiling(arguments)
+@@ -262 +264 @@ def _bind_launch(launcher, arguments, owners, *, block_num):
+-        launcher._launch(launcher._name, launcher._executor.function_handle, block_num, payload, owners)
++        launcher._launch(launcher._name, launcher._executor.function_handle, block_num, payload, owners, *extra)

@@ -125,6 +125,8 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
 
     def run_fullgraph(self, desc: BatchExecutionDescriptor) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
         """Override run_fullgraph to update full graph params in run_fullgraph."""
+        if getattr(self, "_mla_session", None) is not None:
+            self._mla_session.check()
         num_tokens = desc.num_tokens
         assert self.update_stream is not None
         with set_current_vllm_config(self.vllm_config):
@@ -219,6 +221,9 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         pcp_manager: Any = None,
     ) -> None:
         """Capture CUDA graphs for model forward pass."""
+        from vllm_ascend.attention.glm54_mla_graph import capture_session
+
+        self._mla_session = capture_session()
         metadata = getattr(model_state, "device_metadata", None)
         model = ModelWithContext(model, device_metadata=metadata)
         try:

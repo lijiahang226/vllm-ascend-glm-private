@@ -7,7 +7,8 @@ import torch
 import torch_npu
 from vllm.logger import logger
 
-from vllm_ascend.attention.glm54_sparse_decode import _is_eager_npu
+from vllm_ascend.attention.glm54_mla_graph import full_graph_requested, matches_graph
+from vllm_ascend.attention.glm54_sparse_decode import _is_eager_npu, _is_npu
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.hisparse.c8 import c8_storage_view
 from vllm_ascend.utils import ACL_FORMAT_FRACTAL_NZ
@@ -32,8 +33,38 @@ def _load_kernel():
     return mla_prolog_opt
 
 
-def try_glm54_mla_prolog(config, token_x, sin, cos, cache_index, cache, common, scales, *, owner=None):
-    """The public Prolog synchronizes the device. Use the native path during graph capture."""
+def try_glm54_mla_prolog(
+    config, token_x, sin, cos, cache_index, cache, common, scales, *, owner=None, allow_graph=True
+):
+    """Admit Eager calls independently of the opt-in, precompiled FULL route."""
+    full = full_graph_requested(owner)
+    if full:
+        if not allow_graph or not _is_npu(token_x) or not matches_graph(owner, config, token_x, cache, common, scales):
+            return None
+    elif not _is_eager_npu(token_x):
+        return None
+    call = checked_mla_call(config, token_x, sin, cos, cache_index, cache, common, scales, owner=owner)
+    if call is None:
+        return None
+    run = _load_kernel()
+    if run is None:
+        return None
+    args, layout = call
+    result = launch_mla(run, args, layout)
+    if full:
+        owner._flashinfer_mla_graph.record(owner, token_x.shape[0], torch.npu.is_current_stream_capturing())
+    else:
+        logger.info_once(
+            "FlashInfer CATLASS public mla_prolog_opt executed for GLM-5.4 (tokens=%d, heads=%d, query_layout=%d)",
+            token_x.shape[0],
+            common["weight_uk"].shape[0],
+            layout,
+        )
+    return result
+
+
+def checked_mla_call(config, token_x, sin, cos, cache_index, cache, common, scales, *, owner):
+    """Validate the same public arguments for precompilation and forward."""
     model_type = getattr(config.model_config.hf_text_config, "model_type", None)
     is_mtp = model_type == "glm_loop_mtp"
     decode_mtp = False
@@ -50,8 +81,7 @@ def try_glm54_mla_prolog(config, token_x, sin, cos, cache_index, cache, common, 
         return None
 
     if (
-        not _is_eager_npu(token_x)
-        or not is_950()
+        not is_950()
         or token_x.ndim != 2
         or token_x.dtype != torch.float8_e4m3fn
         or cache.ndim != 4
@@ -128,9 +158,6 @@ def try_glm54_mla_prolog(config, token_x, sin, cos, cache_index, cache, common, 
         )
     ):
         return None
-    run = _load_kernel()
-    if run is None:
-        return None
     if decode_mtp and not cache.is_contiguous():
         try:
             cache, block, stride, capacity = c8_storage_view(cache.squeeze(2))
@@ -143,7 +170,7 @@ def try_glm54_mla_prolog(config, token_x, sin, cos, cache_index, cache, common, 
         cache_index = torch.where(valid, physical, -1)
         cache = cache.view(-1, 1, 1, _PACKED_BYTES)
     query_layout = glm54_query_layout(owner, heads)
-    query, q_rope, _, _, _, q_norm, q_scale = run(
+    args = (
         token_x,
         weights[0],
         weights[2],
@@ -162,6 +189,13 @@ def try_glm54_mla_prolog(config, token_x, sin, cos, cache_index, cache, common, 
         weight_scales[1],
         common["rmsnorm_epsilon_cq"],
         common["rmsnorm_epsilon_ckv"],
+    )
+    return args, query_layout
+
+
+def launch_mla(run, args, query_layout):
+    query, q_rope, _, _, _, q_norm, q_scale = run(
+        *args,
         backend="catlass_dsl",
         weight_layout=1,
         query_layout=query_layout,
@@ -170,10 +204,4 @@ def try_glm54_mla_prolog(config, token_x, sin, cos, cache_index, cache, common, 
     # stay on the packed allocation, including when live rows are sliced.
     if query_layout == 1:
         query, q_rope = query.split((_KV_DIM, _ROPE_DIM), dim=-1)
-    logger.info_once(
-        "FlashInfer CATLASS public mla_prolog_opt executed for GLM-5.4 (tokens=%d, heads=%d, query_layout=%d)",
-        rows,
-        heads,
-        query_layout,
-    )
     return query, q_rope, q_norm, q_scale

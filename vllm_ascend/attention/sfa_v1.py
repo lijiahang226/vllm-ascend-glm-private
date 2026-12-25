@@ -32,6 +32,7 @@ from vllm_ascend.attention.context_parallel.common_cp import (
     get_pcp_num_replicated_tokens,
 )
 from vllm_ascend.attention.dsa_attn_kv_plan import write_dsa_cache
+from vllm_ascend.attention.glm54_mla_graph import invalidate_mla_graph, quantize_mla, record_native, try_prefill_graph
 from vllm_ascend.attention.glm54_mla_prolog import try_glm54_mla_prolog
 from vllm_ascend.attention.glm54_qsmla_csa import (
     CatlassCsaBatch,
@@ -1285,6 +1286,7 @@ class AscendSFAImpl(MLAAttentionImpl):
         return dense.T.contiguous().to(weight.device)
 
     def process_weights_after_loading(self, act_dtype: torch.dtype):
+        invalidate_mla_graph(self)
         self._catlass_mla_prolog_prepared = None
         kv_b_proj_weight = self._kv_b_proj_for_absorption(act_dtype)
         assert kv_b_proj_weight.shape == (
@@ -1498,6 +1500,7 @@ class AscendSFAImpl(MLAAttentionImpl):
         return reasons
 
     def _process_weights_for_fused_prolog_v3(self, *, keep_native: bool = False) -> None:
+        invalidate_mla_graph(self)
         assert self.fused_qkv_a_proj is not None
         assert self.q_proj is not None
 
@@ -2018,20 +2021,32 @@ class AscendSFAImpl(MLAAttentionImpl):
             sin = sin.view(sin.shape[0], sin.shape[-1])
         else:
             cos = sin = None
-        # Loop2 already supplies physical rows in the Window cache's coordinates.
-        # CATLASS accepts int32 directly. Keep the existing index type for MTP.
-        cache_index = _int64_kv_slots(slot_mapping, attn_metadata) if use_indexer else slot_mapping
+        # Keep physical INT32 slots for FlashInfer. The native fallback alone
+        # needs INT64. HiSparse and Window retain their separate mappings.
+        cache_index = slot_mapping
+        catlass_output = None
+        eligible = (
+            qt is AscendW8A8MXFP8DynamicLinearMethod
+            and use_c8
+            and self.use_rope
+            and self.sfa_qsfa_tile_size == 128
+            and self.sfa_qsfa_k_nope_clip_alpha is None
+        )
 
         if qt is not None:
             if qt is AscendW8A8MXFP8DynamicLinearMethod:
-                token_x, ds = torch_npu.npu_dynamic_mx_quant(hidden_states, dst_type=torch.float8_e4m3fn)
                 branch = dict(
-                    dequant_scale_x=ds.reshape(token_x.shape[0], -1).view(torch.float8_e8m0fnu),
                     dequant_scale_w_dq=self.weight_dq_scale.view(torch.float8_e8m0fnu),
                     dequant_scale_w_uq_qr=self.weight_uq_qr_scale.view(torch.float8_e8m0fnu),
                     dequant_scale_w_dkv_kr=self.weight_dkv_kr_scale.view(torch.float8_e8m0fnu),
                     weight_quant_mode=3,
                 )
+                if eligible and use_indexer and catlass_target is None and self.pcp_enabled:
+                    catlass_output = try_prefill_graph(
+                        self, hidden_states, sin, cos, cache_index, kv_cache_nope, common, branch, attn_metadata
+                    )
+                if catlass_output is None:
+                    token_x, branch["dequant_scale_x"] = quantize_mla(hidden_states)
             else:
                 assert qt is AscendW8A8DynamicLinearMethod, (
                     f"PROLOG_V3 only supports W8A8Dynamic or W8A8MXFP8 quant, "
@@ -2055,19 +2070,25 @@ class AscendSFAImpl(MLAAttentionImpl):
                 weight_quant_mode=0,
             )
 
-        catlass_output = None
-        if (
-            qt is AscendW8A8MXFP8DynamicLinearMethod
-            and use_c8
-            and self.use_rope
-            and self.sfa_qsfa_tile_size == 128
-            and self.sfa_qsfa_k_nope_clip_alpha is None
-        ):
+        if eligible and catlass_output is None:
             catlass_cache, catlass_index = catlass_target or (kv_cache_nope, cache_index.view(-1))
             catlass_output = try_glm54_mla_prolog(
-                self.vllm_config, token_x, sin, cos, catlass_index, catlass_cache, common, branch, owner=self
+                self.vllm_config,
+                token_x,
+                sin,
+                cos,
+                catlass_index,
+                catlass_cache,
+                common,
+                branch,
+                owner=self,
+                # Window reuse has its own UK and slot coordinates. A main
+                # HiSparse binding additionally requires the physical target.
+                allow_graph=use_indexer
+                and (getattr(self, "hisparse_cache", None) is None or catlass_target is not None),
             )
         if catlass_output is None:
+            record_native(self, hidden_states.shape[0])
             # Native Prolog always needs int64, including a rejected Window fast path.
             cache_index = _int64_kv_slots(cache_index, attn_metadata).view(-1)
             ql_nope, q_pe, _, q_c, q_c_scale = self._prolog_v3_op(
@@ -2710,10 +2731,7 @@ class AscendSFAImpl(MLAAttentionImpl):
                     kv_cache=kv_cache,
                     cos=cos,
                     sin=sin,
-                    # npu_mla_prolog_v3 requires int64 cache indices; reuse
-                    # the per-step conversion so all layers of a step share
-                    # one Cast kernel (the .to() inside is a no-op on int64).
-                    slot_mapping=_int64_kv_slots(fused_slots, attn_metadata),
+                    slot_mapping=fused_slots,
                     attn_metadata=attn_metadata,
                 )
             else:

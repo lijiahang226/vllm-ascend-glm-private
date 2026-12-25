@@ -62,6 +62,7 @@ class ACLGraphEntry:
     # for aclgraph debugging, track the input addresses
     # during capture, and check if they are the same during replay
     input_addresses: list[int] | None = None
+    mla_session: Any | None = None
 
 
 class ACLGraphWrapper:
@@ -270,6 +271,10 @@ class ACLGraphWrapper:
             # to save memory
             entry.output = weak_ref_tensors(output)
             entry.aclgraph = aclgraph
+            if self.runtime_mode == CUDAGraphMode.FULL:
+                from vllm_ascend.attention.glm54_mla_graph import capture_session
+
+                entry.mla_session = capture_session()
 
             compilation_counter.num_cudagraph_captured += 1
 
@@ -278,6 +283,8 @@ class ACLGraphWrapper:
             # manage the memory during acl graph capture
             return output
 
+        if entry.mla_session is not None:
+            entry.mla_session.check()
         if self.is_debugging_mode:
             # check if the input addresses are the same
             new_input_addresses = [x.data_ptr() for x in args if isinstance(x, torch.Tensor)]

@@ -128,14 +128,12 @@ def test_eager_paths_prepare_bound_cache_once_before_idle_dummy(monkeypatch, fak
 
 
 @pytest.mark.parametrize("qsfa, csa", [(True, False), (False, True), (True, True)])
-def test_attention_preparation_selects_enabled_paths_without_launch(monkeypatch, fake_torch, qsfa, csa):
-    from vllm_ascend.ops.cutlass._launcher import _COMPILING
-
-    fake_torch.empty.side_effect = lambda shape, **kw: shape
-    qsfa_prepare, csa_prepare = Mock(side_effect=lambda *a, **k: _COMPILING.get()), Mock()
-    _module(monkeypatch, "vllm_ascend.attention.glm54_qsmla_csa", _has_catlass_csa=lambda: True)
-    _module(monkeypatch, "vllm_ascend.ops.cutlass.qsfa.qsfa", run_glm=qsfa_prepare)
-    _module(monkeypatch, "vllm_ascend.ops.cutlass.mixed_quant_sparse_flash_mla.glm_attention", attention=csa_prepare)
+def test_attention_preparation_uses_empty_spans_for_public_kernels(monkeypatch, fake_torch, qsfa, csa):
+    fake_torch.zeros = lambda shape, **kw: shape
+    fake_torch.full = lambda shape, value, **kw: (shape, value)
+    qsfa_prepare, csa_prepare = Mock(), Mock()
+    glm_v5 = SimpleNamespace(quant_sparse_flash_attention=qsfa_prepare, mixed_quant_sparse_flash_mla=csa_prepare)
+    _module(monkeypatch, "flashinfer", glm_v5=glm_v5)
     cache = SimpleNamespace(device="npu:0")
     warmup._warmup_attention(
         cache,
@@ -149,12 +147,16 @@ def test_attention_preparation_selects_enabled_paths_without_launch(monkeypatch,
     )
     assert qsfa_prepare.call_count == int(qsfa)
     if qsfa:
-        assert qsfa_prepare.call_args.args[0] == (1, 64, 576)
-        assert qsfa_prepare.call_args.args[2] == (1, 2048)
-    assert not _COMPILING.get()
+        assert qsfa_prepare.call_args.args == ((1, 64, 576), cache, ((1, 2048), -1), (1, 128), (1,))
+        assert qsfa_prepare.call_args.kwargs == dict(softmax_scale=0.5, backend="catlass_dsl")
     assert csa_prepare.call_count == int(csa)
     if csa:
-        assert csa_prepare.call_args.kwargs == dict(scale=0.5, prefill=True, compile_only=True)
+        assert csa_prepare.call_args.args[1:] == (cache, cache, (1, 128), (1, 128), ((1, 2048), -1), (1,), (1,))
+        assert csa_prepare.call_args.kwargs == dict(softmax_scale=0.5, backend="catlass_dsl")
+
+
+def test_empty_warmup_never_marks_an_owner_ready():
+    assert not warmup._warmup_mla_prolog(Mock(), Mock(), 0)
 
 
 @pytest.mark.parametrize("limit", [1, 9, 1024, 8192])

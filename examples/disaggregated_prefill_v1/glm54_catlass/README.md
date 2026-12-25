@@ -46,7 +46,7 @@ Use an MXFP8 model, a 135,000-token context limit, FP8 KV cache, 128-token block
 `VLLM_BATCH_INVARIANT` and set `GLM54_PD_PAGEABLE_STAGING=1` to reproduce the
 measured configuration.
 
-Enable these three fusion options in `--additional-config` on both roles. Each
+Enable these fusion options in `--additional-config` on both roles. Each
 option gives its CATLASS operator priority. An unsupported batch or
 configuration logs a warning and uses the existing backend.
 
@@ -55,7 +55,46 @@ configuration logs a warning and uses the existing backend.
   "ascend_fusion_config": {
     "fusion_ops_catlass_qsfa": true,
     "fusion_ops_catlass_qsmla_csa": true,
-    "fusion_ops_catlass_qli": true
+    "fusion_ops_catlass_qli": true,
+    "fusion_ops_catlass_mla_graph": true
   }
 }
 ```
+
+## FlashInfer MLA Prolog graphs
+
+Build the [pinned FlashInfer package](../../../vllm_ascend/ops/cutlass/README.md)
+and export `TASK_QUEUE_ENABLE=1` before starting workers. Restart every rank
+after replacing the package or changing the flag. An existing graph keeps its
+recorded backend. The graph flag defaults to false and is independent of QLI,
+QSFA and QSMLA. Asynchronous Eager MLA only requires the updated package.
+
+- **Decode** uses the target worker's actual FULL buckets, including speculative
+  verification. Preparation compiles each layout once per device with one example
+  row and validates the weights and C8 storage of each layer. Ordinary layers
+  use packed Q. HiSparse uses split Q and the physical Resident mapping.
+  The MTP draft, unverified Window reuse, dynamic weight updates and PIECEWISE
+  stay on the native graph path. Rebuild graphs after changing KV storage or
+  repacking weights. Replay rejects a retired binding.
+- **Prefill** keeps the model eager. Each eligible layer records local MX
+  quantization and Prolog before serving. The single-request PCP8 bucket has
+  2048 rows per rank. Replay copies hidden states, sine, cosine and local slots
+  into fixed device buffers. Sequential layers share a graph pool on one worker
+  stream and consume each result before reuse. Other streams, short or mixed
+  batches and unsupported bindings follow Eager dispatch. KV pack, AllGather,
+  Scatter, the indexer and attention remain outside this graph.
+
+For a single-device check, run the following from this checkout in the worker
+environment. Set `FLASHINFER_TEST_NPU_DEVICE` to the chosen local device index.
+
+```bash
+TASK_QUEUE_ENABLE=1 python examples/disaggregated_prefill_v1/glm54_catlass/check_mla_graph.py
+```
+
+The check supplies synthetic NZ weights and a minimal forward context. It
+compares both Q slices, indexer norm and scale, and KV bytes against FlashInfer
+Eager across three changes of inputs and slots, including padding. It uses the
+base SFA preprocessing entry with a physical target for the HiSparse layout.
+For service validation check each rank's package, capability, layer counts,
+layout and capture routes. Confirm `_mla_prolog_kernel` in the replay trace.
+Measure the PCP interval through attention separately from Prolog latency.
