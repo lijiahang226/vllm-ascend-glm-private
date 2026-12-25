@@ -479,6 +479,25 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
         else:
             self._requests_to_connector[request.request_id] = index
 
+    def _prepare_prefix_provider(self, request: "Request") -> int | None:
+        pd_reader = getattr(self, "_glm54_pd_reader_index", None)
+        if pd_reader is None or not (request.kv_transfer_params or {}).get("do_remote_prefill"):
+            return getattr(self, "_dspark_prefix_provider_index", None)
+
+        # A retry may defer or hit zero, in which case no new selection replaces the old one.
+        self._requests_to_connector.pop(request.request_id, None)
+        if getattr(self, "_range_load", False):
+            self._load_plans.pop(request.request_id, None)
+
+        # Offload can cap the local hit at zero even with pool lookup disabled.
+        if len(self._connectors) == 2:
+            pool = self._connectors[1 - pd_reader].connector_scheduler
+            if pool is not None and not pool.enable_lookup and not pool.layerwise_offload:
+                return None
+
+        self._discard_unselected_prefix_loads(request, (pd_reader,))
+        return pd_reader
+
     def get_num_new_matched_tokens(
         self,
         request: "Request",
@@ -487,15 +506,7 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
         # A target-only child cannot initialize the skipped draft context.
         if getattr(self, "_requires_full_dspark_prompt", False):
             return 0, False
-        provider_index = getattr(self, "_dspark_prefix_provider_index", None)
-        pd_reader = getattr(self, "_glm54_pd_reader_index", None)
-        if pd_reader is not None and (request.kv_transfer_params or {}).get("do_remote_prefill"):
-            # A D handoff must acknowledge the producer even on a local full hit.
-            # Looking up Memcache here can also leave a second, loadable window plan.
-            self._requests_to_connector.pop(request.request_id, None)
-            if not vllm_version_is("0.35.0") and self._range_load:
-                self._load_plans.pop(request.request_id, None)
-            provider_index = pd_reader
+        provider_index = self._prepare_prefix_provider(request)
         if provider_index is not None:
             tokens, load_async = self._connectors[provider_index].get_num_new_matched_tokens(
                 request, num_computed_tokens
@@ -535,10 +546,7 @@ class AscendMultiConnector(MultiConnector, SupportsHMA):
         """Honor existing PD/recompute routing before probing an offload pool."""
         if getattr(self, "_requires_full_dspark_prompt", False):
             return None
-        provider = getattr(self, "_dspark_prefix_provider_index", None)
-        pd_reader = getattr(self, "_glm54_pd_reader_index", None)
-        if pd_reader is not None and (request.kv_transfer_params or {}).get("do_remote_prefill"):
-            provider = pd_reader
+        provider = self._prepare_prefix_provider(request)
         if provider is not None:
             children = [self._connectors[provider]]
         else:

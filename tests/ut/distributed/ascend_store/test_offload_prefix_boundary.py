@@ -213,13 +213,17 @@ def test_multi_preserves_provider_order_and_discards_unselected_offload_load(poo
     assert (request.request_id in pool.load_specs) == pool_first
 
 
-def test_multi_pd_handoff_does_not_prepare_second_store_window():
+@pytest.mark.parametrize("enable_lookup", [False, True])
+@pytest.mark.parametrize("pd_tokens", [None, 0, 32])
+def test_multi_pd_handoff_does_not_prepare_second_store_window(enable_lookup, pd_tokens):
     pool, _ = make_pool()
     store = make_core(pool, None).connector
 
+    pool.enable_lookup = enable_lookup
+
     class PDConnector:
         def get_num_new_matched_tokens(self, request, num_computed_tokens):
-            return 64 - num_computed_tokens, False
+            return pd_tokens, False
 
     multi = AscendMultiConnector.__new__(AscendMultiConnector)
     multi._connectors = [store, PDConnector()]
@@ -227,9 +231,13 @@ def test_multi_pd_handoff_does_not_prepare_second_store_window():
     multi._requests_to_connector = {}
     multi._glm54_pd_reader_index = 1
     request = create_request(1, num_tokens=96, do_remote_prefill=True)
+    pool._prepared_prefix_loads[request.request_id] = None
+    pool.load_specs[request.request_id] = MagicMock()
     with patch.object(pool, "_lookup_external_hit_tokens_bounded") as lookup:
         assert multi.get_local_cache_hit_limit(request) is None
-        assert multi.get_num_new_matched_tokens(request, 32) == (32, False)
+        assert not pool._prepared_prefix_loads
+        assert not pool.load_specs
+        assert multi.get_num_new_matched_tokens(request, 32) == (pd_tokens, False)
     lookup.assert_not_called()
     assert not pool.load_specs
 
