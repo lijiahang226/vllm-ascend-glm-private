@@ -103,10 +103,8 @@ def make_config(specs):
     )
 
 
-@pytest.mark.parametrize(
-    "use_ascend_store,tp_shared_pool", [(False, None), (True, None), (False, True), (False, False)]
-)
-def test_hisparse_groups_keep_loop_windows_on_device(monkeypatch, use_ascend_store, tp_shared_pool):
+@pytest.mark.parametrize("use_ascend_store,use_memfabric_pd", [(False, False), (True, False), (False, True)])
+def test_hisparse_groups_keep_loop_windows_on_device(monkeypatch, use_ascend_store, use_memfabric_pd):
     register_all_kvcache_specs(None)
     specs = {
         "model.layers.0.attn": MLAAttentionSpec(
@@ -151,7 +149,7 @@ def test_hisparse_groups_keep_loop_windows_on_device(monkeypatch, use_ascend_sto
                 "connectors": [host_connector, {"kv_connector": "AscendStoreConnector", "kv_role": "kv_both"}]
             },
         )
-    if tp_shared_pool is None:
+    if not use_memfabric_pd:
         monkeypatch.setattr("vllm.v1.hisparse.layout.use_shared_hisparse_host_pool", lambda _: False)
     else:
         from vllm.v1.hisparse import backend as core_hisparse_backend
@@ -167,7 +165,6 @@ def test_hisparse_groups_keep_loop_windows_on_device(monkeypatch, use_ascend_sto
             nnodes_within_dp=1,
             distributed_executor_backend="mp",
         )
-        host_connector["kv_connector_extra_config"]["tp_shared_pool"] = tp_shared_pool
         config.kv_transfer_config = KVTransferConfig(
             kv_connector="MultiConnector",
             kv_role="kv_consumer",
@@ -212,7 +209,7 @@ def test_hisparse_groups_keep_loop_windows_on_device(monkeypatch, use_ascend_sto
     placement = builder.get_kv_cache_config_from_groups(config, groups, num_blocks=32)
     assert placement.num_blocks == 32
     assert placement.hisparse_host_num_blocks > 0
-    assert placement.hisparse_shared_host_pool is (tp_shared_pool is True)
+    assert placement.hisparse_shared_host_pool is use_memfabric_pd
     sizes = {tensor.size for tensor in placement.kv_cache_tensors if not tensor.host_resident}
     assert sizes == {32 * _pool_bytes_per_block_from_builder(builder, config, groups)}
 

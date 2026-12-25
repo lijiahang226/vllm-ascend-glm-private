@@ -94,9 +94,8 @@ def test_manager_shared_source_retains_one_backing(monkeypatch, tp_size, rank):
     tp_group = NS(rank_in_group=rank, world_size=tp_size)
     expected_group = tp_group if tp_size > 1 else None
 
-    def allocate(sizes, *, group, shared_mode):
+    def allocate(sizes, *, group):
         assert sizes == [64] and group is expected_group
-        assert shared_mode is True
         return region
 
     monkeypatch.setattr(host_pool, "MemFabricSharedHostRegion", allocate)
@@ -121,20 +120,18 @@ def test_existing_private_allocator_does_not_replace_core_shared_allocator(monke
 
 
 @pytest.mark.parametrize(
-    "connector, tp_size, shared_mode, shared",
+    "connector, tp_size, shared",
     [
-        ("standalone", 2, None, False),
-        ("pd_default", 2, None, False),
-        ("pd_memfabric", 2, None, True),
-        ("pd_memfabric", 1, None, False),
-        ("pd_memfabric", 2, False, False),
-        ("pd_memfabric", 1, False, False),
-        ("ascendstore", 2, None, False),
-        ("ascendstore_memfabric", 2, None, False),
+        ("standalone", 2, False),
+        ("pd_default", 2, False),
+        ("pd_memfabric", 2, True),
+        ("pd_memfabric", 1, False),
+        ("ascendstore", 2, False),
+        ("ascendstore_memfabric", 2, False),
     ],
 )
 def test_core_pool_plan_selects_memfabric_allocator(
-    monkeypatch, config, core_hisparse_backend, connector, tp_size, shared, shared_mode
+    monkeypatch, config, core_hisparse_backend, connector, tp_size, shared
 ):
     import vllm.config as core_config
     import vllm.distributed as distributed
@@ -160,13 +157,6 @@ def test_core_pool_plan_selects_memfabric_allocator(
             "kv_role": "kv_both",
             "kv_connector_extra_config": {"backend": "memcache", "load_async": True},
         }
-    if connector == "pd_memfabric":
-        extra = config.kv_transfer_config.kv_connector_extra_config
-        extra["tp_shared_pool"] = False
-        hisparse, mooncake = extra["connectors"]
-        mooncake["kv_connector_extra_config"]["tp_shared_pool"] = False
-        if shared_mode is not None:
-            hisparse["kv_connector_extra_config"] = {"tp_shared_pool": shared_mode}
     config.parallel_config.tensor_parallel_size = config.parallel_config.world_size = tp_size
     config.attention_config = NS(hisparse_config=NS(auto_total_host_mem_gib=None))
     config.model_config = NS(max_model_len=128)
@@ -191,13 +181,11 @@ def test_core_pool_plan_selects_memfabric_allocator(
     backing._hisparse_registration = NS(tensor=backing, nbytes=256)
     region = NS(base_tensor=backing)
     tp_group = NS(rank_in_group=0)
-    expected_shared_mode = shared_mode is None
 
-    def allocate_shared(sizes, *, group, shared_mode):
+    def allocate_shared(sizes, *, group):
         assert shared or connector == "pd_memfabric"
         assert sizes == [64]
         assert group is (tp_group if shared else None)
-        assert shared_mode is expected_shared_mode
         return region
 
     def allocate_private(shape, dtype, *, memfabric):
@@ -221,7 +209,6 @@ def test_core_pool_plan_selects_memfabric_allocator(
     if shared or connector == "pd_memfabric":
         manager = AscendHiSparseOffloadManager.from_host_pool(pool)
         assert manager.shared_region is pool.shared_region is (region if shared else None)
-        assert manager.is_host_writer
     else:
         assert pool.shared_region is None
         assert not hasattr(pool.registered._hisparse_registration, "offload_manager")
