@@ -394,6 +394,20 @@ def _compact_qsfa_pages(slots, offsets, width):
     return indices, torch.nn.utils.rnn.pad_sequence(tables, batch_first=True)
 
 
+def physical_topk_pages(slots: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Express pre-masked physical rows as one independent paged request per query."""
+    # Give each TopK column its own page, preserving order and duplicates even
+    # when the hot pool is wider than an 8192-entry logical page table. CSA
+    # stops at the first -1 index, so holes must be invalid *pages* instead.
+    width = slots.shape[1]
+    pages = slots // PAGE_SIZE
+    bases = torch.arange(0, width * PAGE_SIZE, PAGE_SIZE, dtype=torch.int32, device=slots.device)
+    indices = bases + slots.remainder(PAGE_SIZE)
+    if width < TOPK:
+        indices = F.pad(indices, (0, TOPK - width), value=-1)
+    return pages.contiguous(), indices.contiguous()
+
+
 def pack_catlass_query(q_latent: torch.Tensor, q_rope: torch.Tensor) -> torch.Tensor:
     """Reuse adjacent views of the merged MLA Prolog output for QSFA and QSMLA."""
     rows, heads, latent_dim = q_latent.shape
@@ -490,12 +504,13 @@ def try_qsfa(
         or not _is_npu(q_latent)
     ):
         return None
+    mapped = physical and getattr(metadata, "catlass_qsfa_requested", False) is True
     catlass = (
-        not physical
+        (not physical or mapped)
         and catlass_query_offsets is not None
         and len(catlass_query_offsets) == batch + 1
         and catlass_query_offsets[-1] == rows
-        and 0 < table.shape[1] <= CATLASS_QSFA_TABLE_WIDTH
+        and (mapped or 0 < table.shape[1] <= CATLASS_QSFA_TABLE_WIDTH)
         and query_start_loc is not None
         and query_start_loc.shape == (batch + 1,)
         and query_start_loc.dtype == torch.int32
@@ -517,7 +532,7 @@ def try_qsfa(
         or scale != QSFA_SCALE
     ):
         return None
-    if physical:
+    if physical and not catlass:
         width = QSFA_TABLE_WIDTH
         if cache.shape[0] <= width:
             table = torch.arange(cache.shape[0], dtype=torch.int32, device=cache.device).expand(batch, -1)
@@ -533,16 +548,23 @@ def try_qsfa(
         # Resolver slots are causal already. Keep every slot and TopK column visible to all six queries.
         lengths = indices.new_full((batch,), max(table.shape[1] * PAGE_SIZE, TOPK) + QSFA_QUERY_TOKENS - 1)
     if catlass:
-        # Only the logical TopK indices cross the public API. Do not pass
-        # physical resolver buffers between layers.
-        uniform = all(offset == i * catlass_query_offsets[1] for i, offset in enumerate(catlass_query_offsets))
+        if mapped:
+            # HiSparse has applied causality already. The per-row tables
+            # remain live on replay, including holes and graph padding.
+            table, indices = physical_topk_pages(indices[:, 0])
+            lengths = indices.new_full((rows,), TOPK * PAGE_SIZE)
+            sparse_mode = 0
+            starts = None
+        else:
+            uniform = all(offset == i * catlass_query_offsets[1] for i, offset in enumerate(catlass_query_offsets))
+            starts = None if uniform and _is_eager_npu(q_latent) else query_start_loc.contiguous()
         output, lse = glm_v5.quant_sparse_flash_attention(
             pack_catlass_query(q_latent, q_rope),
             cache,
             indices.contiguous(),
             table.contiguous(),
             lengths.contiguous(),
-            cu_seqlens_q=None if uniform and _is_eager_npu(q_latent) else query_start_loc.contiguous(),
+            cu_seqlens_q=starts,
             softmax_scale=scale,
             sparse_mode=sparse_mode,
             return_softmax_lse=return_lse,

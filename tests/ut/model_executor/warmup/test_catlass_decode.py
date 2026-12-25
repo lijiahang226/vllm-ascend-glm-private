@@ -94,11 +94,11 @@ def test_hisparse_decode_prepares_physical_layouts_without_spec(worker, monkeypa
         "vllm_ascend.ops.cutlass.qsfa_gather_kernel",
         SimpleNamespace(_cube_cores=lambda device: 32, run_full_miss_fused=gather, try_gather_qsfa_decode=online),
     )
-    csa = Mock()
+    csa, qsfa = Mock(), Mock()
     monkeypatch.setitem(
         sys.modules,
-        "vllm_ascend.models.glm54.qsmla_csa",
-        SimpleNamespace(_launch_prebuilt=csa),
+        "flashinfer",
+        SimpleNamespace(glm_v5=SimpleNamespace(mixed_quant_sparse_flash_mla=csa, quant_sparse_flash_attention=qsfa)),
     )
     worker.vllm_config.speculative_config = None
     worker.vllm_config.cache_config = SimpleNamespace(cache_dtype="fp8")
@@ -142,8 +142,14 @@ def test_hisparse_decode_prepares_physical_layouts_without_spec(worker, monkeypa
         assert x.kwargs["compile_only"] and x.kwargs["decode_batch"] and x.kwargs["sparse_mode"] == 0
         assert x.kwargs["miss_counts"].numel() == x.args[0].shape[0]
     csa.assert_called_once()
-    assert csa.call_args.kwargs["compile_only"]
-    assert csa.call_args.args[2].data_ptr() == hot.data_ptr()
+    qsfa.assert_called_once()
+    assert qsfa.call_args.kwargs["sparse_mode"] == 0
+    for op in (qsfa, csa):
+        args, kwargs = op.call_args
+        assert kwargs["backend"] == "catlass_dsl"
+        assert args[1].data_ptr() != hot.data_ptr()
+        assert args[1].shape == (1, 128, 1, 656) and args[1].dtype == hot.dtype
+        assert args[-1].tolist() == [0]
     torch.npu.synchronize.assert_called_once()
     ops.supports_fused_refill = False
     fusion.fusion_ops_catlass_qsmla_csa = False
@@ -151,3 +157,4 @@ def test_hisparse_decode_prepares_physical_layouts_without_spec(worker, monkeypa
     online.assert_called_once()
     assert gather.call_count == 4
     csa.assert_called_once()
+    assert qsfa.call_count == 2

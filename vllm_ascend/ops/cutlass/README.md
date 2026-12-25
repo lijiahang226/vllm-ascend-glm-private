@@ -4,13 +4,15 @@
 
 The GLM indexer and its prefill and decode warmups use
 `flashinfer.attention.quant_lightning_indexer` with `backend="catlass_dsl"`.
-Use [PR 206](https://gitcode.com/Ascend/flashinfer-ascend/pull/206)
-at `c1a996d8` with master `c2f80e40` for the GLM QSFA and QSMLA APIs.
+The build pins [PR 222](https://gitcode.com/Ascend/flashinfer-ascend/pull/222)
+at `9e0361c4bcd64e732b4d88912bad03c52b5b769a`. This includes the runtime
+needed for eager dispatch caching and the fused GLM QSFA and QSMLA kernels.
+It also contains the [PR 206](https://gitcode.com/Ascend/flashinfer-ascend/pull/206)
+QLI kernels at `c1a996d8`.
 [PR 198](https://gitcode.com/Ascend/flashinfer-ascend/pull/198) at
 `1c4b5a4d` adds the profiling launcher. Use the matching CPython 3.12 AArch64
 wheel from [catlass-dist](https://gitcode.com/init__zhb__/catlass-dist/tree/b2270b60)
-(Git blob `dd8b0e9327ab2d7b41bfbe4e6fbeeaebb81abd16`). PR 206 alone lacks
-the GLM attention updates.
+(Git blob `dd8b0e9327ab2d7b41bfbe4e6fbeeaebb81abd16`).
 [PR 214](https://gitcode.com/Ascend/flashinfer-ascend/pull/214) at
 `d2218639` selects the D192 schedule for both split and packed queries
 across available Cube counts. The public `mla_prolog_opt` API is unchanged.
@@ -31,7 +33,7 @@ export TASK_QUEUE_ENABLE=1
 ```
 
 Extract into a fresh directory and keep the package metadata with the Python files.
-The script checks the final tree `0d7af10d5ed96eeeb8e1f3672186f38d9bf65e5c`.
+The script checks the final tree `db09a308e6b6d31f8a0de28326db82171b821a59`.
 See the [GLM-5.4 example](../../../examples/disaggregated_prefill_v1/glm54_catlass/README.md)
 for decode graph routing and a one-card check. Use separate CATLASS compiler cache directories for concurrent cold
 workers. The GLM path keeps the live page table and sequence lengths for graph
@@ -100,22 +102,21 @@ actual kernel launches with synthetic projections and live NPU buffers.
   of shape `[P,128,1,656]`, logical Top-2048 indices, a page table and live
   lengths. Omitting `sinks` now counts only valid keys. Provide FP32
   logits explicitly to add per-head sink mass. With no sink, an empty
-  row has zero output and negative infinite LSE. Shared translations
-  retain all 2048 physical IDs and the eight-word trailer per row. Reuse
-  them only for the same TopK write and KV layout.
+  row has zero output and negative infinite LSE. The public kernel
+  `online_attention_kernel` resolves pages and computes attention in one launch.
 * **QSMLA** uses the same 656-byte inline FP8/BF16/FP32 layout for both
   banks as QSFA. Each token holds 512 FP8 bytes, 64 BF16 rotary values
   and four FP32 scales. The upstream resolver accepts live INT32
   `cu_seqlens_q` for ragged batches. It prepends the ORI window to the
-  CMP history and the common `online_attention_kernel` normalizes both
+  CMP history and the fused `csa_attention_kernel` normalizes both
   banks together. Empty rows have zero output and zero LSE. Only the
   DCP merge adapter maps an empty shard's LSE to negative infinity.
   It expresses pre-masked history and explicit window positions as
   single-row requests to the same resolver.
-* Both operators process up to 8192 rows per launch. The vLLM paths
-  reuse the scheduler's validated offsets on device to avoid reading them
-  back for each layer. The graph ABI still accepts `cache_prefill_kv`.
-  The new kernel selects the cache policy internally.
+* Ordinary eager calls can reuse runner metadata while binding live inputs
+  and fresh outputs. Graph capture uses registered Torch operations and the
+  same device kernels. The 8192-column page table limit remains. A single
+  logical query can span up to 65536 tokens without splitting at 8192 rows.
 * **QLI** consumes MXFP8 query and key tensors with 128-token pages. The
   selection is unordered. The GLM adapter chunks long prefill at 4096
   rows and adjusts the visible causal ends for each request.

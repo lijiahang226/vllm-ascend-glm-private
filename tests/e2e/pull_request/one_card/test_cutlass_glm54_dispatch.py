@@ -17,6 +17,7 @@ def npu():
 
 
 def test_glm54_layer_dispatch(npu, monkeypatch):
+    from flashinfer.catlass_dsl import _launcher
     from vllm.config import CUDAGraphMode
     from vllm.forward_context import override_forward_context
 
@@ -25,7 +26,6 @@ def test_glm54_layer_dispatch(npu, monkeypatch):
     from vllm_ascend.attention.glm54_sparse_decode import pack_catlass_query
     from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
     from vllm_ascend.attention.sfa_v1 import AscendSFAImpl
-    from vllm_ascend.ops.cutlass import _launcher, mla_prolog
 
     launches = []
     launch = _launcher.PreparedLaunch.__call__
@@ -99,7 +99,7 @@ def test_glm54_layer_dispatch(npu, monkeypatch):
     owner = SimpleNamespace()
     with override_forward_context(SimpleNamespace(cudagraph_runtime_mode=CUDAGraphMode.NONE)):
         result = try_glm54_mla_prolog(config, x, meta.sin, meta.cos, slots, cache, common, scales, owner=owner)
-        assert result is not None and mla_prolog._COMPILED and owner._catlass_mla_prolog_prepared is not None
+        assert result is not None
         nope, rope, norm, norm_scales = result
         packed = pack_catlass_query(nope, rope)
         assert packed.is_contiguous() and packed.shape == (rows, 64, 576)
@@ -140,14 +140,68 @@ def test_glm54_layer_dispatch(npu, monkeypatch):
         # Each bank contains the same complete causal prefix. Duplicating every
         # key/value in the softmax leaves the mathematical result unchanged.
         torch.testing.assert_close(first.cpu().float(), second.cpu().float(), atol=0.03, rtol=0.02)
-    assert sum("online_attention_kernel" in name for name in launches) == 2, launches
-    for expected in (
-        "qli_v4_",
-        "qsfa_translate_paged_topk",
-        "online_attention_kernel",
-        "resolve_model",
+    assert any("qli_v4_" in name for name in launches), launches
+    for expected in ("online_attention_kernel", "csa_attention_kernel"):
+        assert sum(expected in name for name in launches) == 1, launches
+    assert not any("qsfa_translate_paged_topk" in name or "resolve_model" in name for name in launches), launches
+
+
+def test_hisparse_paged_attention_replay(npu):
+    from vllm_ascend.attention.glm54_sparse_decode import try_qsfa
+    from vllm_ascend.models.glm54.qsmla_csa import try_decode
+
+    # A zero query makes every visible value equally likely. Use a different
+    # value on each physical page so stale tables and lost holes are observable.
+    def pool(values):
+        raw = torch.zeros((2, 128, 656), dtype=torch.uint8)
+        nope = torch.tensor(values).float()[:, None, None].expand(2, 128, 512)
+        raw[..., :512] = nope.to(torch.float8_e4m3fn).view(torch.uint8)
+        raw[..., 640:] = torch.ones(2, 128, 4).view(torch.uint8)
+        return raw.npu().view(torch.float8_e4m3fn)
+
+    window, history = pool([1, 3]), pool([2, 6])
+    q = torch.zeros((1, 64, 576), dtype=torch.bfloat16, device="npu")
+    slots = torch.full((1, 2048), -1, dtype=torch.int32, device="npu")
+    table = torch.tensor([[0, 1]], dtype=torch.int32).npu()
+    meta = SimpleNamespace(
+        query_start_loc=torch.tensor([0, 1], dtype=torch.int32).npu(),
+        req_id_per_token=torch.zeros(1, dtype=torch.int32, device="npu"),
+        seq_lens=torch.ones(1, dtype=torch.int32, device="npu"),
+        uses_pcp_sharded_layout=False,
+        catlass_qsfa_requested=True,
+        catlass_qsfa_query_offsets=(0, 1),
+    )
+    impl = SimpleNamespace(
+        scale=0.0625,
+        sfa_qsfa_tile_size=128,
+        hisparse_cache=SimpleNamespace(runtime=SimpleNamespace(cache_ops=SimpleNamespace(attention_capacity=256))),
+    )
+
+    def forward():
+        first = try_qsfa(
+            q[..., :512], q[..., 512:], history.unsqueeze(2), slots.unsqueeze(1), None, meta.seq_lens, impl.scale, meta
+        )
+        impl._loop_decode_kv = (history, slots)
+        second = try_decode(impl, q[..., :512], q[..., 512:], meta, window, table, 128, {})
+        assert first is not None and second is not None and impl._loop_decode_kv is None
+        return first, second
+
+    forward()
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        outputs = forward()
+    for length, pages, topk, expected in (
+        (1, [0, 1], [0, -1, 128, 128], (14 / 3, 15 / 4)),
+        (129, [1, 0], [128, -1, 0, 0], (10 / 3, (127 * 3 + 1 + 10) / 131)),
+        (0, [0, 1], [-1] * 4, (0, 0)),
     ):
-        assert any(expected in name for name in launches), (expected, launches)
+        meta.seq_lens.fill_(length)
+        table.copy_(torch.tensor([pages], dtype=torch.int32))
+        slots[:, :4].copy_(torch.tensor([topk], dtype=torch.int32))
+        graph.replay()
+        torch.npu.synchronize()
+        for actual, value in zip(outputs, expected, strict=True):
+            torch.testing.assert_close(actual.cpu().float(), torch.full(actual.shape, float(value)), atol=0.02, rtol=0)
 
 
 def test_pr149_published_runners(npu):

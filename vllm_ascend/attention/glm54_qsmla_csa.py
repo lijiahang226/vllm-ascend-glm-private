@@ -29,6 +29,7 @@ if TYPE_CHECKING:
 
 
 CSA_MAX_TABLE_WIDTH = 8192
+CSA_MAX_QUERY_LENGTH = 65536
 CSA_LATENT_DIM = 512
 CSA_ROPE_DIM = 64
 CSA_RECORD_BYTES = 656
@@ -220,8 +221,10 @@ def try_catlass_csa(
     from flashinfer import glm_v5
 
     requests = len(batch.query_offsets) - 1
-    if not 1 <= requests <= 50 or any(
-        end - start > 8192 for start, end in zip(batch.query_offsets, batch.query_offsets[1:])
+    if (
+        not 0 < requests < 2**31
+        or not 0 < rows < 2**31
+        or any(end - start > CSA_MAX_QUERY_LENGTH for start, end in zip(batch.query_offsets, batch.query_offsets[1:]))
     ):
         return None
     if graph_decode:

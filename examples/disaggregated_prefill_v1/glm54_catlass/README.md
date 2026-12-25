@@ -60,6 +60,23 @@ configuration logs a warning and uses the existing backend.
 }
 ```
 
+## FlashInfer PR 222 attention
+
+Use the [package build script](../../../tools/prepare_glm54_flashinfer.sh)
+for both roles and extract it into a fresh directory. Restart workers and
+recapture graphs after replacing the dependency. Existing QSFA and QSMLA
+switches select the public `flashinfer.glm_v5` entries. Ordinary eager calls
+reuse dispatch metadata for matching layouts. Each call binds the current
+page tables and lengths and allocates independent outputs.
+
+On Ascend 950, check for one `online_attention_kernel` per public QSFA call
+and one `csa_attention_kernel` per public QSMLA call. Separate page resolution
+kernels should disappear. HiSparse retains Gather + QSFA when it needs
+fused host refill. For already resolved history, the adapter presents a page
+per TopK column and one request per query. Invalid pages preserve holes before
+later valid entries. The Window bank uses at most two pages per query and a
+live right-aligned end. Neither bank requires a copy of the KV payload.
+
 ## FlashInfer MLA Prolog graphs
 
 Build the [pinned FlashInfer package](../../../vllm_ascend/ops/cutlass/README.md)

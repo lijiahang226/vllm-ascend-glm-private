@@ -255,6 +255,33 @@ def test_catlass_csa_uses_separate_banks_and_logical_indices(monkeypatch, prefil
     run.assert_called_once()
 
 
+@pytest.mark.parametrize(("batch_size", "span"), [(1, 16384), (1, 65536), (51, 6), (1, 65537)])
+def test_catlass_csa_long_query_dispatch(monkeypatch, batch_size, span):
+    rows = batch_size * span
+    q = torch.empty((rows, 64, 576), device="meta", dtype=torch.bfloat16)
+    cache = (torch.empty((1, 128, 1, 656), device="meta", dtype=torch.float8_e4m3fn),)
+    lengths = torch.empty(batch_size, device="meta", dtype=torch.int32)
+    meta = SimpleNamespace(
+        block_size=128,
+        block_table=torch.empty((batch_size, 8192), device="meta", dtype=torch.int32),
+        seq_lens=lengths,
+        catlass_csa_batch=csa.CatlassCsaBatch(tuple(range(0, rows + 1, span)), (span,) * batch_size, lengths),
+    )
+    indices = torch.empty((rows, 2048), device="meta", dtype=torch.int32)
+    monkeypatch.setattr(csa, "_is_eager_npu", lambda _: True)
+    monkeypatch.setattr(csa, "_has_catlass_csa", lambda: True)
+    run = Mock(return_value=(q[..., :512], None))
+    _mock_flashinfer_qsmla(monkeypatch, run)
+    out = csa.try_catlass_csa(q[..., :512], q[..., 512:], cache, cache, indices, meta, meta, 128, 0.0625, 128)
+    if span > 65536:
+        assert out is None
+        run.assert_not_called()
+    else:
+        run.assert_called_once()
+        assert out.shape == (rows, 64, 512)
+        assert run.call_args.kwargs["cu_seqlens_q"] is None
+
+
 def test_catlass_csa_pcp_prefill_reuses_validated_lengths_only_within_a_batch(monkeypatch):
     # Emulate the NPU copy on CPU. The runner buffer deliberately differs
     # from the two validated causal ends and includes a padding entry.

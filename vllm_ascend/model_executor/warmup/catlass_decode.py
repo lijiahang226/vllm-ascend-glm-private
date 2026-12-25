@@ -64,26 +64,25 @@ def _prepare_gather(runtime, hot, scale, max_rows):
     return cases
 
 
-def _prepare_csa(history, scale):
+def _prepare_paged_attention(device, scale, *, qsfa, csa):
     import torch
+    from flashinfer import glm_v5
 
-    from vllm_ascend.models.glm54.qsmla_csa import _launch_prebuilt
-
-    # The physical-row path consumes a resolved descriptor. The cached
-    # attention kernel has dynamic row, tile and bank extents, no resolver.
-    device = history.device
-    window = torch.empty((1, 128, 656), dtype=history.dtype, device=device)
-    return (
-        _launch_prebuilt(
-            torch.empty((1, 64, 576), dtype=torch.bfloat16, device=device),
-            window,
-            history,
-            torch.empty((1, 128 + 2048), dtype=torch.int32, device=device),
-            scale,
-            compile_only=True,
+    # PR 222 specializes on the mask, layout and optional outputs. Empty
+    # spans compile the same kernels as live rows without reading model KV.
+    query = torch.zeros((1, 64, 576), dtype=torch.bfloat16, device=device)
+    pool = torch.zeros((1, 128, 1, 656), dtype=torch.uint8, device=device).view(torch.float8_e4m3fn)
+    table = torch.zeros((1, 1), dtype=torch.int32, device=device)
+    lengths = table.view(1)
+    indices = table.new_full((1, 2048), -1)
+    if qsfa:
+        glm_v5.quant_sparse_flash_attention(
+            query, pool, indices, table, lengths, softmax_scale=scale, sparse_mode=0, backend="catlass_dsl"
         )
-        is not None
-    )
+    if csa:
+        glm_v5.mixed_quant_sparse_flash_mla(
+            query, pool, pool, table, table, indices, lengths, lengths, softmax_scale=scale, backend="catlass_dsl"
+        )
 
 
 def _warmup_hisparse(impl, fusion, max_rows, seen):
@@ -102,9 +101,10 @@ def _warmup_hisparse(impl, fusion, max_rows, seen):
             if _warmup_mla_prolog(impl, cache.unsqueeze(2), max_rows, prepare_owner=False):
                 seen.add(key)
 
-    gather = fusion.fusion_ops_catlass_qsfa and ops.attention_indices_are_physical and ops.supports_fused_refill
+    qsfa = fusion.fusion_ops_catlass_qsfa and ops.attention_indices_are_physical
+    gather = qsfa and ops.supports_fused_refill
     csa = fusion.fusion_ops_catlass_qsmla_csa and impl.has_kv_reuse_cache
-    if not (gather or csa):
+    if not (qsfa or csa):
         return
     hot = runtime.hot.attention_cache
     if hot.dtype != torch.float8_e4m3fn:
@@ -119,9 +119,15 @@ def _warmup_hisparse(impl, fusion, max_rows, seen):
         rows = _prepare_gather(runtime, history.view(torch.uint8).view(-1, block, 1, 656), impl.scale, max_rows)
         seen.add(("gather", device))
         logger.info("CATLASS HiSparse Gather + QSFA decode prepared rows=%s", rows)
-    if csa and ("csa", device) not in seen and _prepare_csa(history, impl.scale):
-        seen.add(("csa", device))
-        logger.info("CATLASS HiSparse CSA decode prepared with physical rows")
+    qsfa = qsfa and ("qsfa", device) not in seen
+    csa = csa and ("csa", device) not in seen
+    if qsfa or csa:
+        _prepare_paged_attention(device, impl.scale, qsfa=qsfa, csa=csa)
+        if qsfa:
+            seen.add(("qsfa", device))
+        if csa:
+            seen.add(("csa", device))
+        logger.info("FlashInfer HiSparse paged decode prepared QSFA=%s QSMLA=%s", qsfa, csa)
 
 
 def warmup_catlass_decode(worker) -> None:

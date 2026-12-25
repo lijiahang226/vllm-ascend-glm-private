@@ -502,39 +502,43 @@ def test_hisparse_packed_refill_is_shared_by_group_followers():
             torch.testing.assert_close(consumed, produced)
 
 
-@pytest.mark.parametrize(("heads", "slots"), [(8, 2048), (64, 128), (64, 2048)])
-def test_day0_csa_launches_with_prebuilt_physical_rows(monkeypatch, heads, slots):
-    from vllm_ascend.models.glm54.qsmla_csa import _launch_prebuilt
+@pytest.mark.parametrize("width", [128, 2048])
+def test_hisparse_csa_preserves_physical_slot_order(monkeypatch, width):
+    from vllm_ascend.models.glm54.qsmla_csa import _launch_paged
 
-    launch = Mock()
+    q = torch.empty(3, 64, 576, dtype=torch.bfloat16)
+    run = Mock(return_value=(q[..., :512], None))
     monkeypatch.setitem(
-        sys.modules,
-        "vllm_ascend.ops.cutlass.mixed_quant_sparse_flash_mla.glm_attention",
-        SimpleNamespace(launch_resolved=launch),
+        sys.modules, "flashinfer", SimpleNamespace(glm_v5=SimpleNamespace(mixed_quant_sparse_flash_mla=run))
     )
-    q = torch.empty(4, heads, 576, dtype=torch.bfloat16)
-    window = torch.empty(3, 128, 656, dtype=torch.uint8)
-    history = torch.empty(16, 128, 656, dtype=torch.uint8)
-    desc = torch.full((4, slots + 128), -1, dtype=torch.int32)
-    desc[1, 0] = 0
-    desc[2, -1] = 7
-    desc[3, :65] = 9
-    for compile_only in [True, False]:
-        out = _launch_prebuilt(q, window, history, desc, 0.0625, compile_only=compile_only)
-        assert out.shape == (4, heads, 512)
-        args, kwargs = launch.call_args
-        assert kwargs["compile_only"] == compile_only
-        assert args[0].shape == (4, 64, 576) and args[1] is window and args[2] is history
-        assert args[-1] == 1 + slots // 128
-    packet = args[3]
-    assert packet.shape == (4, slots + 128 + 8)
-    assert torch.equal(packet[:, :-8], desc)
-    assert packet[:, -8].tolist() == [1, 1, 1 + slots // 128, 1]
+    window = torch.empty(3, 128, 656, dtype=torch.float8_e4m3fn)
+    history = torch.empty(512, 1, 656, dtype=torch.float8_e4m3fn)
+    table = torch.tensor([[2, 0], [-1, 2], [2, 1]], dtype=torch.int32)
+    ends = torch.tensor([130, 129, 0], dtype=torch.int32)
+    slots = torch.full((3, width), -1, dtype=torch.int32)
+    slots[0, :5] = torch.tensor([257, -1, 257, 0, 511])
+    slots[0, -1] = 127
+    out = _launch_paged(q, window, history, table, ends, slots, 0.0625)
+    assert out.shape == (3, 64, 512)
+    args, kwargs = run.call_args
+    assert kwargs == {"softmax_scale": 0.0625, "backend": "catlass_dsl"}
+    assert args[1].shape == (3, 128, 1, 656) and args[1].data_ptr() == window.data_ptr()
+    assert args[2].shape == (4, 128, 1, 656) and args[2].data_ptr() == history.data_ptr()
+    assert args[3] is table and args[6] is ends
+    pages, indices = args[4:6]
+    assert indices.shape == (3, 2048)
+    assert (indices[:, width:] == -1).all()
+    logical = indices[:, :width]
+    assert (logical >= 0).all()
+    physical = torch.gather(pages, 1, (logical // 128).long())
+    rows = (physical * 128 + logical % 128).masked_fill(physical < 0, -1)
+    torch.testing.assert_close(rows, slots)
+    assert args[7].tolist() == [width * 128, width * 128, 0]
 
 
 @pytest.mark.parametrize("sharded", [False, True])
-def test_catlass_csa_window_rows_reuse_metadata(monkeypatch, sharded):
-    from vllm_ascend.models.glm54.qsmla_csa import _window_rows
+def test_catlass_csa_window_pages_reuse_metadata(monkeypatch, sharded):
+    from vllm_ascend.models.glm54.qsmla_csa import _window_pages
 
     monkeypatch.setattr(torch, "searchsorted", Mock(side_effect=AssertionError("unexpected lookup")))
     table = torch.tensor([[10, 20], [4, 7]], dtype=torch.int32)
@@ -546,17 +550,15 @@ def test_catlass_csa_window_rows_reuse_metadata(monkeypatch, sharded):
         positions=torch.tensor([126, 129, 2, 0]),
     )
     cache = {}
-    rows, live = _window_rows(table, metadata, 4, cache, num_pages=21)
-    expected = [-1] + list(range(1280, 1407)) if sharded else list(range(1281, 1408)) + [2560]
-    assert rows[0].tolist() == expected
-    assert rows[1].tolist() == list(range(1282, 1408)) + [2560, 2561]
-    assert rows[2].tolist() == [-1] * 125 + [512, 513, 514]
-    assert rows[3].tolist() == [-1] * 128
+    pages, ends, live = _window_pages(table, metadata, 4, cache)
+    assert ends.tolist() == [255 if sharded else 129, 130, 131, 0]
+    assert pages[0].tolist() == ([-1, 10] if sharded else [10, 20])
+    assert pages[1:3].tolist() == [[10, 20], [-1, 4]]
     assert live.tolist() == [True, True, True, False]
-    assert _window_rows(table.view_as(table), metadata, 4, cache, num_pages=21)[0] is rows
-    assert _window_rows(table.clone(), metadata, 4, cache, num_pages=21)[0] is not rows
-    bounded, _ = _window_rows(table, metadata, 4, cache, num_pages=20)
-    torch.testing.assert_close(bounded, rows.masked_fill(rows >= 20 * 128, -1))
+    assert _window_pages(table.view_as(table), metadata, 4, cache)[0] is pages
+    assert _window_pages(table.clone(), metadata, 4, cache)[0] is not pages
+    table[0, 1] = 31
+    assert _window_pages(table, metadata, 4, {})[0][1].tolist() == [10, 31]
 
 
 @pytest.mark.parametrize("csa_mode", ["disabled", "available", "unavailable"])

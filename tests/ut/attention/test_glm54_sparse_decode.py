@@ -143,15 +143,10 @@ def test_pass1_routes_catlass_qsfa_in_eager_and_graph_modes(monkeypatch, eager, 
     monkeypatch.setattr(glm54_sparse_decode, "_is_npu", lambda _: True)
     monkeypatch.setattr(glm54_sparse_decode, "_is_eager_npu", lambda _: eager)
     output = torch.empty(3, 64, 512, dtype=torch.bfloat16)
-    module_name = "vllm_ascend.ops.cutlass.qsfa.qsfa"
-    kernel = ModuleType(module_name)
-    kernel.run = Mock()
-    kernel.run_glm = Mock(return_value=(output, None))
-    monkeypatch.setitem(sys.modules, module_name, kernel)
-    from vllm_ascend.ops.cutlass.qsfa import model_attention
-
-    # Run the NPU implementation with a mocked kernel and CPU tensors.
-    monkeypatch.setattr(model_attention, "model_attention", model_attention._npu)
+    kernel = Mock(return_value=(output, None))
+    monkeypatch.setitem(
+        sys.modules, "flashinfer", SimpleNamespace(glm_v5=SimpleNamespace(quant_sparse_flash_attention=kernel))
+    )
     fallback = Mock(return_value=output)
     monkeypatch.setattr("vllm_ascend.attention.sfa_v1.DeviceOperator.execute_sparse_flash_attention_process", fallback)
     impl = SimpleNamespace(enable_sparse_sfa_turboquant=False, qk_rope_head_dim=64, scale=0.0625)
@@ -173,19 +168,22 @@ def test_pass1_routes_catlass_qsfa_in_eager_and_graph_modes(monkeypatch, eager, 
     )
 
     torch.testing.assert_close(result, output[:, :heads])
-    kernel.run_glm.assert_called_once()
-    args, kwargs = kernel.run_glm.call_args
+    kernel.assert_called_once()
+    args, kwargs = kernel.call_args
     torch.testing.assert_close(args[0][:, :heads], torch.cat((q_latent, q_rope), dim=-1))
     assert args[0].shape == (3, 64, 576)
     assert not args[0][:, heads:].count_nonzero()
     assert args[1] is cache
     assert args[2] is indices
     assert args[3] is metadata.block_table
-    assert args[4] is metadata.query_start_loc
-    assert args[5] is lengths
-    assert args[6] == impl.scale
-    assert kwargs == {"cache_prefill_kv": False}
-    kernel.run.assert_not_called()
+    assert args[4] is lengths
+    assert kwargs == {
+        "cu_seqlens_q": metadata.query_start_loc,
+        "softmax_scale": impl.scale,
+        "sparse_mode": 3,
+        "return_softmax_lse": False,
+        "backend": "catlass_dsl",
+    }
     fallback.assert_not_called()
 
     if not eager:
@@ -201,7 +199,7 @@ def test_pass1_routes_catlass_qsfa_in_eager_and_graph_modes(monkeypatch, eager, 
             torch.tensor([6, 12], dtype=torch.int32),
             lengths,
         )
-        assert kernel.run_glm.call_count == 1
+        kernel.assert_called_once()
         fallback.assert_called_once()
 
 
@@ -241,13 +239,14 @@ def test_catlass_qli_1m_prefill_host_lengths(decode_query_len, queries, keys, el
     assert result == ((queries, keys) if eligible else None)
 
 
-def test_hisparse_physical_slots_do_not_dispatch_catlass(monkeypatch):
+def test_hisparse_physical_slots_require_catlass_opt_in(monkeypatch):
     from vllm_ascend.attention.sfa_hisparse import AscendHiSparseImpl
 
     monkeypatch.setattr(glm54_sparse_decode, "_is_npu", lambda _: True)
-    module_name = "vllm_ascend.ops.cutlass.qsfa.model_attention"
     kernel = Mock()
-    monkeypatch.setattr(module_name + ".model_attention", kernel)
+    monkeypatch.setitem(
+        sys.modules, "flashinfer", SimpleNamespace(glm_v5=SimpleNamespace(quant_sparse_flash_attention=kernel))
+    )
     impl = Mock(enable_sparse_sfa_c8=True, has_kv_reuse_cache=True, on_hisparse_decode_selected=None, scale=0.0625)
     query = torch.zeros(3, 64, 512, dtype=torch.bfloat16)
     cache = torch.empty(3, 128, 656, dtype=torch.float8_e4m3fn)
@@ -277,6 +276,37 @@ def test_hisparse_physical_slots_do_not_dispatch_catlass(monkeypatch):
     assert out is query and impl._loop_decode_kv[1] is slots
     impl._attention_physical.assert_called_once()
     kernel.assert_not_called()
+
+
+def test_hisparse_qsfa_maps_physical_slots_to_independent_paged_queries(monkeypatch):
+    monkeypatch.setattr(glm54_sparse_decode, "_is_npu", lambda _: True)
+    query = torch.zeros(3, 64, 512, dtype=torch.bfloat16)
+    cache = torch.empty(3, 128, 1, 656, dtype=torch.float8_e4m3fn)
+    slots = torch.full((3, 1, 2048), -1, dtype=torch.int32)
+    slots[0, 0, :4] = torch.tensor([257, -1, 127, 257])
+    meta = SimpleNamespace(
+        query_start_loc=torch.tensor([0, 1, 3], dtype=torch.int32),
+        catlass_qsfa_requested=True,
+        catlass_qsfa_query_offsets=(0, 1, 3),
+    )
+    run = Mock(return_value=(query, None))
+    monkeypatch.setitem(
+        sys.modules, "flashinfer", SimpleNamespace(glm_v5=SimpleNamespace(quant_sparse_flash_attention=run))
+    )
+    for offset in (1, 7):
+        slots[1, 0, 0] = 128 + offset
+        result = glm54_sparse_decode.try_qsfa(
+            query, query[..., :64], cache, slots, None, torch.tensor([384], dtype=torch.int32), 0.0625, meta
+        )
+        assert result is query
+        (_, pool, indices, pages, lengths), kwargs = run.call_args
+        assert pool is cache and kwargs["backend"] == "catlass_dsl"
+        assert kwargs["sparse_mode"] == 0 and kwargs["cu_seqlens_q"] is None
+        assert lengths.tolist() == [2048 * 128] * 3
+        assert pages[0, :4].tolist() == [2, -1, 0, 2]
+        assert indices[0, :4].tolist() == [1, 255, 383, 385]
+        assert indices[1, 0] == offset and pages[1, 0] == 1
+        assert (pages[2] == -1).all()
 
 
 def test_tilelang_qsfa_remains_available_when_catlass_has_no_plan():
@@ -436,10 +466,9 @@ def test_qsfa_translation_lifetime(monkeypatch, width):
 
 
 @pytest.mark.parametrize("offsets", [(0, 1), (0, 4), (0, 6), (0, 4, 8), (0, 6, 12), (0, 1, 4, 9)])
-def test_qsfa_translation_follows_topk_writes(monkeypatch, offsets):
-    from vllm_ascend.ops.cutlass.qsfa import model_attention
-
+def test_qsfa_fused_kernel_follows_logical_topk_writes(monkeypatch, offsets):
     monkeypatch.setattr(glm54_sparse_decode, "_is_npu", lambda _: True)
+    monkeypatch.setattr(glm54_sparse_decode, "_is_eager_npu", lambda _: False)
     rows, batch = offsets[-1], len(offsets) - 1
     metadata = SimpleNamespace(
         block_table=torch.arange(2 * batch, dtype=torch.int32).view(batch, 2),
@@ -462,21 +491,21 @@ def test_qsfa_translation_follows_topk_writes(monkeypatch, offsets):
         scale=0.0625,
     )
     output = torch.zeros(rows, 64, 512, dtype=torch.bfloat16)
-    calls = []
-
-    def shared(query, kv, indices, *args, mapped):
-        calls.append((kv, indices, mapped))
-        return output, None if mapped else indices + 128
-
-    fallback = Mock(return_value=output)
-    monkeypatch.setattr(model_attention, "shared_model_attention", shared)
-    monkeypatch.setattr(model_attention, "model_attention", fallback)
+    kernel = Mock(return_value=(output, None))
+    monkeypatch.setitem(
+        sys.modules, "flashinfer", SimpleNamespace(glm_v5=SimpleNamespace(quant_sparse_flash_attention=kernel))
+    )
 
     def attend(indices, kv=cache, meta=metadata, lens=lengths):
         # GLM mRoPE takes a fresh shallow metadata copy in every layer.
-        return AscendSFAImpl._execute_sparse_flash_attention_process(
+        result = AscendSFAImpl._execute_sparse_flash_attention_process(
             impl, q[..., :512], q[..., 512:], (kv,), indices, copy(meta), meta.query_start_loc[1:], lens
         )
+        args, kwargs = kernel.call_args
+        assert args[1] is kv and args[3] is meta.block_table and args[4] is lens
+        assert kwargs["cu_seqlens_q"] is meta.query_start_loc
+        torch.testing.assert_close(args[2], indices)
+        return result
 
     other_kv = torch.empty_like(cache)
     for token in (7, 19):
@@ -485,18 +514,15 @@ def test_qsfa_translation_follows_topk_writes(monkeypatch, offsets):
         AscendSFAImpl._update_indexcache_topk_indices(impl, logical, metadata.catlass_qsfa_translation)
         assert metadata.catlass_qsfa_translation.slots is None
         attend(logical)
-        slots = metadata.catlass_qsfa_translation.slots
-        assert torch.equal(slots, logical + 128)
+        assert metadata.catlass_qsfa_translation.slots is None
         impl.skip_topk = True
         for _ in range(3):
             attend(AscendSFAImpl._get_indexcache_topk_indices(impl, rows), other_kv)
-            assert calls[-1][0] is other_kv and calls[-1][1] is slots
+            torch.testing.assert_close(kernel.call_args.args[2], logical)
         assert torch.equal(buffer[:rows], logical[:, 0])
-    assert [mapped for _, _, mapped in calls] == [False, True, True, True] * 2
-    fallback.assert_not_called()
+    assert kernel.call_count == 8
 
-    # Changed layout, a non-aliasing TopK, and a producer falling back before
-    # QSFA must all translate the logical indices through the original path.
+    # Each new layout must reach the fused operator with its current inputs.
     reused = AscendSFAImpl._get_indexcache_topk_indices(impl, rows)
     attend(reused, cache[:-1])
     attend(reused, lens=lengths.clone())
@@ -510,8 +536,8 @@ def test_qsfa_translation_follows_topk_writes(monkeypatch, offsets):
     impl.topk_indices_buffer = buffer
     AscendSFAImpl._update_indexcache_topk_indices(impl, logical, metadata.catlass_qsfa_translation)
     attend(reused)
-    assert len(calls) == 8 and fallback.call_count == 7
-    for call in fallback.call_args_list:
+    assert kernel.call_count == 15
+    for call in kernel.call_args_list[8:]:
         assert torch.equal(call.args[2], logical)
 
 
