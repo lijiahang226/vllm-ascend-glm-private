@@ -88,7 +88,9 @@ def test_glm54_pd_and_memcache_select_single_reader(role, pd_tokens, expected, p
         update_state_after_alloc=MagicMock(),
     )
     store = SimpleNamespace(
-        get_num_new_matched_tokens=MagicMock(return_value=(128, False)), update_state_after_alloc=MagicMock()
+        connector_scheduler=SimpleNamespace(enable_lookup=True, layerwise_offload=False),
+        get_num_new_matched_tokens=MagicMock(return_value=(128, False)),
+        update_state_after_alloc=MagicMock(),
     )
     children = [(pd_name, pd), ("AscendStoreConnector", store)]
     if not pd_first:
@@ -126,6 +128,55 @@ def test_glm54_pd_and_memcache_select_single_reader(role, pd_tokens, expected, p
         )
         granted = expected[0] if receives_external_tokens else 0
         child.update_state_after_alloc.assert_called_once_with(request, blocks, granted)
+
+
+@pytest.mark.parametrize("pd_first", [False, True])
+@pytest.mark.parametrize("pd_tokens", [None, 0, 64])
+def test_glm54_passive_store_uses_default_matching(pd_tokens, pd_first):
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.ascend_store_connector import AscendStoreConnector
+    from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler import KVPoolScheduler
+
+    request = SimpleNamespace(request_id="retry", kv_transfer_params={"do_remote_prefill": True})
+    store = AscendStoreConnector.__new__(AscendStoreConnector)
+    pool = store.connector_scheduler = KVPoolScheduler.__new__(KVPoolScheduler)
+    pool.enable_lookup = False
+    pool.layerwise_offload = False
+    pool.load_specs = {}
+    pd = SimpleNamespace(get_num_new_matched_tokens=MagicMock(return_value=(pd_tokens, False)))
+    multi = AscendMultiConnector.__new__(AscendMultiConnector)
+    multi._connectors = [pd, store] if pd_first else [store, pd]
+    multi._range_load = False
+    pd_index = multi._connectors.index(pd)
+    multi._requests_to_connector = {request.request_id: pd_index}
+    multi._glm54_pd_reader_index = pd_index
+
+    with (
+        patch.object(pool, "get_num_new_matched_tokens", wraps=pool.get_num_new_matched_tokens) as match,
+        patch.object(pool, "_lookup_external_hit_tokens") as lookup,
+    ):
+        assert multi.get_local_cache_hit_limit(request) is None
+        assert multi.get_num_new_matched_tokens(request, 0) == (pd_tokens, False)
+    lookup.assert_not_called()
+    if not pd_first or pd_tokens is not None:
+        match.assert_called_once_with(request, 0)
+    assert not pool.load_specs
+    assert multi._requests_to_connector == ({request.request_id: pd_index} if pd_tokens else {})
+
+
+@pytest.mark.skipif(vllm_version_is("0.35.0"), reason="Range loading was introduced by vLLM #54240")
+@pytest.mark.parametrize("pd_tokens", [None, 0])
+def test_glm54_pd_retry_drops_previous_range_plan(pd_tokens):
+    request = SimpleNamespace(request_id="retry", kv_transfer_params={"do_remote_prefill": True})
+    pd = SimpleNamespace(get_num_new_matched_tokens=MagicMock(return_value=(pd_tokens, False)))
+    store = SimpleNamespace(connector_scheduler=SimpleNamespace(enable_lookup=True, layerwise_offload=False))
+    multi = AscendMultiConnector.__new__(AscendMultiConnector)
+    multi._connectors = [pd, store]
+    multi._glm54_pd_reader_index = 0
+    multi._range_load = True
+    multi._requests_to_connector = {}
+    multi._load_plans = {request.request_id: object()}
+    assert multi.get_num_new_matched_tokens(request, 0) == (pd_tokens, False)
+    assert not multi._load_plans
 
 
 @pytest.mark.parametrize("layerwise", [False, True], ids=["pull", "push"])
