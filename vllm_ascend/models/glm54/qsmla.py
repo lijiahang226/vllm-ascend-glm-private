@@ -140,6 +140,7 @@ def try_a3_qsmla_hisparse_decode(
     *,
     indices_are_mapped: bool,
     workspace: dict,
+    target_query_end: torch.Tensor | None = None,
     window_cache: torch.Tensor | None = None,
     window_table: torch.Tensor | None = None,
     window_lengths: torch.Tensor | None = None,
@@ -178,7 +179,8 @@ def try_a3_qsmla_hisparse_decode(
         main_lengths = torch.full((batch,), main_length, dtype=torch.int32, device=device)
         workspace[key] = main_table, main_lengths
     main_table, main_lengths = workspace[key]
-    if window_cache is None:
+    single_bank = window_cache is None
+    if single_bank:
         # Loop1 attends only to the sparse bank. The ABI still takes a window
         # bank, but a zero length prevents any reads from it.
         window_cache = main[:1]
@@ -208,6 +210,43 @@ def try_a3_qsmla_hisparse_decode(
         indices = _compact_main_indices(indices, stride_rows, table_pages)
     elif not compact_table and not indices_are_mapped:
         indices = map_c8_physical_indices(indices, block, stride_rows, capacity)
+
+    # For one MTP5 target, QSFA can consume the resolver's compact logical rows
+    # through the same strided page table. Include all six rows to clear graph
+    # padding: the resolver fills unused rows with -1.
+    if (
+        target_query_end is not None
+        and single_bank
+        and compact_table
+        and not indices_are_mapped
+        and batch == 1
+        and query_latent.shape[:2] == (6, 64)
+        and indices.shape[-1] == TOPK
+    ):
+        import torch_npu
+
+        result = torch_npu.npu_kv_quant_sparse_flash_attention(
+            query=torch.cat((query_latent, query_rope), dim=-1),
+            key=main,
+            value=main,
+            sparse_indices=indices.reshape(6, 1, TOPK).contiguous(),
+            scale_value=scale,
+            sparse_block_size=1,
+            block_table=main_table,
+            actual_seq_lengths_query=target_query_end,
+            actual_seq_lengths_kv=main_lengths,
+            layout_query="TND",
+            layout_kv="PA_BSND",
+            sparse_mode=0,
+            attention_mode=2,
+            quant_scale_repo_mode=1,
+            tile_size=PAGE_SIZE,
+            key_quant_mode=2,
+            value_quant_mode=2,
+            rope_head_dim=ROPE_DIM,
+        )
+        return result[0] if isinstance(result, tuple) else result
+
     output, _ = run_a3_qsmla_csa(
         query_latent,
         query_rope,
