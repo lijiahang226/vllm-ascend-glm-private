@@ -10,7 +10,15 @@ at `c1a996d8` with master `c2f80e40` for the GLM QSFA and QSMLA APIs.
 `1c4b5a4d` adds the profiling launcher. Use the matching CPython 3.12 AArch64
 wheel from [catlass-dist](https://gitcode.com/init__zhb__/catlass-dist/tree/b2270b60)
 (Git blob `dd8b0e9327ab2d7b41bfbe4e6fbeeaebb81abd16`). PR 206 alone lacks
-the GLM attention updates. Prepare the dependency on each host using a Git
+the GLM attention updates.
+[PR 214](https://gitcode.com/Ascend/flashinfer-ascend/pull/214) at
+`d2218639` selects the D192 schedule for both split and packed queries
+across available Cube counts. The public `mla_prolog_opt` API is unchanged.
+For full-model validation of this kernel, run eager inference on both sides.
+The public implementation synchronizes the device and the graph path retains
+the native Prolog. Check the worker log and the device trace for actual launches.
+
+Prepare the dependency on each host using a Git
 version with the merge-tree --merge-base option.
 
 ```bash
@@ -21,7 +29,7 @@ export PYTHONPATH="$PWD/flashinfer-glm${PYTHONPATH:+:$PYTHONPATH}"
 ```
 
 Extract into a fresh directory and keep the package metadata with the Python files.
-The script verifies the merged tree and preserves the upstream QLI implementation
+The script verifies the merged tree and preserves the upstream QLI and MLA Prolog implementations
 byte for byte. Use separate CATLASS compiler cache directories for concurrent cold
 workers. The GLM path keeps the live page table and sequence lengths for graph
 replay. The decode warmup preserves batch size and query span for MTP tiling.
@@ -74,8 +82,8 @@ actual kernel launches with synthetic projections and live NPU buffers.
 
 ## Interface boundaries
 
-* **MLA Prolog** exposes the upstream `mla_prolog_opt.runner.run` with seven
-  outputs. GLM binds per-call workspaces for asynchronous execution, packs
+* **MLA Prolog** uses the public `flashinfer.attention.mla_prolog_opt` API
+  with seven outputs. GLM packs
   physical draft slots on device and retains the four query outputs. The
   64-head GLM route uses `query_layout=1` during warmup and execution.
   It writes BF16 `[T,64,576]` in NoPE (512) then RoPE (64) order and

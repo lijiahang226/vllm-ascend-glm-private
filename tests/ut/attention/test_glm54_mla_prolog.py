@@ -16,7 +16,14 @@ def route(monkeypatch):
     outputs = tuple(object() for _ in range(4))
     merged = Mock()
     merged.split.return_value = outputs[:2]
-    kernel = Mock(side_effect=lambda *a, query_layout, **kw: (merged, None, *outputs[2:]) if query_layout else outputs)
+
+    def run(*args, query_layout, backend, weight_layout):
+        assert len(args) == 18 and backend == "catlass_dsl" and weight_layout == 1
+        assert args[10].numel() == 0 and args[10].dtype == torch.bfloat16
+        query, rope = (merged, None) if query_layout else outputs[:2]
+        return query, rope, args[9], args[10], None, *outputs[2:]
+
+    kernel = Mock(side_effect=run)
     loader = Mock(return_value=kernel)
     monkeypatch.setattr(prolog, "_is_eager_npu", eager)
     monkeypatch.setattr(prolog, "_load_kernel", loader)
@@ -72,13 +79,14 @@ def test_mxfp8_route_for_supported_batch_limits(route, rows, heads):
     route.kernel.assert_called_once()
     args = route.kernel.call_args.args
     assert args[9] is inputs["cache"]
-    assert args[10] is inputs["cache_index"]
+    assert args[11] is inputs["cache_index"]
     assert route.kernel.call_args.kwargs["query_layout"] == int(heads == 64)
 
 
-def test_hisparse_gather_keeps_contiguous_query_parts(route):
+@pytest.mark.parametrize("rows", [1, 4, 6, 80, 129, 904])
+def test_hisparse_gather_keeps_contiguous_query_parts(route, rows):
     owner = SimpleNamespace(hisparse_cache=object())
-    assert prolog.try_glm54_mla_prolog(**_inputs(6, 64), owner=owner) == route.outputs
+    assert prolog.try_glm54_mla_prolog(**_inputs(rows, 64), owner=owner) == route.outputs
     assert route.kernel.call_args.kwargs["query_layout"] == 0
 
 
@@ -86,7 +94,7 @@ def test_hisparse_gather_keeps_contiguous_query_parts(route):
 def test_merged_query_reuses_storage_after_sfa_views_and_row_slices(route, monkeypatch):
     packed = torch.randn(6, 64, 576, dtype=torch.bfloat16)
     route.kernel.side_effect = None
-    route.kernel.return_value = (packed, packed.new_empty((0,)), *route.outputs[2:])
+    route.kernel.return_value = (packed, packed.new_empty((0,)), None, None, None, *route.outputs[2:])
     q, r, *norm = prolog.try_glm54_mla_prolog(**_inputs(6, 64, device="cpu"))
     assert tuple(norm) == route.outputs[2:]
     assert q.shape == (6, 64, 512) and r.shape == (6, 64, 64)
@@ -155,11 +163,9 @@ def test_pcp_mtp_uses_own_weights_and_cache(route, rows):
     owner = SimpleNamespace()
     assert prolog.try_glm54_mla_prolog(**inputs, owner=owner) == route.outputs
     call = route.kernel.call_args
-    assert call.kwargs["owner"] is owner
     assert call.args[1] is inputs["common"]["weight_dq"]
     assert call.args[9] is inputs["cache"]
-    assert call.args[10] is inputs["cache_index"]
-    assert call.kwargs["draft_layout"] is None
+    assert call.args[11] is inputs["cache_index"]
     assert call.kwargs["query_layout"] == 1
 
 
@@ -168,25 +174,27 @@ def test_decode_mtp_dense_cache_keeps_original_slots(route, rows):
     inputs = _mtp_inputs(rows, role="kv_consumer", pcp=1)
     assert prolog.try_glm54_mla_prolog(**inputs) == route.outputs
     assert route.kernel.call_args.args[9] is inputs["cache"]
-    assert route.kernel.call_args.args[10] is inputs["cache_index"]
-    assert route.kernel.call_args.kwargs["draft_layout"] == (128, 128, 1024)
+    assert route.kernel.call_args.args[11] is inputs["cache_index"]
+    assert route.kernel.call_args.kwargs["query_layout"] == 1
 
 
 @pytest.mark.parametrize("capture", [False, True])
-def test_decode_mtp_interleaved_cache(route, monkeypatch, capture):
+def test_decode_mtp_interleaved_cache(route, capture):
     inputs = _mtp_inputs(8, role="kv_consumer", pcp=1, device="cpu")
     slab = torch.zeros((3, 33, 128, 1, 656), dtype=torch.uint8)
     cache = slab[:, 2].view(torch.float8_e4m3fn)
     slots = torch.tensor([-1, 0, 127, 128, 256, 383, 384, 2**32])
     inputs.update(cache=cache, cache_index=slots)
     route.eager.return_value = not capture
-    monkeypatch.setattr(prolog, "_is_npu", lambda _: True)
     owner = SimpleNamespace(_catlass_mla_prolog_prepared=object())
+    if capture:
+        assert prolog.try_glm54_mla_prolog(**inputs, owner=owner) is None
+        route.kernel.assert_not_called()
+        return
     assert prolog.try_glm54_mla_prolog(**inputs, owner=owner) == route.outputs
-    view, logical = route.kernel.call_args.args[9:11]
+    view, _, physical = route.kernel.call_args.args[9:12]
     assert view.is_contiguous() and view.data_ptr() == cache.data_ptr()
-    assert logical is slots
-    assert route.kernel.call_args.kwargs["draft_layout"] == (128, 4224, 384)
+    assert physical.tolist() == [-1, 0, 127, 4224, 8448, 8575, -1, -1]
     view.view(torch.uint8)[4224].fill_(1)
     assert slab[1, 2, 0].sum() == slab.sum() == 656
     assert slots.tolist() == [-1, 0, 127, 128, 256, 383, 384, 2**32]
@@ -205,15 +213,14 @@ def test_unsupported_strided_caches_still_fall_back(route, model):
 
 
 @pytest.mark.parametrize("mtp", [False, True])
-@pytest.mark.parametrize("ready, updating, expected", [(False, False, False), (True, False, True), (True, True, False)])
-def test_capture_requires_prepared_weights(route, monkeypatch, mtp, ready, updating, expected):
+@pytest.mark.parametrize("ready, updating", [(False, False), (True, False), (True, True)])
+def test_public_prolog_is_never_called_in_graph_capture(route, mtp, ready, updating):
     route.eager.return_value = False
-    monkeypatch.setattr(prolog, "_is_npu", lambda _: True)
     owner = SimpleNamespace(rl_weight_update_enabled=updating, _catlass_mla_prolog_prepared=object() if ready else None)
     inputs = _mtp_inputs(2048) if mtp else _inputs(32, 64)
     result = prolog.try_glm54_mla_prolog(**inputs, owner=owner)
-    assert result == (route.outputs if expected else None)
-    assert route.kernel.called is expected
+    assert result is None
+    route.kernel.assert_not_called()
 
 
 @pytest.mark.parametrize(

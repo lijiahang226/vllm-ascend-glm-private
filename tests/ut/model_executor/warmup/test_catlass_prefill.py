@@ -173,7 +173,7 @@ def test_mla_warmup_prepares_dynamic_rows(monkeypatch, fake_torch, limit):
 
     assert warmup._warmup_mla_prolog(impl, cache, limit, prepare_owner=False)
     run.assert_called_once()
-    assert run.call_args.args[10] == (1, fake_torch.int32)
-    assert run.call_args.kwargs["compile_only"] and run.call_args.kwargs["owner"] is None
+    assert run.call_args.args[10] == ((0,), fake_torch.bfloat16)
+    assert run.call_args.args[11] == (1, fake_torch.int32)
+    assert run.call_args.kwargs == dict(weight_layout=1, backend="catlass_dsl", compile_only=True, query_layout=1)
     layout.assert_called_once_with(impl, 64)
-    assert run.call_args.kwargs["query_layout"] == 1
