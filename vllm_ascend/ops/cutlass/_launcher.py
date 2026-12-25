@@ -28,12 +28,17 @@ def _load_launcher():
     from torch_npu.utils.cpp_extension import NpuExtension
 
     cann = Path(os.environ["ASCEND_HOME_PATH"])
-    ext = NpuExtension("_flashinfer_catlass_dsl_launcher", [str(Path(__file__).with_name("launcher.cpp"))])
+    # PR 198 has a different launch ABI. Keep the local HiSparse extension
+    # out of FlashInfer's module namespace without editing either kernel.
+    ext = NpuExtension("_vllm_ascend_catlass_dsl_launcher", [str(Path(__file__).with_name("launcher.cpp"))])
     return load(
         name=ext.name,
         sources=ext.sources,
         extra_include_paths=[*ext.include_dirs, str(cann / "include")],
-        extra_cflags=["-O2", "-g0", "-fvisibility=hidden"],
+        extra_cflags=[
+            "-O2", "-g0", "-fvisibility=hidden",
+            "-D_flashinfer_catlass_dsl_launcher=TORCH_EXTENSION_NAME",
+        ],
         extra_ldflags=[*(f"-L{path}" for path in ext.library_dirs), f"-L{cann}/lib64", "-ltorch_npu", "-lascendcl"],
         with_cuda=False,
     )

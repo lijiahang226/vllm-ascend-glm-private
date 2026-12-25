@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+import sys
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -7,6 +8,23 @@ import torch
 
 from vllm_ascend.ops.cutlass import _launcher
 from vllm_ascend.ops.cutlass import quant_lightning_indexer as qli
+
+
+def test_local_extension_does_not_reuse_flashinfer_launcher(monkeypatch):
+    upstream_name = "_flashinfer_catlass_dsl_launcher"
+    monkeypatch.setenv("ASCEND_HOME_PATH", "/opt/ascend")
+    monkeypatch.setitem(sys.modules, upstream_name, SimpleNamespace(launch=Mock()))
+
+    def ext(name, sources):
+        return SimpleNamespace(name=name, sources=sources, include_dirs=[], library_dirs=[])
+
+    monkeypatch.setitem(sys.modules, "torch_npu.utils.cpp_extension", SimpleNamespace(NpuExtension=ext))
+    load = Mock()
+    monkeypatch.setitem(sys.modules, "torch.utils.cpp_extension", SimpleNamespace(load=load))
+    _launcher._load_launcher.__wrapped__()
+    kwargs = load.call_args.kwargs
+    assert kwargs["name"] != upstream_name
+    assert f"-D{upstream_name}=TORCH_EXTENSION_NAME" in kwargs["extra_cflags"]
 
 
 def test_compile_only_never_queues_dummy_packets(monkeypatch):
