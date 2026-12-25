@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Prepare MLA only for the existing GLM decode model graph."""
+"""Prepare Main, Window and MTP MLA for the existing GLM decode graphs."""
 
 from collections import Counter
 
@@ -65,11 +65,29 @@ def _buckets(config, runner):
     return frozenset(n for n in sizes or () if 0 < n <= runner.max_num_tokens)
 
 
-def _main_cache(layer, impl):
+def _draft_buckets(runner):
+    # The first draft consumes a verifier span. The remaining steps consume
+    # one row per request and have their own rounded capture sizes.
+    speculator = getattr(runner, "speculator", None)
+    return frozenset(
+        rows
+        for name in ("prefill_cudagraph_manager", "decode_cudagraph_manager")
+        for rows in getattr(getattr(speculator, name, None), "capture_sizes", ()) or ()
+        if 0 < rows <= runner.max_num_tokens
+    )
+
+
+def _layer_cache(layer, impl, *, draft=False):
     if getattr(impl, "hisparse_cache", None) is not None:
         from vllm_ascend.hisparse.c8 import prolog_cache_view
 
         handle = impl.hisparse_cache
+        if draft:
+            # bind_hisparse_prolog_slots deliberately skips draft handles.
+            # Core's write_target returns this logical view and per-step slots.
+            if handle.view is None or not handle.draft_layer:
+                return None
+            return handle.view.cache.unsqueeze(2)
         if handle.view is None or getattr(handle, "prolog_slots", None) is None:
             return None
         return prolog_cache_view(handle).unsqueeze(2)
@@ -77,15 +95,18 @@ def _main_cache(layer, impl):
     return caches[0] if isinstance(caches, (tuple, list)) and caches else None
 
 
-def _prepare_layer(impl, cache, run, session, compiled):
+def _prepare_layer(impl, cache, run, session, compiled, role="main"):
     """Compile a nonempty example once per executable, bind each real layer separately."""
+    weight_uk = impl.kv_reuse_prolog_weight_uk if role == "window" else impl.W_UK_T
     if (
         cache is None
         or not _is_npu(cache)
         or cache.shape[1:] != (128, 1, 656)
         or not cache.numel()
-        or not cache.is_contiguous()
-        or tuple(impl.W_UK_T.shape) != (64, 192, 512)
+        # checked_mla_call validates the draft slab and translates its slots.
+        or (role != "mtp" and not cache.is_contiguous())
+        or weight_uk is None
+        or tuple(weight_uk.shape) != (64, 192, 512)
         or impl.weight_dq.shape != (6144, 2048)
     ):
         return None
@@ -93,7 +114,7 @@ def _prepare_layer(impl, cache, run, session, compiled):
     common = dict(
         weight_dq=impl.weight_dq,
         weight_uq_qr=impl.weight_uq_qr,
-        weight_uk=impl.W_UK_T,
+        weight_uk=weight_uk,
         weight_dkv_kr=impl.weight_dkv_kr,
         rmsnorm_gamma_cq=impl.q_a_layernorm.weight.data,
         rmsnorm_gamma_ckv=impl.kv_a_layernorm.weight.data,
@@ -108,7 +129,7 @@ def _prepare_layer(impl, cache, run, session, compiled):
     )
     token = torch.empty((1, 6144), device=device, dtype=torch.float8_e4m3fn)
     trig = torch.empty((1, 64), device=device, dtype=torch.bfloat16)
-    slots = torch.empty(1, device=device, dtype=torch.int32)
+    slots = torch.full((1,), -1, device=device, dtype=torch.int32)
     call = checked_mla_call(impl.vllm_config, token, trig, trig, slots, cache, common, scales, owner=impl)
     if call is None:
         return None
@@ -119,7 +140,8 @@ def _prepare_layer(impl, cache, run, session, compiled):
     if jit_key not in compiled:
         run(*args, weight_layout=1, query_layout=layout, backend="catlass_dsl", compile_only=True)
         compiled.add(jit_key)
-    return MlaBinding(session, binding_key(cache, common, scales, layout), layout, run)
+    # Keep the original logical cache key, including the interleaved draft stride.
+    return MlaBinding(session, binding_key(cache, common, scales, layout), layout, run, role)
 
 
 @torch.inference_mode()
@@ -131,26 +153,50 @@ def warmup_mla_graph(worker):
     if not buckets or torch.npu.is_current_stream_capturing():
         return None
     rank = worker.rank
+    # Enforce complete capture for GLM-5.4 MXFP8 HiSparse decode. Other
+    # execution modes and cache formats retain their optional graph route.
+    required = (
+        getattr(config.model_config, "quantization", None) == "mxfp8"
+        and getattr(getattr(config, "attention_config", None), "hisparse_config", None) is not None
+        and getattr(getattr(config, "cache_config", None), "cache_dtype", None) == "fp8"
+        and not any(
+            getattr(getattr(layer, "impl", None), "rl_weight_update_enabled", False)
+            for layer in config.compilation_config.static_forward_context.values()
+        )
+    )
     run = _probe(rank)
     if run is None:
+        if required:
+            raise RuntimeError("GLM-5.4 MXFP8 HiSparse decode requires capture-safe FlashInfer CATLASS MLA Prolog")
         logger.warning("FlashInfer MLA rank=%s needs CAPTURE_SAFE with no updates, keeping native graphs", rank)
         return None
 
     from vllm_ascend.attention.sfa_v1 import AscendSFAImpl, AscendW8A8MXFP8DynamicLinearMethod, PreprocessType
+    from vllm_ascend.models.glm54.loop import LoopAttentionImpl, packed_window_cache
 
-    session = MlaSession(rank, buckets)
+    session = MlaSession(rank, buckets, draft_buckets=_draft_buckets(runner), require_catlass=required)
     compiled = set()
     skipped = Counter()
     layouts = Counter()
+    roles = Counter()
     before = torch.npu.memory_allocated()
     for name, layer in config.compilation_config.static_forward_context.items():
         impl = getattr(layer, "impl", None)
-        if not isinstance(impl, AscendSFAImpl):
+        if not isinstance(impl, (AscendSFAImpl, LoopAttentionImpl)):
+            continue
+        model_type = impl.vllm_config.model_config.hf_text_config.model_type
+        if isinstance(impl, LoopAttentionImpl):
+            if model_type != "glm_loop_text" or getattr(impl, "hisparse_cache", None) is None:
+                continue
+            role = "window"
+        elif model_type == "glm_loop_mtp" and session.draft_buckets:
+            role = "mtp"
+        elif model_type == "glm_loop_text" and not getattr(impl, "_is_mtp_layer", False):
+            role = "main"
+        else:
             continue
         if (
-            impl.vllm_config.model_config.hf_text_config.model_type != "glm_loop_text"
-            or getattr(impl, "_is_mtp_layer", False)
-            or getattr(impl, "kv_sharing_target_layer_name", None) is not None
+            getattr(impl, "kv_sharing_target_layer_name", None) is not None
             or impl.preprocess_type != PreprocessType.PROLOG_V3
             or impl._quant_type is not AscendW8A8MXFP8DynamicLinearMethod
             or not impl.enable_sparse_sfa_c8
@@ -163,18 +209,29 @@ def warmup_mla_graph(worker):
         ):
             skipped["unsupported preprocessing or offload"] += 1
             continue
-        cache = _main_cache(layer, impl)
+        if role == "window":
+            cache = packed_window_cache(layer.kv_cache).unsqueeze(2)
+        else:
+            cache = _layer_cache(layer, impl, draft=role == "mtp")
         if cache is None:
             skipped["no matching KV storage"] += 1
             continue
-        binding = _prepare_layer(impl, cache, run, session, compiled)
+        binding = _prepare_layer(impl, cache, run, session, compiled, role)
         if binding is None:
             skipped["unsupported tensor layout"] += 1
             continue
         impl._flashinfer_mla_graph = binding
         session.layers.append(impl)
+        roles[role] += 1
         layouts[binding.layout] += 1
         logger.debug("FlashInfer MLA prepared rank=%s layer=%s layout=%s", rank, name, binding.layout)
+    logger.info(
+        "FlashInfer MLA rank=%s prepared roles=%s draft_buckets=%s required=%s",
+        rank,
+        dict(roles),
+        sorted(session.draft_buckets),
+        required,
+    )
     logger.info(
         "FlashInfer MLA rank=%s role=%s ready=%d layouts=%s skipped=%s buckets=%s allocated_delta=%d",
         rank,
@@ -186,6 +243,8 @@ def warmup_mla_graph(worker):
         torch.npu.memory_allocated() - before,
     )
     if not session.layers:
+        if required:
+            raise RuntimeError(f"No GLM-5.4 decode MLA graph bindings prepared on rank {rank}: {dict(skipped)}")
         return None
     worker._flashinfer_mla_session = session
     return session

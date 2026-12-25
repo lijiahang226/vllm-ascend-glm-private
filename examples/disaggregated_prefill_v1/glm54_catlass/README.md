@@ -71,9 +71,12 @@ QLI, QSFA and QSMLA keep their own switches.
   verification. Preparation compiles each layout once per device with one example
   row and validates the weights and C8 storage of each layer. Ordinary layers
   use packed Q. HiSparse uses split Q and the physical Resident mapping.
-  The MTP draft, unverified Window reuse, dynamic weight updates and PIECEWISE
-  stay on the native graph path. Rebuild graphs after changing KV storage or
-  repacking weights. Replay rejects a retired binding.
+  HiSparse Window passes bind their own physical pages and slots. MTP uses
+  the draft prefill and decode capture sizes and translates interleaved KV
+  slots on device. With MXFP8 weights and FP8 HiSparse caching, FULL capture
+  fails if an MLA Prolog would use the native operator. Dynamic weight
+  updates and PIECEWISE retain their existing paths. Rebuild graphs after
+  changing KV storage or repacking weights. Replay rejects a retired binding.
 - **Prefill** runs the target model with `--enforce-eager`. MX quantization
   and FlashInfer MLA Prolog run eagerly, including full 16,384-token PCP8
   chunks. Kernel compilation during warmup does not record a graph. Use
@@ -92,5 +95,15 @@ compares both Q slices, indexer norm and scale, and KV bytes against FlashInfer
 Eager across three changes of inputs and slots, including padding. It uses the
 base SFA preprocessing entry with a physical target for the HiSparse layout.
 For decode validation check each rank's package, capability, layer counts,
-layout and capture routes. Confirm `_mla_prolog_kernel` in the replay trace.
+layout and capture routes. For GLM-5.4 HiSparse with MTP5, check each full
+device step for 106 target and five draft `_mla_prolog_kernel` calls and
+zero `MlaPrologV3` calls, excluding warmup and partial steps.
+Use a single-device export with at least three consecutive decode steps.
+The checker excludes the first and last steps and reports each distinct
+combination of target, draft and native counts.
+
+```bash
+python examples/disaggregated_prefill_v1/glm54_catlass/check_decode_mla_trace.py /path/to/kernel_details.csv
+```
+
 Measure the PCP interval through attention separately from Prolog latency.

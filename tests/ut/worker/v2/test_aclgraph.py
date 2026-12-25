@@ -208,6 +208,18 @@ def test_draft_decode_capture_respects_moe_comm_policy(
     assert compilation.decode_cudagraph_capture_request_sizes == [1, 2, 3, 4]
 
 
+@pytest.mark.parametrize("prefill", [False, True])
+def test_draft_rejects_retired_mla_session_before_replay(prefill):
+    from vllm_ascend.attention.glm54_mla_graph import MlaSession
+
+    manager = AutoRegressiveAclGraphManager.__new__(AutoRegressiveAclGraphManager)
+    manager.pcp_model_only = False
+    manager.is_draft_model_prefill = prefill
+    manager._mla_session = MlaSession(0, frozenset({6}), valid=False)
+    with pytest.raises(RuntimeError, match="recapture"):
+        manager.run_fullgraph(SimpleNamespace(num_reqs=1, num_tokens=6 if prefill else 1))
+
+
 def test_run_fullgraph_uses_updatable_graph():
     """Verify full-graph replay uses the updatable graph path."""
     manager = AutoRegressiveAclGraphManager.__new__(AutoRegressiveAclGraphManager)

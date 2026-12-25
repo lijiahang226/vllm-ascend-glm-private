@@ -11,8 +11,8 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.forward_context import get_forward_context
 from vllm.logger import logger
 
-# Only the target worker's capture_model call sets this. V2 reports NONE
-# during both its warm forward and the actual recording.
+# The worker's capture_model covers the verifier and its two draft managers.
+# V2 can report NONE even while recording the multi-step draft.
 _FULL_CAPTURE: ContextVar["MlaSession | None"] = ContextVar("mla_full_capture", default=None)
 
 
@@ -23,6 +23,8 @@ class MlaSession:
     valid: bool = True
     routes: Counter = field(default_factory=Counter)
     layers: list = field(default_factory=list)
+    draft_buckets: frozenset[int] = frozenset()
+    require_catlass: bool = False
 
     def check(self):
         if not self.valid:
@@ -49,7 +51,7 @@ def capture_session():
 
 
 def full_graph_requested(owner):
-    # A NONE warmup is eligible only inside the explicitly scoped target capture.
+    # A NONE warmup is eligible only inside the explicitly scoped capture.
     if capture_session() is None and getattr(owner, "_flashinfer_mla_graph", None) is None:
         return False
     mode = get_forward_context().cudagraph_runtime_mode
@@ -83,13 +85,15 @@ class MlaBinding:
     key: tuple
     layout: int
     kernel: object
+    role: str = "main"
 
     def record(self, owner, rows, recording):
         self.session.routes[rows, recording, self.layout, "flashinfer"] += 1
         logger.debug(
-            "FlashInfer MLA rank=%s layer=%s rows=%s recording=%s layout=%s",
+            "FlashInfer MLA rank=%s layer=%s role=%s rows=%s recording=%s layout=%s",
             self.session.rank,
             getattr(owner, "layer_name", None),
+            self.role,
             rows,
             recording,
             self.layout,
@@ -113,20 +117,37 @@ def retire_mla_session(worker):
         worker._flashinfer_mla_session = None
 
 
+def allow_mla_graph(owner, use_indexer, catlass_target):
+    """Select the slot convention paired with the prepared cache."""
+    binding = getattr(owner, "_flashinfer_mla_graph", None)
+    if isinstance(binding, MlaBinding):
+        if binding.role == "window":
+            return not use_indexer and catlass_target is None
+        if binding.role == "mtp":
+            # The MTP adapter maps logical slots to storage rows on device.
+            # Do not translate a Main-cache physical slot a second time.
+            return use_indexer and catlass_target is None
+    return use_indexer and (getattr(owner, "hisparse_cache", None) is None or catlass_target is not None)
+
+
 def matches_graph(owner, config, token_x, cache, common, scales):
     from vllm_ascend.attention.glm54_mla_prolog import _load_kernel, glm54_query_layout
 
     binding = getattr(owner, "_flashinfer_mla_graph", None)
+    if not isinstance(binding, MlaBinding):
+        return False
+    draft = binding.role == "mtp"
+    buckets = binding.session.draft_buckets if draft else binding.session.buckets
+    model_type = config.model_config.hf_text_config.model_type
     return (
-        isinstance(binding, MlaBinding)
-        and binding.session.valid
+        binding.session.valid
         and (capture_session() is None or capture_session() is binding.session)
-        and config.model_config.hf_text_config.model_type == "glm_loop_text"
-        and not getattr(owner, "_is_mtp_layer", False)
+        and model_type == ("glm_loop_mtp" if draft else "glm_loop_text")
+        and (draft or not getattr(owner, "_is_mtp_layer", False))
         and not getattr(owner, "rl_weight_update_enabled", False)
-        and not getattr(get_forward_context(), "is_draft_model", False)
+        and (draft or not getattr(get_forward_context(), "is_draft_model", False))
         and token_x.ndim == 2
-        and token_x.shape[0] in binding.session.buckets
+        and token_x.shape[0] in buckets
         and token_x.shape[1] == 6144
         and _load_kernel() is binding.kernel
         and binding.key == binding_key(cache, common, scales, glm54_query_layout(owner, 64))
@@ -135,11 +156,19 @@ def matches_graph(owner, config, token_x, cache, common, scales):
 
 def record_native(owner, rows):
     session = capture_session()
+    binding = getattr(owner, "_flashinfer_mla_graph", None)
+    if session is None and isinstance(binding, MlaBinding) and binding.session.require_catlass:
+        session = binding.session
     if session is not None:
-        binding = getattr(owner, "_flashinfer_mla_graph", None)
         layout = binding.layout if isinstance(binding, MlaBinding) else None
         recording = torch.npu.is_current_stream_capturing()
         session.routes[rows, recording, layout, "native"] += 1
+        if session.require_catlass:
+            raise RuntimeError(
+                f"GLM-5.4 decode refused native MLA Prolog: rank={session.rank}, recording={recording}, "
+                f"layer={getattr(owner, 'layer_name', None)}, rows={rows}, role={getattr(binding, 'role', None)}. "
+                "Check the prepared weights, KV storage, physical slots and graph sizes."
+            )
         logger.debug(
             "Native MLA rank=%s layer=%s rows=%s recording=%s",
             session.rank,

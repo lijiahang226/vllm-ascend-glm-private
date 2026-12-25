@@ -336,6 +336,13 @@ def _scale_window_slots(slots: torch.Tensor, page: int, stride: int) -> torch.Te
     return torch.where(slots >= 0, slots // page * (page * stride) + slots % page, -1)
 
 
+def packed_window_cache(cache):
+    """Expose the same physical pages for Prolog precompilation and live Window writes."""
+    if isinstance(cache, tuple):
+        return cache[0].squeeze(2)
+    return cache.squeeze(1) if cache.ndim == 4 else cache
+
+
 class LoopAttentionImpl:
     """Slot-local execution with projections prepared by the first-cycle owner."""
 
@@ -353,6 +360,8 @@ class LoopAttentionImpl:
 
     def __init__(self, cache):
         self._cache_ref = weakref.ref(cache)
+        # Never inherit the source's Main-cache graph binding through __getattr__.
+        self._flashinfer_mla_graph = None
         self.layer_name = cache.layer_name
         self.position_rope = None
         self.skip_topk = True
@@ -720,10 +729,7 @@ class LoopKVCache(AscendMLAAttention):
         )
         if hisparse and (not int8_hisparse or gather_kv):
             # Use the Window's own cache, exposed as contiguous physical pages.
-            if isinstance(local_cache, tuple):
-                packed_window = local_cache[0].squeeze(2)
-            else:
-                packed_window = local_cache.squeeze(1) if local_cache.ndim == 4 else local_cache
+            packed_window = packed_window_cache(local_cache)
             local_cache = (packed_window,)
         physical_slots = None
         if hisparse and stride != 1:

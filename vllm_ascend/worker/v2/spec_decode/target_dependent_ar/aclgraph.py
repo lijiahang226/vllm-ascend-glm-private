@@ -206,6 +206,9 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
         forwards ``pcp_manager`` to ``prepare_inputs_to_capture``.
         """
 
+        from vllm_ascend.attention.glm54_mla_graph import capture_session
+
+        self._mla_session = capture_session()
         with communicator_switch(), model_capture_wrapper(self.speculator, self.is_draft_model_prefill):
 
             def create_forward_fn(desc: BatchExecutionDescriptor, warmup: bool):
@@ -327,6 +330,8 @@ class AutoRegressiveAclGraphManager(AscendGraphManagerMixin, SpeculatorCudaGraph
 
     def run_model_fullgraph(self, desc: BatchExecutionDescriptor):
         """Replay the draft ACL graph and update its attention parameters."""
+        if getattr(self, "_mla_session", None) is not None:
+            self._mla_session.check()
         num_tokens = desc.num_tokens
         logger.info_once(
             "ACL graph replay is active for the V2 draft model (%s, logged once per phase).",

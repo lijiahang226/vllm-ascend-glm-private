@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
+from collections import Counter
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -369,7 +370,8 @@ def test_graph_preflight_rejects_old_or_update_dependent_packages(monkeypatch, c
     assert warm._probe(0) is None
 
 
-def test_worker_graph_compiles_once_for_two_layers_without_other_fusions(route, monkeypatch):
+@pytest.fixture
+def decode_worker(route, monkeypatch):
     from vllm_ascend.attention.sfa_v1 import AscendSFAImpl, AscendW8A8MXFP8DynamicLinearMethod, PreprocessType
 
     inputs = _inputs(1, 64)
@@ -407,8 +409,16 @@ def test_worker_graph_compiles_once_for_two_layers_without_other_fusions(route, 
     monkeypatch.setattr(warm, "is_950", lambda: True)
     monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: False, raising=False)
     monkeypatch.setattr(torch.npu, "memory_allocated", lambda: 0, raising=False)
-    compile_kernel = Mock()
-    monkeypatch.setattr(warm, "_probe", lambda rank: compile_kernel)
+    monkeypatch.setattr(warm, "_probe", lambda rank: route.kernel)
+    route.kernel.side_effect = None
+    return worker
+
+
+def test_worker_graph_compiles_once_for_two_layers_without_other_fusions(route, decode_worker):
+    worker = decode_worker
+    cfg = worker.vllm_config
+    layers = cfg.compilation_config.static_forward_context
+    compile_kernel = route.kernel
     session = warm.warmup_mla_graph(worker)
     assert session.buckets == frozenset({6, 12})
     assert session.layers == [layer.impl for layer in layers.values()]
@@ -420,6 +430,180 @@ def test_worker_graph_compiles_once_for_two_layers_without_other_fusions(route, 
     assert warm.warmup_mla_graph(worker) is None
     assert not session.valid and not session.layers
     assert all(layer.impl._flashinfer_mla_graph is None for layer in layers.values())
+
+
+def _setup_hisparse_worker(worker, monkeypatch, tuple_cache, hisparse_draft):
+    from vllm_ascend.attention import sfa_hisparse
+    from vllm_ascend.models.glm54.loop import LoopKVCache
+
+    cfg = worker.vllm_config
+    cfg.model_config.quantization = "mxfp8"
+    cfg.cache_config = SimpleNamespace(cache_dtype="fp8")
+    cfg.attention_config = SimpleNamespace(hisparse_config={})
+    layers = cfg.compilation_config.static_forward_context
+    main, draft = layers["a"], layers["b"]
+    source = Mock(impl=main.impl)
+    main.impl.kv_reuse_prolog_weight_uk = main.impl.W_UK_T
+    main.impl.c8_cache_dtype = torch.float8_e4m3fn
+    resident = main.kv_cache[0].squeeze(2)
+    main.impl.hisparse_cache = SimpleNamespace(
+        view=SimpleNamespace(cache=resident, attention_cache=resident), prolog_slots=object()
+    )
+    window = LoopKVCache(source, "window", 128, cfg)
+    pages = torch.empty((5, 128, 656), device="meta", dtype=torch.float8_e4m3fn)
+    window.kv_cache = (pages.unsqueeze(2),) if tuple_cache else pages.unsqueeze(1)
+    draft.impl.vllm_config = _mtp_inputs(1, role="kv_consumer", pcp=1)["config"]
+    draft.impl._is_mtp_layer = True
+    draft.kv_cache = (draft.kv_cache[0][::2],)
+    if hisparse_draft:
+        sparse = sfa_hisparse.AscendHiSparseImpl.__new__(sfa_hisparse.AscendHiSparseImpl)
+        vars(sparse).update(vars(draft.impl))
+        sparse.hisparse_cache = SimpleNamespace(
+            view=SimpleNamespace(cache=draft.kv_cache[0].squeeze(2)), draft_layer=True, prolog_slots=None
+        )
+        draft.impl = sparse
+        draft.kv_cache = ()
+        monkeypatch.setattr(sfa_hisparse, "get_forward_context", lambda: SimpleNamespace())
+        monkeypatch.setattr(torch.npu, "current_stream", lambda: SimpleNamespace(npu_stream=1), raising=False)
+    worker.model_runner.speculator = SimpleNamespace(
+        prefill_cudagraph_manager=SimpleNamespace(capture_sizes=[6, 12]),
+        decode_cudagraph_manager=SimpleNamespace(capture_sizes=[1, 2]),
+    )
+    # The Window owns only a weak reference to its source.
+    return main, window, draft, source
+
+
+@pytest.mark.parametrize("tuple_cache", [False, True])
+@pytest.mark.parametrize("hisparse_draft", [False, True])
+def test_full_decode_main_window_and_both_draft_graphs(route, decode_worker, monkeypatch, tuple_cache, hisparse_draft):
+    from vllm_ascend.models.glm54.loop import packed_window_cache
+
+    worker = decode_worker
+    main, window, draft, source = _setup_hisparse_worker(worker, monkeypatch, tuple_cache, hisparse_draft)
+    resident = main.kv_cache[0].squeeze(2)
+    session = warm.warmup_mla_graph(worker)
+    assert source.impl is main.impl
+    assert session.require_catlass
+    assert session.buckets == {6, 12}
+    assert session.draft_buckets == {1, 2, 6, 12}
+    # All HiSparse owners share the split-Q executable. Dense MTP needs packed Q.
+    draft_layout = int(not hisparse_draft)
+    assert route.kernel.call_count == 1 + draft_layout
+    assert main.impl._flashinfer_mla_graph.role == "main"
+    assert draft.impl._flashinfer_mla_graph.role == "mtp"
+    assert graph.allow_mla_graph(draft.impl, True, None)
+    assert not graph.allow_mla_graph(draft.impl, True, (resident, object()))
+    assert window.impl._flashinfer_mla_graph.role == "window"
+    assert not graph.allow_mla_graph(main.impl, False, None)
+    assert not graph.allow_mla_graph(main.impl, True, None)
+    assert not graph.allow_mla_graph(window.impl, True, None)
+    assert not graph.allow_mla_graph(window.impl, False, (resident, object()))
+    assert graph.allow_mla_graph(window.impl, False, None)
+
+    mode = SimpleNamespace(cudagraph_runtime_mode=Mode.NONE, is_draft_model=False)
+    monkeypatch.setattr(graph, "get_forward_context", lambda: mode)
+    monkeypatch.setattr(prolog, "_is_npu", lambda _: True)
+    monkeypatch.setattr(torch.npu, "is_current_stream_capturing", lambda: True)
+    route.eager.return_value = False
+    route.kernel.reset_mock()
+
+    def launch(token, *args, query_layout, **kwargs):
+        rows = len(token)
+        q = token.new_empty((rows, 64, 576), dtype=torch.bfloat16)
+        parts = (q, None) if query_layout else q.split((512, 64), dim=-1)
+        return *parts, None, None, None, token.new_empty((rows, 2048)), token.new_empty((rows, 64))
+
+    route.kernel.side_effect = launch
+    monkeypatch.setattr(
+        prolog.torch_npu,
+        "npu_dynamic_mx_quant",
+        lambda x, dst_type: (x.to(dst_type), x.new_empty((len(x), 192), dtype=torch.float8_e8m0fnu)),
+        raising=False,
+    )
+    for impl in (main.impl, draft.impl):
+        impl.pcp_enabled = False
+        impl.local_num_heads, impl.qk_rope_head_dim, impl.kv_lora_rank, impl.q_lora_rank = 64, 64, 512, 2048
+        impl.has_indexer = True
+        impl.sfa_qsfa_kr_cache_dummy = torch.empty(0, device="meta")
+        impl._prolog_v3_op = Mock(side_effect=AssertionError("unexpected native Prolog"))
+
+    # Repeat the representative bindings in the order observed on one B=1
+    # verifier step, followed by draft prefill and four single-row updates.
+    target = [(main, 6)] * 54 + [(window, 6)] * 28 + [(main, 6)] * 24
+    with graph.mla_capture(session):
+        for layer, rows in target + [(draft, 6)] + [(draft, 1)] * 4:
+            mode.is_draft_model = layer is draft
+            mode.cudagraph_runtime_mode = Mode.FULL if layer is draft and rows == 6 else Mode.NONE
+            hidden = torch.empty(rows, 6144, dtype=torch.bfloat16, device="meta")
+            trig = hidden[:, :64]
+            slots = torch.arange(rows, device="meta", dtype=torch.int32)
+            if layer is window:
+                cache = packed_window_cache(window.kv_cache).unsqueeze(2)
+                layer.impl.preprocess_kv_reuse(
+                    hidden, trig, trig, target_cache=(cache,), slot_mapping=slots, attn_metadata=SimpleNamespace()
+                )
+                assert route.kernel.call_args.args[9] is cache
+                physical = route.kernel.call_args.args[11]
+                assert physical.untyped_storage() is slots.untyped_storage()
+                assert physical.shape == slots.shape and physical.dtype == slots.dtype
+            elif layer is draft and hisparse_draft:
+                handle = draft.impl.hisparse_cache
+                handle.write_target = Mock(return_value=(handle.view.cache, slots, rows))
+                draft.impl._sfa_preprocess_prolog_v3(
+                    hidden, (), trig, trig, slots, attn_metadata=SimpleNamespace(hisparse_for_capture=True)
+                )
+                handle.write_target.assert_called_once_with(rows, rows)
+                assert route.kernel.call_args.args[9].is_contiguous()
+            else:
+                target = (main.kv_cache[0], slots) if layer is main else None
+                layer.impl._sfa_preprocess_prolog_v3(hidden, layer.kv_cache, trig, trig, slots, catlass_target=target)
+    assert route.kernel.call_count == 111
+    expected = Counter({(6, True, 0, "flashinfer"): 106})
+    expected[6, True, draft_layout, "flashinfer"] += 1
+    expected[1, True, draft_layout, "flashinfer"] += 4
+    assert session.routes == expected
+    graph.invalidate_mla_graph(draft.impl)
+    with pytest.raises(RuntimeError, match="recapture"):
+        session.check()
+    graph.retire_mla_session(worker)
+    assert window.impl._flashinfer_mla_graph is None
+
+
+def test_hisparse_decode_requires_capture_safe_kernel(decode_worker, monkeypatch):
+    _layers = _setup_hisparse_worker(decode_worker, monkeypatch, True, True)
+    monkeypatch.setattr(warm, "_probe", lambda rank: None)
+    with pytest.raises(RuntimeError, match="capture-safe"):
+        warm.warmup_mla_graph(decode_worker)
+
+
+def test_no_silent_native_capture_for_hisparse_decode(graph_case):
+    inputs, _, session = graph_case
+    session.require_catlass = True
+    with graph.mla_capture(session), pytest.raises(RuntimeError, match="refused native"):
+        graph.record_native(inputs["owner"], 4)
+
+
+def test_decode_mtp_graph_translates_live_slots_and_rejects_stale_storage(graph_case, route):
+    _, ctx, session = graph_case
+    ctx.is_draft_model = True
+    session.draft_buckets = frozenset({6})
+    inputs = _mtp_inputs(6, role="kv_consumer", pcp=1, device="cpu")
+    slab = torch.zeros(3, 4, 128, 1, 656, dtype=torch.uint8)
+    cache = slab[:, 2].view(torch.float8_e4m3fn)
+    key = graph.binding_key(cache, inputs["common"], inputs["scales"], 1)
+    binding = graph.MlaBinding(session, key, 1, route.kernel, "mtp")
+    inputs.update(owner=SimpleNamespace(_flashinfer_mla_graph=binding), cache=cache)
+    inputs["cache_index"] = torch.tensor([-1, 127, 128, 256, 383, 384])
+    with graph.mla_capture(session):
+        assert prolog.try_glm54_mla_prolog(**inputs) == route.outputs
+        assert route.kernel.call_args.args[11].tolist() == [-1, 127, 512, 1024, 1151, -1]
+        assert route.kernel.call_args.args[9].data_ptr() == cache.data_ptr()
+        inputs["cache"] = slab[:, 1].view(torch.float8_e4m3fn)
+        assert prolog.try_glm54_mla_prolog(**inputs) is None
+        inputs["cache"] = cache
+        session.draft_buckets = frozenset({1})
+        assert prolog.try_glm54_mla_prolog(**inputs) is None
+    route.kernel.assert_called_once()
 
 
 @pytest.mark.parametrize(

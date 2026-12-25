@@ -32,7 +32,7 @@ from vllm_ascend.attention.context_parallel.common_cp import (
     get_pcp_num_replicated_tokens,
 )
 from vllm_ascend.attention.dsa_attn_kv_plan import write_dsa_cache
-from vllm_ascend.attention.glm54_mla_graph import invalidate_mla_graph, record_native
+from vllm_ascend.attention.glm54_mla_graph import allow_mla_graph, invalidate_mla_graph, record_native
 from vllm_ascend.attention.glm54_mla_prolog import try_glm54_mla_prolog
 from vllm_ascend.attention.glm54_qsmla_csa import (
     CatlassCsaBatch,
@@ -2077,10 +2077,7 @@ class AscendSFAImpl(MLAAttentionImpl):
                 common,
                 branch,
                 owner=self,
-                # Window reuse has its own UK and slot coordinates. A main
-                # HiSparse binding additionally requires the physical target.
-                allow_graph=use_indexer
-                and (getattr(self, "hisparse_cache", None) is None or catlass_target is not None),
+                allow_graph=allow_mla_graph(self, use_indexer, catlass_target),
             )
         if catlass_output is None:
             record_native(self, hidden_states.shape[0])
