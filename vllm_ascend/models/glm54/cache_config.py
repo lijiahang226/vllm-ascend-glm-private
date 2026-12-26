@@ -77,7 +77,8 @@ def glm54_cache_groups(config, specs):
     window = sorted(
         (name for name, spec in specs.items() if isinstance(spec, Glm54WindowCacheSpec)), key=extract_layer_index
     )
-    if not main or not window or len(main) + len(indexers) + len(window) != len(specs):
+    # A pipeline stage without loop layers owns no window cache.
+    if not main or len(main) + len(indexers) + len(window) != len(specs):
         raise ValueError("Unexpected GLM-5.4 cache roles")
     if len({spec.block_size for spec in specs.values()}) != 1:
         raise ValueError("GLM-5.4 cache owners must share one logical block size")

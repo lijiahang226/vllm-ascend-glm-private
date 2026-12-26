@@ -96,6 +96,7 @@ def make_runner(load_hook_class, *, manager=None, has_prefill=False):
             "d2h_record_source_ready": lambda runner: False,
             "should_skip_allreduce_across_dp_group": lambda _vc: False,
             "nullcontext": nullcontext,
+            "override_mrv2_in_dummy_run": nullcontext,
             "lmhead_tp_enable": lambda: False,
             "is_pd_decode_recompute_scheduler_enabled": lambda _vc: False,
         },
