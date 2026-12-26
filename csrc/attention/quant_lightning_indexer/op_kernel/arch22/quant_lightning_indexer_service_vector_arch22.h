@@ -1,0 +1,745 @@
+/**
+ * Copyright (c) 2025 Huawei Technologies Co., Ltd.
+ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+ * CANN Open Software License Agreement Version 2.0 (the "License").
+ * Please refer to the License for details. You may not use this file except in compliance with the License.
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+ * See LICENSE in the root of the software repository for the full text of the License.
+ */
+
+/*!
+ * \file quant_lightning_indexer_service_vector_arch22.h
+ * \brief
+ */
+#ifndef quant_lightning_indexer_SERVICE_VECTOR_H
+#define quant_lightning_indexer_SERVICE_VECTOR_H
+
+#include "kernel_operator.h"
+#include "kernel_operator_list_tensor_intf.h"
+#include "kernel_tiling/kernel_tiling.h"
+#include "lib/matmul_intf.h"
+#include "lib/matrix/matmul/tiling.h"
+#include "../quant_lightning_indexer_common.h"
+#include "quant_lightning_indexer_vector.h"
+
+namespace QLIKernel {
+using namespace QLICommon;
+using namespace QLIServiceVec;
+constexpr uint32_t BASE_TOPK = 2048;
+constexpr uint32_t LONG_QUERY_MIN_SIZE = 1024;
+constexpr uint32_t BASE_TOPK_VALUE_IDX_SIZE = 4096;
+constexpr uint32_t LD_PARAM_NUM = 16;
+
+__aicore__ inline void B8MergeToFree(const LocalTensor<float>& mrgDst, int32_t mrgDstNum,
+                                      LocalTensor<float>& mrgSrc, int32_t mrgSrcNum,
+                                      LocalTensor<float>& tmpTensor, bool allowEarlyStop)
+{
+    AscendC::MrgSort4Info params;
+    params.elementLengths[0] = mrgSrcNum;
+    params.elementLengths[1] = mrgDstNum;
+    // An exhausted queue of equal length has already emitted a full TopK prefix.
+    params.ifExhaustedSuspension = allowEarlyStop && (mrgSrcNum == mrgDstNum);
+    params.validBit = 0b0011;
+    params.repeatTimes = 1;
+
+    AscendC::MrgSortSrcList<float> srcList;
+    srcList.src1 = mrgSrc;
+    srcList.src2 = mrgDst;
+
+    AscendC::MrgSort<float>(tmpTensor, srcList, params);
+    AscendC::PipeBarrier<PIPE_V>();
+}
+
+template <typename QLIT>
+class QLIVector {
+public:
+    // =================================类型定义区=================================
+    static constexpr LI_LAYOUT Q_LAYOUT_T = QLIT::layout;
+    static constexpr LI_LAYOUT K_LAYOUT_T = QLIT::keyLayout;
+    static constexpr bool PAGE_ATTENTION = QLIT::pageAttention;
+    // MM输出数据类型, 当前只支持float
+    using MM1_OUT_T = float;
+
+    __aicore__ inline QLIVector(){};
+    __aicore__ inline void SetKnownLd(bool enabled) { knownLd_ = enabled; }
+    __aicore__ inline void SetB8Rotate(bool enabled) { useB8Rotate_ = enabled; }
+    __aicore__ inline void ProcessVec0(const QLICommon::RunInfo& info);
+    __aicore__ inline void ProcessVec1(const QLICommon::RunInfo& info);
+    template <bool Known = false>
+    __aicore__ inline void ProcessLD(int32_t ownerCube = -1, int32_t ownerRow = -1, int32_t knownLast = -1, int32_t knownOut = 0);
+    __aicore__ __attribute__((noinline)) void ProcessKnownLD(int32_t cube, int32_t row, int32_t last, int32_t out)
+    {
+        constexpr uint32_t list = BASE_TOPK_VALUE_IDX_SIZE;
+        constexpr uint32_t bytes = list * sizeof(float);
+        const uint32_t producerStride = s1BaseSize_ * 2 * list;
+        const uint64_t rowOffset = static_cast<uint64_t>(row) * 2 * list;
+        const uint64_t firstOffset = static_cast<uint64_t>(cube) * producerStride + rowOffset;
+        LocalTensor<float> lists = ldToBeMrgBuf_.Get<float>();
+        LocalTensor<float> merged = ldTmpBuf_.Get<float>();
+
+        SetWaitFlag<HardEvent::V_MTE2>(HardEvent::V_MTE2);
+        SetWaitFlag<HardEvent::S_MTE2>(HardEvent::S_MTE2);
+        DataCopyPad(lists, vec1ResGm[firstOffset + list],
+                    {1, static_cast<uint16_t>(bytes), 0, 0}, {true, 0, 0, 0});
+
+        // The first input is the original tail or the previous merge result.
+        // Append up to three consecutive heads in their original queue order.
+        for (int32_t next = cube + 1; next <= last;) {
+            const int32_t remaining = last - next + 1;
+            const uint16_t heads = static_cast<uint16_t>(remaining < 3 ? remaining : 3);
+            const uint64_t headOffset = static_cast<uint64_t>(next) * producerStride + rowOffset;
+            const AscendC::DataCopyExtParams copy{heads, bytes, (producerStride - list) * static_cast<uint32_t>(sizeof(float)), 0, 0};
+            const AscendC::DataCopyPadExtParams<float> pad{false, 0, 0, 0};
+            SetWaitFlag<HardEvent::V_MTE2>(HardEvent::V_MTE2);
+            SetWaitFlag<HardEvent::S_MTE2>(HardEvent::S_MTE2);
+            DataCopyPad(lists[list], vec1ResGm[headOffset], copy, pad);
+
+            AscendC::MrgSort4Info params;
+            params.elementLengths[0] = BASE_TOPK;
+            params.elementLengths[1] = BASE_TOPK;
+            params.elementLengths[2] = BASE_TOPK;
+            params.elementLengths[3] = BASE_TOPK;
+            params.ifExhaustedSuspension = true;
+            params.validBit = (1U << (heads + 1)) - 1U;
+            params.repeatTimes = 1;
+
+            AscendC::MrgSortSrcList<float> inputs;
+            inputs.src1 = lists[0];
+            inputs.src2 = lists[list];
+            inputs.src3 = lists[2 * list];
+            inputs.src4 = lists[3 * list];
+            SetWaitFlag<HardEvent::MTE2_V>(HardEvent::MTE2_V);
+            MrgSort(merged, inputs, params);
+            PipeBarrier<PIPE_V>();
+            DataCopy(lists, merged, list);
+            PipeBarrier<PIPE_V>();
+            next += heads;
+        }
+
+        if (cube == last) {
+            SetWaitFlag<HardEvent::MTE2_V>(HardEvent::MTE2_V);
+        }
+        LocalTensor<float> outValues = ldOutValueBuf_.Get<float>();
+        LocalTensor<uint32_t> outIndices = ldOutIdxBuf_.Get<uint32_t>();
+        Extract(outValues, outIndices, lists, BASE_TOPK / 32);
+        SetWaitFlag<HardEvent::V_MTE3>(HardEvent::V_MTE3);
+        SetWaitFlag<HardEvent::S_MTE3>(HardEvent::S_MTE3);
+        DataCopyPad(indiceOutGm[out], outIndices.template ReinterpretCast<int32_t>(),
+                    {1, static_cast<uint16_t>(constInfo_.sparseCount * sizeof(int32_t)), 0, 0});
+        SetWaitFlag<HardEvent::MTE3_V>(HardEvent::MTE3_V);
+    }
+#line 75
+#line 70
+    __aicore__ inline void InitBuffers(TPipe* pipe, bool directOnly);
+    __aicore__ inline void InitParams(const struct QLICommon::ConstInfo& constInfo,
+                                      const QLITilingData* __restrict tilingData, bool useUniformThreeRowQk);
+    __aicore__ inline void InitVecWorkspaceTensor(GlobalTensor<half> vec0OutGm, GlobalTensor<MM1_OUT_T> mm1ResGm,
+                                                  GlobalTensor<float> vec1ResGm, GlobalTensor<int64_t> vec1ParamGm);
+    __aicore__ inline void InitVecInputTensor(GlobalTensor<half> weightsGm, GlobalTensor<half> qScaleGm,
+                                              GlobalTensor<half> kScaleGm, GlobalTensor<int32_t> indiceOutGm,
+                                              GlobalTensor<int32_t> blockTableGm);
+    __aicore__ inline void CleanInvalidOutput(int64_t invalidS1offset);
+    __aicore__ inline void AllocEventID();
+    __aicore__ inline void FreeEventID();
+    __aicore__ inline void InitLDBuffers(TPipe* pipe);
+
+protected:
+    GlobalTensor<MM1_OUT_T> mm1ResGm;
+    GlobalTensor<float> vec1ResGm;
+    GlobalTensor<int64_t> vec1ParamGm;
+    GlobalTensor<half> weightsGm;
+    GlobalTensor<half> qScaleGm;
+    GlobalTensor<half> kScaleGm;
+    GlobalTensor<half> vec0OutGm;
+    GlobalTensor<int32_t> indiceOutGm;
+    GlobalTensor<int32_t> blockTableGm;
+    // =================================常量区=================================
+
+private:
+    __aicore__ inline void GetKeyScale(const QLICommon::RunInfo& runInfo, const LocalTensor<half>& resUb,
+                                       int64_t batchId, int64_t startS2, int64_t getLen);
+    // ================================Local Buffer区====================================
+    // queue
+    TQue<QuePosition::VECIN, 1> inQueue_;
+    TQue<QuePosition::VECOUT, 1> outQueue_;
+
+    // tmp buff for vector
+    TBuf<TPosition::VECCALC> sortOutBuf_;
+    TBuf<TPosition::VECCALC> indexBuf_;
+    TBuf<TPosition::VECCALC> paramBuf_;
+    TBuf<TPosition::VECCALC> tmpBuf_;
+
+    // tmp buff for LD
+    TBuf<> ldToBeMrgBuf_;
+    TBuf<> ldTmpBuf_;
+    TBuf<> ldOutValueBuf_;
+    TBuf<> ldOutIdxBuf_;
+
+    LocalTensor<int32_t> globalTopkIndice_;
+    LocalTensor<float> globalTopkUb_;
+
+    int32_t blockId_ = -1;
+    // para for vector
+    int32_t groupInner_ = 0;
+    int32_t globalTopkNum_ = 0;
+    int64_t blockS2StartIdx_ = 0;
+    bool useDecodeEarlyStop_ = false;
+    bool knownLd_ = false;
+    bool useB8Rotate_ = false;
+    uint32_t rollingOwner_[2] = {0, 1};
+    uint32_t rollingFree_ = 2;
+    bool hasRolling_[2] = {false, false};
+    __aicore__ inline void ResetRolling()
+    {
+        if (!useB8Rotate_) {
+            InitSortOutBuf(globalTopkUb_, CeilDiv(s1BaseSize_, 2) * BASE_TOPK_VALUE_IDX_SIZE);
+            return;
+        }
+        rollingOwner_[0] = 0;
+        rollingOwner_[1] = 1;
+        rollingFree_ = 2;
+        hasRolling_[0] = false;
+        hasRolling_[1] = false;
+    }
+    int32_t gSize_ = 0;
+    int32_t kSeqSize_ = 0;
+    int32_t kHeadNum_ = 0;
+    int32_t qHeadNum_ = 0;
+    int32_t s1BaseSize_ = 0;
+    int32_t s2BaseSize_ = 0;
+    int32_t kCacheBlockSize_ = 0;
+    int32_t maxBlockNumPerBatch_ = 0;
+
+    // para for LD
+    uint32_t mrgListNum_ = 4;
+    uint32_t paramNum_ = 16;
+
+    struct QLICommon::ConstInfo constInfo_;
+};
+
+template <typename QLIT>
+__aicore__ inline void QLIVector<QLIT>::InitBuffers(TPipe* pipe, bool directOnly)
+{
+    if (!useB8Rotate_) {
+        pipe->InitBuffer(paramBuf_, LD_PARAM_NUM * sizeof(int64_t));
+    }
+    pipe->InitBuffer(inQueue_, 2, s2BaseSize_ * sizeof(float) * 2);                                    // 32KB
+    pipe->InitBuffer(outQueue_, 1, BASE_TOPK * sizeof(float));                                         // 8 KB
+    pipe->InitBuffer(indexBuf_, s2BaseSize_ * sizeof(int32_t));                                        // 8 KB
+    if (useB8Rotate_) {
+        // SortAll uses at most two 16-KiB regions. Only the destination of the
+        // two-source, up-to-4096-pair merge needs 32 KiB, including its tail.
+        pipe->InitBuffer(tmpBuf_, 48 * 1024);
+        pipe->InitBuffer(sortOutBuf_, 3 * 32 * 1024);
+    } else {
+        pipe->InitBuffer(tmpBuf_, 64 * 1024);
+        pipe->InitBuffer(sortOutBuf_, CeilDiv(s1BaseSize_, 2) * BASE_TOPK_VALUE_IDX_SIZE * sizeof(float));
+    }
+
+    globalTopkIndice_ = indexBuf_.Get<int32_t>();
+    globalTopkUb_ = sortOutBuf_.Get<float>();
+    globalTopkNum_ = 0;
+
+    // 基本块执行前初始化UB和GM
+    // step1. 初始化一个有序索引 0 - s2BaseSize_
+    ArithProgression<int32_t>(globalTopkIndice_, 0, 1, s2BaseSize_);
+    // step2. globalTopkUb_ [CeilDiv(s1BaseSize_, 2), BASE_TOPK, 2]   -inf,-1
+    ResetRolling();
+    if (useB8Rotate_) {
+        InitSortOutBuf(tmpBuf_.Get<float>()[4 * BASE_TOPK], BASE_TOPK_VALUE_IDX_SIZE);
+    }
+
+    if (directOnly) {
+        // ProcessVec1 takes needCopyOutGm for every valid row in this launch.
+        return;
+    }
+
+    // step3. 初始化vec1ParamGm，是否进行LD的标志位设为-1(needFd=-1)
+    // vec1ResIn32Gm = [aic, 2, s1BaseSize_, 16] int32
+    // ws清零 [needFd, s2AcSeq, s2Start, s2End, isS2End, bn2idx, s1Idx, ......]
+    LocalTensor<float> tmpBuff = outQueue_.AllocTensor<float>();
+    Duplicate(tmpBuff.template ReinterpretCast<int32_t>(), -1, 2 * (s1BaseSize_ / 2) * paramNum_ * 2);
+    outQueue_.EnQue<float>(tmpBuff);
+    tmpBuff = outQueue_.DeQue<float>();
+    int64_t wsInfoOffset = (blockId_ / 2) * s1BaseSize_ * 2 * paramNum_ +      // 2个AIV共同地址偏移
+                           (blockId_ % 2) * (s1BaseSize_ / 2) * 2 * paramNum_; // 每个AIV的地址偏移，S1方向
+    DataCopyPad(vec1ParamGm[wsInfoOffset], tmpBuff.template ReinterpretCast<int64_t>(),
+                {1, static_cast<uint16_t>((s1BaseSize_ / 2) * 2 * paramNum_ * sizeof(int64_t)), 0, 0});
+    outQueue_.FreeTensor(tmpBuff);
+}
+
+template <typename QLIT>
+__aicore__ inline void QLIVector<QLIT>::ProcessVec1(const QLICommon::RunInfo& info)
+{
+    int32_t cuBaseS1Idx = info.gS1Idx * s1BaseSize_;
+    int32_t cuBaseS2Idx = info.s2Idx * s2BaseSize_;
+
+    // 计算基本块基地址偏移 偶数循环 -> 0 + aic_offset  奇数循环 -> 4*2048 + aic_offset
+    int64_t mmGmOffset = (info.loop % 2) * (s1BaseSize_ * s2BaseSize_);
+
+    // cuS1BeginIdxPerAiv: 每个AIV的S1起始偏移
+    int32_t cuS1BeginIdxPerAiv = cuBaseS1Idx;
+    int32_t cuS1ProcNum =
+        cuS1BeginIdxPerAiv + s1BaseSize_ > info.actS1Size ? info.actS1Size % s1BaseSize_ : s1BaseSize_;
+    // cuS1ProcNumPerAiv: 每个AIv的S1计算量
+    int32_t cuS1ProcNumPerAiv = blockId_ % 2 == 0 ? CeilDiv(cuS1ProcNum, 2) : (cuS1ProcNum / 2);
+    cuS1BeginIdxPerAiv += (blockId_ % 2) * CeilDiv(cuS1ProcNum, 2);
+    // 基本块基地址偏移奇数核加一个S1地址偏移
+    mmGmOffset += (blockId_ % 2) * CeilDiv(cuS1ProcNum, 2) * s2BaseSize_;
+    // 非首个基本块, M(S1)轴发生切换需要初始化
+    if (info.loop != 0 && info.s2Idx == 0) {
+        // globalTopkUb_ value,index=-inf,-1
+        ResetRolling();
+        blockS2StartIdx_ = 0;
+    } else if (info.loop == 0) {
+        blockS2StartIdx_ = info.s2Idx;
+    }
+    // cuRealAcSeq: 当前基本块S1对应的AcSeq
+    int32_t cuRealAcSeq = info.actS2Size;
+    if (constInfo_.attenMaskFlag) {
+        // attenMask true场景
+        cuRealAcSeq = info.actS2Size - (info.actS1Size - cuS1BeginIdxPerAiv);
+    }
+
+    // LD输出S1方向偏移，保证2个Vector输出的内容连续
+    uint32_t ldS1Offset = (blockId_ % 2 == 0) ? s1BaseSize_ / 2 - cuS1ProcNumPerAiv : 0;
+    const bool optimizeLongQuery = constInfo_.attenMaskFlag && info.actS1Size >= LONG_QUERY_MIN_SIZE;
+    const bool decodeFullWindow = useDecodeEarlyStop_ && info.actS1Size == 6 && info.actS2Size == constInfo_.kSeqSize &&
+        info.gS1Idx == 0 && info.actMBaseSize == 192 && info.actualSingleProcessSInnerSize == BASE_TOPK &&
+        cuS1ProcNum == 6 && cuS1ProcNumPerAiv == 3 &&
+        static_cast<uint64_t>(cuBaseS2Idx) + BASE_TOPK + 5 <= info.actS2Size;
+    const bool fullPair = useB8Rotate_ && cuS1ProcNumPerAiv == 2 &&
+        cuRealAcSeq + 1 >= cuBaseS2Idx + static_cast<int32_t>(BASE_TOPK);
+    for (int innerS1Idx = 0; innerS1Idx < cuS1ProcNumPerAiv; innerS1Idx++) {
+        if (constInfo_.attenMaskFlag) {
+            cuRealAcSeq += 1;
+        }
+        int32_t cuS2Len = cuBaseS2Idx + s2BaseSize_ >= cuRealAcSeq ? cuRealAcSeq - cuBaseS2Idx : s2BaseSize_;
+        int32_t cuS1Idx = cuS1BeginIdxPerAiv + innerS1Idx;
+        if (cuRealAcSeq > 0 && cuS2Len > 0) {
+            int32_t cuS2LenVecAlign = CeilDiv(cuS2Len, s2BaseSize_) * s2BaseSize_;
+            int32_t sortLen = cuS2LenVecAlign;
+            if (optimizeLongQuery && cuS2Len <= 1024) {
+                // SortAll supports 128, 256, 384, 512, 1024 and the full 2048.
+                sortLen = cuS2Len <= 512 ? CeilDiv(cuS2Len, 128) * 128 : 1024;
+            }
+            LocalTensor<float> mmInUb = inQueue_.AllocTensor<float>();
+            LocalTensor<float> kScaleUb = mmInUb[cuS2LenVecAlign];
+            LocalTensor<half> kScaleTUb = kScaleUb.template ReinterpretCast<half>()[cuS2LenVecAlign];
+            AscendC::DataCopyPadExtParams<float> padParams{false, 0, 0, 0};
+            AscendC::DataCopyPadExtParams<half> padTParams{false, 0, 0, 0};
+            AscendC::DataCopyExtParams copyInParams;
+            copyInParams.blockCount = 1;
+            copyInParams.blockLen = cuS2Len * sizeof(float);
+            copyInParams.srcStride = 0;
+            copyInParams.dstStride = 0;
+            copyInParams.rsv = 0;
+            AscendC::DataCopyPad(mmInUb, mm1ResGm[mmGmOffset + innerS1Idx * s2BaseSize_], copyInParams, padParams);
+            if (!fullPair || innerS1Idx == 0) {
+                GetKeyScale(info, kScaleTUb, info.bIdx, cuBaseS2Idx, cuS2Len);
+            }
+            inQueue_.EnQue<float>(mmInUb);
+            mmInUb = inQueue_.DeQue<float>();
+            if (fullPair) {
+                // Row 1's previous Top2048 occupies the first 16 KiB of its 32-KiB bank.
+                // Row 0 merges into a different bank. Both Mul instructions consume this scale.
+                const uint32_t sibling = rollingOwner_[1];
+                kScaleUb = globalTopkUb_[(2 * sibling + 1) * BASE_TOPK_VALUE_IDX_SIZE];
+            }
+            if (!fullPair || innerS1Idx == 0) {
+                AscendC::Cast(kScaleUb, kScaleTUb, RoundMode::CAST_NONE, cuS2Len);
+            }
+            PipeBarrier<PIPE_V>();
+            AscendC::Mul(mmInUb, mmInUb, kScaleUb, cuS2Len);
+            PipeBarrier<PIPE_V>();
+            LocalTensor<float> sortBuff = tmpBuf_.Get<float>();
+            LocalTensor<float> sortScoreUb = sortBuff;
+            LocalTensor<float> sortIndiceUb = sortBuff[cuS2LenVecAlign];
+#if defined(__DAV_C220_VEC__) && (!defined(__TILING_KEY__) || (__TILING_KEY__ == 1124270594ULL) || (__TILING_KEY__ == 1191379458ULL))
+            PipeBarrier<PIPE_V>();
+            if (!(PAGE_ATTENTION && Q_LAYOUT_T == LI_LAYOUT::TND && K_LAYOUT_T == LI_LAYOUT::PA_BSND &&
+                  cuS2Len == BASE_TOPK)) {
+                Duplicate(sortScoreUb.template ReinterpretCast<int32_t>(), QLIServiceVec::NEG_INF, sortLen);
+                PipeBarrier<PIPE_V>();
+            }
+            Adds(sortScoreUb, mmInUb, 0.0f, cuS2Len);
+#else
+#line 470
+            PipeBarrier<PIPE_V>();
+            Duplicate(sortScoreUb.template ReinterpretCast<int32_t>(), QLIServiceVec::NEG_INF, sortLen);
+            PipeBarrier<PIPE_V>();
+            Adds(sortScoreUb, mmInUb, 0.0f, cuS2Len);
+#endif
+#line 474
+            PipeBarrier<PIPE_V>();
+            inQueue_.FreeTensor(mmInUb);
+            LocalTensor<int32_t> sortIndiceUbInt = sortIndiceUb.template ReinterpretCast<int32_t>();
+            // 无效数据索引填充为-1
+            if (sortLen != cuS2Len) {
+                Duplicate(sortIndiceUbInt, QLIServiceVec::INVALID_INDEX, sortLen);
+                PipeBarrier<PIPE_V>();
+            }
+            Adds(sortIndiceUbInt, globalTopkIndice_, static_cast<int32_t>(cuBaseS2Idx), cuS2Len);
+            PipeBarrier<PIPE_V>();
+            LocalTensor<float> tmpSortBuf = sortBuff[2 * cuS2LenVecAlign];
+            QLIServiceVec::SortAll(sortBuff, tmpSortBuf, sortIndiceUbInt.template ReinterpretCast<uint32_t>(),
+                                    sortLen);
+            int32_t mergeSrcLen = cuS2LenVecAlign;
+            if (optimizeLongQuery && (info.loop == 0 || info.s2Idx == 0) && cuS2Len < cuS2LenVecAlign) {
+                // The rolling queue still contains only padding. Omitted padding pairs are interchangeable.
+                constexpr int32_t MERGE_SRC_ALIGN = 32;
+                mergeSrcLen = CeilDiv(cuS2Len, MERGE_SRC_ALIGN) * MERGE_SRC_ALIGN;
+            } else if (sortLen < cuS2LenVecAlign) {
+                // Keep source padding ahead of equal-score rolling entries on later tiles.
+                InitSortOutBuf(sortBuff[2 * sortLen], 2 * (cuS2LenVecAlign - sortLen));
+            }
+            PipeBarrier<PIPE_V>();
+            auto rowRolling = globalTopkUb_[innerS1Idx * BASE_TOPK_VALUE_IDX_SIZE];
+            const bool allowStop = optimizeLongQuery || (decodeFullWindow && cuS2Len == BASE_TOPK);
+            if (useB8Rotate_) {
+                const uint32_t old = rollingOwner_[innerS1Idx];
+                auto previous = hasRolling_[innerS1Idx] ? globalTopkUb_[old * 2 * BASE_TOPK_VALUE_IDX_SIZE]
+                                                        : sortBuff[4 * BASE_TOPK];
+                auto next = globalTopkUb_[rollingFree_ * 2 * BASE_TOPK_VALUE_IDX_SIZE];
+                B8MergeToFree(previous, BASE_TOPK, sortBuff, mergeSrcLen, next, allowStop);
+                rollingOwner_[innerS1Idx] = rollingFree_;
+                rollingFree_ = old;
+                rowRolling = next;
+                hasRolling_[innerS1Idx] = true;
+            } else {
+                QLIServiceVec::MergeSort(rowRolling, BASE_TOPK, sortBuff, mergeSrcLen, tmpSortBuf, allowStop);
+            }
+            PipeBarrier<PIPE_V>();
+            bool isS2End = cuBaseS2Idx + s2BaseSize_ >= cuRealAcSeq;
+            bool needCopyOutGm = blockS2StartIdx_ == 0 && isS2End;
+            // 中间结果保存
+            bool needCopyWsGm = info.isAllLoopEnd || isS2End;
+            if (needCopyOutGm) {
+                LocalTensor<uint32_t> idxULocal = outQueue_.AllocTensor<uint32_t>();
+                ExtractIndex(idxULocal,
+                             rowRolling.template ReinterpretCast<uint32_t>(),
+                             BASE_TOPK);
+                PipeBarrier<PIPE_V>();
+                if (useB8Rotate_) {
+                    hasRolling_[innerS1Idx] = false;
+                } else {
+                    InitSortOutBuf(rowRolling, BASE_TOPK_VALUE_IDX_SIZE);
+                }
+                outQueue_.EnQue<uint32_t>(idxULocal);
+                idxULocal = outQueue_.DeQue<uint32_t>();
+                QLIServiceVec::CopyOut(indiceOutGm[info.indiceOutOffset + cuS1Idx * constInfo_.sparseCount],
+                                       idxULocal.template ReinterpretCast<int32_t>(), constInfo_.sparseCount);
+                outQueue_.FreeTensor(idxULocal);
+            } else if (needCopyWsGm) {
+                // vec1Res Gm = [aic, s1BaseSize_, 2, 2, topkOut_] float32
+                // vec1Param Gm = [aic, s1BaseSize_, 2, 16] int64
+                //     16 = [needFd, s2AcSeq, s2Start, s2End, isS2End, bn2idx, s1Idx, S1ProcNum, ......]
+
+                int64_t wsOffset =
+                    (blockId_ / 2) * s1BaseSize_ * 2 * BASE_TOPK_VALUE_IDX_SIZE +       // 2个AIV共同地址偏移
+                    (blockId_ % 2) * (s1BaseSize_ / 2) * 2 * BASE_TOPK_VALUE_IDX_SIZE + // 每个AIV的地址偏移，S1方向
+                    (ldS1Offset + innerS1Idx) * 2 * BASE_TOPK_VALUE_IDX_SIZE;
+                int64_t wsInfoOffset = (blockId_ / 2) * s1BaseSize_ * 2 * paramNum_ + // 2个AIV共同地址偏移
+                                       (blockId_ % 2) * (s1BaseSize_ / 2) * 2 * paramNum_ + // 每个AIV的地址偏移，S1方向
+                                       (ldS1Offset + innerS1Idx) * 2 * paramNum_;
+
+                if (knownLd_) {
+                    if (blockS2StartIdx_ == 0) {
+                        wsOffset += BASE_TOPK_VALUE_IDX_SIZE;
+                    }
+                    SetWaitFlag<HardEvent::V_MTE3>(HardEvent::V_MTE3);
+                    QLIServiceVec::CopyOut(vec1ResGm[wsOffset], rowRolling, BASE_TOPK_VALUE_IDX_SIZE);
+                    SetWaitFlag<HardEvent::MTE3_V>(HardEvent::MTE3_V);
+                    continue;
+                }
+                LocalTensor<int64_t> tmpiBuff;
+                if (useB8Rotate_) {
+                    // The completed rolling merge was the last vector reader of sort input.
+                    SetWaitFlag<HardEvent::V_S>(HardEvent::V_S);
+                    tmpiBuff = tmpBuf_.Get<int64_t>();
+                } else {
+                    tmpiBuff = paramBuf_.Get<int64_t>();
+                }
+                SetWaitFlag<HardEvent::MTE3_S>(HardEvent::MTE3_S);
+                tmpiBuff.SetValue(0, static_cast<int64_t>(1));
+                tmpiBuff.SetValue(1, static_cast<int64_t>(cuRealAcSeq));
+                tmpiBuff.SetValue(2, static_cast<int64_t>(blockS2StartIdx_));
+                tmpiBuff.SetValue(3, static_cast<int64_t>(cuBaseS2Idx + cuS2Len));
+                tmpiBuff.SetValue(4, static_cast<int64_t>(isS2End));
+                tmpiBuff.SetValue(5, static_cast<int64_t>(info.bN2Idx));
+                tmpiBuff.SetValue(6, static_cast<int64_t>(cuS1Idx));
+                tmpiBuff.SetValue(7, static_cast<int64_t>(cuS1ProcNum));
+                tmpiBuff.SetValue(8, static_cast<int64_t>(info.indiceOutOffset + cuS1Idx * constInfo_.sparseCount));
+                // 写入头尾判断
+                // [head, tail]
+                // head: 与前面规约，与前后规约
+                // tail: 与后面规约
+                bool isTailReduce = blockS2StartIdx_ == 0; // 一定是isLastTile
+                // WS偏移规则 blockS2StartIdx_ != 0
+                // 跟前面块做规约 写到0偏移 不用做计算 blockS2StartIdx_ == 0 and !isS2End
+                // 跟后面块做规约 写到1偏移  需要 + s1BaseSize_, BASE_TOPK*2
+                if (isTailReduce) { // S2不是最后结束的数据就需要往后做规约，放入第二块ws
+                    wsInfoOffset += paramNum_;
+                    wsOffset += BASE_TOPK_VALUE_IDX_SIZE;
+                }
+                SetWaitFlag<HardEvent::S_MTE3>(HardEvent::S_MTE3);
+                QLIServiceVec::CopyOut(vec1ParamGm[wsInfoOffset], tmpiBuff, 16);
+                SetWaitFlag<HardEvent::V_MTE3>(HardEvent::V_MTE3);
+                QLIServiceVec::CopyOut(vec1ResGm[wsOffset], rowRolling,
+                                       BASE_TOPK_VALUE_IDX_SIZE);
+                SetWaitFlag<HardEvent::MTE3_V>(HardEvent::MTE3_V);
+            }
+        } else if (cuRealAcSeq <= 0) {
+            CleanInvalidOutput(info.indiceOutOffset + cuS1Idx * constInfo_.sparseCount);
+        }
+    }
+
+    // BNSD场景无效S1 输出-1
+    if (Q_LAYOUT_T == LI_LAYOUT::BSND) {
+        // 最后一个S1的基本块, 需要 >= info.actS1Size
+        bool isS1LoopEnd = (cuBaseS1Idx + s1BaseSize_) >= info.actS1Size;
+        int32_t invalidS1Num = constInfo_.qSeqSize - info.actS1Size;
+        // blockS2StartIdx_ == 0 控制S2从开始的核去做冗余清理
+        if (invalidS1Num > 0 && isS1LoopEnd && blockS2StartIdx_ == 0) {
+            int32_t s1NumPerAiv = blockId_ % 2 == 0 ? CeilDiv(invalidS1Num, 2) : (invalidS1Num / 2);
+            int32_t s1OffsetPerAiv = info.actS1Size + (blockId_ % 2) * CeilDiv(invalidS1Num, 2);
+            for (int innerS1Idx = 0; innerS1Idx < s1NumPerAiv; innerS1Idx++) {
+                CleanInvalidOutput(info.indiceOutOffset + (s1OffsetPerAiv + innerS1Idx) * constInfo_.sparseCount);
+            }
+        }
+
+        int32_t invalidS1Num2 = info.actS1Size - info.actS2Size;
+        if (invalidS1Num2 > 0 && isS1LoopEnd && blockS2StartIdx_ == 0 && constInfo_.attenMaskFlag) {
+            int32_t s1NumPerAiv = blockId_ % 2 == 0 ? CeilDiv(invalidS1Num2, 2) : (invalidS1Num2 / 2);
+            int32_t s1OffsetPerAiv = (blockId_ % 2) * CeilDiv(invalidS1Num2, 2);
+            for (int innerS1Idx = 0; innerS1Idx < s1NumPerAiv; innerS1Idx++) {
+                CleanInvalidOutput((info.bN2Idx * constInfo_.qSeqSize + s1OffsetPerAiv + innerS1Idx) *
+                                   constInfo_.sparseCount);
+            }
+        }
+    }
+
+    if (info.isLastS2InnerLoop) {
+        // S2最后一个Loop后, 下一个基本块初始从0开始
+        blockS2StartIdx_ = 0;
+    }
+}
+
+#line 640
+template <typename QLIT>
+template <bool Known>
+__aicore__ inline void QLIVector<QLIT>::ProcessLD(int32_t ownerCube, int32_t ownerRow, int32_t knownLast, int32_t knownOut)
+{
+#line 643
+    const int32_t curCubeId = (Known || ownerCube >= 0) ? ownerCube : blockId_ / 2;
+    int32_t tmpCubeId = curCubeId;
+
+    int64_t s2ActSeq;
+    int64_t s2Start;
+    int64_t s2End;
+    int64_t isS2End;
+    int64_t bn2Idx;
+    int64_t s1Idx;
+    uint32_t acc_list_num = 0;
+    int64_t bIdx = 0;
+    int64_t needFd;
+    int64_t wsOffset;
+    int64_t wsInfoOffset = 0;
+    int64_t nextneedFd;
+    int64_t valueOffset = 0;
+    int64_t outOffset = 0;
+
+    LocalTensor<float> curValueIdxUb = ldToBeMrgBuf_.Get<float>();
+    LocalTensor<float> tmpUb = ldTmpBuf_.Get<float>();
+
+    uint32_t s1LdStartIdx = 0;
+    uint32_t s1VecNum = 1;
+    if (Known || ownerRow >= 0) {
+        // The single-request six-row launch has one published tail per row at ownerCube.
+        s1LdStartIdx = ownerRow;
+    } else {
+        // Find the contiguous tail records owned by this cube and split them between its AIVs.
+        uint32_t s1ProcNum = 0;
+        uint64_t paramGmCoreOffset = tmpCubeId * s1BaseSize_ * 2 * paramNum_;
+        for (uint32_t innerS1Idx = 0; innerS1Idx < s1BaseSize_; innerS1Idx++) {
+            needFd = vec1ParamGm.GetValue(paramGmCoreOffset + innerS1Idx * 2 * paramNum_ + paramNum_);
+            if (needFd == 1) {
+                s1LdStartIdx = (s1ProcNum == 0) ? innerS1Idx : s1LdStartIdx;
+                s1ProcNum++;
+            }
+        }
+        if (s1ProcNum == 0) {
+            return;
+        }
+        s1VecNum = CeilDiv(s1ProcNum, 2);
+        if (blockId_ % 2 == 1) {
+            s1LdStartIdx = s1LdStartIdx + s1VecNum;
+            s1VecNum = s1ProcNum - s1VecNum;
+        }
+    }
+    for (uint32_t innerS1Idx = s1LdStartIdx; innerS1Idx < s1LdStartIdx + s1VecNum; innerS1Idx++) {
+        // 重置偏移
+        tmpCubeId = curCubeId;
+        acc_list_num = 0;
+        valueOffset = 0;
+
+        // 搬入数据
+        wsOffset = tmpCubeId * s1BaseSize_ * 2 * BASE_TOPK_VALUE_IDX_SIZE + // 2个AIV共同地址偏移
+                   innerS1Idx * 2 * BASE_TOPK_VALUE_IDX_SIZE + BASE_TOPK_VALUE_IDX_SIZE;
+        SetWaitFlag<HardEvent::V_MTE2>(HardEvent::V_MTE2);
+        SetWaitFlag<HardEvent::S_MTE2>(HardEvent::S_MTE2);
+        DataCopyPad(curValueIdxUb, vec1ResGm[wsOffset],
+                    {1, static_cast<uint16_t>(BASE_TOPK_VALUE_IDX_SIZE * sizeof(int32_t)), 0, 0}, {true, 0, 0, 0});
+        acc_list_num++;
+        valueOffset += BASE_TOPK_VALUE_IDX_SIZE;
+
+        // 获取下一个核规约信息
+        tmpCubeId++;
+        wsInfoOffset = tmpCubeId * s1BaseSize_ * 2 * paramNum_ + innerS1Idx * 2 * paramNum_;
+        if (Known || knownLast >= 0) {
+            needFd = 1;
+            isS2End = tmpCubeId == knownLast;
+            outOffset = knownOut;
+        } else {
+            needFd = vec1ParamGm.GetValue(wsInfoOffset);
+            isS2End = vec1ParamGm.GetValue(wsInfoOffset + 4);
+            s1Idx = vec1ParamGm.GetValue(wsInfoOffset + 6);
+            outOffset = vec1ParamGm.GetValue(wsInfoOffset + 8);
+        }
+
+        while (needFd == 1) {
+            // 搬入头规约数据
+            wsOffset = tmpCubeId * s1BaseSize_ * 2 * BASE_TOPK_VALUE_IDX_SIZE + // 2个AIV共同地址偏移
+                       innerS1Idx * 2 * BASE_TOPK_VALUE_IDX_SIZE;
+#if defined(__DAV_C220_VEC__) && (!defined(__TILING_KEY__) || (__TILING_KEY__ == 1124270594ULL) || (__TILING_KEY__ == 1191379458ULL))
+            if constexpr (PAGE_ATTENTION && Q_LAYOUT_T == LI_LAYOUT::TND && K_LAYOUT_T == LI_LAYOUT::PA_BSND) {
+                SetWaitFlag<HardEvent::V_MTE2>(HardEvent::V_MTE2);
+                SetWaitFlag<HardEvent::S_MTE2>(HardEvent::S_MTE2);
+                uint16_t heads = 1;
+                if (Known || knownLast >= 0) {
+                    const uint32_t remaining = knownLast - tmpCubeId + 1;
+                    const uint32_t slots = mrgListNum_ - acc_list_num;
+                    heads = static_cast<uint16_t>(remaining < slots ? remaining : slots);
+                    constexpr uint32_t bytes = BASE_TOPK_VALUE_IDX_SIZE * sizeof(float);
+                    const uint32_t gap = (s1BaseSize_ * 2 - 1) * bytes;
+                    const AscendC::DataCopyExtParams copy{heads, bytes, gap, 0, 0};
+                    const AscendC::DataCopyPadExtParams<float> pad{false, 0, 0, 0};
+                    DataCopyPad(curValueIdxUb[valueOffset], vec1ResGm[wsOffset], copy, pad);
+                    tmpCubeId += heads - 1;
+                    isS2End = tmpCubeId == knownLast;
+                } else {
+                    DataCopyPad(curValueIdxUb[valueOffset], vec1ResGm[wsOffset],
+                                {1, static_cast<uint16_t>(BASE_TOPK_VALUE_IDX_SIZE * sizeof(int32_t)), 0, 0}, {true, 0, 0, 0});
+                }
+                valueOffset += heads * BASE_TOPK_VALUE_IDX_SIZE;
+                acc_list_num += heads;
+            } else {
+#line 723
+            SetWaitFlag<HardEvent::V_MTE2>(HardEvent::V_MTE2);
+            SetWaitFlag<HardEvent::S_MTE2>(HardEvent::S_MTE2);
+            DataCopyPad(curValueIdxUb[valueOffset], vec1ResGm[wsOffset],
+                        {1, static_cast<uint16_t>(BASE_TOPK_VALUE_IDX_SIZE * sizeof(int32_t)), 0, 0}, {true, 0, 0, 0});
+            valueOffset += BASE_TOPK_VALUE_IDX_SIZE;
+            acc_list_num++;
+            }
+#else
+#line 723
+            SetWaitFlag<HardEvent::V_MTE2>(HardEvent::V_MTE2);
+            SetWaitFlag<HardEvent::S_MTE2>(HardEvent::S_MTE2);
+            DataCopyPad(curValueIdxUb[valueOffset], vec1ResGm[wsOffset],
+                        {1, static_cast<uint16_t>(BASE_TOPK_VALUE_IDX_SIZE * sizeof(int32_t)), 0, 0}, {true, 0, 0, 0});
+            valueOffset += BASE_TOPK_VALUE_IDX_SIZE;
+            acc_list_num++;
+#endif
+#line 729
+
+            // 每满4个list，聚合  前2K为mrg结果
+            if (acc_list_num == mrgListNum_) {
+                // MrgSort 四条2048的队列，Mrg成一条
+                AscendC::MrgSort4Info params;
+                params.elementLengths[0] = BASE_TOPK;
+                params.elementLengths[1] = BASE_TOPK;
+                params.elementLengths[2] = BASE_TOPK;
+                params.elementLengths[3] = BASE_TOPK;
+                params.ifExhaustedSuspension = true;
+                params.validBit = 0b1111;
+                params.repeatTimes = 1;
+
+                AscendC::MrgSortSrcList<float> srcList;
+                srcList.src1 = curValueIdxUb[0];
+                srcList.src2 = curValueIdxUb[BASE_TOPK_VALUE_IDX_SIZE];
+                srcList.src3 = curValueIdxUb[2 * BASE_TOPK_VALUE_IDX_SIZE];
+                srcList.src4 = curValueIdxUb[3 * BASE_TOPK_VALUE_IDX_SIZE];
+                SetWaitFlag<HardEvent::MTE2_V>(HardEvent::MTE2_V);
+                MrgSort(tmpUb, srcList, params);
+                PipeBarrier<PIPE_V>();
+                DataCopy(curValueIdxUb, tmpUb, BASE_TOPK_VALUE_IDX_SIZE);
+                PipeBarrier<PIPE_V>();
+                acc_list_num = 1;
+                valueOffset = BASE_TOPK_VALUE_IDX_SIZE;
+            }
+
+            // reduce到S2末尾，则跳出
+            if (isS2End == 1) {
+                break;
+            }
+
+            tmpCubeId++;
+            wsInfoOffset = tmpCubeId * s1BaseSize_ * 2 * paramNum_ + innerS1Idx * 2 * paramNum_;
+            if (Known || knownLast >= 0) {
+                isS2End = tmpCubeId == knownLast;
+            } else {
+                needFd = vec1ParamGm.GetValue(wsInfoOffset);
+                isS2End = vec1ParamGm.GetValue(wsInfoOffset + 4);
+            }
+        }
+
+        // mrg不足4个list的数据
+        if (acc_list_num != 1) {
+            AscendC::MrgSort4Info params;
+            params.elementLengths[0] = BASE_TOPK;
+            params.elementLengths[1] = BASE_TOPK;
+            params.elementLengths[2] = BASE_TOPK;
+            params.elementLengths[3] = BASE_TOPK;
+            params.ifExhaustedSuspension = true;
+            if (acc_list_num == 2) {
+                params.validBit = 0b0011;
+            } else if (acc_list_num == 3) {
+                params.validBit = 0b0111;
+            }
+            params.repeatTimes = 1;
+
+            AscendC::MrgSortSrcList<float> srcList;
+            srcList.src1 = curValueIdxUb[0];
+            srcList.src2 = curValueIdxUb[BASE_TOPK_VALUE_IDX_SIZE];
+            srcList.src3 = curValueIdxUb[2 * BASE_TOPK_VALUE_IDX_SIZE];
+            srcList.src4 = curValueIdxUb[3 * BASE_TOPK_VALUE_IDX_SIZE];
+            SetWaitFlag<HardEvent::MTE2_V>(HardEvent::MTE2_V);
+            MrgSort(tmpUb, srcList, params);
+            PipeBarrier<PIPE_V>();
+            DataCopy(curValueIdxUb, tmpUb, BASE_TOPK_VALUE_IDX_SIZE);
+            PipeBarrier<PIPE_V>();
+        }
+
+        // 搬出
+        LocalTensor<float> outValueUb = ldOutValueBuf_.Get<float>();
+        LocalTensor<uint32_t> outIdxUb = ldOutIdxBuf_.Get<uint32_t>();
+        Extract(outValueUb, outIdxUb, curValueIdxUb, (BASE_TOPK / 32));
+        LocalTensor<int32_t> idxULocal1 = outIdxUb.template ReinterpretCast<int32_t>();
+        SetWaitFlag<HardEvent::V_MTE3>(HardEvent::V_MTE3);
+        SetWaitFlag<HardEvent::S_MTE3>(HardEvent::S_MTE3);
+        DataCopyPad(indiceOutGm[outOffset], idxULocal1,
+                    {1, static_cast<uint16_t>(constInfo_.sparseCount * sizeof(int32_t)), 0, 0});
+        SetWaitFlag<HardEvent::MTE3_V>(HardEvent::MTE3_V);
+    }
+}
+
+#define QLI_VARIANT_DEFAULT
+#define QLI_VECTOR_OPS QLIServiceVec
+#include "../quant_lightning_indexer_vector_impl.h"
+#undef QLI_VECTOR_OPS
+#undef QLI_VARIANT_DEFAULT
+
+} // namespace QLIKernel
+#endif

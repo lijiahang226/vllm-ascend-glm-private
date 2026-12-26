@@ -479,6 +479,52 @@ class TestAscendSFACacheComposition(TestBase):
             indexer_scale_cache.data_ptr(),
         )
 
+    @patch("vllm_ascend.device.device_op.torch_npu.npu_quant_lightning_indexer", create=True)
+    @patch.object(torch.ops._C_ascend, "glm54_quant_lightning_indexer", create=True)
+    def test_glm54_qli_dispatches_only_matching_geometry(self, custom, native):
+        shape = (2, 32, 128)
+        query = torch.zeros(shape, dtype=torch.int8)
+        weights = torch.ones(shape[:-1], dtype=torch.bfloat16)
+        query_scale = torch.ones(shape[:-1], dtype=torch.float16)
+        key = torch.empty((2, 128, 1, 128), dtype=torch.int8)
+        key_scale = torch.ones((2, 128, 1, 1), dtype=torch.float16)
+        block_table = torch.zeros((1, 2), dtype=torch.int32)
+        lengths = torch.tensor([2], dtype=torch.int32)
+        args = (
+            query,
+            query_scale,
+            shape,
+            weights,
+            (key, key_scale),
+            0,
+            1,
+            SimpleNamespace(block_table=block_table),
+            lengths,
+            lengths,
+            True,
+            False,
+            True,
+        )
+
+        selected = BaseDeviceAdaptor.indexer_select_post_process(*args, use_glm54_qli=True)
+        self.assertIs(selected, custom.return_value)
+        called = custom.call_args.args
+        self.assertIs(called[1], key)
+        self.assertEqual(called[2].dtype, torch.float16)
+        self.assertEqual(called[4].shape, (2, 128, 1))
+        self.assertIs(called[7], block_table)
+        native.assert_not_called()
+
+        selected = BaseDeviceAdaptor.indexer_select_post_process(*args, use_glm54_qli=False)
+        self.assertIs(selected, native.return_value)
+        self.assertIs(native.call_args.kwargs["key"], key)
+        self.assertEqual(native.call_args.kwargs["sparse_count"], 2048)
+
+        selected = BaseDeviceAdaptor.indexer_select_post_process(*args, topk=1024, use_glm54_qli=True)
+        self.assertIs(selected, native.return_value)
+        self.assertEqual(native.call_args.kwargs["sparse_count"], 1024)
+        custom.assert_called_once()
+
 
 class TestAscendSFAKVQuantSparseAttention(TestBase):
     @patch("torch_npu.npu_dynamic_block_quant", create=True)
@@ -729,6 +775,7 @@ class TestAscendSFAKPathFusion(TestBase):
         indexer.n_head = n_head
         indexer.wq_b = MagicMock(return_value=(torch.randn(num_tokens, n_head * head_dim), None))
         indexer.use_torch_npu_lightning_indexer = False
+        indexer.use_glm54_qli = False
         indexer.k_cache = SimpleNamespace(kv_cache=torch.zeros(2, 16, 1, 128))
         indexer.use_pcp = False
         indexer._use_fused_cache_store = False

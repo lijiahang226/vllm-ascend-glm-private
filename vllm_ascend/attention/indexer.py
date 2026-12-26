@@ -86,6 +86,7 @@ from vllm_ascend.ops.triton.sfa_indexer_store import build_indexer_scatter_indic
 from vllm_ascend.quantization.methods.kv_cache.turboquant import TURBOQUANT_CACHE_DTYPE
 from vllm_ascend.utils import (
     _round_up,
+    enable_custom_op,
     enable_sfa_dcp_replicated_indexer,
     enable_sfa_dcp_sharded_indexer,
     is_pd_decode_recompute_scheduler_enabled,
@@ -532,11 +533,12 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         vllm_indexer.topk_indices_buffer = None  # delete topk_indices_buffer
 
         vllm_config = get_current_vllm_config()
+        ascend_config = get_ascend_config()
         model_config = vllm_config.model_config
         text_config = getattr(model_config, "hf_text_config", None)
         quantization_prefix = indexer_checkpoint_prefix(self.k_cache.prefix, text_config)
 
-        self.enable_sparse_li_c8 = get_ascend_config().is_sparse_li_c8_layer(quantization_prefix)
+        self.enable_sparse_li_c8 = ascend_config.is_sparse_li_c8_layer(quantization_prefix)
         if self.enable_sparse_li_c8:
             self.c8_k_cache_dtype = kv_cache_dtype_str_to_dtype(
                 vllm_config.attention_config.indexer_kv_dtype,
@@ -548,7 +550,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
                 self.c8_k_scale_cache_dtype = torch.float16
 
         self.enable_sparse_li_mxfp8 = vllm_config.attention_config.indexer_kv_dtype == "mxfp8"
-        self.enable_sparse_li_c4 = get_ascend_config().is_sparse_li_c4_layer(quantization_prefix)
+        self.enable_sparse_li_c4 = ascend_config.is_sparse_li_c4_layer(quantization_prefix)
         if self.enable_sparse_li_c4:
             self.c4_k_cache_dtype, self.c4_k_scale_cache_dtype = torch.uint8, torch.float8_e8m0fnu
             self.c4_k_op_dtype = torch_npu.float4_e2m1fn_x2
@@ -571,6 +573,15 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
         self._sort_native_topk = glm_loop and self.enable_sparse_li_mxfp8 and envs_vllm.VLLM_BATCH_INVARIANT
         self.is_rope_neox_style = not glm_loop and model_type != "glm_moe_dsa"
         self.use_torch_npu_lightning_indexer = glm_loop or model_type in ("glm_moe_dsa", "kimi_k31")
+        self.use_glm54_qli = (
+            glm_loop
+            and self.enable_sparse_li_c8
+            and self.c8_k_cache_dtype == torch.int8
+            and ascend_config.enable_custom_int8_qli
+            and get_current_hardware_profile().supports(HardwareCapability.NATIVE_INT8_SPARSE)
+            and enable_custom_op()
+            and hasattr(torch.ops._C_ascend, "glm54_quant_lightning_indexer")
+        )
 
         # Cache-write gathers for parallel layouts: PCP all-gathers every
         # non-replicated token across the CP group. Base layout is a no-op.
@@ -1468,6 +1479,7 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
             topk=self.topk_tokens,
             enable_sparse_li_mxfp8=self.enable_sparse_li_mxfp8,
             fp32_ranking=self._sort_native_topk and self.topk_tokens == 2048,
+            use_glm54_qli=self.use_glm54_qli,
         )
         if self._sort_native_topk:
             # Match the logical traversal order used by the GPU Batch Invariant
