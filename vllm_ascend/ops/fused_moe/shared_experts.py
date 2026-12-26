@@ -162,6 +162,11 @@ class AscendSharedExperts:
         self.lora_context = None
         ascend_config = get_ascend_config()
         self.multistream_overlap = ascend_config.multistream_overlap_shared_expert
+        # Exclude overlapping streams from SuperKernel fusion only when fusion
+        # is enabled. Even an empty exclusion scope records device tasks.
+        self.use_super_kernel_scope = (
+            self.multistream_overlap and ascend_config.ascend_compilation_config.enable_super_kernel
+        )
         self.weights_replicated = ascend_config.enable_shared_expert_dp
         self.finegrained_tp_group = None
         if shared_expert_tp_enable():

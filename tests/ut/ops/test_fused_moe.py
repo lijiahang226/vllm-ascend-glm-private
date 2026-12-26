@@ -2554,6 +2554,74 @@ def test_forward_impl_returns_current_runner_contract(monkeypatch, has_shared_ex
         ascend_shared_experts.forward.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    "overlap,static_kernel,super_kernel,expect_scope",
+    [
+        (True, False, False, False),
+        (True, True, False, False),
+        (False, True, True, False),
+        (True, True, True, True),
+    ],
+)
+def test_shared_expert_super_kernel_scope(monkeypatch, overlap, static_kernel, super_kernel, expect_scope):
+    config = SimpleNamespace(
+        multistream_overlap_shared_expert=overlap,
+        enable_shared_expert_dp=False,
+        ascend_compilation_config=SimpleNamespace(enable_static_kernel=static_kernel, enable_super_kernel=super_kernel),
+    )
+    monkeypatch.setattr(shared_experts_module, "get_ascend_config", lambda: config)
+    monkeypatch.setattr(shared_experts_module, "shared_expert_tp_enable", lambda: False)
+    monkeypatch.setattr(AscendSharedExperts, "_setup_megamoe_shared_fusion", lambda self: None)
+    monkeypatch.setattr("vllm_ascend.ops.fused_moe.moe_mlp.get_ascend_config", lambda: config)
+    shared = AscendSharedExperts(MagicMock(), MagicMock(), QuantType.NONE, MagicMock())
+    runner = AscendMoERunner.__new__(AscendMoERunner)
+    nn.Module.__init__(runner)
+    runner.ascend_shared_experts = shared
+    runner.routed_input_transform = runner.routed_output_transform = None
+    runner._sequence_parallel_context = nullcontext
+    monkeypatch.setattr(AscendMoERunner, "is_internal_router", property(lambda _: False))
+
+    states = torch.randn(2, 4)
+    logits = torch.randn(2, 3)
+    routed_out = torch.randn_like(states)
+    shared_out = torch.randn_like(states)
+    milestones = RoutedMoEMilestones()
+    calls = MagicMock()
+    monkeypatch.setattr(torch.npu, "super_kernel_scope_begin", calls.begin, raising=False)
+    monkeypatch.setattr(torch.npu, "super_kernel_scope_end", calls.end, raising=False)
+    monkeypatch.setattr(torch.npu, "current_stream", lambda: calls)
+    shared.prepare_input_before_routed = calls.prepare
+    calls.prepare.return_value = PreparedSharedExpertInput(states)
+    shared.prepare_for_router_overlap = calls.overlap
+    calls.overlap.return_value = None
+    runner.routed_experts = SimpleNamespace(forward_impl=calls.routed)
+    calls.routed.return_value = (routed_out, milestones)
+    shared.forward = calls.shared
+    calls.shared.return_value = shared_out
+
+    assert runner._forward_impl(states, logits, None) == (shared_out, routed_out)
+    expected = [call.prepare(states)]
+    if overlap:
+        expected.extend(
+            [call.record_event(), call.overlap(calls.prepare.return_value, calls.record_event.return_value)]
+        )
+    expected.extend(
+        [
+            call.routed(hidden_states=states, router_logits=logits, input_ids=None),
+            call.shared(calls.prepare.return_value, milestones, defer_output_wait=False),
+        ]
+    )
+    if expect_scope:
+        expected = [call.begin(None), *expected, call.end(None)]
+    assert calls.mock_calls == expected
+
+    calls.reset_mock()
+    calls.routed.side_effect = RuntimeError("routed forward failed")
+    with pytest.raises(RuntimeError, match="routed forward failed"):
+        runner._forward_impl(states, logits, None)
+    assert calls.mock_calls == [entry for entry in expected if entry[0] != "shared"]
+
+
 def test_forward_impl_gathers_sp_input_before_routed_collectives(monkeypatch):
     runner = AscendMoERunner.__new__(AscendMoERunner)
     nn.Module.__init__(runner)

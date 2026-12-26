@@ -1284,7 +1284,8 @@ def has_rope(vllm_config: VllmConfig):
 
 
 @contextmanager
-def super_kernel_scope(scope: str, enabled: bool):
+def super_kernel_scope(scope: str | None, enabled: bool):
+    """Mark a fusion region, or exclude a region from fusion when scope is None."""
     if not enabled:
         yield
         return
