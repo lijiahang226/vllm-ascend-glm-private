@@ -34,7 +34,9 @@ class Glm54WindowCacheSpec(AscendSlidingWindowMLASpec):
 def is_glm54_model(config):
     model = getattr(config, "model_config", None)
     text = getattr(model, "hf_text_config", getattr(model, "hf_config", None))
-    return getattr(text, "model_type", None) == "glm_loop_text"
+    return getattr(text, "model_type", None) == "glm_loop_text" or getattr(text, "architectures", None) == [
+        "Glm54DummyForCausalLM"
+    ]
 
 
 def is_glm54_cache_groups(groups):

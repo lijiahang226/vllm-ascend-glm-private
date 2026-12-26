@@ -23,7 +23,7 @@ from vllm_ascend.models.glm54.cache_config import Glm54WindowCacheSpec
 from vllm_ascend.models.glm54.config import LoopConfig, validate_glm54_config
 from vllm_ascend.models.glm54.layout import Glm54Layout
 from vllm_ascend.models.glm54.loop import DampGate, LoopKVCache
-from vllm_ascend.models.glm54.model import Glm54Model, expand_loop_moe_calls
+from vllm_ascend.models.glm54.model import Glm54DummyModel, expand_loop_moe_calls
 
 
 @pytest.fixture(autouse=True)
@@ -35,12 +35,10 @@ def config():
     return SimpleNamespace(
         model_config=SimpleNamespace(
             hf_config=SimpleNamespace(
-                model_type="glm_loop_text",
-                loop_prelude_layers=2,
-                loop_layers=2,
-                loop_coda_layers=2,
-                loop_cycles=2,
-                loop_swa_window=128,
+                glm54_dummy=True,
+                loop_start_layer=2,
+                loop_end_layer=4,
+                loop_window_size=128,
                 num_hidden_layers=6,
                 q_lora_rank=128,
                 kv_lora_rank=512,
@@ -93,12 +91,10 @@ def test_unsupported_execution_is_rejected(field):
         validate_glm54_config(value)
 
 
-@pytest.mark.parametrize("mode", ["hisparse", "pcp", "dcp", "eplb", "pd"])
+@pytest.mark.parametrize("mode", ["pcp", "dcp", "eplb", "pd"])
 def test_text_model_rejects_unsupported_runtime_modes(mode):
     value = config()
-    if mode == "hisparse":
-        value.attention_config = SimpleNamespace(hisparse_config=object())
-    elif mode == "pcp":
+    if mode == "pcp":
         value.parallel_config.prefill_context_parallel_size = 2
     elif mode == "dcp":
         value.parallel_config.decode_context_parallel_size = 2
@@ -213,7 +209,7 @@ def test_single_token_sequence_parallel_restores_live_row_between_layers(monkeyp
             torch.testing.assert_close(residual, live_residual)
             return hidden, residual
 
-    model = Glm54Model.__new__(Glm54Model)
+    model = Glm54DummyModel.__new__(Glm54DummyModel)
     nn.Module.__init__(model)
     model.layers = nn.ModuleList([ShardedLayer(), NextLayer()])
     gathered = torch.cat((torch.cat((live_hidden, live_residual), dim=-1), torch.zeros(1, 4)))
@@ -227,12 +223,16 @@ def test_single_token_sequence_parallel_restores_live_row_between_layers(monkeyp
     torch.testing.assert_close(states, torch.zeros(1, 4))
 
 
-def test_expanded_slots_share_weights_and_keep_one_topk_buffer_per_anchor(monkeypatch):
+@pytest.mark.parametrize("hisparse", [False, True])
+def test_expanded_slots_share_weights_and_keep_one_topk_buffer_per_anchor(monkeypatch, hisparse):
     value = config()
     text = value.model_config.hf_config
     text.hidden_size, text.vocab_size, text.index_topk = 4, 8, 2
     text.rms_norm_eps = 1e-5
     text.indexer_types = ["full", "shared"] * 3
+    value.attention_config = SimpleNamespace(hisparse_config=object() if hisparse else None)
+    if hisparse:
+        value.cache_config.cache_dtype = "fp8"
     value.scheduler_config = SimpleNamespace(max_num_batched_tokens=8, max_num_seqs=2)
     value.parallel_config.enable_eplb = False
     value.parallel_config.eplb_config = SimpleNamespace(num_redundant_experts=0)
@@ -267,7 +267,7 @@ def test_expanded_slots_share_weights_and_keep_one_topk_buffer_per_anchor(monkey
     monkeypatch.setattr(deepseek_v2, "VocabParallelEmbedding", lambda *args, **kwargs: nn.Identity())
     monkeypatch.setattr(deepseek_v2, "get_fused_shared_expert_layers", lambda *args, **kwargs: [])
     monkeypatch.setattr(deepseek_v2, "RMSNorm", lambda *args, **kwargs: nn.Identity())
-    model = Glm54Model(vllm_config=value, prefix="model")
+    model = Glm54DummyModel(vllm_config=value, prefix="model")
     assert len(model.layers) == 8
     assert model.layers[4].mlp is model.layers[2].mlp
     assert model.layers[5].mlp is model.layers[3].mlp
@@ -280,6 +280,11 @@ def test_expanded_slots_share_weights_and_keep_one_topk_buffer_per_anchor(monkey
     assert implementations[2].topk_indices_buffer is implementations[3].topk_indices_buffer
     assert implementations[4].topk_indices_buffer is implementations[2].topk_indices_buffer
     assert implementations[5].topk_indices_buffer is implementations[2].topk_indices_buffer
+    if hisparse:
+        group_builder = implementations[2].index_group_builder
+        assert group_builder.logical_topk_indices is implementations[2].topk_indices_buffer
+        assert group_builder is implementations[3].index_group_builder
+        assert group_builder is not implementations[6].index_group_builder
     implementations[2].topk_indices_buffer.fill_(2)
     implementations[6].topk_indices_buffer.fill_(9)
     assert torch.all(implementations[4].topk_indices_buffer == 2)
@@ -290,7 +295,7 @@ def test_expanded_slots_share_weights_and_keep_one_topk_buffer_per_anchor(monkey
 
 @pytest.mark.parametrize("fail_second_pass", [False, True])
 def test_loop_reuses_layers_materializes_residuals_and_clears_step_state(fail_second_pass):
-    model = Glm54Model.__new__(Glm54Model)
+    model = Glm54DummyModel.__new__(Glm54DummyModel)
     nn.Module.__init__(model)
     model.loop_config = LoopConfig(2, 4, 128)
     model.loop_layout = Glm54Layout(2, 2, 2, 6)
@@ -339,7 +344,7 @@ def test_loop_reuses_layers_materializes_residuals_and_clears_step_state(fail_se
 
 
 def test_cycle_input_is_preserved_when_decoder_updates_its_input_in_place():
-    model = Glm54Model.__new__(Glm54Model)
+    model = Glm54DummyModel.__new__(Glm54DummyModel)
     nn.Module.__init__(model)
     model.loop_config = LoopConfig(0, 1, 128)
     model.loop_layout = Glm54Layout(0, 1, 2, 1)
@@ -393,7 +398,7 @@ def test_decode_graph_preserves_python_loop_execution(monkeypatch):
     compile_init = Mock(side_effect=AssertionError("Python attention state must not be traced by Dynamo"))
     monkeypatch.setattr(TorchCompileWithNoGuardsWrapper, "__init__", compile_init)
 
-    model = Glm54Model(vllm_config=value)
+    model = Glm54DummyModel(vllm_config=value)
     model.loop_layout = Glm54Layout(0, 0, 2, 0)
     compile_init.assert_not_called()
     inputs = torch.randn(6, 4)
