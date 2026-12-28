@@ -158,6 +158,8 @@ jobs:
           uv pip install --no-deps \
             "$nightly/flash-linear-attention-npu-a3/flash_linear_attention_npu_a3-26.11.0.dev20261210+f7a61ae-py3-none-manylinux_2_34_aarch64.whl"
           uv pip install --no-deps --no-build-isolation -e .
+          # The CPU suite stubs torch_npu in pytest. Standalone subprocesses need a CPU-only environment.
+          uv pip uninstall torch-npu
 
       - name: Run CPU unit tests
         working-directory: vllm-ascend
