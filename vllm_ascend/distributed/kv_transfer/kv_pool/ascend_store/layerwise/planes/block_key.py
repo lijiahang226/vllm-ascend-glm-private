@@ -256,6 +256,11 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
         result: dict[int, list[ReqMeta]] = {group: [] for group in range(worker.num_kv_cache_groups)}
         get_slots: list[tuple[ReqMeta, str, int, int | None]] = []
         tracker = worker._layerwise_session_tracker
+        # Only running requests carry computed_prefix_tokens. Without offload
+        # their main KV and live GLM windows stay resident between chunks.
+        keep_glm54_prefix = (
+            bool(worker.glm54_window_groups) and worker.kv_role == "kv_producer" and not worker.has_shared_kv
+        )
         worker._current_layerwise_request_ids = {request.req_id for request in requests}
         worker._current_layerwise_last_chunk_req_ids = {request.req_id for request in requests if request.is_last_chunk}
         for request in requests:
@@ -265,7 +270,7 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
                 if not worker.use_eagle and len(worker.cacheable_group_ids) == worker.num_kv_cache_groups:
                     cached_tokens = request.load_spec.pool_hit_tokens
             resident_prefix = (
-                self._retain_running_prefix
+                (self._retain_running_prefix or keep_glm54_prefix)
                 and request.load_spec is None
                 and 0 < cached_tokens <= request.computed_prefix_tokens
             )
@@ -294,16 +299,23 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
 
                 if not resident_prefix:
                     start = request.load_spec.vllm_cached_tokens // block_size if request.load_spec is not None else 0
-                    load_end = min(len(ids), cached_tokens // block_size)
-                    entries = (
-                        [
-                            (key(index), index)
-                            for index in range(start, min(load_end, len(hashes)))
-                            if selected(load_mask, index)
-                        ]
-                        if request.load_spec is not None and request.load_spec.can_load
-                        else []
-                    )
+                    glm54_window = group in worker.glm54_window_groups
+                    load_end = cached_tokens // block_size
+                    if not glm54_window:
+                        load_end = min(len(ids), load_end)
+                    entries = []
+                    if request.load_spec is not None and request.load_spec.can_load:
+                        # Never truncate a required GLM window to the local
+                        # block table or hash list. Unreachable holes are legal.
+                        end = load_end if glm54_window else min(load_end, len(hashes))
+                        for index in range(start, end):
+                            if not selected(load_mask, index):
+                                continue
+                            if index >= len(hashes):
+                                raise RuntimeError(
+                                    f"Missing GLM-5.4 window hash: req={request.req_id} group={group} block={index}"
+                                )
+                            entries.append((key(index), index))
                     entries = tracker.prepare_load_entries(request.req_id, entries, group_id=group)
                     entries = [
                         (name, index)
@@ -312,6 +324,10 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
                     ]
                     view.load_block_keys = [None] * (max((index for _, index in entries), default=-1) + 1)
                     for name, index in entries:
+                        if glm54_window and (index >= len(ids) or not 0 < ids[index] < worker.num_blocks):
+                            raise RuntimeError(
+                                f"Missing GLM-5.4 window destination: req={request.req_id} group={group} block={index}"
+                            )
                         view.load_block_keys[index] = name
                         get_slots.append((view, name, ids[index], index))
 
@@ -383,4 +399,7 @@ class BlockKeyDataPlane(LayerwiseDataPlane):
                     request.req_id, ((name, index) for name, index in key_indices if name in started), group_id=group
                 )
         worker._open_layerwise_get_sessions(get_slots)
+        if worker.glm54_window_groups and get_slots:
+            # Fail while preparation can still revoke this step's PUTs.
+            worker._check_hybrid_load_errors()
         return result

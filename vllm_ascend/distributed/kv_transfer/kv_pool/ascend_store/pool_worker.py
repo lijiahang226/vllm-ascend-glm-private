@@ -1186,6 +1186,9 @@ class BaseKVPoolWorker(ABC):
             # DCP reuses PCP/TP ranks. Only duplicates of the same shard
             # may be folded out of the number of required writer reports.
             return max(1, self.put_step * pcp_size // self.dcp_size)
+        if pcp_size > 1 and keys is not None and keys.uses_dcp_keys(group_id):
+            # In TP1 Mooncake prefill each PCP rank owns a distinct main shard.
+            return 1
         if self.dcp_size > 1 or align_state:
             return pcp_size
         return max(1, self.put_step) * pcp_size

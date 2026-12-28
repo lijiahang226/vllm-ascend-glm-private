@@ -41,6 +41,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer import
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.kv_transfer import _LayerRevokeTask
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.pool_scheduler import LayerwiseKVPoolScheduler
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import AscendConnectorMetadata, LoadSpec, ReqMeta
+from vllm_ascend.models.glm54.cache_config import Glm54WindowCacheSpec
 from vllm_ascend.utils import vllm_version_is
 
 
@@ -131,7 +132,9 @@ class TestMooncakeHybrid(unittest.TestCase):
         use_mla=False,
         pcp_size=1,
         pcp_rank=0,
+        glm54_window=False,
     ):
+        window_spec = Glm54WindowCacheSpec if glm54_window else SlidingWindowSpec
         groups = [
             KVCacheGroupSpec(
                 ["model.layers.0.kv", "model.layers.2.kv"],
@@ -143,7 +146,7 @@ class TestMooncakeHybrid(unittest.TestCase):
             ),
             KVCacheGroupSpec(
                 ["model.layers.0.state", "model.layers.3.state"],
-                SlidingWindowSpec(block_size=16, sliding_window=16, num_kv_heads=1, head_size=1, dtype="uint8"),
+                window_spec(block_size=16, sliding_window=16, num_kv_heads=1, head_size=1, dtype="uint8"),
             ),
         ]
         if extra_entry:
@@ -564,6 +567,82 @@ class TestMooncakeHybrid(unittest.TestCase):
         self.assertTrue(all(indices is None for indices in worker.kv_recv_thread._group_load_indices.values()))
         self.assertFalse(errors)
         self.assertFalse(store.open_reads)
+
+    def test_glm54_cold_hit_requires_live_window_pages_only(self):
+        worker, store, _, _, _ = self.make_hybrid(glm54_window=True)
+        request = self.save_prefix(worker)
+        request.can_save = False
+        request.load_spec = LoadSpec(0, 64, can_load=True)
+        hashes = request.block_hashes
+        for ids, count, missing in (
+            ([0, 0, 0, 0], 4, "destination"),
+            ([0, 0, 0, -1], 4, "destination"),
+            ([0, 0, 0, worker.num_blocks], 4, "destination"),
+            ([0, 0, 0], 4, "destination"),
+            ([0, 0, 0, 4], 3, "hash"),
+        ):
+            with self.subTest(ids=ids, count=count):
+                request.block_ids_by_group[2] = ids
+                request.block_hashes = hashes[:count]
+                with self.assertRaisesRegex(RuntimeError, f"Missing GLM-5.4 window {missing}"):
+                    worker._data_plane.prepare_sessions([request])
+                self.assertFalse(store.open_reads)
+
+        request.block_ids_by_group[2] = [0, 0, 0, 4]
+        request.block_hashes = hashes
+        groups = worker._data_plane.prepare_sessions([request])
+        window = groups[2][0].load_block_keys
+        self.assertEqual(window[:3], [None] * 3)
+        self.assertIn(window[3], store.open_reads)
+        worker._data_plane.finish_sessions()
+        self.assertFalse(store.open_reads)
+
+    def test_glm54_running_chunk_keeps_resident_prefix_but_resume_checks_tracked_pages(self):
+        worker, store, _, _, _ = self.make_hybrid(glm54_window=True)
+        request = self.save_prefix(worker, last_chunk=False)
+        request.save_start_token = request.computed_prefix_tokens = 64
+        request.block_ids_by_group[2] = [0, 0, 0, 4]
+        worker._data_plane.prepare_sessions([request])
+        worker.token_database.load_mask.assert_not_called()
+        self.assertFalse(store.open_reads)
+        worker._data_plane.finish_sessions()
+
+        # On reallocation the previous chunk's keys are still tracked, but
+        # its old destinations cannot be used for the restored pages.
+        request.computed_prefix_tokens = 0
+        request.block_ids_by_group[2][-1] = 0
+        with self.assertRaisesRegex(RuntimeError, "Missing GLM-5.4 window destination"):
+            worker._data_plane.prepare_sessions([request])
+        self.assertFalse(store.open_reads)
+
+    def test_glm54_window_get_start_failure_rolls_back_other_requests_puts(self):
+        worker, store, _, jobs, errors = self.make_hybrid(glm54_window=True)
+        request = self.save_prefix(worker)
+        request.can_save = False
+        request.load_spec = LoadSpec(0, 64, can_load=True)
+        # The SWA object disappears between the scheduler hit and GET start.
+        store.batch_revoke([key for key in store.complete if "@group:2@" in key])
+        original_keys = store.complete.copy()
+        fresh = ReqMeta(
+            "fresh",
+            token_len_chunk=64,
+            block_ids_by_group=[[1, 2, 3, 4], [1, 2], [0, 0, 0, 4]],
+            block_hashes=[b"n0", b"n1", b"n2", b"n3"],
+            can_save=True,
+            is_last_chunk=True,
+        )
+        with patch.object(store, "batch_put_start", wraps=store.batch_put_start) as put_start:
+            with self.assertRaisesRegex(RuntimeError, "refusing incomplete"):
+                worker._data_plane.prepare_sessions([request, fresh])
+            self.assertTrue(put_start.called)
+        for job in jobs:
+            job.join(timeout=2)
+            self.assertFalse(job.is_alive())
+        self.assertFalse(errors)
+        self.assertEqual(worker.get_block_ids_with_load_errors(), {4})
+        self.assertFalse(store.open_reads)
+        self.assertFalse(worker._put_started_keys)
+        self.assertEqual(set(store.objects), original_keys)
 
     def test_failed_put_range_revokes_only_affected_group_keys(self):
         worker, store, arrays, jobs, errors = self.make_hybrid()

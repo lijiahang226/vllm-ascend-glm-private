@@ -845,7 +845,7 @@ class LayerwiseKVPoolWorker(BaseKVPoolWorker):
         if group_id in self.sharded_mamba_group_ids:
             return True
 
-        if group_id in getattr(self, "dcp_replicated_group_ids", ()) and self.use_layerwise_transfer:
+        if group_id in getattr(self, "dcp_replicated_group_ids", ()):
             # Replicated windows need one writer per head, across TP/PCP replicas.
             return self.tp_rank % self.put_step == 0 and self.pcp_rank == 0
 

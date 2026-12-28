@@ -15,8 +15,14 @@ from vllm.distributed.utils import get_pp_indices
 from vllm.v1.kv_cache_interface import MambaSpec
 
 from vllm_ascend.ascend_config import KVPPConfig
-from vllm_ascend.core.kv_cache_compat import SlidingWindowSpec, UniformTypeKVCacheSpecs, get_group_layout
-from vllm_ascend.core.kv_cache_interface import is_prefix_cacheable
+from vllm_ascend.core.kv_cache_compat import (
+    SlidingWindowSpec,
+    UniformTypeKVCacheSpecs,
+    get_group_layer_layouts,
+    get_group_layout,
+)
+from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec, is_prefix_cacheable
+from vllm_ascend.models.glm54.cache_config import Glm54WindowCacheSpec, is_glm54_cache_groups
 
 
 def make_block_key(
@@ -113,6 +119,51 @@ def validate_pp_groups(kv_cache_config: Any, parallel_config: Any) -> None:
             f"Mooncake layerwise PP requires each stage to own layers in every KV cache group; empty groups: {empty}. "
             "Use a partition covering all groups, or disable layerwise pooling. Draft-only groups are not supported."
         )
+
+
+def glm54_cp_namespace(vllm_config: Any, kv_cache_config: Any, block_sizes: list[int]) -> str:
+    """Recognize the native GLM prefill layout with DCP over PCP ranks."""
+    parallel = vllm_config.parallel_config
+    transfer = getattr(vllm_config, "kv_transfer_config", None)
+    groups = getattr(kv_cache_config, "kv_cache_groups", ())
+    dcp_size = parallel.decode_context_parallel_size
+    if not (
+        parallel.tensor_parallel_size == parallel.pipeline_parallel_size == 1
+        and parallel.prefill_context_parallel_size == dcp_size > 1
+        and getattr(transfer, "kv_role", None) == "kv_producer"
+        and transfer.kv_connector_extra_config.get("layerwise_num_shared_buffers") is None
+        and len(groups) == len(block_sizes) >= 2
+        and is_glm54_cache_groups(groups)
+    ):
+        return ""
+
+    # Group zero owns the main attention and its indexers. Each subsequent
+    # group holds one replicated window width, even when the main KV is split.
+    page_size = block_sizes[1]
+    if block_sizes != [page_size * dcp_size] + [page_size] * (len(groups) - 1):
+        return ""
+    for group_id, group in enumerate(groups):
+        specs = get_group_layer_layouts(group).values()
+        if not specs or any(spec.block_size != page_size or spec.dcp_sharded != (group_id == 0) for spec in specs):
+            return ""
+        if group_id == 0:
+            if not any(isinstance(spec, AscendMLAAttentionSpec) for spec in specs) or not all(
+                isinstance(spec, (AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec)) for spec in specs
+            ):
+                return ""
+        elif not all(isinstance(spec, Glm54WindowCacheSpec) for spec in specs):
+            return ""
+
+    # Window keys have no rank suffix. Isolate the whole layout, including
+    # those keys, from other DCP degrees, interleaves and cache formats.
+    identity = (
+        dcp_size,
+        parallel.cp_kv_cache_interleave_size,
+        hash_config(vllm_config.model_config),
+        vllm_config.cache_config.cache_dtype,
+        vllm_config.attention_config.indexer_kv_dtype,
+    )
+    return "glm54-cp-v1:" + hashlib.sha256(json.dumps(identity).encode()).hexdigest()
 
 
 def validate_dcp_groups(kv_cache_config: Any) -> None:

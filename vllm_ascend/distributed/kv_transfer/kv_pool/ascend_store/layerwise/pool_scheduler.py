@@ -28,6 +28,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import (
     get_sharded_mamba_group_ids,
 )
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler import BaseKVPoolScheduler
+from vllm_ascend.models.glm54.cache_config import is_glm54_cache_groups
 
 
 class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
@@ -68,6 +69,13 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
                 "LayerwiseOffloadSchedulerMixin into the custom class."
             )
         self.block_key_hybrid = self.use_block_key_layerwise and self.use_hybrid
+        self._use_resident_glm54_prefix = (
+            self.block_key_hybrid
+            and self.kv_role == "kv_producer"
+            and not self.layerwise_offload
+            and kv_cache_config is not None
+            and is_glm54_cache_groups(kv_cache_config.kv_cache_groups)
+        )
         self.layerwise_keys = (
             self.layerwise_backend.bind_layerwise_keys(
                 vllm_config=vllm_config,
@@ -246,7 +254,9 @@ class LayerwiseKVPoolScheduler(BaseKVPoolScheduler):
         num_computed_tokens: int,
     ) -> int:
         if self.block_key_hybrid:
-            return self._lookup_layerwise_with_coordinator(request, token_len)
+            # Only the suffix beyond the local GLM prefix needs pool objects.
+            local_tokens = num_computed_tokens if self._use_resident_glm54_prefix else 0
+            return self._lookup_layerwise_with_coordinator(request, token_len, local_tokens)
         return self._lookup_block_key_contiguous(request, token_len, num_computed_tokens)
 
     def _lookup_layerwise_with_coordinator(

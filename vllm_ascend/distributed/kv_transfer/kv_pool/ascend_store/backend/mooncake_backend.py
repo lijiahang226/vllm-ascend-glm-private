@@ -343,14 +343,20 @@ class MooncakeBackend(Backend):
 
         pcp_size = parallel_size("prefill_context_parallel_size")
         dcp_size = parallel_size("decode_context_parallel_size")
-        if pcp_size > 1 and dcp_size > 1:
+        glm54_cp = (
+            mooncake_layerwise.glm54_cp_namespace(vllm_config, kv_cache_config, grouped_block_size)
+            if use_hybrid and pcp_size > 1 and dcp_size > 1
+            else ""
+        )
+        if pcp_size > 1 and dcp_size > 1 and not glm54_cp:
             raise ValueError(
-                "Mooncake block-key layerwise supports PCP or DCP, not both; unsupported "
+                "Mooncake block-key layerwise supports PCP or DCP, not both, except for native "
+                "GLM-5.4 prefill with TP=PP=1, PCP=DCP and no shared buffers; unsupported "
                 f"prefill_context_parallel_size={pcp_size}, decode_context_parallel_size={dcp_size}"
             )
         if dcp_size > 1 and (getattr(vllm_config, "additional_config", None) or {}).get("enable_kvpp", False):
             raise ValueError("Mooncake layerwise DCP does not support enable_kvpp layer-sharded caches")
-        if dcp_size > 1:
+        if dcp_size > 1 and not glm54_cp:
             mooncake_layerwise.validate_dcp_groups(kv_cache_config)
             model_config = getattr(vllm_config, "model_config", None)
             num_kv_heads = (
@@ -366,8 +372,8 @@ class MooncakeBackend(Backend):
                     f"put_step={put_step}, num_kv_heads={num_kv_heads}, "
                     f"tensor_parallel_size={tp_size}, decode_context_parallel_size={dcp_size}."
                 )
-            if getattr(cache_config, "prefix_match_unit", None) is not None:
-                raise ValueError("Mooncake layerwise DCP does not support prefix_match_unit.")
+        if dcp_size > 1 and getattr(cache_config, "prefix_match_unit", None) is not None:
+            raise ValueError("Mooncake layerwise DCP does not support prefix_match_unit.")
         mooncake_layerwise.validate_pp_groups(kv_cache_config, parallel)
         namespace = with_mtp_layer_order_namespace(
             vllm_config, mooncake_layerwise.layerwise_topology_namespace(vllm_config, kv_cache_config)
@@ -402,7 +408,15 @@ class MooncakeBackend(Backend):
                     pp_rank=stage if pp_size > 1 else None,
                 )
 
-            return LayerwiseKeyBuilder(make_key, pp_size, pcp_size, pcp_sharded_group_ids, dcp_size)
+            return LayerwiseKeyBuilder(
+                make_key,
+                pp_size,
+                pcp_size,
+                pcp_sharded_group_ids,
+                dcp_size,
+                dcp_sharded_group_ids={0} if glm54_cp else None,
+                namespace=glm54_cp,
+            )
 
         def make_single_group_key(group: int, block_hash: str, head: int, stage: int) -> str:
             return mooncake_layerwise.make_block_key(model_name, block_hash, head, namespace=namespace, pp_rank=stage)
